@@ -1,0 +1,500 @@
+//! Arm T (profile T-exp): the routed experts of chosen layers from TFQ3 TFPW files, every other weight as production
+//! loads it. One switch: TF_DS_TFQ3_DIR names a directory with pw_v3_tables.bin, dsv41_tfq3.fatbin and
+//! layer_XX.rank{0,1}.tffpw; unset, nothing here runs and the engine is production's.
+//!
+//! A TFQ3 layer keeps an EXL3 group of its shared expert alone (weights.zig: count 1, id 0, its K2 range widened to the
+//! whole layer's so the shared expert runs production's kernel template). Its MoE:
+//!   1. the routed slots 0..5 (picks [R, 7], slot 6 is the shared id and is never read here): x rotated once
+//!      (tf_tfq3_fwht_x), gate / up / SwiGLU and down by PR #4986's kernels into ey fp32 [R, 6, D]: per (row, slot)
+//!      blocks (tf_tfq3_moe_*) at up to slot_rows rows, else the grouped expert-major path (tf_tfq3g_group and
+//!      tf_dsv41_tfq3_gp_*);
+//!   2. the shared expert by production's EXL3 call with one slot, pick 0 and weight 1: shared = y_6 bit for bit;
+//!   3. tf_dsv41_tfq3_combine: acc = 0, fma(w_q, ey_q, acc) for q = 0..5, then fma(w_6, shared, acc), production's
+//!      slot order, into the partial `out` [R, D] that the ranks gather.
+//! Every grid depends on R alone, so a round's CUDA graph captures it like production's launches.
+const std = @import("std");
+const cuda = @import("cuda");
+const dio = @import("core").direct_io;
+const fmt = @import("tfq3_format.zig");
+const weights = @import("weights.zig");
+const exl3_experts = @import("exl3_experts.zig");
+
+pub const env_dir = "TF_DS_TFQ3_DIR";
+pub const env_layers = "TF_DS_TFQ3_LAYERS"; // optional: "0-17,23-39" (default: every layer with both rank files)
+pub const env_slot_rows = "TF_DS_TFQ3_SLOT_ROWS"; // optional: per-slot kernels up to these rows (default 16)
+pub const env_image = "TF_DS_TFQ3_IMAGE"; // optional: the kernel image (default <dir>/dsv41_tfq3.fatbin)
+pub const tables_name = "pw_v3_tables.bin";
+pub const image_name = "dsv41_tfq3.fatbin";
+pub const default_slot_rows = 16;
+pub const max_layers = 64;
+pub const bm = 48; // the grouped path's pairs a tile (BM = 16 * MS, MS = 3)
+pub const gu_smem = 49152; // tfq3gp_smem_bytes<3>(true, true)
+pub const down_smem = 36864; // tfq3gp_smem_bytes<3>(false, true)
+pub const routed_slots = 6; // top_k; slot 6 holds the shared expert
+pub const act_mode = 0; // tfq3_glu: bf16 operands, the clamp at the SwiGLU limit, the product rounded to bf16
+const piece = 64 << 20; // one direct read of a layer file
+
+/// What TF_DS_TFQ3_* asked for (every rank reads the same environment; Model.agree compares the digests).
+pub const Config = struct {
+    dir: []const u8,
+    layers: u64, // bit i: layer i's routed experts from TFPW (before the files are checked)
+    slot_rows: usize = default_slot_rows,
+    image: ?[]const u8 = null,
+
+    pub fn has(c: Config, i: usize) bool {
+        return i < max_layers and (c.layers >> @intCast(i)) & 1 == 1;
+    }
+};
+
+/// "0-17,23-39" (or "all") as a bit mask over `n` layers.
+pub fn parseLayers(text: []const u8, n: usize) !u64 {
+    if (n > max_layers) return error.TooManyLayers;
+    const all: u64 = if (n == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(n)) - 1;
+    const t = std.mem.trim(u8, text, " \t");
+    if (std.mem.eql(u8, t, "all")) return all;
+    var mask: u64 = 0;
+    var it = std.mem.splitScalar(u8, t, ',');
+    while (it.next()) |part_raw| {
+        const part = std.mem.trim(u8, part_raw, " \t");
+        if (part.len == 0) return error.BadTfq3Layers;
+        var lo: usize = undefined;
+        var hi: usize = undefined;
+        if (std.mem.indexOfScalar(u8, part, '-')) |dash| {
+            lo = std.fmt.parseInt(usize, part[0..dash], 10) catch return error.BadTfq3Layers;
+            hi = std.fmt.parseInt(usize, part[dash + 1 ..], 10) catch return error.BadTfq3Layers;
+        } else {
+            lo = std.fmt.parseInt(usize, part, 10) catch return error.BadTfq3Layers;
+            hi = lo;
+        }
+        if (lo > hi or hi >= n) return error.BadTfq3Layers;
+        for (lo..hi + 1) |i| mask |= @as(u64, 1) << @intCast(i);
+    }
+    if (mask == 0) return error.BadTfq3Layers;
+    return mask;
+}
+
+/// The switch from the environment: null when TF_DS_TFQ3_DIR is unset or empty (production).
+pub fn fromEnv(n_layers: usize) !?Config {
+    const dir = std.mem.span(std.c.getenv(env_dir) orelse return null);
+    if (dir.len == 0) return null;
+    var c: Config = .{ .dir = dir, .layers = try parseLayers("all", n_layers) };
+    if (std.c.getenv(env_layers)) |v| {
+        const s = std.mem.span(v);
+        if (s.len > 0) c.layers = try parseLayers(s, n_layers);
+    }
+    if (std.c.getenv(env_slot_rows)) |v| c.slot_rows = std.fmt.parseInt(usize, std.mem.span(v), 10) catch return error.BadTfq3SlotRows;
+    if (std.c.getenv(env_image)) |v| {
+        const s = std.mem.span(v);
+        if (s.len > 0) c.image = s;
+    }
+    return c;
+}
+
+/// A layer's TFPW experts on the device: the file's three sections as they are (the kernels read the 64-byte metas,
+/// the fp16 scales and the 32-bit words straight).
+pub const Layer = struct {
+    words: u64,
+    scales: u64,
+    metas: u64,
+    experts: u32,
+    dims: u32,
+    inter: u32,
+    bits_hist: [6]u32 = @splat(0), // experts by bit width (index 3..5)
+};
+
+/// The file name of layer `i`, rank `rank`.
+pub fn fileName(buf: []u8, i: usize, rank: usize) ![]u8 {
+    return std.fmt.bufPrint(buf, "layer_{d:0>2}.rank{d}.tffpw", .{ i, rank });
+}
+
+/// The header fields both ranks must share, with the rank tag cleared: the digest's input.
+pub fn headerKey(h: fmt.TfpwHeader) fmt.TfpwHeader {
+    var k = h;
+    k.meta_tag = @splat(0);
+    return k;
+}
+
+/// The checks a TFPW header passes before its sections are read: shape, layer, rank tag and section bounds.
+pub fn checkHeader(h: fmt.TfpwHeader, file_len: u64, layer: usize, rank: usize, experts: u32, dims: u32, inter: u32) !void {
+    if (h.magic != fmt.magic_tfpw or h.version != fmt.format_version) return error.InvalidTfq3Shard;
+    if (h.layer_idx != layer) return error.Tfq3WrongLayer;
+    if (h.num_experts != experts or h.hidden_size != dims or h.moe_inter != inter) return error.Tfq3WrongShape;
+    var tag_buf: [16]u8 = undefined;
+    const tag = try std.fmt.bufPrint(&tag_buf, "tp2.r{d}", .{rank});
+    const end = std.mem.indexOfScalar(u8, &h.meta_tag, 0) orelse h.meta_tag.len;
+    if (!std.mem.endsWith(u8, h.meta_tag[0..end], tag)) return error.Tfq3WrongRank;
+    if (h.off_scales % fmt.section_align != 0 or h.off_weights % fmt.section_align != 0) return error.InvalidTfq3Shard;
+    const meta_end = try std.math.add(u64, h.off_meta, try std.math.mul(u64, h.num_experts, @sizeOf(fmt.TfpwExpertMeta)));
+    const sc_end = try std.math.add(u64, h.off_scales, try std.math.mul(u64, h.scale_halfs, 2));
+    const w_end = try std.math.add(u64, h.off_weights, try std.math.mul(u64, h.stream_words, 4));
+    if (h.off_meta < @sizeOf(fmt.TfpwHeader) or meta_end > h.off_scales or sc_end > h.off_weights or w_end > file_len) return error.InvalidTfq3Shard;
+}
+
+/// Each expert's descriptor inside the sections (fmt.validateTfpw's per-expert checks).
+pub fn checkMetas(h: fmt.TfpwHeader, metas: []align(1) const fmt.TfpwExpertMeta, hist: *[6]u32) !void {
+    const sc_gu = fmt.tensorScales(h.moe_inter, h.hidden_size);
+    const sc_dn = fmt.tensorScales(h.hidden_size, h.moe_inter);
+    for (metas) |m| {
+        if (!fmt.validBits(m.b_bits)) return error.InvalidTfq3Shard;
+        hist[m.b_bits] += 1;
+        const gu_w = fmt.tensorWords(h.moe_inter, h.hidden_size, m.b_bits);
+        const dn_w = fmt.tensorWords(h.hidden_size, h.moe_inter, m.b_bits);
+        if (try std.math.add(u64, m.gate_word_off, gu_w) > h.stream_words) return error.InvalidTfq3Shard;
+        if (try std.math.add(u64, m.up_word_off, gu_w) > h.stream_words) return error.InvalidTfq3Shard;
+        if (try std.math.add(u64, m.down_word_off, dn_w) > h.stream_words) return error.InvalidTfq3Shard;
+        if (try std.math.add(u64, m.gate_sc_off, sc_gu) > h.scale_halfs) return error.InvalidTfq3Shard;
+        if (try std.math.add(u64, m.up_sc_off, sc_gu) > h.scale_halfs) return error.InvalidTfq3Shard;
+        if (try std.math.add(u64, m.down_sc_off, sc_dn) > h.scale_halfs) return error.InvalidTfq3Shard;
+    }
+}
+
+/// What the load of every TFQ3 layer read: the layers really loaded, the files' shared header fields and the codebook,
+/// folded into one digest the ranks compare (Model.agree).
+pub const Loaded = struct {
+    layers: u64 = 0,
+    digest: u64 = 0,
+    hasher: std.hash.Wyhash = .init(0x7466_7133), // "tfq3"
+    bytes: u64 = 0,
+
+    pub fn add(l: *Loaded, i: usize, h: fmt.TfpwHeader) void {
+        l.layers |= @as(u64, 1) << @intCast(i);
+        const k = headerKey(h);
+        l.hasher.update(std.mem.asBytes(&k));
+    }
+
+    pub fn finish(l: *Loaded, tables_sha: [32]u8) u64 {
+        var hh = l.hasher;
+        hh.update(&tables_sha);
+        hh.update(std.mem.asBytes(&l.layers));
+        const v = hh.final();
+        l.digest = if (v == 0) 1 else v; // 0 means "off"
+        return l.digest;
+    }
+};
+
+/// Layer `i`'s file for `rank` from `dir`, its sections uploaded to device buffers kept in `w` (named
+/// layers.<i>.ffn.tfq3.{metas,scales,words}). Direct reads in 64 MiB pieces through one aligned host buffer.
+pub fn loadLayer(gpa: std.mem.Allocator, d: *const cuda.Driver, w: *weights.Weights, dir: []const u8, i: usize, rank: usize, experts: u32, dims: u32, inter: u32, host: *?dio.Buffer, got: *Loaded) !Layer {
+    var nb: [64]u8 = undefined;
+    const name = try fileName(&nb, i, rank);
+    const path = try std.fs.path.joinZ(gpa, &.{ dir, name });
+    defer gpa.free(path);
+    var f = dio.File.open(path) catch |err| {
+        std.log.err("tfq3: cannot open {s}: {t}", .{ path, err });
+        return err;
+    };
+    defer f.close();
+    const end = std.c.lseek(f.fd, 0, std.c.SEEK.END);
+    if (end < 0) return error.ReadFailed;
+    const file_len: u64 = @intCast(end);
+    if (host.* == null) host.* = try std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(dio.alignment), piece + 2 * dio.alignment);
+    const buf = host.*.?;
+    const head = try f.read(buf, 0, @sizeOf(fmt.TfpwHeader));
+    const h = std.mem.bytesToValue(fmt.TfpwHeader, head[0..@sizeOf(fmt.TfpwHeader)]);
+    try checkHeader(h, file_len, i, rank, experts, dims, inter);
+
+    var lay: Layer = .{ .words = 0, .scales = 0, .metas = 0, .experts = experts, .dims = dims, .inter = inter };
+    // metas and scales (under 1 MiB together): one read of [off_meta, off_weights)
+    const meta_bytes: usize = @as(usize, experts) * @sizeOf(fmt.TfpwExpertMeta);
+    const sc_bytes: usize = @intCast(h.scale_halfs * 2);
+    const small_len: usize = @intCast(h.off_weights - h.off_meta);
+    if (dio.span(h.off_meta, small_len) > buf.len) return error.InvalidTfq3Shard;
+    const small = try f.read(buf, h.off_meta, small_len);
+    const metas: []align(1) const fmt.TfpwExpertMeta = std.mem.bytesAsSlice(fmt.TfpwExpertMeta, small[0..meta_bytes]);
+    try checkMetas(h, metas, &lay.bits_hist);
+    const sc_at: usize = @intCast(h.off_scales - h.off_meta);
+    var sec: [2]cuda.DeviceBuffer = undefined;
+    sec[0] = try cuda.DeviceBuffer.fromHost(d, small[0..meta_bytes]);
+    errdefer sec[0].free();
+    sec[1] = try cuda.DeviceBuffer.fromHost(d, small[sc_at..][0..sc_bytes]);
+    errdefer sec[1].free();
+    // the words: stream_words * 4 bytes in pieces
+    const w_bytes: usize = @intCast(h.stream_words * 4);
+    var words = try cuda.DeviceBuffer.alloc(d, w_bytes);
+    errdefer words.free();
+    var done: usize = 0;
+    while (done < w_bytes) {
+        const n = @min(piece, w_bytes - done);
+        const bytes = try f.read(buf, h.off_weights + done, n);
+        try words.upload(done, bytes);
+        done += n;
+    }
+    lay.metas = sec[0].ptr;
+    lay.scales = sec[1].ptr;
+    lay.words = words.ptr;
+    const parts = [_]struct { b: cuda.DeviceBuffer, what: []const u8 }{ .{ .b = sec[0], .what = "metas" }, .{ .b = sec[1], .what = "scales" }, .{ .b = words, .what = "words" } };
+    for (parts) |p| {
+        try w.buffers.append(gpa, p.b);
+        try w.named.append(gpa, .{ .name = try std.fmt.allocPrint(gpa, "layers.{d}.ffn.tfq3.{s}", .{ i, p.what }), .ptr = p.b.ptr, .len = p.b.len });
+        w.bytes += p.b.len;
+    }
+    got.add(i, h);
+    got.bytes += meta_bytes + sc_bytes + w_bytes;
+    return lay;
+}
+
+/// The kernels of dsv41_tfq3.cu.
+pub const Kernels = struct {
+    module: cuda.Module,
+    fwht_x: cuda.Function,
+    gu: cuda.Function, // tf_tfq3_moe_gu_swiglu
+    down: cuda.Function, // tf_tfq3_moe_down
+    group: cuda.Function, // tf_tfq3g_group
+    gp_gu: cuda.Function,
+    gp_down: cuda.Function,
+    combine: cuda.Function,
+
+    pub fn load(d: *const cuda.Driver, image: []const u8) !Kernels {
+        var m = try cuda.Module.load(d, image);
+        errdefer m.unload();
+        return .{
+            .module = m,
+            .fwht_x = try m.function("tf_tfq3_fwht_x"),
+            .gu = try m.function("tf_tfq3_moe_gu_swiglu"),
+            .down = try m.function("tf_tfq3_moe_down"),
+            .group = try m.function("tf_tfq3g_group"),
+            .gp_gu = try m.function("tf_dsv41_tfq3_gp_gu"),
+            .gp_down = try m.function("tf_dsv41_tfq3_gp_down"),
+            .combine = try m.function("tf_dsv41_tfq3_combine"),
+        };
+    }
+
+    pub fn unload(k: *Kernels) void {
+        k.module.unload();
+    }
+};
+
+/// The grouped path's tiles at most for `pairs` (row, slot) pairs over `experts` experts: whole BM tiles plus one
+/// partial tile an expert.
+pub fn maxTiles(pairs: usize, experts: usize) usize {
+    return (pairs + bm - 1) / bm + @min(experts, pairs);
+}
+
+/// One chunk's buffers for up to `rows` rows (device addresses; the caller owns them).
+pub const Scratch = struct {
+    rows: usize,
+    xrot: u64, // fp16 [rows, D]
+    act: u64, // fp16 [rows * 6, I]
+    ey: u64, // fp32 [rows, 6, D]
+    shared: u64, // fp32 [rows, D]: the shared expert's output
+    pick1: u64, // int32 [rows]: zeros (the shared-only group's expert 0)
+    wts1: u64, // fp32 [rows]: ones
+    pair_src: u64, // uint32 [rows * 6]
+    expert_off: u64, // uint32 [experts + 1]
+    tiles: u64, // Tfq3Tile (16 B) [maxTiles(rows * 6, experts)]
+    n_tiles: u64, // uint32 [1]
+
+    pub const fields = .{ "xrot", "act", "ey", "shared", "pick1", "wts1", "pair_src", "expert_off", "tiles", "n_tiles" };
+
+    /// Bytes of each buffer in `fields` order.
+    pub fn sizes(rows: usize, d: usize, i: usize, experts: usize) [10]usize {
+        const p = rows * routed_slots;
+        return .{ 2 * rows * d, 2 * p * i, 4 * p * d, 4 * rows * d, 4 * rows, 4 * rows, 4 * p, 4 * (experts + 1), 16 * maxTiles(p, experts), 4 };
+    }
+};
+
+/// What a TFQ3 engine runs on: the kernels, the codebook, the dispatch rows and a scratch, plus the shared expert's
+/// one-slot views of the chunk's EXL3 scratches.
+pub const Engine = struct {
+    k: *const Kernels,
+    tables: u64,
+    slot_rows: usize,
+    sc: Scratch,
+};
+
+fn u(v: usize) u32 {
+    return @intCast(v);
+}
+
+fn launch(f: cuda.Function, s: cuda.Stream, grid: [2]usize, block: usize, shared: u32, args: *cuda.Args) !void {
+    try cuda.launch.launch(f, .{ .grid = .{ .x = u(grid[0]), .y = u(grid[1]) }, .block = .{ .x = u(block) }, .shared = shared }, s, args);
+}
+
+/// Which routed path `r` rows take.
+pub fn perSlot(t: *const Engine, r: usize) bool {
+    return r <= t.slot_rows;
+}
+
+/// The routed slots 0..5 of `r` rows into t.sc.ey: x bf16 [r, D] (row stride x_stride), pick int32 [r, 7].
+pub fn routed(t: *const Engine, s: cuda.Stream, lay: Layer, x: u64, x_stride: usize, pick: u64, r: usize, limit: f32) !void {
+    const d: usize = lay.dims;
+    const i: usize = lay.inter;
+    const e: usize = lay.experts;
+    const sl = routed_slots + 1;
+    if (r == 0 or r > t.sc.rows) return error.Tfq3RowsOverScratch;
+    if (d % 128 != 0 or i % 128 != 0) return error.UnsupportedShape;
+    var a: cuda.Args = .{};
+    a.add(x);
+    a.add(t.sc.xrot);
+    a.add(u(d));
+    a.add(u(x_stride));
+    try launch(t.k.fwht_x, s, .{ d / 128, r }, 32, 0, &a);
+    if (perSlot(t, r)) {
+        a = .{};
+        for ([_]u64{ lay.words, lay.scales, lay.metas, t.tables, t.sc.xrot, pick, t.sc.act }) |v| a.add(v);
+        for ([_]usize{ d, i, e, routed_slots, sl }) |v| a.add(u(v));
+        a.add(limit);
+        a.add(@as(u32, act_mode));
+        try launch(t.k.gu, s, .{ i / 128, r * routed_slots }, 256, 0, &a);
+        a = .{};
+        for ([_]u64{ lay.words, lay.scales, lay.metas, t.tables, t.sc.act, pick, t.sc.ey }) |v| a.add(v);
+        for ([_]usize{ d, i, e, routed_slots, sl, routed_slots, 1 }) |v| a.add(u(v));
+        try launch(t.k.down, s, .{ d / 128, r * routed_slots }, 256, 0, &a);
+        return;
+    }
+    if (e > 1024) return error.UnsupportedShape; // tf_tfq3g_group's one block
+    const mt = maxTiles(r * routed_slots, e);
+    a = .{};
+    a.add(pick);
+    for ([_]usize{ r, routed_slots, sl, e, bm }) |v| a.add(u(v));
+    for ([_]u64{ t.sc.pair_src, t.sc.expert_off, t.sc.tiles, t.sc.n_tiles }) |v| a.add(v);
+    try launch(t.k.group, s, .{ 1, 1 }, 1024, 0, &a);
+    a = .{};
+    for ([_]u64{ lay.words, lay.scales, lay.metas, t.tables, t.sc.xrot, t.sc.pair_src, t.sc.tiles, t.sc.n_tiles, t.sc.act }) |v| a.add(v);
+    for ([_]usize{ d, i, routed_slots }) |v| a.add(u(v));
+    a.add(limit);
+    a.add(@as(u32, act_mode));
+    try launch(t.k.gp_gu, s, .{ i / 128, mt }, 256, gu_smem, &a);
+    a = .{};
+    for ([_]u64{ lay.words, lay.scales, lay.metas, t.tables, t.sc.act, t.sc.pair_src, t.sc.tiles, t.sc.n_tiles, t.sc.ey }) |v| a.add(v);
+    for ([_]usize{ d, i, routed_slots, routed_slots, 1 }) |v| a.add(u(v));
+    try launch(t.k.gp_down, s, .{ d / 128, mt }, 256, down_smem, &a);
+}
+
+/// out fp32 [r, D] = sum over q < 6 of w_q * ey_q, then + w_6 * shared, as fma's from 0 in that order.
+pub fn combine(t: *const Engine, s: cuda.Stream, d: usize, experts: usize, pick: u64, wts: u64, out: u64, r: usize) !void {
+    var a: cuda.Args = .{};
+    for ([_]u64{ t.sc.ey, t.sc.shared, wts, pick, out }) |v| a.add(v);
+    for ([_]usize{ d, routed_slots, routed_slots + 1, experts }) |v| a.add(u(v));
+    try launch(t.k.combine, s, .{ (d + 255) / 256, r }, 256, 0, &a);
+}
+
+/// The shared expert alone through production's EXL3 decode window: one slot, pick 0, weight 1 (sc: the chunk's
+/// decode scratch, its buffers sized for 7 slots, so one slot fits).
+pub fn sharedDecode(t: *const Engine, ex: *const exl3_experts.Kernels, s: cuda.Stream, group: weights.Experts, sc: exl3_experts.DecodeScratch, x: u64, x_stride: usize, r: usize, limit: f32) !void {
+    if (group.count != 1) return error.NotASharedGroup;
+    var one = sc;
+    one.slots = 1;
+    try exl3_experts.decode(ex, s, group, one, x, x_stride, t.sc.pick1, t.sc.wts1, t.sc.shared, r, limit);
+}
+
+/// The same through production's prompt path (r >= 64 rows).
+pub fn sharedPrompt(t: *const Engine, ex: *const exl3_experts.Kernels, s: cuda.Stream, group: weights.Experts, sc: exl3_experts.Scratch, x: u64, x_stride: usize, r: usize, limit: f32) !void {
+    if (group.count != 1) return error.NotASharedGroup;
+    var one = sc;
+    one.slots = 1;
+    try exl3_experts.prompt(ex, s, group, one, x, x_stride, t.sc.pick1, t.sc.wts1, t.sc.shared, r, limit);
+}
+
+/// A TFQ3 layer's MoE partial: routed slots, the shared expert (decode window or prompt path, as production's call for
+/// these rows would take), the combine into `out`.
+pub fn moe(t: *const Engine, ex: *const exl3_experts.Kernels, s: cuda.Stream, lay: Layer, group: weights.Experts, window: bool, xsd: exl3_experts.DecodeScratch, xs: ?exl3_experts.Scratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) !void {
+    try routed(t, s, lay, x, x_stride, pick, r, limit);
+    if (window) {
+        try sharedDecode(t, ex, s, group, xsd, x, x_stride, r, limit);
+    } else {
+        try sharedPrompt(t, ex, s, group, xs orelse return error.NoPromptScratch, x, x_stride, r, limit);
+    }
+    try combine(t, s, lay.dims, lay.experts, pick, wts, out, r);
+}
+
+/// Device buffers for a Scratch of `rows` rows, pick1 zeroed and wts1 set to 1.0; the caller frees `bufs`.
+pub fn allocScratch(d: *const cuda.Driver, rows: usize, dims: usize, inter: usize, experts: usize, bufs: *[10]cuda.DeviceBuffer) !Scratch {
+    const sz = Scratch.sizes(rows, dims, inter, experts);
+    var sc: Scratch = undefined;
+    sc.rows = rows;
+    var made: usize = 0;
+    errdefer for (bufs[0..made]) |*b| b.free();
+    inline for (Scratch.fields, 0..) |f, j| {
+        bufs[j] = try cuda.DeviceBuffer.alloc(d, sz[j]);
+        made += 1;
+        @field(sc, f) = bufs[j].ptr;
+    }
+    const ones = try std.heap.page_allocator.alloc(f32, rows);
+    defer std.heap.page_allocator.free(ones);
+    @memset(ones, 1.0);
+    try bufs[5].upload(0, std.mem.sliceAsBytes(ones));
+    const zeros = try std.heap.page_allocator.alloc(i32, rows);
+    defer std.heap.page_allocator.free(zeros);
+    @memset(zeros, 0);
+    try bufs[4].upload(0, std.mem.sliceAsBytes(zeros));
+    // the uploads above are the legacy stream's: done before any kernel of a non-blocking stream reads them
+    try d.check(d.api.cuCtxSynchronize(), "cuCtxSynchronize");
+    return sc;
+}
+
+test "TF_DS_TFQ3_LAYERS: ranges, single layers, all" {
+    try std.testing.expectEqual(@as(u64, 0xFF_FF83_FFFF), try parseLayers("0-17,23-39", 40));
+    try std.testing.expectEqual(@as(u64, 1), try parseLayers("0", 40));
+    try std.testing.expectEqual(@as(u64, (1 << 40) - 1), try parseLayers("all", 40));
+    try std.testing.expectEqual(@as(u64, 0b1010), try parseLayers(" 1, 3 ", 40));
+    for ([_][]const u8{ "", "40", "3-1", "a", "1,,2", "-1", "0-40" }) |bad| try std.testing.expectError(error.BadTfq3Layers, parseLayers(bad, 40));
+    const c: Config = .{ .dir = "/x", .layers = try parseLayers("0-17,23-39", 40) };
+    for (0..40) |i| try std.testing.expectEqual(i < 18 or i > 22, c.has(i));
+    try std.testing.expect(!c.has(63));
+}
+
+test "a TP2 DeepSeek-V4.1 rank's TFQ3 scratch and grouped tiles" {
+    // 2048 rows: xrot 21 MB, act 28.3 MB, ey 251.7 MB, shared 41.9 MB
+    const sz = Scratch.sizes(2048, 5120, 1152, 384);
+    try std.testing.expectEqual([10]usize{ 20971520, 28311552, 251658240, 41943040, 8192, 8192, 49152, 1540, 16 * (256 + 384), 4 }, sz);
+    var total: usize = 0;
+    for (sz) |b| total += b;
+    try std.testing.expect(total < 350 << 20);
+    try std.testing.expectEqual(@as(usize, 1 + 6), maxTiles(6, 384));
+    try std.testing.expectEqual(@as(usize, 2 + 96), maxTiles(96, 384));
+    try std.testing.expectEqual(@as(usize, 256 + 384), maxTiles(12288, 384));
+}
+
+test "TFPW header checks: layer, rank tag, shape, bounds" {
+    var h: fmt.TfpwHeader = std.mem.zeroes(fmt.TfpwHeader);
+    h.magic = fmt.magic_tfpw;
+    h.version = fmt.format_version;
+    h.layer_idx = 7;
+    h.num_experts = 384;
+    h.num_tensors = 1152;
+    h.hidden_size = 5120;
+    h.moe_inter = 1152;
+    h.stream_words = 637009920;
+    h.scale_halfs = 414720;
+    h.off_meta = 144;
+    h.off_scales = 32768;
+    h.off_weights = 868352;
+    @memcpy(h.meta_tag[0..15], "uniform3 tp2.r1");
+    const len: u64 = 2548908032;
+    try checkHeader(h, len, 7, 1, 384, 5120, 1152);
+    try std.testing.expectError(error.Tfq3WrongRank, checkHeader(h, len, 7, 0, 384, 5120, 1152));
+    try std.testing.expectError(error.Tfq3WrongLayer, checkHeader(h, len, 8, 1, 384, 5120, 1152));
+    try std.testing.expectError(error.Tfq3WrongShape, checkHeader(h, len, 7, 1, 384, 5120, 2304));
+    try std.testing.expectError(error.InvalidTfq3Shard, checkHeader(h, len - 1, 7, 1, 384, 5120, 1152));
+    var r0 = h;
+    @memcpy(r0.meta_tag[0..15], "uniform3 tp2.r0");
+    try std.testing.expectEqual(std.mem.asBytes(&headerKey(h)).*, std.mem.asBytes(&headerKey(r0)).*);
+    // metas: expert 0 of a real file (3 bits; gate, up, down words and scales back to back)
+    const m: fmt.TfpwExpertMeta = .{ .b_bits = 3, .heat_rank = 0, .gate_word_off = 0, .up_word_off = 552960, .down_word_off = 1105920, .gate_sc_off = 0, .up_sc_off = 360, .down_sc_off = 720, .gate_snr_db = 17.2, .up_snr_db = 17.2, .down_snr_db = 17.1, .reserved = .{ 0, 0 } };
+    var hist: [6]u32 = @splat(0);
+    try checkMetas(h, &.{m}, &hist);
+    try std.testing.expectEqual(@as(u32, 1), hist[3]);
+    var bad = m;
+    bad.down_sc_off = 414720 - 359;
+    try std.testing.expectError(error.InvalidTfq3Shard, checkMetas(h, &.{bad}, &hist));
+    bad = m;
+    bad.b_bits = 2;
+    try std.testing.expectError(error.InvalidTfq3Shard, checkMetas(h, &.{bad}, &hist));
+    // the digest: the same headers and codebook on both ranks give one value, a different layer set another
+    var a0: Loaded = .{};
+    a0.add(7, h);
+    var a1: Loaded = .{};
+    a1.add(7, r0);
+    const sha: [32]u8 = @splat(1);
+    try std.testing.expectEqual(a0.finish(sha), a1.finish(sha));
+    var a2: Loaded = .{};
+    a2.add(8, h);
+    try std.testing.expect(a2.finish(sha) != a0.digest);
+}
+
+test "file names" {
+    var b: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("layer_03.rank1.tffpw", try fileName(&b, 3, 1));
+    try std.testing.expectEqualStrings("layer_39.rank0.tffpw", try fileName(&b, 39, 0));
+}

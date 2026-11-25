@@ -126,6 +126,12 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     ds_load.addImport("dsv41", ds_check.import_table.get("dsv41").?);
     ds_load.addImport("cuda", cuda);
     b.installArtifact(b.addExecutable(.{ .name = "tf-dsv41-load", .root_module = ds_load }));
+    // arm T: the TFQ3 kernels against their dumps' reference and the seam on the installed kit (tfq3_check_main.zig)
+    const ds_tfq3 = b.createModule(.{ .root_source_file = b.path("zig/src/families/dsv41/tfq3_check_main.zig"), .target = target, .optimize = optimize, .link_libc = true });
+    ds_tfq3.addImport("dsv41", ds_check.import_table.get("dsv41").?);
+    ds_tfq3.addImport("cuda", cuda);
+    ds_tfq3.addImport("core", mods.core);
+    b.installArtifact(b.addExecutable(.{ .name = "tf-dsv41-tfq3-check", .root_module = ds_tfq3 }));
     const ds_comm = b.createModule(.{ .root_source_file = b.path("zig/src/families/dsv41/comm_main.zig"), .target = target, .optimize = optimize, .link_libc = true });
     ds_comm.addImport("dsv41", ds_check.import_table.get("dsv41").?);
     ds_comm.addImport("cuda", cuda);

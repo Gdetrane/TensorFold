@@ -59,6 +59,8 @@ pub const rank_wire = @import("rank_wire.zig");
 pub const fingerprint = @import("fingerprint.zig");
 pub const rank_identity = @import("rank_identity.zig");
 pub const shard_ring = @import("shard_ring.zig");
+pub const tfq3 = @import("tfq3.zig");
+pub const tfq3_format = @import("tfq3_format.zig");
 
 test {
     // every declaration of every file, so functions no test calls are still compiled
@@ -70,6 +72,8 @@ test {
     refAll(engram);
     refAll(checkpoint);
     refAll(weights);
+    refAll(tfq3);
+    refAll(tfq3_format);
     refAll(engram_io);
     refAll(engram_aio);
     refAll(engram_lead);

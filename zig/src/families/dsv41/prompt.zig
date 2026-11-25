@@ -22,6 +22,7 @@ const tri_attn = @import("tri_attn.zig");
 const tri_markov = @import("tri_markov.zig");
 const exl3_prefill = @import("exl3_prefill.zig");
 const exl3_experts = @import("exl3_experts.zig");
+const tfq3 = @import("tfq3.zig");
 const exl3_experts2d = @import("exl3_experts2d.zig");
 const ops = @import("ops.zig");
 const cublas = @import("cublas.zig");
@@ -136,6 +137,7 @@ pub const Engine = struct {
     two: ?*const prompt2d.Two = null, // a node of the four-node 2D split (prompt2d.zig); `world` stays TP2's
     ring: ?*rdma.Ring = null, // TP2: the decode-size all-gathers over the RDMA ring (the served lane's), else NCCL
     kv: ?*shard_ops.KvShard = null, // TF_DS_KV_SHARD: the parts, the decode mode, the fetch kernels (null: replicated)
+    tq: ?*const tfq3.Engine = null, // arm T (TF_DS_TFQ3_DIR): the TFQ3 layers' kernels and scratch (null: production)
 
     /// A decode-size all-gather of `count` fp32 a rank into `dst`, rank after rank: the RDMA ring when the engine has
     /// one and the slice fits a slot (whole float4s), else NCCL. The same bytes either way.
@@ -297,7 +299,11 @@ pub const Chunk = struct {
         const hd = c.head_dim;
         const groups = l0.groups;
         const o_lora = l0.wo_a[0].n;
-        const ex = l0.experts;
+        // the widest layer's experts (a TFQ3 layer holds its shared expert alone; production: every layer alike)
+        var ex = l0.experts;
+        for (e.w.layers) |lay| if (lay.experts.count > ex.count) {
+            ex = lay.experts;
+        };
         const sl = e.slots();
         var ch: Chunk = undefined;
         ch.spans = &.{};
@@ -1361,7 +1367,7 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
     const n = ch.n;
     const d = c.hidden;
     const sl = e.slots();
-    const shared_id = lay.experts.count - 1;
+    const shared_id = sharedId(e, lay);
     var kc: usize = 0;
     if (n <= tri.decode_rows) {
         // a decode-sized chunk: the row-invariant gate (rowmm_gate's chunk sums) and its routing
@@ -1375,9 +1381,16 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
     }
     try routeSpans(e, ch, lay, shared_id, sl, kc);
     if (e.two) |t| return t.experts(e, ch, lay); // 2D: gate / up here, the intermediate's exchange, down here
+    if (lay.tfq3) |tl| return tfq3.moe(e.tq orelse return error.Tfq3NotReady, e.ex, e.s, tl, lay.experts, prompt_rows.moeInWindow(n, e.window_rows), ch.xsd, ch.xs, ch.x, d, ch.pick, ch.wts, ch.pm, n, c.swiglu_limit);
     // routed(): a chunk of fewer than EXACT_ROWS rows (Engine.window_rows) takes the decode window's fused path and scratch
     if (prompt_rows.moeInWindow(n, e.window_rows)) return exl3_experts.decode(e.ex, e.s, lay.experts, ch.xsd, ch.x, d, ch.pick, ch.wts, ch.pm, n, c.swiglu_limit);
     try exl3_experts.prompt(e.ex, e.s, lay.experts, ch.xs, ch.x, d, ch.pick, ch.wts, ch.pm, n, c.swiglu_limit);
+}
+
+/// The id routing puts in every row's last slot: the shared expert's, the last of the layer's EXL3 group (a TFQ3
+/// layer: the routed experts' count, the id production's group gives it; the group holds the shared expert alone).
+pub fn sharedId(e: *const Engine, lay: weights.Layer) usize {
+    return if (lay.tfq3 != null) e.c.experts else lay.experts.count - 1;
 }
 
 /// The VL routing (Gate.forward's bias = where(image_mask, bias_vl, bias)) as the served build runs it (recording v0's

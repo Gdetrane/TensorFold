@@ -33,6 +33,8 @@ const pool_mod = @import("pool.zig");
 const shard = @import("shard.zig");
 const shard_ops = @import("shard_ops.zig");
 const prompt_rows = @import("prompt_rows.zig");
+const tfq3 = @import("tfq3.zig");
+const tfq3_format = @import("tfq3_format.zig");
 
 /// The served prompt chunk (TF_DS_PREFILL_CHUNK): a prompt runs in chunks that start at its multiples.
 pub const chunk_rows = 2048;
@@ -165,6 +167,13 @@ pub const Model = struct {
     request_cap: usize = 0,
     window_cap: usize = 0,
     kvs: ?shard_ops.KvShard = null,
+    // arm T (TF_DS_TFQ3_DIR; tfq3.zig): the TFQ3 layers' kernels, codebook and scratch; the digest the ranks compare
+    // (0: off, production)
+    tq_k: ?tfq3.Kernels = null,
+    tq_tables: ?cuda.DeviceBuffer = null,
+    tq_bufs: ?[10]cuda.DeviceBuffer = null,
+    tq_eng: tfq3.Engine = undefined,
+    tq_digest: u64 = 0,
 
     /// Loads rank o.rank's weights from the lane's rank cache, links the ranks (rank 0 listens on o.port), opens NCCL
     /// and sets up every buffer. Needs `ctx` current on this thread.
@@ -221,6 +230,10 @@ pub const Model = struct {
         m.two = null;
         m.rdma_rings = null;
         m.kvs = null;
+        m.tq_k = null;
+        m.tq_tables = null;
+        m.tq_bufs = null;
+        m.tq_digest = 0;
         const d = ctx.d;
         m.cfg = try Config.read(a, io, o.model_dir);
         const c = &m.cfg;
@@ -242,8 +255,30 @@ pub const Model = struct {
         m.cache_file = try m.cache_dir.openFile(io, cache_name, .{});
         errdefer m.cache_file.close(io);
         const sp = try prompt2d.split(o.rank, o.world);
-        m.w = try weights.load(gpa, d, .{ .cache = .{ .file = m.cache_file, .index = &m.ix, .io = io } }, c.*, sp, o.drafts);
+        // arm T: TF_DS_TFQ3_DIR (every rank alike; agree compares what each loaded); unset, production's load
+        const tq_cfg = try tfq3.fromEnv(c.layers);
+        if (tq_cfg != null and (o.world != 2 or sp.pair != null)) return error.Tfq3NeedsTp2;
+        var tq_got: tfq3.Loaded = .{};
+        m.w = try weights.loadWith(gpa, d, .{ .cache = .{ .file = m.cache_file, .index = &m.ix, .io = io } }, c.*, sp, o.drafts, tq_cfg, &tq_got);
         errdefer m.w.deinit();
+        errdefer if (m.tq_tables) |*b| b.free();
+        errdefer if (m.tq_k) |*k| k.unload();
+        if (tq_cfg) |tc| {
+            if (tq_got.layers != tc.layers) {
+                std.log.err("tfq3: layers asked 0x{x}, loaded 0x{x}", .{ tc.layers, tq_got.layers });
+                return error.Tfq3LayersMissing;
+            }
+            const tbl = try std.Io.Dir.cwd().readFileAllocOptions(io, try std.fs.path.join(a, &.{ tc.dir, tfq3.tables_name }), a, .limited(1 << 20), .@"16", null);
+            try tfq3_format.validateTables(tbl);
+            var sha: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(tbl, &sha, .{});
+            m.tq_tables = try cuda.DeviceBuffer.fromHost(d, tbl);
+            const image_path = tc.image orelse try std.fs.path.join(a, &.{ tc.dir, tfq3.image_name });
+            const image = try std.Io.Dir.cwd().readFileAllocOptions(io, image_path, a, .limited(1 << 28), .@"16", null);
+            m.tq_k = try tfq3.Kernels.load(d, image);
+            m.tq_digest = tq_got.finish(sha);
+            std.log.info("tfq3: {d} layers (mask 0x{x}) from {s}: {d:.2} GiB of TFPW sections; codebook sha256 {x}; digest {x:0>16}; per-slot kernels up to {d} rows", .{ @popCount(tq_got.layers), tq_got.layers, tc.dir, @as(f64, @floatFromInt(tq_got.bytes)) / (1 << 30), sha[0..4], m.tq_digest, tc.slot_rows });
+        }
         if (o.drafts and m.w.dspark == null) return error.NoDrafter;
 
         // the ranks' link and NCCL (rank 0 takes the connections its ports have waiting; rank 1 connects)
@@ -345,6 +380,18 @@ pub const Model = struct {
         m.eng.window_rows = m.window_rows;
         m.eng.gemm_rows = m.gemm_rows;
         m.eng.plain_rows = o.plain_rows;
+        if (tq_cfg) |tc| {
+            // the TFQ3 layers' scratch: a prompt chunk's rows (a round's are fewer), its own device buffers
+            const tl = for (m.w.layers) |lay| {
+                if (lay.tfq3) |x| break x;
+            } else return error.Tfq3LayersMissing;
+            var bufs: [10]cuda.DeviceBuffer = undefined;
+            const sc = try tfq3.allocScratch(d, chunk_rows, tl.dims, tl.inter, tl.experts, &bufs);
+            m.tq_bufs = bufs;
+            m.tq_eng = .{ .k = &m.tq_k.?, .tables = m.tq_tables.?.ptr, .slot_rows = tc.slot_rows, .sc = sc };
+            m.eng.tq = &m.tq_eng;
+        }
+        errdefer if (m.tq_bufs) |*bs| for (bs) |*b| b.free();
         m.ch = try prompt.Chunk.init(&m.eng, &m.arena, chunk_rows, m.request_cap);
         errdefer if (m.kvs) |*x| x.k.unload(); // (registered before the load: nothing between them leaks it)
         if (mode != .off) {
@@ -467,7 +514,7 @@ pub const Model = struct {
     /// (the follower lane has no --context). Ranks on different prompt rows refuse too (PromptRowsMismatch): they would
     /// launch different kernels for one chunk and sum wrong partials.
     fn agree(m: *Model, o: Options, want_mode: anyerror!shard.Mode, want_pool: anyerror!usize, want_window: anyerror!?usize) !Agreed {
-        const n: usize = 6;
+        const n: usize = 7;
         const bad_setting: u64 = 0xff;
         const mine = [n]u64{
             if (want_mode) |x| @backingInt(x) else |_| bad_setting,
@@ -476,6 +523,7 @@ pub const Model = struct {
             o.round_rows,
             o.window_rows,
             o.gemm_rows,
+            m.tq_digest, // arm T: the TFQ3 layers, their files' shared headers and the codebook (0: off)
         };
         var dev = try cuda.DeviceBuffer.alloc(m.ctx.d, (1 + o.world) * n * 8);
         defer dev.free();
@@ -493,6 +541,7 @@ pub const Model = struct {
             if (r[0] == bad_setting or r[1] == 0 or r[2] == bad_setting) return error.KvShardMismatch;
             if (r[0] != all[0][0] or r[1] != all[0][1] or r[3] != all[0][3]) return error.KvShardMismatch;
             if (r[4] != all[0][4] or r[5] != all[0][5]) return error.PromptRowsMismatch;
+            if (r[6] != all[0][6]) return error.Tfq3Mismatch;
             if (r[2] != 0 and all[0][2] != 0 and r[2] != all[0][2]) return error.KvShardMismatch;
         }
         const window = if (own_window) |w| w else if (all[0][2] != 0) all[0][2] else pool;
@@ -554,6 +603,9 @@ pub const Model = struct {
         m.blas.close();
         if (m.kvs) |*x| x.k.unload();
         m.arena.deinit();
+        if (m.tq_bufs) |*bs| for (bs) |*b| b.free();
+        if (m.tq_tables) |*b| b.free();
+        if (m.tq_k) |*k| k.unload();
         m.rope_buf.free();
         m.ex.unload();
         m.ops.unload();

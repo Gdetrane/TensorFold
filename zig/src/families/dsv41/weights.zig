@@ -8,6 +8,7 @@ const plan = @import("plan.zig");
 const rank_cache = @import("rank_cache.zig");
 const checkpoint = @import("checkpoint.zig");
 const dio = @import("core").direct_io;
+const tfq3 = @import("tfq3.zig");
 
 /// The largest stretch of the rank cache read whole for one layer's experts.
 const max_span = 4 << 30;
@@ -78,7 +79,8 @@ pub const Layer = struct {
     gate_w: u64 = 0, // [E, d] f16
     gate_b: u64 = 0, // [E] f32
     gate_b_vl: u64 = 0, // [E] f32: the routing bias of image-span tokens (the checkpoint's extra gate_bias_vl)
-    experts: Experts = undefined,
+    experts: Experts = undefined, // a TFQ3 layer (tfq3 set): its shared expert alone, count 1
+    tfq3: ?tfq3.Layer = null, // arm T: the routed experts from the layer's TFPW file (TF_DS_TFQ3_DIR)
     engram_wkv: ?Linear = null, // this rank's hash columns' input rows
     engram_qk: u64 = 0, // q_weight * k_weight [hc, d] f32
 };
@@ -556,6 +558,24 @@ const Loader = struct {
         return x;
     }
 
+    /// A TFQ3 layer's shared-only group takes the K2 range of the layer's whole EXL3 group (its 384 routed experts read
+    /// from the index only, nothing loaded), so its decode and prompt calls pick production's kernel templates.
+    fn widenK2(L: *Loader, p: []const u8, n: usize, half: [2]usize, gu: [2]usize, dcols: ?[2]usize, x: *Experts) !void {
+        var kb: [256]u8 = undefined;
+        var nb: [256]u8 = undefined;
+        for (0..n) |e| for ([_][]const u8{ "w1", "w3", "w2" }, 0..) |proj, j| {
+            const prefix = try std.fmt.bufPrint(&nb, "{s}.ffn.experts.{d}.{s}", .{ p, e, proj });
+            const cols: ?[2]usize = if (j < 2) gu else dcols;
+            const rows: ?[2]usize = if (j == 2) half else null;
+            const k2: u32 = @intCast((try L.shape(try plan.partKey(&kb, prefix, cols, rows, "tr")))[2] / 8);
+            if (j < 2) {
+                x.k2_gu = .{ @min(x.k2_gu[0], k2), @max(x.k2_gu[1], k2) };
+            } else {
+                x.k2_d = .{ @min(x.k2_d[0], k2), @max(x.k2_d[1], k2) };
+            }
+        };
+    }
+
     fn block(L: *Loader, c: Config, s: plan.Split, p: []const u8, i: usize, n_experts: usize) !Layer {
         var nb: [256]u8 = undefined;
         const gl = s.groups(c);
@@ -634,8 +654,29 @@ const Loader = struct {
     }
 };
 
+/// tf-dsv41-tfq3-check's seam mode: layer `i`'s whole EXL3 expert group (production's, count 385) and the same layer's
+/// shared expert alone as a TFQ3 layer loads it (count 1, K2 range widened), their buffers kept in `w`.
+pub fn loadExpertGroups(gpa: std.mem.Allocator, d: *const cuda.Driver, src: Source, c: Config, s: plan.Split, i: usize, w: *Weights) !struct { full: Experts, shared: Experts } {
+    var L: Loader = .{ .gpa = gpa, .d = d, .src = src, .w = w };
+    defer L.deinit();
+    var nb: [64]u8 = undefined;
+    const p = try std.fmt.bufPrint(&nb, "layers.{d}", .{i});
+    const xp = s.expertParts(c);
+    const full = try L.experts(p, c.experts, xp.half, xp.gu, xp.dcols, c.hidden);
+    var shared = try L.experts(p, 0, xp.half, xp.gu, xp.dcols, c.hidden);
+    try L.widenK2(p, c.experts, xp.half, xp.gu, xp.dcols, &shared);
+    return .{ .full = full, .shared = shared };
+}
+
 /// Every tensor of rank `s` on device `d`, from `src` (weights.py _load, in its order).
 pub fn load(gpa: std.mem.Allocator, d: *const cuda.Driver, src: Source, c: Config, s: plan.Split, dspark: bool) !Weights {
+    return loadWith(gpa, d, src, c, s, dspark, null, null);
+}
+
+/// load, with arm T's layers (tq: TF_DS_TFQ3_*): a layer tq has takes its shared expert alone from the rank cache and
+/// its routed experts from <dir>/layer_XX.rank<r>.tffpw; `got` records what was loaded. TP2 only.
+pub fn loadWith(gpa: std.mem.Allocator, d: *const cuda.Driver, src: Source, c: Config, s: plan.Split, dspark: bool, tq: ?tfq3.Config, got: ?*tfq3.Loaded) !Weights {
+    if (tq != null and (s.world != 2 or s.pair != null)) return error.Tfq3NeedsTp2;
     var w: Weights = .{ .gpa = gpa };
     errdefer w.deinit();
     var L: Loader = .{ .gpa = gpa, .d = d, .src = src, .w = &w };
@@ -662,7 +703,17 @@ pub fn load(gpa: std.mem.Allocator, d: *const cuda.Driver, src: Source, c: Confi
     w.vocab_hi = vr[1];
     w.layers = try gpa.alloc(Layer, c.layers);
     var nb: [64]u8 = undefined;
-    for (0..c.layers) |i| w.layers[i] = try L.block(c, s, try std.fmt.bufPrint(&nb, "layers.{d}", .{i}), i, c.experts);
+    var tq_host: ?dio.Buffer = null;
+    defer if (tq_host) |b| std.heap.page_allocator.free(b);
+    for (0..c.layers) |i| {
+        const on = if (tq) |t| t.has(i) else false;
+        const p = try std.fmt.bufPrint(&nb, "layers.{d}", .{i});
+        w.layers[i] = try L.block(c, s, p, i, if (on) 0 else c.experts);
+        if (!on) continue;
+        const xp = s.expertParts(c);
+        try L.widenK2(p, c.experts, xp.half, xp.gu, xp.dcols, &w.layers[i].experts);
+        w.layers[i].tfq3 = try tfq3.loadLayer(gpa, d, &w, tq.?.dir, i, s.rank, @intCast(c.experts), @intCast(c.hidden), @intCast(xp.gu[1] - xp.gu[0]), &tq_host, got.?);
+    }
     if (dspark and c.dspark_block > 0) {
         const blocks = try gpa.alloc(Layer, c.draft_layers);
         errdefer gpa.free(blocks);

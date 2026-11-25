@@ -307,25 +307,113 @@ pub const Engine = struct {
 /// Who calls the TFQ3 MoE: a prompt chunk (prompt.zig) or a decode / draft-verification round (round.zig).
 pub const Caller = enum(u1) { prompt, round };
 
-/// Evidence that the calls reach every TFQ3 layer: per caller and row bucket (1 row; 2..slot_rows rows, per-slot path;
-/// more, grouped path) the layers seen, and one log line the first time a bucket has seen all of `want`. Host-side: a
-/// captured CUDA graph's capture passes here, its replays do not.
+/// Evidence that whole passes go through every TFQ3 layer (round 14). Per caller (prompt chunk, round) one pass is
+/// followed from its `begin` (round.forward, Model.fillChunk) to the next: it must see the lowest TFQ3 layer first and
+/// then the other TFQ3 layers in increasing order, a round with the same row count (a prompt chunk's rows may shrink at
+/// its bounded replay's cut, prompt.replayCut); a pass that has seen all of `want` before
+/// the next `begin` is complete and logs one line (row bucket: 1 row; 2..slot_rows rows,
+/// per-slot path; more, grouped path), up to `max_lines` lines per caller and bucket. A layer out of order, a row count
+/// change or a new pass before the end abandons the pass: calls of different passes never add up to a complete one.
+/// Host-side: a CUDA graph's capture pass is followed (its kernels are what the replays run), its replays are not.
 pub const Trace = struct {
     want: u64 = 0,
-    seen: [2][3]u64 = .{ .{ 0, 0, 0 }, .{ 0, 0, 0 } },
-    logged: [2][3]u32 = .{ .{ 0, 0, 0 }, .{ 0, 0, 0 } },
+    pass: [2]Pass = .{ .{}, .{} },
+    lines: [2][3]u32 = .{ .{ 0, 0, 0 }, .{ 0, 0, 0 } },
+    complete: [2][3]u64 = .{ .{ 0, 0, 0 }, .{ 0, 0, 0 } },
+
+    pub const max_lines = 256;
+    const Pass = struct { open: bool = false, mask: u64 = 0, last: i16 = -1, r: usize = 0, per_slot: bool = false };
+    const bucket_name = [_][]const u8{ "1-row", "2-to-slot_rows-row (per-slot path)", "larger (grouped path)" };
+
+    /// A new pass of `caller` starts: whatever the last one saw no longer counts (a stretch replayed from a CUDA graph
+    /// calls no host moe(), so the layers one pass saw and the next pass's never add up to a complete one).
+    pub fn begin(tr: *Trace, caller: Caller) void {
+        tr.pass[@intFromEnum(caller)] = .{ .open = true };
+    }
+
+    /// The bucket and the count of a pass that became complete with this call, if one did.
+    pub fn step(tr: *Trace, caller: Caller, layer: u8, r: usize, per_slot: bool) ?struct { b: usize, n: u64, log: bool, r: usize } {
+        if (tr.want == 0 or layer >= 64) return null;
+        const bit = @as(u64, 1) << @intCast(layer);
+        if (tr.want & bit == 0) return null;
+        const c: usize = @intFromEnum(caller);
+        const p = &tr.pass[c];
+        if (!p.open) return null;
+        if (layer == @ctz(tr.want) and p.mask == 0) {
+            p.* = .{ .open = true, .mask = bit, .last = @intCast(layer), .r = r, .per_slot = per_slot };
+        } else if (p.mask != 0 and @as(i16, @intCast(layer)) > p.last and (p.r == r or (caller == .prompt and r <= p.r))) {
+            p.mask |= bit;
+            p.last = @intCast(layer);
+        } else {
+            p.* = .{};
+            return null;
+        }
+        if (p.mask != tr.want) return null;
+        const start_r = p.r;
+        const b: usize = if (p.r == 1) 0 else if (p.per_slot) 1 else 2;
+        p.* = .{};
+        tr.complete[c][b] += 1;
+        const log = tr.lines[c][b] < max_lines;
+        if (log) tr.lines[c][b] += 1;
+        return .{ .b = b, .n = tr.complete[c][b], .log = log, .r = start_r };
+    }
 
     pub fn note(tr: *Trace, caller: Caller, layer: u8, r: usize, per_slot: bool) void {
-        const b: usize = if (r == 1) 0 else if (per_slot) 1 else 2;
-        const c: usize = @intFromEnum(caller);
-        const bit = @as(u64, 1) << @intCast(layer);
-        const now = @atomicRmw(u64, &tr.seen[c][b], .Or, bit, .monotonic) | bit;
-        if (tr.want == 0 or now & tr.want != tr.want) return;
-        if (@cmpxchgStrong(u32, &tr.logged[c][b], 0, 1, .monotonic, .monotonic) != null) return;
-        const bucket = [_][]const u8{ "1-row", "2-to-slot_rows-row (per-slot path)", "larger (grouped path)" };
-        std.log.info("tfq3 trace: {s} calls of {s} shape went through all {d} TFQ3 layers (mask 0x{x}); the last one {d} rows", .{ @tagName(caller), bucket[b], @popCount(tr.want), now & tr.want, r });
+        const g = tr.step(caller, layer, r, per_slot) orelse return; // one forward thread per rank, as in round 13
+        if (!g.log) return;
+        std.log.info("tfq3 trace: a {s} pass of {d} rows, {s} shape, went through all {d} TFQ3 layers in order (mask 0x{x}); complete passes of this shape: {d}{s}", .{ @tagName(caller), g.r, bucket_name[g.b], @popCount(tr.want), tr.want, g.n, if (g.n == max_lines) "; further passes are not logged" else "" });
     }
 };
+
+test "trace: only a whole pass in order, one caller and row count, is complete" {
+    var tr: Trace = .{ .want = 0b1011 }; // layers 0, 1, 3
+    const T = struct {
+        fn pass(t: *Trace, c: Caller, layers: []const u8, r: usize) ?u64 {
+            var last: ?u64 = null;
+            t.begin(c);
+            for (layers) |l| if (t.step(c, l, r, r <= 16)) |g| {
+                last = g.n;
+            };
+            return last;
+        }
+    };
+    try std.testing.expectEqual(@as(?u64, 1), T.pass(&tr, .round, &.{ 0, 1, 2, 3 }, 4)); // layer 2 is not TFQ3: ignored
+    try std.testing.expectEqual(@as(?u64, null), T.pass(&tr, .round, &.{ 0, 1 }, 4)); // cut short
+    try std.testing.expectEqual(@as(?u64, null), T.pass(&tr, .round, &.{3}, 4)); // the rest, in the next pass: not complete
+    tr.begin(.round); // no begin between: the steps of one pass only
+    for ([_]u8{ 0, 1, 3, 0, 1, 3 }) |l| _ = tr.step(.round, l, 4, true);
+    try std.testing.expectEqual(@as(u64, 2), tr.complete[1][1]); // one more: the second 0 is no new start
+    try std.testing.expectEqual(@as(?u64, null), T.pass(&tr, .round, &.{ 0, 3, 1 }, 4)); // out of order
+    try std.testing.expectEqual(@as(?u64, null), T.pass(&tr, .round, &.{ 0, 1 }, 4) orelse T.pass(&tr, .round, &.{3}, 5)); // row count changed
+    try std.testing.expectEqual(@as(?u64, null), T.pass(&tr, .prompt, &.{ 1, 3 }, 2048)); // no start
+    // a prompt chunk's rows shrink at its replay cut: still one pass; they never grow
+    tr.begin(.prompt);
+    try std.testing.expect(tr.step(.prompt, 0, 2048, false) == null and tr.step(.prompt, 1, 2048, false) == null);
+    try std.testing.expectEqual(@as(usize, 2048), tr.step(.prompt, 3, 700, false).?.r);
+    tr.begin(.prompt);
+    try std.testing.expect(tr.step(.prompt, 0, 700, false) == null and tr.step(.prompt, 1, 700, false) == null);
+    try std.testing.expect(tr.step(.prompt, 3, 2048, false) == null);
+    tr.complete[0][2] = 0;
+    // two callers interleaved: each pass is followed on its own
+    tr.begin(.prompt);
+    tr.begin(.round);
+    try std.testing.expect(tr.step(.prompt, 0, 2048, false) == null);
+    try std.testing.expect(tr.step(.round, 0, 1, true) == null);
+    try std.testing.expect(tr.step(.prompt, 1, 2048, false) == null);
+    try std.testing.expect(tr.step(.round, 1, 1, true) == null);
+    try std.testing.expectEqual(@as(u64, 1), tr.step(.prompt, 3, 2048, false).?.n);
+    const g = tr.step(.round, 3, 1, true).?;
+    try std.testing.expectEqual(@as(usize, 0), g.b);
+    try std.testing.expectEqual(@as(u64, 3), T.pass(&tr, .round, &.{ 0, 1, 3 }, 4).?); // the 4-row bucket's third
+    tr.lines[1][1] = Trace.max_lines; // the line cap: still counted, no longer logged
+    var last: ?u64 = null;
+    tr.begin(.round);
+    for ([_]u8{ 0, 1, 3 }) |l| if (tr.step(.round, l, 4, true)) |h| {
+        try std.testing.expect(!h.log);
+        last = h.n;
+    };
+    try std.testing.expectEqual(@as(?u64, 4), last);
+}
 
 fn u(v: usize) u32 {
     return @intCast(v);

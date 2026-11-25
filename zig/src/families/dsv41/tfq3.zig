@@ -100,6 +100,7 @@ pub const Layer = struct {
     dims: u32,
     inter: u32,
     bits_hist: [6]u32 = @splat(0), // experts by bit width (index 3..5)
+    index: u8 = 0, // the model layer
 };
 
 /// The file name of layer `i`, rank `rank`.
@@ -193,7 +194,7 @@ pub fn loadLayer(gpa: std.mem.Allocator, d: *const cuda.Driver, w: *weights.Weig
     const h = std.mem.bytesToValue(fmt.TfpwHeader, head[0..@sizeOf(fmt.TfpwHeader)]);
     try checkHeader(h, file_len, i, rank, experts, dims, inter);
 
-    var lay: Layer = .{ .words = 0, .scales = 0, .metas = 0, .experts = experts, .dims = dims, .inter = inter };
+    var lay: Layer = .{ .words = 0, .scales = 0, .metas = 0, .experts = experts, .dims = dims, .inter = inter, .index = @intCast(i) };
     // metas and scales (under 1 MiB together): one read of [off_meta, off_weights)
     const meta_bytes: usize = @as(usize, experts) * @sizeOf(fmt.TfpwExpertMeta);
     const sc_bytes: usize = @intCast(h.scale_halfs * 2);
@@ -300,6 +301,30 @@ pub const Engine = struct {
     tables: u64,
     slot_rows: usize,
     sc: Scratch,
+    trace: ?*Trace = null,
+};
+
+/// Who calls the TFQ3 MoE: a prompt chunk (prompt.zig) or a decode / draft-verification round (round.zig).
+pub const Caller = enum(u1) { prompt, round };
+
+/// Evidence that the calls reach every TFQ3 layer: per caller and row bucket (1 row; 2..slot_rows rows, per-slot path;
+/// more, grouped path) the layers seen, and one log line the first time a bucket has seen all of `want`. Host-side: a
+/// captured CUDA graph's capture passes here, its replays do not.
+pub const Trace = struct {
+    want: u64 = 0,
+    seen: [2][3]u64 = .{ .{ 0, 0, 0 }, .{ 0, 0, 0 } },
+    logged: [2][3]u32 = .{ .{ 0, 0, 0 }, .{ 0, 0, 0 } },
+
+    pub fn note(tr: *Trace, caller: Caller, layer: u8, r: usize, per_slot: bool) void {
+        const b: usize = if (r == 1) 0 else if (per_slot) 1 else 2;
+        const c: usize = @intFromEnum(caller);
+        const bit = @as(u64, 1) << @intCast(layer);
+        const now = @atomicRmw(u64, &tr.seen[c][b], .Or, bit, .monotonic) | bit;
+        if (tr.want == 0 or now & tr.want != tr.want) return;
+        if (@cmpxchgStrong(u32, &tr.logged[c][b], 0, 1, .monotonic, .monotonic) != null) return;
+        const bucket = [_][]const u8{ "1-row", "2-to-slot_rows-row (per-slot path)", "larger (grouped path)" };
+        std.log.info("tfq3 trace: {s} calls of {s} shape went through all {d} TFQ3 layers (mask 0x{x}); the last one {d} rows", .{ @tagName(caller), bucket[b], @popCount(tr.want), now & tr.want, r });
+    }
 };
 
 fn u(v: usize) u32 {
@@ -388,7 +413,8 @@ pub fn sharedPrompt(t: *const Engine, ex: *const exl3_experts.Kernels, s: cuda.S
 
 /// A TFQ3 layer's MoE partial: routed slots, the shared expert (decode window or prompt path, as production's call for
 /// these rows would take), the combine into `out`.
-pub fn moe(t: *const Engine, ex: *const exl3_experts.Kernels, s: cuda.Stream, lay: Layer, group: weights.Experts, window: bool, xsd: exl3_experts.DecodeScratch, xs: ?exl3_experts.Scratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) !void {
+pub fn moe(t: *const Engine, caller: Caller, ex: *const exl3_experts.Kernels, s: cuda.Stream, lay: Layer, group: weights.Experts, window: bool, xsd: exl3_experts.DecodeScratch, xs: ?exl3_experts.Scratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) !void {
+    if (t.trace) |tr| tr.note(caller, lay.index, r, perSlot(t, r));
     try routed(t, s, lay, x, x_stride, pick, r, limit);
     if (window) {
         try sharedDecode(t, ex, s, group, xsd, x, x_stride, r, limit);

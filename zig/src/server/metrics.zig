@@ -36,6 +36,7 @@ pub const Metrics = struct {
     gpa: std.mem.Allocator,
     mutex: std.Io.Mutex = .init,
     prompt: u64 = 0,
+    cached: u64 = 0, // of `prompt`: the tokens restored from kept prompt states, not computed
     generation: u64 = 0,
     drafted: u64 = 0,
     accepted: u64 = 0,
@@ -48,10 +49,11 @@ pub const Metrics = struct {
     tpot: TpotHistogram = .{},
     requests: std.ArrayList(struct { key: []const u8, status: u16, count: u64 }) = .empty,
 
-    pub fn note(m: *Metrics, io: std.Io, prompt: usize, generation: usize, drafted: u64, accepted: u64, rounds: u64, latency: f64, ttft: ?f64, decode: ?f64, prefill: ?f64, tpot: ?f64) void {
+    pub fn note(m: *Metrics, io: std.Io, prompt: usize, cached: usize, generation: usize, drafted: u64, accepted: u64, rounds: u64, latency: f64, ttft: ?f64, decode: ?f64, prefill: ?f64, tpot: ?f64) void {
         m.mutex.lockUncancelable(io);
         defer m.mutex.unlock(io);
         m.prompt += prompt;
+        m.cached += cached;
         m.generation += generation;
         m.drafted += drafted;
         m.accepted += accepted;
@@ -61,6 +63,16 @@ pub const Metrics = struct {
         if (decode) |d| m.decode.observe(d);
         if (prefill) |p| m.prefill.observe(p);
         if (tpot) |t| m.tpot.observe(t);
+    }
+
+    /// The token counts of finished requests, read together under the lock (so a reader never sees a cached count
+    /// beside a prompt count from another moment): /health's totals.
+    pub const Totals = struct { prompt: u64, cached: u64, generation: u64 };
+
+    pub fn totals(m: *Metrics, io: std.Io) Totals {
+        m.mutex.lockUncancelable(io);
+        defer m.mutex.unlock(io);
+        return .{ .prompt = m.prompt, .cached = m.cached, .generation = m.generation };
     }
 
     pub fn tpotValue(_: *const Metrics, first: ?i96, last: ?i96, generated: usize) ?f64 {
@@ -112,7 +124,9 @@ pub const Metrics = struct {
         try gauge(w, "requests_running", "gauge", "Requests in prefill or decode.", status.running);
         try gauge(w, "requests_waiting", "gauge", "Requests queued or held until a lane is free.", status.waiting);
         try gauge(w, "generation_tokens_running", "gauge", "Generated tokens held by live streams.", status.generation_tokens);
-        try gauge(w, "prompt_tokens_total", "counter", "Prompt tokens of finished requests.", snap.prompt);
+        try gauge(w, "prompt_tokens_total", "counter", "Prompt tokens of finished requests, those restored from kept prompt states included.", snap.prompt);
+        const keeps = engine.info().prompt_cache; // an engine that keeps no prompt states has no cached count to give
+        if (keeps) try gauge(w, "prompt_tokens_cached_total", "counter", "Prompt tokens of finished requests restored from kept prompt states (counted in prompt_tokens_total too); the rest were computed.", snap.cached);
         try gauge(w, "generation_tokens_total", "counter", "Generated tokens of finished requests.", snap.generation);
         const live = streams[0..@min(status.streams, streams.len)];
         try family(w, "kv_cache_usage_ratio", "gauge", "Tokens in a stream cache divided by that stream's context window.");
@@ -139,10 +153,80 @@ pub const Metrics = struct {
         try histogram(w, "e2e_request_latency_seconds", "Seconds from arrival to the reply leaving, under vLLM's name.", snap.latency);
         try histogram(w, "request_decode_time_seconds", "Seconds a finished request spent decoding, under vLLM's name.", snap.decode);
         try histogram(w, "request_prefill_time_seconds", "Seconds a finished request's prompt pass took, under vLLM's name.", snap.prefill);
+        if (keeps) {
+            try gauge(w, "prefix_cache_queries_total", "counter", "Prompt tokens of finished requests, looked up in the kept prompt states, under vLLM's name.", snap.prompt);
+            try gauge(w, "prefix_cache_hits_total", "counter", "Prompt tokens of finished requests restored from kept prompt states, under vLLM's name.", snap.cached);
+        }
         try gauge(w, "client_disconnections_total", "counter", "Requests a client left before the reply left the server.", snap.disconnects);
         if (status.preemptions) |p| try gauge(w, "preemptions_total", "counter", "Requests that had to give a lane up to a later one.", p);
+        if (status.cache) |c| try cacheFamilies(w, c);
+        if (status.kv_parts) |k| try kvPartFamilies(w, k);
+        if (status.pair) |p| try pairFamilies(w, p);
     }
 };
+
+/// The rank pair's robustness counters and state (a backend with a broken-pair policy or a disk tier):
+/// tensorfold:service_refused and tensorfold:pair_failed (counters, /health's names), then the gauges
+/// tensorfold:pair_busy_ms, pair_stall_ms, pair_stalled and pair_broken (booleans as 0/1).
+pub fn pairFamilies(w: *std.Io.Writer, p: api.PairStatus) !void {
+    const H = api.PairStatus.help;
+    const info = @typeInfo(api.PairStatus).@"struct";
+    inline for (info.field_names, info.field_types) |name, T| {
+        const v: u64 = if (T == bool) @intFromBool(@field(p, name)) else @field(p, name);
+        const kind = comptime kindOf(&api.PairStatus.gauges, name);
+        const full = comptime if (std.mem.eql(u8, kind, "counter")) name else "pair_" ++ name;
+        try gauge(w, full, kind, @field(H, name), v);
+    }
+}
+
+/// The prompt cache's counters (its tier or grouping on): the GLM engine's names for continuation, then
+/// tensorfold:prompt_cache_* and the tier's tensorfold:spill_*{rank="N"}.
+pub fn cacheFamilies(w: *std.Io.Writer, c: api.CacheStats) !void {
+    const H = api.CacheStats.help;
+    try gauge(w, "chats_continued", "counter", H.chats_continued, c.chats_continued);
+    try gauge(w, "chats_continued_prefill_tokens", "counter", H.chats_continued_prefill_tokens, c.chats_continued_prefill_tokens);
+    const info = @typeInfo(api.CacheStats).@"struct";
+    inline for (info.field_names, info.field_types) |name, T| if (T == u64) {
+        try gauge(w, "prompt_cache_" ++ name, comptime kindOf(&api.CacheStats.gauges, name), @field(H, name), @field(c, name));
+    };
+    if (c.spill) |rc| { // every rank's, labelled (the disk tiers are per rank)
+        const T = api.prompt_cache.TierCounts;
+        inline for (@typeInfo(T).@"struct".field_names) |name| {
+            try family(w, "spill_" ++ name, comptime kindOf(&T.gauges, name), @field(T.help, name));
+            for (rc.slice(), 0..) |t, r| try w.print("{s}spill_{s}{{rank=\"{d}\"}} {d}\n", .{ prefix, name, r, @field(t, name) });
+        }
+    }
+}
+
+/// KV ownership's counters (a backend that shards its pool: tensorfold:kv_shard_*), then every part's rows
+/// (tensorfold:kv_shard_part_*{part="N"}, gauges), then every reporting rank's own counters
+/// (tensorfold:kv_shard_rank_*{rank="N"}, counters; none when no rank reported).
+pub fn kvPartFamilies(w: *std.Io.Writer, k: api.KvParts) !void {
+    const H = api.KvParts.help;
+    const info = @typeInfo(api.KvParts).@"struct";
+    inline for (info.field_names, info.field_types) |name, T| if (T == u64) {
+        try gauge(w, "kv_shard_" ++ name, comptime kindOf(&api.KvParts.gauges, name), @field(H, name), @field(k, name));
+    };
+    const P = @TypeOf(k.part[0]);
+    const n: usize = @intCast(@min(k.parts, k.part.len));
+    inline for (@typeInfo(P).@"struct".field_names) |name| {
+        try family(w, "kv_shard_part_" ++ name, "gauge", @field(P.help, name));
+        for (k.part[0..n], 0..) |p, i| try w.print("{s}kv_shard_part_{s}{{part=\"{d}\"}} {d}\n", .{ prefix, name, i, @field(p, name) });
+    }
+    const nr: usize = @intCast(@min(k.ranks, k.rank.len));
+    if (nr == 0) return;
+    const R = @TypeOf(k.rank[0]);
+    inline for (@typeInfo(R).@"struct".field_names) |name| {
+        try family(w, "kv_shard_rank_" ++ name, "counter", @field(R.help, name));
+        for (k.rank[0..nr], 0..) |r, i| try w.print("{s}kv_shard_rank_{s}{{rank=\"{d}\"}} {d}\n", .{ prefix, name, i, @field(r, name) });
+    }
+}
+
+fn kindOf(comptime gauges: []const []const u8, comptime name: []const u8) []const u8 {
+    @setEvalBranchQuota(100_000);
+    for (gauges) |g| if (std.mem.eql(u8, g, name)) return "gauge";
+    return "counter";
+}
 
 fn family(w: *std.Io.Writer, name: []const u8, kind: []const u8, help: []const u8) !void {
     try w.print("# HELP {s}{s} {s}\n# TYPE {s}{s} {s}\n", .{ prefix, name, help, prefix, name, kind });
@@ -209,7 +293,7 @@ test "edges and numbers" {
 test "metrics record rounds prefill and per-token timing" {
     const gpa = std.testing.allocator;
     var m: Metrics = .{ .gpa = gpa };
-    m.note(std.testing.io, 10, 3, 0, 0, 2, 1.0, null, null, 0.25, m.tpotValue(1_000_000_000, 1_024_000_000, 3));
+    m.note(std.testing.io, 10, 0, 3, 0, 0, 2, 1.0, null, null, 0.25, m.tpotValue(1_000_000_000, 1_024_000_000, 3));
     try std.testing.expectEqual(@as(u64, 2), m.rounds);
     try std.testing.expectEqual(@as(u64, 1), m.prefill.n);
     try std.testing.expectEqual(@as(u64, 1), m.tpot.n);
@@ -222,8 +306,9 @@ test "metrics record rounds prefill and per-token timing" {
 }
 
 const RenderStub = struct {
-    pub fn info(_: *anyopaque) api.Info {
-        return .{};
+    pub fn info(ctx: *anyopaque) api.Info {
+        const s: *@This() = @ptrCast(@alignCast(ctx));
+        return s.info_value;
     }
     pub fn submit(_: *anyopaque, _: api.Id, _: *const api.Request, _: api.Sink) api.SubmitError!void {
         unreachable;
@@ -239,16 +324,36 @@ const RenderStub = struct {
     }
     status_value: api.Status = .{ .running = 1, .waiting = 2, .generation_tokens = 3 },
     memory_value: ?api.Memory = null,
+    info_value: api.Info = .{},
 
     pub fn engine(s: *@This()) api.Engine {
         return .{ .ctx = s, .vtable = &.{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory } };
     }
 };
 
+test "render counts restored prompt tokens where the engine keeps prompt states, from the same totals as /health" {
+    const gpa = std.testing.allocator;
+    var m: Metrics = .{ .gpa = gpa };
+    m.note(std.testing.io, 100, 0, 3, 0, 0, 2, 1.0, null, null, null, null);
+    m.note(std.testing.io, 120, 96, 3, 0, 0, 2, 1.0, null, null, null, null);
+    var stub: RenderStub = .{ .info_value = .{ .prompt_cache = true } };
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try m.render(std.testing.io, &out.writer, stub.engine(), 4096);
+    const body = out.written();
+    try std.testing.expect(std.mem.indexOf(u8, body, "tensorfold:prompt_tokens_total 220\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "tensorfold:prompt_tokens_cached_total 96\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "tensorfold:prefix_cache_queries_total 220\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "tensorfold:prefix_cache_hits_total 96\n") != null);
+    const t = m.totals(std.testing.io);
+    try std.testing.expectEqual(@as(u64, 220), t.prompt);
+    try std.testing.expectEqual(@as(u64, 96), t.cached);
+}
+
 test "render exposes live counters, rounds, prefill and TPOT without cache family" {
     const gpa = std.testing.allocator;
     var m: Metrics = .{ .gpa = gpa };
-    m.note(std.testing.io, 10, 3, 0, 0, 2, 1.0, null, null, 0.25, m.tpotValue(1_000_000_000, 3_000_000_000, 3));
+    m.note(std.testing.io, 10, 0, 3, 0, 0, 2, 1.0, null, null, 0.25, m.tpotValue(1_000_000_000, 3_000_000_000, 3));
     var stub: RenderStub = .{};
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
@@ -292,7 +397,7 @@ test "metrics snapshot allocation failure releases the mutex" {
     try std.testing.expect(failing.has_induced_failure);
     failing.fail_index = std.math.maxInt(usize);
     m.httpRequest(io, "client", 200);
-    m.note(io, 10, 3, 0, 0, 2, 1.0, null, null, 0.25, null);
+    m.note(io, 10, 0, 3, 0, 0, 2, 1.0, null, null, 0.25, null);
     try m.render(io, &out.writer, stub.engine(), 4096);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "requests_total{key=\"client\",status=\"200\"} 2") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "prompt_tokens_total 10") != null);
@@ -322,4 +427,105 @@ test "request counter append failure frees its label" {
     m.httpRequest(std.testing.io, "client", 200);
     try std.testing.expectEqual(@as(u64, 2), m.requests.items[0].count);
     try std.testing.expectEqual(allocations, failing.allocations);
+}
+
+test "cache families: present only with the cache's counters, every field with its kind and help" {
+    const gpa = std.testing.allocator;
+    var m: Metrics = .{ .gpa = gpa };
+    var stub: RenderStub = .{};
+    var plain: std.Io.Writer.Allocating = .init(gpa);
+    defer plain.deinit();
+    try m.render(std.testing.io, &plain.writer, stub.engine(), 4096);
+    try std.testing.expect(std.mem.indexOf(u8, plain.written(), "chats_continued") == null);
+    var ranks: api.prompt_cache.RankCounts = .{ .n = 2 };
+    ranks.ranks[0] = .{ .writes_committed = 9, .staging_peak = 7 };
+    ranks.ranks[1] = .{ .writes_committed = 8, .crc_errors = 1 };
+    stub.status_value.cache = .{ .chats_continued = 1, .restores_active = 2, .spill = ranks };
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try m.render(std.testing.io, &out.writer, stub.engine(), 4096);
+    const body = out.written();
+    for ([_][]const u8{
+        "tensorfold:chats_continued 1\n",
+        "# TYPE tensorfold:prompt_cache_restores_active gauge\n",
+        "tensorfold:prompt_cache_restores_active 2\n",
+        "# TYPE tensorfold:prompt_cache_disk_hits_committed counter\n",
+        "tensorfold:spill_writes_committed{rank=\"0\"} 9\n",
+        "tensorfold:spill_writes_committed{rank=\"1\"} 8\n",
+        "tensorfold:spill_crc_errors{rank=\"1\"} 1\n",
+        "# TYPE tensorfold:spill_staging_peak gauge\n",
+    }) |line| try std.testing.expect(std.mem.indexOf(u8, body, line) != null);
+}
+
+test "pair families: present only with the pair's status, the two counters and the stall state" {
+    const gpa = std.testing.allocator;
+    var m: Metrics = .{ .gpa = gpa };
+    var stub: RenderStub = .{};
+    var plain: std.Io.Writer.Allocating = .init(gpa);
+    defer plain.deinit();
+    try m.render(std.testing.io, &plain.writer, stub.engine(), 4096);
+    try std.testing.expect(std.mem.indexOf(u8, plain.written(), "service_refused") == null);
+    try std.testing.expect(std.mem.indexOf(u8, plain.written(), "pair_") == null);
+    stub.status_value.pair = .{ .service_refused = 3, .pair_failed = 2, .busy_ms = 121000, .stall_ms = 120000, .stalled = true };
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try m.render(std.testing.io, &out.writer, stub.engine(), 4096);
+    const body = out.written();
+    for ([_][]const u8{
+        "# TYPE tensorfold:service_refused counter\n",
+        "tensorfold:service_refused 3\n",
+        "# TYPE tensorfold:pair_failed counter\n",
+        "tensorfold:pair_failed 2\n",
+        "# TYPE tensorfold:pair_busy_ms gauge\n",
+        "tensorfold:pair_busy_ms 121000\n",
+        "tensorfold:pair_stall_ms 120000\n",
+        "tensorfold:pair_stalled 1\n",
+        "tensorfold:pair_broken 0\n",
+    }) |line| try std.testing.expect(std.mem.indexOf(u8, body, line) != null);
+}
+
+test "kv shard families: present only with a sharded backend's stats, its counters and every part's rows" {
+    const gpa = std.testing.allocator;
+    var m: Metrics = .{ .gpa = gpa };
+    var stub: RenderStub = .{};
+    var plain: std.Io.Writer.Allocating = .init(gpa);
+    defer plain.deinit();
+    try m.render(std.testing.io, &plain.writer, stub.engine(), 4096);
+    try std.testing.expect(std.mem.indexOf(u8, plain.written(), "kv_shard") == null);
+    var k: api.KvParts = .{ .parts = 2, .part_rows = 1048576, .carries = 3, .moved_bytes = 720 };
+    k.part[0] = .{ .free = 10, .live = 1 };
+    k.part[1] = .{ .free = 20, .twin_rows = 4096 };
+    stub.status_value.kv_parts = k;
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try m.render(std.testing.io, &out.writer, stub.engine(), 4096);
+    const body = out.written();
+    for ([_][]const u8{
+        "# TYPE tensorfold:kv_shard_parts gauge\n",
+        "tensorfold:kv_shard_parts 2\n",
+        "# TYPE tensorfold:kv_shard_carries counter\n",
+        "tensorfold:kv_shard_carries 3\n",
+        "tensorfold:kv_shard_moved_bytes 720\n",
+        "# TYPE tensorfold:kv_shard_part_free gauge\n",
+        "tensorfold:kv_shard_part_free{part=\"0\"} 10\n",
+        "tensorfold:kv_shard_part_free{part=\"1\"} 20\n",
+        "tensorfold:kv_shard_part_twin_rows{part=\"1\"} 4096\n",
+        "tensorfold:kv_shard_part_live{part=\"0\"} 1\n",
+    }) |line| try std.testing.expect(std.mem.indexOf(u8, body, line) != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "part=\"2\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "tensorfold:kv_shard_rank_") == null); // (no rank reported; the ranks gauge's help names the family)
+    // every rank's own counters, labelled by rank
+    k.ranks = 2;
+    k.rank[1] = .{ .owner_rounds = 7, .copy_bytes = 4096 };
+    stub.status_value.kv_parts = k;
+    var out2: std.Io.Writer.Allocating = .init(gpa);
+    defer out2.deinit();
+    try m.render(std.testing.io, &out2.writer, stub.engine(), 4096);
+    for ([_][]const u8{
+        "tensorfold:kv_shard_ranks 2\n",
+        "# TYPE tensorfold:kv_shard_rank_owner_rounds counter\n",
+        "tensorfold:kv_shard_rank_owner_rounds{rank=\"0\"} 0\n",
+        "tensorfold:kv_shard_rank_owner_rounds{rank=\"1\"} 7\n",
+        "tensorfold:kv_shard_rank_copy_bytes{rank=\"1\"} 4096\n",
+    }) |line| try std.testing.expect(std.mem.indexOf(u8, out2.written(), line) != null);
 }

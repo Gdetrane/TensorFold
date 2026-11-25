@@ -41,6 +41,7 @@ pub const Fake = struct {
     prefill_hook_ctx: ?*anyopaque = null,
     refuse_sampled: bool = false, // prefill refuses a sampled stream with error.SamplingRefused
     refuse_full: usize = 0, // prefill refuses this many times with error.ContextFull while another lane is live
+    refuse_busy: usize = 0, // a cut-in (Stream.cut_in) is refused this many times with error.FillBusy (its state gone)
 
     pub fn deinit(x: *Fake) void {
         var it = x.lanes.valueIterator();
@@ -117,6 +118,10 @@ pub const Fake = struct {
             x.refuse_full -= 1;
             return error.ContextFull;
         }
+        if (x.refuse_busy > 0 and s.cut_in > 0) {
+            x.refuse_busy -= 1;
+            return error.FillBusy;
+        }
         const got = try x.lanes.getOrPut(x.gpa, s);
         if (got.found_existing) freeLane(x.gpa, got.value_ptr);
         got.value_ptr.* = .{};
@@ -131,6 +136,8 @@ pub const Fake = struct {
             if (x.prefill_hook) |hook| hook(x.prefill_hook_ctx.?, s, l.pieces);
             l.pieces += 1;
             if (s.isCancelled()) return error.Cancelled;
+            // the host's rounds for the other streams between two chunks, as dsv41's prompt pass offers them
+            if (l.pieces < total) if (s.between) |b| if (b.wanted(b.ptr)) try b.run(b.ptr);
         }
         if (l.pieces < total) return false;
         const h = &l.history;

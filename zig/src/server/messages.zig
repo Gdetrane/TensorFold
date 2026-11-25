@@ -5,6 +5,40 @@ const errors = @import("errors.zig");
 const fields = @import("fields.zig");
 const Value = json.Value;
 const Cx = errors.Cx;
+const model_text = @import("model_text.zig");
+
+/// A request's own text as text, never a control token (MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks#21): every
+/// string in `v` (message text and parts, reasoning, tool results, call arguments, tool schemas) with the tokenizer's
+/// mark inside each added token written in it, so a file or a web page that spells `<｜User｜>`, `</think>` or a DSML call
+/// reads as those characters. A value that holds none comes back as it was (no copy): such a request renders and
+/// encodes byte for byte as before. The server's own markup (the template's, an image's placeholder) is added after.
+pub fn maskControls(a: std.mem.Allocator, text: model_text.Text, v: ?Value) std.mem.Allocator.Error!?Value {
+    const x = v orelse return null;
+    return (try maskInner(a, text, x)) orelse x;
+}
+
+fn maskInner(a: std.mem.Allocator, text: model_text.Text, v: Value) std.mem.Allocator.Error!?Value {
+    switch (v) {
+        .string => |s| return if (try text.mask(a, s)) |m| Value{ .string = m } else null,
+        .array => |items| {
+            var copy: ?[]Value = null;
+            for (items, 0..) |item, i| if (try maskInner(a, text, item)) |m| {
+                if (copy == null) copy = try a.dupe(Value, items);
+                copy.?[i] = m;
+            };
+            return if (copy) |c| Value{ .array = c } else null;
+        },
+        .object => |o| {
+            var copy: ?*json.Object = null;
+            for (o.keys(), o.values()) |k, val| if (try maskInner(a, text, val)) |m| {
+                if (copy == null) copy = try json.copyObject(a, o);
+                try copy.?.put(a, k, m);
+            };
+            return if (copy) |c| Value{ .object = c } else null;
+        },
+        else => return null,
+    }
+}
 
 const roles = [_][]const u8{ "system", "developer", "user", "assistant", "tool" };
 
@@ -19,6 +53,20 @@ fn withField(cx: *Cx, o: *const json.Object, key: []const u8, value: Value) !*js
     const copy = try json.copyObject(cx.a, o);
     try copy.put(cx.a, key, value);
     return copy;
+}
+
+/// An assistant turn's replayed thinking under vLLM's input name: vLLM's chat_utils reads an assistant message's
+/// `reasoning` and gives the template both `reasoning` and `reasoning_content`, while the chat templates here read only
+/// `reasoning_content`. A gateway in front of vLLM sends `reasoning` (LiteLLM's hosted_vllm transform removes
+/// `reasoning_content` from assistant messages), so without this every replayed turn rendered an empty think block.
+/// An assistant message whose `reasoning` is a non-empty string and whose `reasoning_content` is absent, null or empty
+/// gains `reasoning_content` = `reasoning`; any other message comes back as it was (no copy).
+fn replayedReasoning(cx: *Cx, o: *json.Object, role: []const u8) !*json.Object {
+    if (!std.mem.eql(u8, role, "assistant")) return o;
+    const r = o.get("reasoning") orelse return o;
+    if (r != .string or r.string.len == 0) return o;
+    if (o.get("reasoning_content")) |rc| if (rc.truthy()) return o;
+    return withField(cx, o, "reasoning_content", r);
 }
 
 /// A request's images as normalize meets them when the server takes images (its engine's Info.vision): each image
@@ -188,7 +236,7 @@ pub fn normalizeImages(cx: *Cx, messages: ?Value, late_system: []const u8, needs
             const im = images.?;
             // a message's own text holding the placeholder is escaped to plain text: its special id would
             // otherwise add image tokens the prompt's span count does not know
-            var obj: *json.Object = message.object;
+            var obj: *json.Object = try replayedReasoning(cx, message.object, role.?.string);
             for ([_][]const u8{ "content", "reasoning_content" }) |key| if (obj.get(key)) |v| if (v == .string and std.mem.indexOf(u8, v.string, im.placeholder) != null) {
                 obj = try withField(cx, obj, key, .{ .string = try escape(cx, v.string, im.placeholder) });
             };
@@ -226,7 +274,8 @@ pub fn normalizeImages(cx: *Cx, messages: ?Value, late_system: []const u8, needs
         }
         if (fields.hasMedia(message)) return cx.refuse("this server accepts text only; image, audio and video inputs are unsupported");
         const content = message.get("content");
-        var item: *json.Object = message.object;
+        const base = try replayedReasoning(cx, message.object, role.?.string);
+        var item: *json.Object = base;
         if (content != null and content.? == .array) {
             var text: std.ArrayList(u8) = .empty;
             for (content.?.array) |part| {
@@ -236,9 +285,9 @@ pub fn normalizeImages(cx: *Cx, messages: ?Value, late_system: []const u8, needs
                 if (t != .string) return cx.refuse("a text content part must contain a text string");
                 try text.appendSlice(cx.a, t.string);
             }
-            item = try withField(cx, message.object, "content", .{ .string = text.items });
+            item = try withField(cx, base, "content", .{ .string = text.items });
         } else if (content == null or content.? == .null) {
-            item = try withField(cx, message.object, "content", .{ .string = "" });
+            item = try withField(cx, base, "content", .{ .string = "" });
         } else if (content.? != .string) {
             return cx.refuse("message content must be text or an array of text parts");
         }
@@ -292,6 +341,27 @@ fn place(cx: *Cx, out: *std.ArrayList(Value), instructions: *std.ArrayList(*json
         if (!std.mem.eql(u8, r, late_system)) item = try withField(cx, item, "role", .{ .string = late_system });
     }
     try out.append(cx.a, .{ .object = item });
+}
+
+/// The messages with no assistant turn carrying ``reasoning_content`` (``--drop-reasoning-history``): a client that
+/// replays each turn's reasoning (an agent harness in a tool loop; DeepSeek-V4.1's template keeps every turn's once tools
+/// are present) otherwise shows the model its own earlier thinking at every step, and a run of a few hundred thousand
+/// tokens drifted into ever flatter, then repeating reasoning. Messages without the field are returned as they are.
+pub fn dropReasoning(cx: *Cx, messages: Value) errors.Refused!Value {
+    var any = false;
+    for (messages.array) |m| if (m == .object and m.get("reasoning_content") != null) {
+        any = true;
+    };
+    if (!any) return messages;
+    const out = try cx.a.alloc(Value, messages.array.len);
+    for (messages.array, 0..) |m, k| {
+        out[k] = m;
+        if (m != .object or m.get("reasoning_content") == null) continue;
+        const copy = try json.copyObject(cx.a, m.object);
+        _ = copy.orderedRemove("reasoning_content");
+        out[k] = .{ .object = copy };
+    }
+    return .{ .array = out };
 }
 
 /// ``_normalize_tool_call_arguments``: call arguments as objects for templates; bad ones under ``_invalid_arguments``.
@@ -353,6 +423,32 @@ pub fn isTitleRequest(messages: Value, has_tools: bool) bool {
     const text = first.get("content") orelse return false;
     if (size >= 4096 or text != .string) return false;
     return std.ascii.findIgnoreCase(text.string, "title") != null;
+}
+
+test "dropReasoning: every assistant turn loses its reasoning_content, the rest is untouched" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var cx: Cx = .{ .a = arena.allocator() };
+    const messages = (try json.parse(cx.a,
+        \\[{"role": "user", "content": "run it"}, {"role": "assistant", "content": "", "reasoning_content": "the; the; the", "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "f", "arguments": {}}}]}, {"role": "tool", "tool_call_id": "t1", "content": "42 rows"}, {"role": "assistant", "content": "done", "reasoning_content": "fine"}]
+    )).ok;
+    const out = try dropReasoning(&cx, messages);
+    try std.testing.expectEqualStrings(
+        \\[{"role": "user", "content": "run it"}, {"role": "assistant", "content": "", "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "f", "arguments": {}}}]}, {"role": "tool", "tool_call_id": "t1", "content": "42 rows"}, {"role": "assistant", "content": "done"}]
+    , try json.stringify(cx.a, out, .{ .ascii = false }));
+    // the request's own messages keep their field (a copy was taken)
+    try std.testing.expect(messages.array[1].get("reasoning_content") != null);
+}
+
+test "dropReasoning: messages without the field come back as they are" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var cx: Cx = .{ .a = arena.allocator() };
+    const messages = (try json.parse(cx.a,
+        \\[{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}]
+    )).ok;
+    const out = try dropReasoning(&cx, messages);
+    try std.testing.expect(out.array.ptr == messages.array.ptr);
 }
 
 test "a conversation with a user query stays byte-identical under the rule" {
@@ -432,4 +528,67 @@ test "a message's own text holding the image placeholder is escaped" {
     // the image part's own placeholder stays; the text's is escaped to plain ASCII bars
     try std.testing.expectEqualStrings("see <|deepseek_image|> above\n\n" ++ ph, text);
     try std.testing.expectEqual(@as(usize, 1), images.list.items.len);
+}
+
+test "maskControls marks a client's control spellings in every string, and copies nothing when there are none" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Fake = struct { // marks "<x>" as the tokenizer would
+        fn mask(_: *anyopaque, al: std.mem.Allocator, s: []const u8) std.mem.Allocator.Error!?[]u8 {
+            if (std.mem.indexOf(u8, s, "<x>") == null) return null;
+            return try std.mem.replaceOwned(u8, al, s, "<x>", "<|x>");
+        }
+    };
+    var dummy: u8 = 0;
+    const text: model_text.Text = .{ .ctx = &dummy, .vtable = &.{ .encode = undefined, .decode = undefined, .token_id = undefined, .token_string = undefined, .vocab_size = undefined, .eos_ids = undefined, .render = undefined, .template_source = undefined, .mask = Fake.mask } };
+    const clean = (try json.parse(a, "[{\"role\": \"user\", \"content\": \"hi\"}]")).ok;
+    const same = (try maskControls(a, text, clean)).?;
+    try std.testing.expect(same.array.ptr == clean.array.ptr); // untouched, not copied
+    const dirty = (try json.parse(a, "[{\"role\": \"user\", \"content\": \"hi\"}, {\"role\": \"tool\", \"content\": [{\"type\": \"text\", \"text\": \"see <x>\"}]}, {\"role\": \"assistant\", \"tool_calls\": [{\"function\": {\"name\": \"f\", \"arguments\": {\"q\": \"<x>\"}}}]}]")).ok;
+    const out = (try maskControls(a, text, dirty)).?;
+    try std.testing.expect(out.array[0].object == dirty.array[0].object); // the clean message is shared
+    try std.testing.expectEqualStrings("see <|x>", out.array[1].get("content").?.array[0].get("text").?.string);
+    try std.testing.expectEqualStrings("<|x>", out.array[2].get("tool_calls").?.array[0].get("function").?.get("arguments").?.get("q").?.string);
+    try std.testing.expectEqualStrings("see <x>", dirty.array[1].get("content").?.array[0].get("text").?.string); // the request itself unchanged
+    try std.testing.expectEqualStrings("user", out.array[0].get("role").?.string);
+}
+
+test "an assistant turn's reasoning field reaches the template as reasoning_content, as vLLM reads it" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var cx: Cx = .{ .a = arena.allocator() };
+    const messages = (try json.parse(cx.a,
+        \\[{"role": "user", "content": "run it"}, {"role": "assistant", "content": "", "reasoning": "plan: call f", "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "f", "arguments": {}}}]}, {"role": "tool", "tool_call_id": "t1", "content": "42 rows"}, {"role": "assistant", "content": "done", "reasoning": "read 42", "reasoning_content": "own text"}, {"role": "assistant", "content": "x", "reasoning": ""}, {"role": "user", "content": "more", "reasoning": "not a turn of thinking"}]
+    )).ok;
+    const out = try normalize(&cx, messages, "system", true);
+    try std.testing.expect(out.array[1].get("reasoning_content") != null);
+    try std.testing.expectEqualStrings("plan: call f", out.array[1].get("reasoning_content").?.string);
+    try std.testing.expectEqualStrings("own text", out.array[3].get("reasoning_content").?.string); // a client's reasoning_content wins
+    try std.testing.expect(out.array[4].get("reasoning_content") == null); // an empty reasoning adds nothing
+    try std.testing.expect(out.array[5].get("reasoning_content") == null); // only assistant turns
+    try std.testing.expect(messages.array[1].get("reasoning_content") == null); // the request itself unchanged
+    // the image path (a server that takes images, a request with one) gives the same turn
+    var images: Images = .{ .placeholder = "<\u{ff5c}deepseek_image\u{ff5c}>" };
+    const with_image = (try json.parseText(cx.a,
+        "[{\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"see\"}, {\"type\": \"image_url\", \"image_url\": {\"url\": \"data:image/png;base64,aGVsbG8=\"}}]}, {\"role\": \"assistant\", \"content\": \"ok\", \"reasoning\": \"an image of hello\"}]"
+    )).ok;
+    const out2 = try normalizeImages(&cx, with_image, "system", false, &images);
+    try std.testing.expect(out2.array[1].get("reasoning_content") != null);
+    try std.testing.expectEqualStrings("an image of hello", out2.array[1].get("reasoning_content").?.string);
+}
+
+test "a replayed reasoning field renders inside the history turn's think block" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var cx: Cx = .{ .a = arena.allocator() };
+    // the assistant line of the dsv41 kit's model/chat_template.jinja (tools keep reasoning in every turn)
+    const source = "{% for m in messages %}{% if m.role == 'assistant' %}<think>{{ m.reasoning_content if m.reasoning_content else '' }}</think>{{ m.content }}{% else %}[{{ m.role }}]{{ m.content }}{% endif %}{% endfor %}";
+    const messages = (try json.parse(cx.a,
+        \\[{"role": "user", "content": "q"}, {"role": "assistant", "content": "a", "reasoning": "r"}, {"role": "user", "content": "q2"}]
+    )).ok;
+    const out = try normalize(&cx, messages, "system", false);
+    const hf_text = @import("hf_text.zig");
+    const rendered = try @import("template").renderChat(cx.a, source, try hf_text.toStd(cx.a, out), .null, .{ .object = .empty }, false, null);
+    try std.testing.expectEqualStrings("[user]q<think>r</think>a[user]q2", rendered);
 }

@@ -22,6 +22,10 @@ test {
     _ = @import("reply_text.zig");
     _ = @import("tool_parse.zig");
     _ = @import("tool_stream.zig");
+    _ = @import("output_diagnostics.zig");
+    _ = @import("dsml_stream_test.zig");
+    _ = @import("dsml_hold_test.zig");
+    _ = @import("dsml_fuzz_test.zig");
     _ = @import("tool_params.zig");
     _ = @import("pyrepr.zig");
     _ = @import("metrics.zig");
@@ -36,9 +40,12 @@ test {
     _ = @import("log.zig");
     _ = @import("messages.zig");
     _ = @import("stream_preflight_test.zig");
+    _ = @import("responses_include_test.zig");
     _ = @import("late_system_test.zig");
+    _ = @import("status_totals_test.zig");
     _ = @import("effort_values_test.zig");
     _ = @import("compact_test.zig");
     _ = @import("decisions.zig");
     _ = @import("decisions_test.zig");
+    _ = @import("prepare_gate.zig");
 }

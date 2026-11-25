@@ -111,10 +111,15 @@ fn pool(a: Allocator, io: std.Io, ctx: *const cuda.Context, problem: *[]const u8
     const unified = (try ctx.attribute(.integrated)) != 0;
     const card = try ctx.memInfo();
     const text = if (unified) procText(a, io, "/proc/meminfo") else null;
-    const available = budget.counts(unified, .{ .total = card.total, .available = card.free }, text) catch {
+    // MemAvailable first, the per-CPU page lists right after, one reading for both figures: pages that drain from the
+    // lists in between are counted by neither (an undercount), never by both
+    const zones = if (unified) procText(a, io, "/proc/zoneinfo") else null;
+    const parked = if (zones) |z| budget.parkedBytes(z, std.heap.pageSize()) else 0;
+    const read = budget.counts(unified, .{ .total = card.total, .available = card.free }, text) catch {
         problem.* = "cannot read or parse /proc/meminfo's MemTotal and MemAvailable; refusing CUDA unified-memory admission";
         return null;
     };
+    const available = if (unified) budget.counting(read, parked) else read;
     const free = available.available;
     const total = available.total;
     const reserve = budget.reserveBytes(getenv("TENSORFOLD_MEMORY_RESERVE_GIB"), total) catch {
@@ -125,7 +130,7 @@ fn pool(a: Allocator, io: std.Io, ctx: *const cuda.Context, problem: *[]const u8
         problem.* = try std.fmt.allocPrint(a, "TENSORFOLD_CUDA_MEMORY_LIMIT_GB={s}: a positive number of GiB whose byte count fits in a 64-bit size", .{getenv("TENSORFOLD_CUDA_MEMORY_LIMIT_GB").?});
         return null;
     };
-    return .{ .free = free, .total = total, .reserve = reserve, .limit = limit, .unified = unified };
+    return .{ .free = free, .total = total, .reserve = reserve, .limit = limit, .unified = unified, .parked = if (unified) available.available - read.available else 0 };
 }
 
 fn readMemory(_: ?*anyopaque, reset_peak: bool) ?api.Memory {
@@ -156,7 +161,13 @@ const Host = struct {
     startup: []u8 = &.{},
     lone: ?LoneRun = null, // the family's driver for a lone drafted stream, called with `family`
     cache: ?api.prompt_cache.Store = null, // kept prompt states, when the family keeps them
+    kv_parts: ?lanes.kv_parts.Source = null, // the family's KV-ownership stats (its pool sharded over the ranks)
     snap_vt: api.prompt_cache.Snapshots.VTable = undefined,
+    spill: ?api.Spill = null, // the spill tier the family bound: the lane host is configured with it
+    // robustness: the family's broken-pair policy and service fence, handed to the lane host before it starts
+    pair: ?api.LaneHost.PairPolicy = null,
+    pair_watch: ?*const fn (*anyopaque, *anyopaque, *const fn (*anyopaque, []const u8, bool) void) void = null,
+    quiet: ?api.LaneHost.Quiet = null,
 
     fn close(p: *anyopaque) void {
         const h: *Host = @ptrCast(@alignCast(p));
@@ -202,8 +213,22 @@ const Host = struct {
         h.host.memory = if (h.gpu != null) .{ .read = readMemory } else null;
         h.host.explain = explain;
         if (h.cache) |*store| h.host.cache = store;
+        h.host.kv_parts = h.kv_parts;
+        if (h.spill) |sp| h.host.configure(sp); // (after the cache and its tier: Spill.unbound sees Status.cache)
+        h.host.pair = h.pair;
+        h.host.quiet = h.quiet;
+        if (h.pair_watch) |w| w(h.family, &h.host, api.LaneHost.pairBrokenFn); // (the family's breaks reach the host)
         if (h.lone != null) h.host.lone = .{ .ctx = h, .run = loneRun, .sampled = true };
+        // the context current on the lane thread from its start: admission reaches the device through the prompt
+        // cache's tier (a restore's begin) before any backend call binds it, and the first restore after a start
+        // failed with CUDA_ERROR_INVALID_CONTEXT and prefilled from 0
+        if (h.gpu != null) h.host.enter = .{ .ctx = h, .run = enterLane };
         try h.host.start();
+    }
+
+    /// The lane thread's first step: its context current (LaneHost.enter).
+    fn enterLane(p: *anyopaque) void {
+        _ = bind(p);
     }
 
     /// The family's lone driver with the context current on the lane thread.
@@ -363,13 +388,35 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.O
         problem.* = try std.fmt.allocPrint(a, "the checkpoint's {d:.1} GiB of weights do not fit the {d:.1} GiB the CUDA memory budget grants ({d:.1} GiB free less a {d:.1} GiB reserve{s}); free device memory or adjust TENSORFOLD_MEMORY_RESERVE_GIB / TENSORFOLD_CUDA_MEMORY_LIMIT_GB", .{ toGib(weights), toGib(before.room(held0)), toGib(before.free), toGib(before.reserve), if (before.limit != null) ", under TENSORFOLD_CUDA_MEMORY_LIMIT_GB" else "" });
         return null;
     }
-    const loaded = F.open(gpa, io, &g.ctx, o.dir, kernels, .{ .context = @intCast(window), .drafts = o.drafts, .segments = segments }) catch |e| {
-        problem.* = try std.fmt.allocPrint(a, "the native CUDA engine cannot load {s} with kernels {s} ({s})", .{ o.dir, kernels, @errorName(e) });
+    // the spill tier (--spill-dir/--spill-gib), for a family that has one; it allocates its staging before its pool
+    const spill_on = o.spill.enabled() and @hasField(F.Options, "spill");
+    var fo: F.Options = .{ .context = @intCast(window), .drafts = o.drafts, .segments = segments };
+    if (comptime @hasField(F.Options, "spill")) if (spill_on) {
+        fo.spill = F.spillSettings(o.spill.dir.?, o.spill.gib, o.spill.min_free_gib, o.spill.quota, o.spill.min_tokens, o.spill.turns, o.spill.flush_ms) catch |e| {
+            problem.* = F.explain(null, e) orelse try std.fmt.allocPrint(a, "the spill tier's settings ({s})", .{@errorName(e)});
+            return null;
+        };
+    };
+    const loaded = F.open(gpa, io, &g.ctx, o.dir, kernels, fo) catch |e| {
+        problem.* = if (spill_on and F.explain(null, e) != null) F.explain(null, e).? else try std.fmt.allocPrint(a, "the native CUDA engine cannot load {s} with kernels {s} ({s})", .{ o.dir, kernels, @errorName(e) });
         return null;
     };
     defer if (!opened) loaded.deinit(loaded.ctx);
+    // a family's KV parts with the disk tier: the family's own tier stores each rank's part (dsv41: owner_sharded,
+    // part-salted names, restores into the recorded part). A family that shards its pool without binding a tier for
+    // it would leave --spill-dir silently unused: refused
+    if (@hasField(@TypeOf(loaded), "kv_parts")) if (loaded.kv_parts != null and o.spill.enabled()) {
+        const tier_bound = if (@hasField(@TypeOf(loaded), "tier")) loaded.tier != null else false;
+        if (!tier_bound) {
+            problem.* = "TF_DS_KV_SHARD=1 with --spill-dir: this family does not store sharded KV on disk; drop --spill-dir or set TF_DS_KV_SHARD=0";
+            return null;
+        }
+    };
     const model = cuda.usage(false).device - held0;
     const after = try pool(a, io, &g.ctx, problem) orelse return null;
+    for ([_]Pool{ before, after }, [_][]const u8{ "the weights' check", "the streams' admission" }) |p, what| if (p.parked >= 1 << 28) {
+        std.log.info("CUDA budget for {s} counts the {d:.2} GiB free on the per-CPU page lists beyond their resting level (neither MemFree nor MemAvailable does)", .{ what, toGib(p.parked) });
+    };
     const room = after.room(model);
     const streams = budget.admit(room, loaded.stream_bytes, o.lanes, o.lanes_fixed) catch |e| {
         problem.* = switch (e) {
@@ -381,23 +428,59 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.O
     const h = try gpa.create(Host);
     errdefer gpa.destroy(h);
     h.* = .{ .gpa = gpa, .gpu = g, .family = loaded.ctx, .release = loaded.deinit, .inner = loaded.backend, .vtable = undefined, .cfg = undefined, .clock = undefined, .core = undefined, .host = undefined, .lone = loaded.lone };
+    // a family whose pool or parts hold less than the window asked reports what a conversation may use (dsv41's
+    // TF_DS_POOL / TF_DS_KV_SHARD), in the start-up line and the served context window alike; else the window
+    const served: i64 = if (@hasField(@TypeOf(loaded), "window")) (if (loaded.window) |w| @min(window, @as(i64, @intCast(w))) else window) else window;
     h.startup = try std.fmt.allocPrint(gpa, "CUDA sm_{d} device {d} ({s}{s}): model {d:.2} GiB; {d} stream{s} at once, {d:.2} GiB each at a {d}-token window, of {d:.1} GiB left after a {d:.1} GiB reserve; prompts in {d}-row chunks{s}", .{
-        capability, device, name, if (after.unified) ", memory shared with the host" else "", toGib(model), streams, if (streams == 1) "" else "s", toGib(loaded.stream_bytes), window, toGib(room), toGib(after.reserve), F.prompt_rows, if (segments > 1) try std.fmt.allocPrint(a, ", {d} staggered segments a call", .{segments}) else "",
+        capability, device, name, if (after.unified) ", memory shared with the host" else "", toGib(model), streams, if (streams == 1) "" else "s", toGib(loaded.stream_bytes), served, toGib(room), toGib(after.reserve), F.prompt_rows, if (segments > 1) try std.fmt.allocPrint(a, ", {d} staggered segments a call", .{segments}) else "",
     });
     errdefer gpa.free(h.startup);
+    if (@hasField(@TypeOf(loaded), "kv_parts")) h.kv_parts = loaded.kv_parts;
+    // robustness: a family's broken-pair policy (dsv41: TF_DS_PAIR_BROKEN=exit) and its device's word for the
+    // lane host's service fence; both null keep the host exactly as before
+    if (@hasField(@TypeOf(loaded), "pair")) if (loaded.pair) |p| {
+        h.pair = .{ .ctx = loaded.ctx, .abort = p.abort, .exit = pairExit, .fatal = p.fatal };
+        h.pair_watch = p.watch;
+    };
+    if (@hasField(@TypeOf(loaded), "quiet")) if (loaded.quiet) |q| {
+        h.quiet = .{ .ctx = loaded.ctx, .check = q };
+    };
     // a family that keeps prompt states (its snapshots) gets the prompt cache: states at its chunk ends
     if (@hasField(@TypeOf(loaded), "snaps")) if (loaded.snaps) |sn| {
         const want: u64 = @intFromFloat((o.prompt_cache_gib orelse 0.5) * gib);
         if (want > 0) {
             h.snap_vt = .{ .bytes = sn.bytes, .save = sn.save, .restore = sn.restore, .drop = sn.drop };
             h.cache = api.prompt_cache.Store.init(gpa, .{ .ptr = sn.ptr, .vtable = &h.snap_vt }, .{ .tail = if (@hasField(@TypeOf(sn), "tail")) sn.tail else 0 }, want);
+            // the spill tier (off by default: nothing below runs then)
+            if (@hasField(@TypeOf(loaded), "tier")) {
+                const store = &h.cache.?;
+                if (loaded.tier) |t| {
+                    if (@hasField(@TypeOf(sn), "usable")) h.snap_vt.usable = sn.usable;
+                    var seed: [4]u8 = undefined;
+                    io.random(&seed);
+                    store.setTier(t, std.mem.readInt(u32, &seed, .little));
+                }
+                if (loaded.tier != null) {
+                    store.rules.grid = loaded.grid; // the native rule: 0 < at < len, on the chunk grid, before the replay
+                    store.rules.window = loaded.replay;
+                    h.spill = o.spill;
+                }
+            }
         }
     };
     // the family cuts its own prompt grid from position 0, as `tensorfold run` does: prefill_step 0
     const vision: ?api.Vision = if (@hasField(@TypeOf(loaded), "vision")) loaded.vision else null;
-    try h.serve(io, loaded.facts, loaded.rows, .{ .lanes = streams, .context_window = @intCast(window), .startup = h.startup, .efforts = familyEfforts(F), .vision = vision }, .{ .ctx = loaded.ctx, .text = F.explain });
+    try h.serve(io, loaded.facts, loaded.rows, .{ .lanes = streams, .context_window = @intCast(served), .startup = h.startup, .efforts = familyEfforts(F), .vision = vision, .call_gates = true, .prompt_cache = h.cache != null }, .{ .ctx = loaded.ctx, .text = F.explain });
     opened = true;
     return .{ .engine = h.host.engine(), .close = Host.close, .ctx = h };
+}
+
+/// The broken-pair policy's exit (robustness): the lane host has failed every request and stopped the collectives;
+/// _exit skips the CUDA driver's exit handlers, which could wait on a stream a dead peer left wedged. The service's
+/// supervisor (systemd) restarts both ranks (rank 1 ends when its link to this rank goes).
+fn pairExit(_: *anyopaque, code: u8) void {
+    std.log.err("tensorfold: the rank pair broke; exiting with status {d} for a restart of both ranks", .{code});
+    std.c._exit(code);
 }
 
 /// A family's reasoning efforts as numbers its chat template takes (F.efforts: name and value), else none.
@@ -421,6 +504,16 @@ test "this host's /proc/meminfo reads whole and parses (Linux)" {
     const text = procText(a, std.testing.io, "/proc/meminfo") orelse return error.Unreadable;
     defer a.free(text);
     try std.testing.expect(budget.meminfo(text) != null);
+}
+
+test "this host's /proc/zoneinfo reads whole; its page lists count less than the host's memory (Linux)" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const zones = procText(a, std.testing.io, "/proc/zoneinfo") orelse return error.Unreadable;
+    defer a.free(zones);
+    const mem = procText(a, std.testing.io, "/proc/meminfo") orelse return error.Unreadable;
+    defer a.free(mem);
+    try std.testing.expect(budget.parkedBytes(zones, std.heap.pageSize()) < budget.meminfo(mem).?.total);
 }
 
 test "chip classes name the compute capability as gate entries do" {

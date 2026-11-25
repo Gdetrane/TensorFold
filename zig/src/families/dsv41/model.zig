@@ -173,6 +173,7 @@ pub const Model = struct {
     tq_tables: ?cuda.DeviceBuffer = null,
     tq_bufs: ?[10]cuda.DeviceBuffer = null,
     tq_eng: tfq3.Engine = undefined,
+    tq_trace: tfq3.Trace = .{},
     tq_digest: u64 = 0,
 
     /// Loads rank o.rank's weights from the lane's rank cache, links the ranks (rank 0 listens on o.port), opens NCCL
@@ -388,7 +389,8 @@ pub const Model = struct {
             var bufs: [10]cuda.DeviceBuffer = undefined;
             const sc = try tfq3.allocScratch(d, chunk_rows, tl.dims, tl.inter, tl.experts, &bufs);
             m.tq_bufs = bufs;
-            m.tq_eng = .{ .k = &m.tq_k.?, .tables = m.tq_tables.?.ptr, .slot_rows = tc.slot_rows, .sc = sc };
+            m.tq_trace = .{ .want = tc.layers };
+            m.tq_eng = .{ .k = &m.tq_k.?, .tables = m.tq_tables.?.ptr, .slot_rows = tc.slot_rows, .sc = sc, .trace = &m.tq_trace };
             m.eng.tq = &m.tq_eng;
         }
         errdefer if (m.tq_bufs) |*bs| for (bs) |*b| b.free();

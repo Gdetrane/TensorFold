@@ -132,6 +132,8 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     ds_tfq3.addImport("cuda", cuda);
     ds_tfq3.addImport("core", mods.core);
     b.installArtifact(b.addExecutable(.{ .name = "tf-dsv41-tfq3-check", .root_module = ds_tfq3 }));
+    // its judge and comparator on host data (no GPU): zig build test-tfq3-check
+    b.step("test-tfq3-check", "arm T seam check's judge and comparator (host only)").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = ds_tfq3 })).step);
     const ds_comm = b.createModule(.{ .root_source_file = b.path("zig/src/families/dsv41/comm_main.zig"), .target = target, .optimize = optimize, .link_libc = true });
     ds_comm.addImport("dsv41", ds_check.import_table.get("dsv41").?);
     ds_comm.addImport("cuda", cuda);

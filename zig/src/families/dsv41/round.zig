@@ -1285,7 +1285,7 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
     try rd.mark(e, .m_rt);
     if (lay.tfq3) |tl| {
         // arm T: the routed slots from TFPW, the shared expert's decode window alone, the slot-order combine
-        try tfq3.moe(e.tq orelse return error.Tfq3NotReady, e.ex, e.s, tl, lay.experts, true, ch.xsd, null, rd.x, c.hidden, rd.pick, rd.mw, rd.pm, R, c.swiglu_limit);
+        try tfq3.moe(e.tq orelse return error.Tfq3NotReady, .round, e.ex, e.s, tl, lay.experts, true, ch.xsd, null, rd.x, c.hidden, rd.pick, rd.mw, rd.pm, R, c.swiglu_limit);
     } else if (e.two) |tw| {
         // 2D (round2d.experts, the profile's marks between): gate / up, the intermediate's exchange, down
         try exl3_experts2d.decodeGateUp(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.pm, R, c.swiglu_limit);

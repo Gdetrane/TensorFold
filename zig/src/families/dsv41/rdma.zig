@@ -25,8 +25,68 @@ const collect_threads = 256;
 const wc_recv_rdma_with_imm = 129;
 const host_register_portable = 0x01;
 const host_register_devicemap = 0x02;
+const pr_set_timerslack: c_int = 29;
+const default_idle_ns: u64 = 2 * std.time.ns_per_s;
+const default_nap_ns: u64 = 100 * std.time.ns_per_us;
 
-pub const Error = error{ VerbsFailed, PostFailed, BadMtu, BadInfo, TooLarge, Failed, NoHostRegister } || cuda.Error || fabric.verbs.Error || std.posix.MMapError || std.Thread.SpawnError;
+extern "c" fn prctl(option: c_int, arg2: c_ulong, arg3: c_ulong, arg4: c_ulong, arg5: c_ulong) c_int;
+
+pub const Error = error{ VerbsFailed, PostFailed, BadMtu, BadInfo, TooLarge, RingFailed, NoHostRegister, RingOrder, BadRdmaIdle, BadRdmaNap } || cuda.Error || fabric.verbs.Error || std.posix.MMapError || std.Thread.SpawnError;
+
+/// TF_RDMA_IDLE_S: seconds with nothing posted or reaped before the proxy naps (0: never nap; default 2).
+fn parseIdleNs(text: []const u8) Error!u64 {
+    const seconds = std.fmt.parseFloat(f64, text) catch return error.BadRdmaIdle;
+    if (!std.math.isFinite(seconds) or seconds < 0) return error.BadRdmaIdle;
+    const ns = seconds * @as(f64, @floatFromInt(std.time.ns_per_s));
+    if (ns > @as(f64, @floatFromInt(3600 * std.time.ns_per_s))) return error.BadRdmaIdle;
+    return @intFromFloat(ns);
+}
+
+fn envIdleNs() Error!u64 {
+    const raw = std.c.getenv("TF_RDMA_IDLE_S") orelse return default_idle_ns;
+    const text = std.mem.span(raw);
+    return if (text.len == 0) default_idle_ns else parseIdleNs(text);
+}
+
+/// TF_RDMA_NAP_US: the proxy's sleep between looks once it is idle (default 100; at least 1).
+fn parseNapNs(text: []const u8) Error!u64 {
+    const us = std.fmt.parseInt(u64, text, 10) catch return error.BadRdmaNap;
+    if (us < 1 or us > 1_000_000) return error.BadRdmaNap;
+    return us * std.time.ns_per_us;
+}
+
+fn envNapNs() Error!u64 {
+    const raw = std.c.getenv("TF_RDMA_NAP_US") orelse return default_nap_ns;
+    const text = std.mem.span(raw);
+    return if (text.len == 0) default_nap_ns else parseNapNs(text);
+}
+
+fn monotonicNs() u64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
+const pr_set_name: c_int = 15;
+
+/// The calling thread named for `ps`/`/proc/<pid>/task/*/comm`, and on `cpu` alone when one is set. A CPU past the
+/// affinity mask, offline or outside the container's set keeps the affinity the thread inherited (false).
+fn placeProxy(cpu: ?u16) bool {
+    if (@import("builtin").os.tag != .linux) return false;
+    _ = prctl(pr_set_name, @intFromPtr("tf-rdma-proxy"), 0, 0, 0);
+    const c = cpu orelse return false;
+    var set: std.os.linux.cpu_set_t = @splat(0);
+    const bits = @bitSizeOf(usize);
+    if (c / bits >= set.len) return false;
+    set[c / bits] |= @as(usize, 1) << @intCast(c % bits);
+    std.os.linux.sched_setaffinity(0, &set) catch return false;
+    return true;
+}
+
+fn nap(ns: u64) void {
+    const ts: std.c.timespec = .{ .sec = @intCast(ns / std.time.ns_per_s), .nsec = @intCast(ns % std.time.ns_per_s) };
+    _ = std.c.nanosleep(&ts, null);
+}
 
 /// ibv_mtu is an ordered enum, 1=256 through 5=4096. Both ends use the smaller active MTU.
 fn pathMtu(local: c_int, remote: c_int) error{BadMtu}!c_int {
@@ -48,6 +108,7 @@ pub const Settings = struct {
     unroll: bool = true,
     fence: bool = true,
     probing: bool = false,
+    cpu: ?u16 = null, // the proxy thread's CPU (TF_DS_RDMA_CPUS), else the affinity it inherits
 };
 
 /// What the other side's queue pairs toward this rank need (a device each), and where this rank's receive ring is.
@@ -137,6 +198,29 @@ const Peer = struct {
     recv: u64 = 0,
 };
 
+/// The host's check that every sized send (Ring.sendRows) is the ring transfer directly before its receive
+/// (Ring.recvRows): the collect kernel waits on the latest sequence this rank staged, so a gather, a gatherInto or
+/// another sendRows slipped in between would pair the receive with the wrong slot (silently, on both ranks). Host
+/// order is the order the launches are issued in (and captured in), so the check holds for graphs too.
+pub const RowPairing = struct {
+    open: bool = false,
+
+    /// Before any ring transfer but a recvRows: none may be pending.
+    pub fn idle(p: *const RowPairing) error{RingOrder}!void {
+        if (p.open) return error.RingOrder;
+    }
+
+    pub fn send(p: *RowPairing) error{RingOrder}!void {
+        try p.idle();
+        p.open = true;
+    }
+
+    pub fn recv(p: *RowPairing) error{RingOrder}!void {
+        if (!p.open) return error.RingOrder;
+        p.open = false;
+    }
+};
+
 pub const Ring = struct {
     d: *const cuda.Driver,
     verbs: Verbs,
@@ -157,6 +241,12 @@ pub const Ring = struct {
     running: std.atomic.Value(bool) = .init(false),
     failed: std.atomic.Value(bool) = .init(false),
     why: [128]u8 = @splat(0),
+    /// The proxy's idle back-off: quiet for `idle_ns` (0: never nap), then sleep `nap_ns` between looks.
+    idle_ns: u64 = default_idle_ns,
+    nap_ns: u64 = default_nap_ns,
+    // TF_DS_KV_SHARD's sized transfers (sendRows / recvRows): a sendRows not yet paired with its recvRows. Their
+    // collect waits on the latest sequence this rank staged, so no other ring transfer may be issued in between.
+    rows: RowPairing = .{},
 
     // the metadata block: flags [slots][world], doorbell, sizes [slots], sent [slots], abort word
     fn flags(r: *const Ring) [*]u64 {
@@ -182,6 +272,8 @@ pub const Ring = struct {
     pub fn create(gpa: std.mem.Allocator, d: *const cuda.Driver, k: Kernels, devices: []const []const u8, rank: u32, world: u32, s: Settings) Error!*Ring {
         if (world < 2 or world > max_ranks or rank >= world or devices.len == 0 or devices.len > max_devices) return error.BadInfo;
         if (s.slots < 2 or s.slots > seqs.max_slots or s.max_bytes == 0 or s.max_bytes % 64 != 0) return error.BadInfo;
+        const idle_ns = try envIdleNs();
+        const nap_ns = try envNapNs();
         const r = try gpa.create(Ring);
         errdefer gpa.destroy(r);
         var verbs = try Verbs.open(null);
@@ -197,7 +289,7 @@ pub const Ring = struct {
         var scalars = try cuda.DeviceBuffer.alloc(d, 80);
         errdefer scalars.free();
         try scalars.fill8(0, null);
-        r.* = .{ .d = d, .verbs = verbs, .k = k, .s = s, .rank = rank, .world = world, .hr = hr, .send = send, .recv = recv, .meta = meta, .scalars = scalars };
+        r.* = .{ .d = d, .verbs = verbs, .k = k, .s = s, .rank = rank, .world = world, .hr = hr, .send = send, .recv = recv, .meta = meta, .scalars = scalars, .idle_ns = idle_ns, .nap_ns = nap_ns };
         r.v = &r.verbs;
         errdefer for (r.nics[0..r.nd]) |*n| r.closeNic(n);
         for (devices) |name| {
@@ -337,14 +429,24 @@ pub const Ring = struct {
     }
 
     fn proxyLoop(r: *Ring) void {
+        _ = placeProxy(r.s.cpu);
         const nd = r.nd;
         const need: u32 = (r.world - 1) * nd;
         var sends: seqs.Sends = .{ .need = need, .slots = r.s.slots };
         var arrivals: seqs.Arrivals = .{ .nd = nd };
         var posted: u64 = 0;
         var wc: [64]vabi.Wc = undefined;
+        // A decode round's gathers come microseconds apart; only a long quiet spell naps. The first gather after one
+        // waits out at most one nap, and the next doorbell or completion spins again.
+        const naps = r.idle_ns > 0;
+        // 1 us, so a nap is about TF_RDMA_NAP_US (Linux only: the host tests build this file for macOS too)
+        if (naps and @import("builtin").os.tag == .linux) _ = prctl(pr_set_timerslack, 1000, 0, 0, 0);
+        var quiet: u64 = 0; // passes with nothing posted or reaped
+        var quiet_since: u64 = monotonicNs();
+        var drowsy = false;
         while (r.running.load(.monotonic)) {
             const ring = @atomicLoad(u64, r.doorbell(), .acquire);
+            var busy = posted < ring;
             while (posted < ring) {
                 const q = posted + 1;
                 const slot: usize = @intCast(q % r.s.slots);
@@ -371,6 +473,7 @@ pub const Ring = struct {
                     r.fail("ibv_poll_cq failed");
                     return;
                 }
+                busy = busy or k > 0;
                 for (wc[0..@intCast(k)]) |w| {
                     if (w.status != vabi.wc_success) {
                         r.fail(r.v.statusText(w.status));
@@ -393,6 +496,22 @@ pub const Ring = struct {
                     }
                 }
             }
+            if (!naps) continue;
+            if (busy) {
+                drowsy = false;
+                quiet = 0;
+                continue;
+            }
+            if (drowsy) {
+                nap(r.nap_ns);
+                continue;
+            }
+            quiet += 1;
+            if (quiet == 1) {
+                quiet_since = monotonicNs();
+            } else if ((quiet & 1023) == 0 and monotonicNs() -% quiet_since > r.idle_ns) {
+                drowsy = true;
+            }
         }
     }
 
@@ -409,7 +528,8 @@ pub const Ring = struct {
     }
     /// recv [world x n4 float4] <- every rank's send [n4 float4] (fp32, 16-byte aligned), on `stream`.
     pub fn gather(r: *Ring, stream: cuda.Stream, send: DevicePtr, n4: u32, recv: DevicePtr) Error!void {
-        if (r.failure() != null) return error.Failed;
+        if (r.failure() != null) return error.RingFailed; // (a dead peer, or an abort: rank pair broken)
+        try r.rows.idle();
         if (@as(usize, n4) * 16 > r.s.max_bytes) return error.TooLarge;
         const own: DevicePtr = if (r.s.own_early) recv + @as(u64, r.rank) * n4 * 16 else 0;
         try r.stage(stream, send, n4, own, n4, n4);
@@ -438,7 +558,8 @@ pub const Ring = struct {
     /// Every rank's [rows, w_p] fp32 slice straight into dsts[p]; `send` is this rank's slice, contiguous. Every rank
     /// names the same widths, so each peer's ring slot holds rows x w_p floats.
     pub fn gatherInto(r: *Ring, stream: cuda.Stream, send: DevicePtr, rows: u32, own_row4: u32, dsts: []const Dst) Error!void {
-        if (r.failure() != null) return error.Failed;
+        if (r.failure() != null) return error.RingFailed; // (a dead peer, or an abort: rank pair broken)
+        try r.rows.idle();
         if (dsts.len != r.world) return error.BadInfo;
         const n4 = rows * own_row4;
         if (@as(usize, n4) * 16 > r.s.max_bytes) return error.TooLarge;
@@ -471,6 +592,102 @@ pub const Ring = struct {
         const per = collect_threads * r.s.collect_grain;
         const blocks = std.math.clamp((copy4 + per - 1) / per, 1, r.s.collect_blocks);
         try cuda.launch.launch(r.k.collect_into, .{ .grid = .{ .x = @intCast(blocks), .y = 1, .z = 1 }, .block = .{ .x = collect_threads, .y = 1, .z = 1 }, .pdl = r.s.pdl }, stream, &a);
+    }
+    /// A sized row transfer's segments (dsv41_shard.cu's TfDsRingRows, the same layout): each selected row's run of
+    /// row16 16-byte words from src[s] + row * src16[s] words (the sender's) to dst[s] + row * dst16[s] (the
+    /// receiver's), segment after segment in the slot.
+    pub const RowSegs = extern struct {
+        src: [max_row_segs]u64 = @splat(0),
+        dst: [max_row_segs]u64 = @splat(0),
+        src16: [max_row_segs]i64 = @splat(0),
+        dst16: [max_row_segs]i64 = @splat(0),
+        row16: [max_row_segs]c_int = @splat(0),
+
+        /// The slot's most bytes: every one of `rows` rows selected.
+        pub fn capacity(s: RowSegs, nseg: u32, rows: u32) u64 {
+            var t: u64 = 0;
+            for (s.row16[0..@min(nseg, max_row_segs)]) |w| t += @intCast(@max(w, 0));
+            return t * 16 * rows;
+        }
+    };
+    pub const max_row_segs = 8; // TF_DS_RING_SEGS
+    pub const max_sel_rows = 64; // TF_DS_RING_ROWS
+    /// The sized transfer's kernel pair (dsv41_shard.cu: tf_ds_ring_stage_rows, tf_ds_ring_collect_rows), which speak
+    /// this ring's protocol: its slots, sequence, sent words, staged counter, abort word and probes.
+    pub const RowKernels = struct { stage: cuda.Function, collect: cuda.Function };
+
+    /// Whether a sized transfer of `nseg` segments over `rows` rows always fits a slot.
+    pub fn rowsFit(r: *const Ring, segs: RowSegs, nseg: u32, rows: u32) bool {
+        return nseg >= 1 and nseg <= max_row_segs and rows >= 1 and rows <= max_sel_rows and segs.capacity(nseg, rows) <= r.s.max_bytes;
+    }
+
+    /// TF_DS_KV_SHARD's sized one-hop send: the rows of `list` (int32 [1 + max_sel_rows] on the device: the count, then
+    /// the rows in slot order; shard_ring.Lists, uploaded each round, so a captured launch serves every round), each
+    /// segment's run of them one after another into this rank's next slot, its size the listed rows' (read on the
+    /// device), published with the doorbell as `stage` does. `cap` rows at most (the grid and the slot bound). TP2: the
+    /// peer's `recvRows` of the same exchange, whose list is this one, takes them, and this rank's next ring transfer
+    /// must be that recvRows (RingOrder otherwise). `probing` false leaves the probe words alone (a send issued early,
+    /// e.g. owner decode's queries at q, would count the compressor's time as flight).
+    pub fn sendRows(r: *Ring, k: RowKernels, stream: cuda.Stream, segs: RowSegs, nseg: u32, list: DevicePtr, cap: u32, probing: bool) Error!void {
+        if (r.failure() != null) return error.RingFailed; // (a dead peer, or an abort: rank pair broken)
+        if (r.world != 2 or list == 0) return error.BadInfo;
+        if (!r.rowsFit(segs, nseg, cap)) return error.TooLarge;
+        try r.rows.idle();
+        var a: cuda.Args = .{};
+        a.add(segs);
+        a.add(@as(c_int, @intCast(nseg)));
+        a.add(list);
+        a.add(r.send.dev);
+        a.add(r.metaDev(r.sizes()));
+        a.add(r.metaDev(r.doorbell()));
+        a.add(r.metaDev(r.sent()));
+        a.add(r.scalar(0));
+        a.add(@as(c_int, @intCast(r.s.slots)));
+        a.add(@as(u64, r.s.max_bytes));
+        a.add(if (probing) r.probe() else 0);
+        a.add(r.metaDev(r.abortWord()));
+        a.add(r.scalar(8));
+        a.add(@as(c_int, @intFromBool(r.s.fence)));
+        a.add(@as(c_int, @intFromBool(r.s.pdl)));
+        const words = segs.capacity(nseg, cap) / 16;
+        const blocks = std.math.clamp((words + 1023) / 1024, 1, r.s.stage_blocks);
+        try cuda.launch.launch(k.stage, .{ .grid = .{ .x = @intCast(blocks), .y = 1, .z = 1 }, .block = .{ .x = stage_threads, .y = 1, .z = 1 }, .pdl = r.s.pdl }, stream, &a);
+        try r.rows.send();
+    }
+
+    /// The receive of a `sendRows` from rank `from`: waits for its slot at this rank's latest sequence (the sendRows
+    /// this rank staged just before, the pair's), then puts the received rows at the rows of `list` (this rank's
+    /// receive list: the sender's send list). Between this rank's sendRows and this call other kernels may run (owner
+    /// decode's compressor and indexer while the queries travel); no other ring transfer may (RowPairing).
+    pub fn recvRows(r: *Ring, k: RowKernels, stream: cuda.Stream, segs: RowSegs, nseg: u32, list: DevicePtr, cap: u32, from: u32, probing: bool) Error!void {
+        if (r.failure() != null) return error.RingFailed; // (a dead peer, or an abort: rank pair broken)
+        if (r.world != 2 or list == 0 or from >= r.world or from == r.rank) return error.BadInfo;
+        if (!r.rowsFit(segs, nseg, cap)) return error.TooLarge;
+        if (!r.rows.open) return error.RingOrder;
+        var a: cuda.Args = .{};
+        a.add(segs);
+        a.add(@as(c_int, @intCast(nseg)));
+        a.add(list);
+        a.add(r.recv.dev);
+        a.add(r.metaDev(r.flags()));
+        a.add(r.scalar(0));
+        a.add(@as(c_int, @intCast(from)));
+        a.add(@as(c_int, @intCast(r.world)));
+        a.add(@as(c_int, @intCast(r.s.slots)));
+        a.add(@as(u64, r.s.max_bytes));
+        a.add(if (probing) r.probe() else 0);
+        a.add(r.metaDev(r.abortWord()));
+        a.add(@as(c_int, @intFromBool(r.s.pdl)));
+        const per = collect_threads * r.s.collect_grain;
+        const words = segs.capacity(nseg, cap) / 16;
+        const blocks = std.math.clamp((words + per - 1) / per, 1, r.s.collect_blocks);
+        try cuda.launch.launch(k.collect, .{ .grid = .{ .x = @intCast(blocks), .y = 1, .z = 1 }, .block = .{ .x = collect_threads, .y = 1, .z = 1 }, .pdl = r.s.pdl }, stream, &a);
+        try r.rows.recv();
+    }
+
+    /// Whether a sendRows awaits its recvRows (a round starting with one open is refused: round.shardRound).
+    pub fn rowsOpen(r: *const Ring) bool {
+        return r.rows.open;
     }
     fn probe(r: *const Ring) DevicePtr {
         return if (r.s.probing) r.scalar(16) else 0;
@@ -527,6 +744,18 @@ test "the info a peer reads is a plain extern struct (it crosses the link as byt
     try std.testing.expectEqual(@as(usize, 116), @offsetOf(Info, "active_mtu"));
     try std.testing.expectEqual(@as(usize, 136), @offsetOf(Info, "recv"));
 }
+test "the RDMA proxy's idle back-off parses its settings" {
+    try std.testing.expectEqual(default_idle_ns, try parseIdleNs("2"));
+    try std.testing.expectEqual(@as(u64, 0), try parseIdleNs("0"));
+    try std.testing.expectEqual(@as(u64, 1500 * std.time.ns_per_ms), try parseIdleNs("1.5"));
+    for ([_][]const u8{ "", "-1", "nan", "inf", "3601", "x" }) |bad|
+        try std.testing.expectError(error.BadRdmaIdle, parseIdleNs(bad));
+    try std.testing.expectEqual(default_nap_ns, try parseNapNs("100"));
+    try std.testing.expectError(error.BadRdmaNap, parseNapNs("0"));
+    for ([_][]const u8{ "", "-1", "x", "18446744073709551615" }) |bad|
+        try std.testing.expectError(error.BadRdmaNap, parseNapNs(bad));
+}
+
 test "RDMA MTU negotiation is symmetric for every supported port MTU and rejects invalid metadata" {
     for (1..6) |a| for (1..6) |b| {
         try std.testing.expectEqual(@as(c_int, @intCast(@min(a, b))), try pathMtu(@intCast(a), @intCast(b)));
@@ -587,4 +816,96 @@ test "connect programs the negotiated MTU and configured GID and rejects bad pee
     peers[1].active_mtu[0] = 0;
     try std.testing.expectError(error.BadMtu, r.connect(&peers));
     try std.testing.expectEqual(@as(usize, 0), Probe.calls);
+}
+
+test "RDMA idle nap bounds keep requests and shutdown responsive" {
+    try std.testing.expectError(error.BadRdmaNap, parseNapNs("1000001"));
+    try std.testing.expectError(error.BadRdmaNap, parseNapNs("0"));
+    try std.testing.expectEqual(@as(u64, 1000000 * std.time.ns_per_us), try parseNapNs("1000000"));
+    try std.testing.expectEqual(@as(u64, 3600 * std.time.ns_per_s), try parseIdleNs("3600"));
+    try std.testing.expectError(error.BadRdmaIdle, parseIdleNs("3600.1"));
+}
+
+test "RowPairing: a sized send must be followed by its receive before any other ring transfer" {
+    var p: RowPairing = .{};
+    try p.idle();
+    try std.testing.expectError(error.RingOrder, p.recv()); // a receive with no send
+    try p.send();
+    try std.testing.expectError(error.RingOrder, p.idle()); // a gather / gatherInto between the pair
+    try std.testing.expectError(error.RingOrder, p.send()); // a second send before the first's receive
+    try p.recv();
+    try p.idle();
+    try p.send();
+    try p.recv();
+    try std.testing.expectError(error.RingOrder, p.recv());
+}
+test "a sized transfer's segments are dsv41_shard.cu's TfDsRingRows (passed by value) and bound the slot" {
+    try std.testing.expectEqual(@as(usize, 8 * 8 * 4 + 8 * 4), @sizeOf(Ring.RowSegs));
+    try std.testing.expectEqual(@as(usize, 64), @offsetOf(Ring.RowSegs, "dst"));
+    try std.testing.expectEqual(@as(usize, 128), @offsetOf(Ring.RowSegs, "src16"));
+    try std.testing.expectEqual(@as(usize, 192), @offsetOf(Ring.RowSegs, "dst16"));
+    try std.testing.expectEqual(@as(usize, 256), @offsetOf(Ring.RowSegs, "row16"));
+    var s: Ring.RowSegs = .{};
+    s.row16[0] = 8192; // a fetch row's codes (512 picks x 256 bytes)
+    s.row16[1] = 1024; // and scales
+    try std.testing.expectEqual(@as(u64, 16 * 512 * 288), s.capacity(2, 16));
+    var r: Ring = undefined;
+    r.s = .{ .max_bytes = 4456448 };
+    try std.testing.expect(r.rowsFit(s, 2, 16));
+    try std.testing.expect(!r.rowsFit(s, 2, 48));
+    try std.testing.expect(!r.rowsFit(s, 0, 1));
+    try std.testing.expect(!r.rowsFit(s, 2, 65));
+}
+
+test "TF_DS_RDMA_CPUS: the proxy thread runs on its CPU alone when one is set, and keeps its inherited affinity otherwise" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const bits = @bitSizeOf(usize);
+    const T = struct {
+        var placed: bool = undefined;
+        var set: linux.cpu_set_t = undefined;
+        var query: usize = undefined;
+        var name: [16]u8 = undefined;
+        fn run(cpu: ?u16) void {
+            placed = placeProxy(cpu);
+            set = @splat(0);
+            query = linux.sched_getaffinity(0, @sizeOf(linux.cpu_set_t), &set);
+            name = @splat(0);
+            _ = prctl(16, @intFromPtr(&name), 0, 0, 0); // PR_GET_NAME
+        }
+        fn after(cpu: ?u16) !void {
+            const t = try std.Thread.spawn(.{}, run, .{cpu});
+            t.join();
+            try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(query));
+        }
+    };
+    var mine: linux.cpu_set_t = @splat(0);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.sched_getaffinity(0, @sizeOf(linux.cpu_set_t), &mine)));
+    // a CPU this process may run on: the lowest in its own mask
+    const cpu: u16 = for (0..mine.len * bits) |c| {
+        if (mine[c / bits] & (@as(usize, 1) << @intCast(c % bits)) != 0) break @intCast(c);
+    } else return error.SkipZigTest;
+    try T.after(cpu);
+    try std.testing.expect(T.placed);
+    var only: linux.cpu_set_t = @splat(0);
+    only[cpu / bits] = @as(usize, 1) << @intCast(cpu % bits);
+    try std.testing.expectEqual(only, T.set);
+    try std.testing.expectEqualStrings("tf-rdma-proxy", std.mem.sliceTo(&T.name, 0));
+    try T.after(null); // unset: the inherited affinity
+    try std.testing.expect(!T.placed);
+    try std.testing.expectEqual(mine, T.set);
+    try std.testing.expectEqualStrings("tf-rdma-proxy", std.mem.sliceTo(&T.name, 0));
+    try T.after(60000); // past the mask: unpinned, no fault
+    try std.testing.expect(!T.placed);
+    try std.testing.expectEqual(mine, T.set);
+    // inside the mask but outside this process's mask: pinned there if the kernel allows the CPU, else refused with the
+    // inherited mask kept (a narrower taskset mask is not the set of CPUs the kernel permits)
+    if (mine[1023 / bits] & (@as(usize, 1) << @intCast(1023 % bits)) == 0) {
+        try T.after(1023);
+        if (T.placed) {
+            var at: linux.cpu_set_t = @splat(0);
+            at[1023 / bits] = @as(usize, 1) << @intCast(1023 % bits);
+            try std.testing.expectEqual(at, T.set);
+        } else try std.testing.expectEqual(mine, T.set);
+    }
 }

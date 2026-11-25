@@ -18,9 +18,14 @@ const prompt = @import("prompt.zig");
 const tool_specs = @import("tool_specs.zig");
 const chunk_plan = @import("chunk_plan.zig");
 const log = @import("log.zig");
+const prepare_gate = @import("prepare_gate.zig");
+const tool_streaming = @import("tool_streaming.zig");
 const Value = json.Value;
 const Cx = errors.Cx;
 const Allocator = std.mem.Allocator;
+
+/// A kept-alive connection's arena keeps at most this much between its requests.
+const connection_keep: usize = 1 << 20;
 
 /// auto compacts near the window. fraction compacts past that share of it.
 pub const CompactAt = union(enum) { auto, fraction: f64 };
@@ -34,6 +39,9 @@ pub const Config = struct {
     reasoning_effort: ?[]const u8 = null,
     thinking_budget: i64 = 0,
     loop_guard: bool = false,
+    /// The chat template sees no assistant turn's reasoning_content: a client that replays every turn's reasoning
+    /// (DeepSeek-V4.1's template keeps it all once tools are present) no longer feeds the model its own earlier thinking.
+    drop_reasoning_history: bool = false,
     /// Seconds the idle keepalive runs after the last request ends (0: off).
     keep_warm_s: i64 = 900,
     dashboard: bool = false,
@@ -50,6 +58,11 @@ pub const Config = struct {
     /// Directory of the stored note, or null when notes are not stored.
     compact_memory: ?[]const u8 = null,
     timeouts: http_conn.Timeouts = .{},
+    /// TENSORFOLD_PREPARE_FLOOR_GIB: the MemAvailable a prompt's render and tokenization leave at least while others
+    /// are in flight (prepare_gate); 0: no gate.
+    prepare_floor_gib: f64 = prepare_gate.default_floor_gib,
+    /// TENSORFOLD_TOOL_STREAM: how a stream with tools sends its calls.
+    tool_stream: tool_streaming.Mode = .live,
 };
 
 pub const Server = struct {
@@ -78,12 +91,14 @@ pub const Server = struct {
     /// The idle keepalive on the engine's queue, armed by --keep-warm; null when off or not Metal.
     keepalive: ?*api.keepalive.Keepalive = null,
     preparing: std.atomic.Value(i64) = .init(0),
+    /// Concurrent prompt preparations held under the memory floor (prepare_gate).
+    gate: prepare_gate.Gate = .{},
     arena: std.heap.ArenaAllocator,
 
     /// Reads what the template and tokenizer decide once: late system role, think markers, efforts, the forced close.
     pub fn init(gpa: Allocator, io: std.Io, engine: api.Engine, text: model_text.Text, config: Config, keys: ?*auth.Store) !*Server {
         const srv = try gpa.create(Server);
-        srv.* = .{ .gpa = gpa, .io = io, .engine = engine, .info = engine.info(), .text = text, .config = config, .keys = keys, .metrics = .{ .gpa = gpa }, .store = .{ .gpa = gpa }, .arena = .init(gpa) };
+        srv.* = .{ .gpa = gpa, .io = io, .engine = engine, .info = engine.info(), .text = text, .config = config, .keys = keys, .metrics = .{ .gpa = gpa }, .store = .{ .gpa = gpa }, .gate = .init(config.prepare_floor_gib), .arena = .init(gpa) };
         if (config.keep_warm_s > 0) if (engine.keepaliveTarget()) |target| {
             srv.keepalive = api.keepalive.Keepalive.start(gpa, io, target, @as(i64, config.keep_warm_s) * std.time.ns_per_s) catch |e| blk: {
                 log.line("idle keepalive off: {s}", .{@errorName(e)});
@@ -159,7 +174,7 @@ pub const Server = struct {
         const required = if (f.get("tool_call_required")) |r| r.truthy() else false;
         if (has_tools and required) {
             const form = try srv.callForm(cx);
-            const opener = if (form) |fm| srv.text.tokenId(fm.opener) else null;
+            const opener = if (form) |fm| oneToken(srv, cx.a, fm.opener) else null;
             if (opener == null) return cx.refuse("tool_choice \"required\" or a named function needs a chat template that marks tool calls (<tool_call> or <|tool_call>), and this one does not: send \"auto\"");
             if (!srv.info.call_gates) return cx.refuse("tool_choice \"required\" or a named function is not supported by this engine yet: send \"auto\"");
             var names: std.ArrayList([]const u8) = .empty;
@@ -171,12 +186,46 @@ pub const Server = struct {
                 };
                 break :blk if (ids.len > 0) ids[0] else null;
             } else srv.text.tokenId("<think>");
-            request.call = .{ .opener = opener.?, .lead = form.?.lead orelse "", .tail = form.?.tail orelse "", .names = names.items, .think_open = think_open, .think_end = srv.text.tokenId(srv.markers.close) };
+            request.call = .{
+                .opener = opener.?,
+                .lead = form.?.lead orelse "",
+                .tail = form.?.tail orelse "",
+                .names = names.items,
+                .think_open = think_open,
+                .think_end = srv.text.tokenId(srv.markers.close),
+                .lex = .{ .ctx = srv, .blank = callBlank, .text = callText, .encode = callEncode },
+            };
         }
         if (try grammar.spec(cx, f)) |s| {
             if (!srv.info.structures) return cx.refuse("structured output (response_format and the guided_* fields) is not supported by this engine yet");
             request.structure = .{ .kind = s.kind, .text = s.text, .after = if (thinking) srv.text.tokenId(srv.markers.close) else null };
         }
+    }
+
+    /// A special token, or any piece that encodes as exactly one id.
+    fn oneToken(srv: *Server, a: std.mem.Allocator, piece: []const u8) ?u32 {
+        if (srv.text.tokenId(piece)) |id| return id;
+        const ids = srv.text.encode(a, piece, false) catch return null;
+        return if (ids.len == 1) ids[0] else null;
+    }
+
+    fn callBlank(ctx: *anyopaque, token: u32) bool {
+        const srv: *Server = @ptrCast(@alignCast(ctx));
+        for (srv.text.eosIds()) |e| if (e == token) return false;
+        var buf: [256]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&buf);
+        const text = srv.text.decode(fba.allocator(), &.{token}) catch return false;
+        return std.mem.trim(u8, text, " \t\r\n").len == 0;
+    }
+
+    fn callText(ctx: *anyopaque, a: std.mem.Allocator, token: u32) anyerror![]const u8 {
+        const srv: *Server = @ptrCast(@alignCast(ctx));
+        return srv.text.decode(a, &.{token});
+    }
+
+    fn callEncode(ctx: *anyopaque, a: std.mem.Allocator, text: []const u8) anyerror![]const u32 {
+        const srv: *Server = @ptrCast(@alignCast(ctx));
+        return srv.text.encode(a, text, false);
     }
 
     const Form = struct { opener: []const u8, lead: ?[]const u8, tail: ?[]const u8 };
@@ -196,8 +245,15 @@ pub const Server = struct {
                 }
             };
             if (best) |s| {
+                // The markup opener is often several tokens (<, ｜DSML｜, " calls"). The gate's first token is the
+                // first of that span; the rest, up to the name, is the lead it forces.
+                const span = text[s..at];
+                const ids = srv.text.encode(cx.a, span, false) catch return null;
+                if (ids.len == 0) return null;
+                const piece = srv.text.decode(cx.a, ids[0..1]) catch return null;
+                if (piece.len == 0 or !std.mem.startsWith(u8, span, piece)) return null;
                 const end = at + "tfprobe_fn".len;
-                return .{ .opener = opener, .lead = text[s + opener.len .. at], .tail = if (end < text.len) text[end .. end + 1] else "" };
+                return .{ .opener = piece, .lead = span[piece.len..], .tail = if (end < text.len) text[end .. end + 1] else "" };
             }
         }
         for (reply_text.calls) |c| if (srv.text.tokenId(c[0]) != null) return .{ .opener = c[0], .lead = null, .tail = null };
@@ -205,10 +261,10 @@ pub const Server = struct {
     }
 
     /// Counts one finished request for /metrics.
-    pub fn noteRequest(srv: *Server, prompt_len: usize, generated: usize, drafted: u64, accepted: u64, rounds: u64, received: i96, first: ?i96, last: ?i96, prefill: ?f64) void {
+    pub fn noteRequest(srv: *Server, prompt_len: usize, cached: usize, generated: usize, drafted: u64, accepted: u64, rounds: u64, received: i96, first: ?i96, last: ?i96, prefill: ?f64) void {
         const now = clock.nowNs(srv.io);
         const tpot = srv.metrics.tpotValue(first, last, generated);
-        srv.metrics.note(srv.io, prompt_len, generated, drafted, accepted, rounds, @max(0, clock.seconds(now - received)), if (first) |f| clock.seconds(f - received) else null, if (first) |f| @max(0, clock.seconds(now - f)) else null, prefill, tpot);
+        srv.metrics.note(srv.io, prompt_len, cached, generated, drafted, accepted, rounds, @max(0, clock.seconds(now - received)), if (first) |f| clock.seconds(f - received) else null, if (first) |f| @max(0, clock.seconds(now - f)) else null, prefill, tpot);
     }
 
     /// Accepts connections until ``stop`` is set, each on its own thread.
@@ -236,7 +292,9 @@ pub const Server = struct {
         var arena: std.heap.ArenaAllocator = .init(srv.gpa);
         defer arena.deinit();
         while (true) {
-            _ = arena.reset(.retain_capacity);
+            // a kept-alive connection keeps at most this much of its last request between requests (a long prompt's
+            // text and ids are tens of MiB, and retain_capacity held them until the connection closed)
+            _ = arena.reset(.{ .retain_with_limit = connection_keep });
             const a = arena.allocator();
             const outcome = conn.readRequest(a, true) catch break;
             switch (outcome) {
@@ -248,6 +306,7 @@ pub const Server = struct {
             if (conn.header("Expect")) |expect| if (std.ascii.eqlIgnoreCase(expect, "100-continue") and std.mem.order(u8, conn.version, "HTTP/1.1") != .lt) conn.sendContinue();
             routes.dispatch(srv, &conn, a);
             if (conn.close or conn.broken) break;
+            _ = arena.reset(.{ .retain_with_limit = connection_keep }); // (before waiting for the next request)
         }
     }
 

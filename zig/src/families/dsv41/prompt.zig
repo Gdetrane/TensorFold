@@ -34,6 +34,13 @@ const tri_index = @import("tri_index.zig");
 const exl3_linear = @import("exl3_linear.zig");
 const prompt2d = @import("prompt2d.zig");
 const rdma = @import("rdma.zig");
+const shard = @import("shard.zig");
+const shard_ops = @import("shard_ops.zig");
+const prompt_rows = @import("prompt_rows.zig");
+
+comptime {
+    std.debug.assert(prompt_rows.default_window == exl3_experts.exact_rows and prompt_rows.max_window == exl3_experts.max_window_rows);
+}
 
 /// The indexer's [rows, n_comp] keys a row block holds at most (model.py: rb * n_comp <= 2^26 / 4 past 16 rows).
 const key_elems: usize = 1 << 24;
@@ -123,8 +130,12 @@ pub const Engine = struct {
     plain: Rope,
     compressed: Rope,
     round_rows: usize = 16, // a concurrent round's rows at most (TF_DS_ROUND_ROWS; round.max_rows at most)
+    plain_rows: usize = 0, // a mixed pack's plain linear runs over at least these rows (TF_DS_PLAIN_ROWS; model.zig sets it)
+    window_rows: usize = prompt_rows.default_window, // a chunk under these rows takes the MoE decode window (TF_DS_PROMPT_WINDOW_ROWS)
+    gemm_rows: usize = prompt_rows.default_gemm, // a chunk over these rows takes the prefill GEMM (TF_DS_PROMPT_GEMM_ROWS)
     two: ?*const prompt2d.Two = null, // a node of the four-node 2D split (prompt2d.zig); `world` stays TP2's
     ring: ?*rdma.Ring = null, // TP2: the decode-size all-gathers over the RDMA ring (the served lane's), else NCCL
+    kv: ?*shard_ops.KvShard = null, // TF_DS_KV_SHARD: the parts, the decode mode, the fetch kernels (null: replicated)
 
     /// A decode-size all-gather of `count` fp32 a rank into `dst`, rank after rank: the RDMA ring when the engine has
     /// one and the slice fits a slot (whole float4s), else NCCL. The same bytes either way.
@@ -170,6 +181,7 @@ pub const Chunk = struct {
     ids: u64, // int64 [cap]
     pos: u64, // int64 [n]: start .. start + n (after a replay cut a view into pos0, pos[first:])
     pos0: u64, // int64 [cap]: the chunk's positions as begin() wrote them
+    pos1: u64 = 0, // int64 [cap]: a replay cut's positions moved to a 16-byte boundary (replayCut)
     h: u64, // bf16 [cap, hc, D]: the streams
     h_alt: u64, // their second buffer (hc_pre_pf writes the posted streams there)
     x: u64, // bf16 [cap, D]: a block's input rows
@@ -251,6 +263,7 @@ pub const Chunk = struct {
     // the grouped EXL3 linears of decode-sized rows (1..128): rotated rows, split-K partials, each layer's counters
     gxh: u64 = 0, // fp16 [128, the largest group's sum of K]
     gz: u64 = 0, // fp32 [the largest group's split-K partials at 128 rows]
+    plain_tmp: u64 = 0, // bf16 [cap, the widest plain linear's N]: a plain linear's result when the caller wants fp32
     counters: [640]Counter = undefined,
     n_counters: usize = 0,
     ktop: u64 = 0, // int64 [cap, index_topk]: torch's top-k values for _topk_finish
@@ -260,6 +273,18 @@ pub const Chunk = struct {
     head_l: u64 = 0, // fp32 [1, this rank's vocabulary columns]: its logits
     head_g: u64 = 0, // fp32 [world, 1, columns]: their gather (the prompt's logits, rank after rank)
     pending: bool = false, // gm holds a MoE gather whose post is not in h yet
+    // TF_DS_KV_SHARD (useShard): a prompt block's fetched rows (sf_rows of them: codes [sf_rows, head_dim / 2], scales
+    // [sf_rows, head_dim / 16]; the owner packs into them and sends, the other rank receives into them) and the block's
+    // picks renumbered to them (int64 [cap, index_topk + 16])
+    sf_codes: u64 = 0,
+    sf_scales: u64 = 0,
+    sf_idx: u64 = 0,
+    sf_rows: usize = 0,
+    // the union's marks and their prefix sums (int32 [sf_cum_rows]: a compressed row a position at most) and the scan's
+    // segment sums with the count after them (int32 [shard_ops.scan_segs + 1])
+    sf_cum: u64 = 0,
+    sf_cum_rows: usize = 0,
+    sf_sums: u64 = 0,
 
     /// Every buffer for `cap` rows from `a`, the compressed layers' for chunks ending by position `tokens`; the scratch
     /// the served build zeros (or fills with -1) is set the same.
@@ -277,12 +302,20 @@ pub const Chunk = struct {
         var ch: Chunk = undefined;
         ch.spans = &.{};
         ch.img_rows = 0;
+        ch.sf_codes = 0;
+        ch.sf_scales = 0;
+        ch.sf_idx = 0;
+        ch.sf_rows = 0;
+        ch.sf_cum = 0;
+        ch.sf_cum_rows = 0;
+        ch.sf_sums = 0;
         ch.cap = cap;
         ch.n = 0;
         ch.start = 0;
         ch.pending = false;
         ch.ids = try a.take(cap * 8);
         ch.pos0 = try a.take(cap * 8);
+        ch.pos1 = try a.take(cap * 8);
         ch.pos = ch.pos0;
         ch.h = try a.take(cap * hc * d * 2);
         ch.h_alt = try a.take(cap * hc * d * 2);
@@ -391,6 +424,7 @@ pub const Chunk = struct {
         // prefill.Workspace: the largest prompt GEMM's rotated input and W_q (fp16) over every layer, and the Hadamard
         var max_xk: usize = 0;
         var max_kn: usize = 0;
+        var max_plain_n: usize = 0;
         for (e.w.layers) |lay| {
             var ls: [16]?weights.Linear = @splat(null);
             ls[0] = lay.wq_a;
@@ -407,10 +441,13 @@ pub const Chunk = struct {
                 const l = ol orelse continue;
                 max_xk = @max(max_xk, l.k);
                 max_kn = @max(max_kn, @as(usize, l.k) * l.n);
+                if (l.plain != 0) max_plain_n = @max(max_plain_n, l.n);
             }
         }
         ch.ws = .{ .xh = try a.take(cap * max_xk * 2), .w = try a.take(max_kn * 2), .h = try a.take(128 * 128 * 2) };
         ch.blas_ws = try a.take(cublas.Blas.workspace_bytes);
+        // a plain (mixed pack) linear's fp32 output: its bf16 result, then ops.toF32
+        ch.plain_tmp = try a.take(@max(cap * max_plain_n * 2, 1));
         // grouped linears: every layer's counters (int32 [8 N / 128], zeros, left zero by each launch), the largest
         // group's rotated rows and partials at 128 rows
         var max_gk: usize = 0;
@@ -453,7 +490,26 @@ pub const Chunk = struct {
         try upload(e, ch.ws.h, &had, had.len * 2);
         return ch;
     }
+
+    /// TF_DS_KV_SHARD: the prompt fetch's buffers, allocated once at open: the fetched rows bounded by `fetch_rows`
+    /// (64K rows, 18 MiB: a chunk's visible rows up to 64K compressed rows, or its union, or a block's at this
+    /// checkpoint's 512 picks a row 128 rows a block), the renumbered picks, and the union's marks for chunks ending by
+    /// position `positions` (4 bytes a position).
+    pub fn useShard(ch: *Chunk, e: *const Engine, a: *Arena, fetch_rows: usize, positions: usize) !void {
+        const c = e.c;
+        ch.sf_rows = fetch_rows;
+        ch.sf_codes = try a.take(fetch_rows * c.head_dim / 2);
+        ch.sf_scales = try a.take(fetch_rows * c.head_dim / 16);
+        ch.sf_idx = try a.take(ch.cap * (c.index_topk + 16) * 8);
+        ch.sf_cum_rows = positions + 2;
+        ch.sf_cum = try a.take(ch.sf_cum_rows * 4);
+        ch.sf_sums = try a.take((shard_ops.scan_segs + 1) * 4);
+    }
 };
+
+/// The prompt fetch buffer's rows (Chunk.useShard): a chunk's visible rows up to this many, its union, or a block of
+/// 128 rows of 512 picks.
+pub const prompt_fetch_rows: usize = 65536;
 
 /// A layer's linears in the chunk's grouped-linear sizes (its attention input group, its wo_a group, each alone at 128
 /// rows) and each one's split-K counters (Chunk.init).
@@ -485,6 +541,8 @@ fn layerLinears(e: *const Engine, ch: *Chunk, a: *Arena, lay: weights.Layer, max
 /// One linear alone at 128 rows in the chunk's grouped-linear sizes, and its split-K counters (int32 [8 N / 128], zeros,
 /// left zero by each launch).
 fn addLinear(e: *const Engine, ch: *Chunk, a: *Arena, l: weights.Linear, max_gk: *usize, max_gz: *usize) !void {
+    // A mixed pack's plain linear runs on cuBLAS: no rot_many / glinear counters.
+    if (l.plain != 0) return;
     max_gk.* = @max(max_gk.*, l.k);
     max_gz.* = @max(max_gz.*, exl3_linear.zFloats(&[_]weights.Linear{l}, 128));
     if (ch.n_counters == ch.counters.len) return error.TooManyLinears;
@@ -496,9 +554,10 @@ fn addLinear(e: *const Engine, ch: *Chunk, a: *Arena, l: weights.Linear, max_gk:
 }
 
 /// Model._moe_scratch's decode scratch: experts.py Scratch(rows=max(n, 64), prompt=False), zeros but its member lists'
-/// -1 (made at the first window under 64 rows and never replaced).
+/// -1 (made at the first window under 64 rows and never replaced). TF_DS_PROMPT_WINDOW_ROWS grows it to its rows.
 pub fn decodeScratch(e: *const Engine, a: *Arena, ex: weights.Experts, slots: usize) !exl3_experts.DecodeScratch {
-    const rows = exl3_experts.exact_rows;
+    const rows = e.window_rows;
+    if (rows < exl3_experts.exact_rows or rows > exl3_experts.max_window_rows) return error.BadWindowRows;
     const sz = if (e.two != null) try exl3_experts2d.decodeSizes(rows, slots, ex) else try exl3_experts.DecodeScratch.sizes(rows, slots, ex.dims, ex.width, ex.count); // 2D: this node's widths
     var sc: exl3_experts.DecodeScratch = undefined;
     sc.rows = rows;
@@ -535,28 +594,86 @@ pub fn counterOf(ch: *const Chunk, l: weights.Linear) !u64 {
     return error.NoCounters;
 }
 
+/// The rows a mixed pack's plain (cuBLAS) linear runs over: `m`, padded to the engine's plain-rows setting and never
+/// beyond a round's rows (the buffers are sized for those). cuBLAS picks its kernel and split-K from the GEMM's shape
+/// and its rounding follows the pick, so a fixed shape keeps a token's bits the same whether it is decoded alone,
+/// beside other streams, or under the draft block (TF_DS_PLAIN_ROWS=0 turns the padding off).
+fn plainRows(e: *const Engine, m: usize) usize {
+    if (e.plain_rows <= m) return m;
+    return @min(e.plain_rows, e.round_rows);
+}
+
 /// Exl3Group(ls) on m (1..128) rows (linear.py): one rot_many launch rotating every layer's input rows xs[i] (bf16,
 /// row stride ldxs[i]) into the group's buffer, then a glinear launch for each (bits, warps) set, outputs into outs[i]
 /// (row stride ldos[i], dtype types[i]); programmatic dependent launches, split-K partials dropped from L2 (the served
 /// TF_EXL3_PDL and TF_EXL3_L2_DISCARD).
 pub fn grouped(e: *const Engine, ch: *const Chunk, m: usize, ls: []const weights.Linear, xs: []const u64, ldxs: []const usize, outs: []const u64, ldos: []const usize, types: []const exl3_linear.DType) !void {
     if (m == 0 or m > 128 or ls.len > 8) return error.NotADecodeWindow;
+    // The group's EXL3 linears go through rot_many + glinear; a mixed pack's plain ones run on cuBLAS after them
+    // (the same stream, so they start after glinear has read the rotated rows in ch.gxh).
     var calls: [8]exl3_linear.Call = undefined;
+    var plain: [8]usize = undefined;
+    var n_calls: usize = 0;
+    var n_plain: usize = 0;
     var off: usize = 0;
     for (ls, 0..) |l, i| {
-        calls[i] = .{ .layer = l, .x = xs[i], .ldx = @intCast(ldxs[i]), .x_dtype = .bf16, .xh = ch.gxh + off * 2, .y = outs[i], .ldy = @intCast(ldos[i]), .y_dtype = types[i], .counters = try counterOf(ch, l) };
+        if (l.plain != 0) {
+            plain[n_plain] = i;
+            n_plain += 1;
+            continue;
+        }
+        calls[n_calls] = .{ .layer = l, .x = xs[i], .ldx = @intCast(ldxs[i]), .x_dtype = .bf16, .xh = ch.gxh + off * 2, .y = outs[i], .ldy = @intCast(ldos[i]), .y_dtype = types[i], .counters = try counterOf(ch, l) };
         off += m * l.k;
+        n_calls += 1;
     }
-    try exl3_linear.rotMany(e.lin, e.s, calls[0..ls.len], m, true);
-    try exl3_linear.glinear(e.lin, e.s, calls[0..ls.len], m, ch.gz, true, true);
+    if (n_calls > 0) {
+        try exl3_linear.rotMany(e.lin, e.s, calls[0..n_calls], m, true);
+        try exl3_linear.glinear(e.lin, e.s, calls[0..n_calls], m, ch.gz, true, true);
+    }
+    const mp = plainRows(e, m);
+    for (plain[0..n_plain]) |i| {
+        const l = ls[i];
+        if (ldxs[i] != @as(usize, l.k) or ldos[i] != @as(usize, l.n)) return error.UnsupportedPlainLinear;
+        if (types[i] == .bf16) {
+            try e.blas.linearBf16(xs[i], l.plain, outs[i], mp, @as(usize, l.k), @as(usize, l.n));
+        } else {
+            try e.blas.linearBf16(xs[i], l.plain, ch.plain_tmp, mp, @as(usize, l.k), @as(usize, l.n));
+            try e.ops.toF32(e.s, ch.plain_tmp, outs[i], mp * @as(usize, l.n));
+        }
+    }
 }
 
 /// Exl3Group.rotated on m rows already rotated into each call's xh (a kernel that folds the rotation in wrote them):
 /// the glinear launches alone, each call's counters and folds as given.
 pub fn groupedRotated(e: *const Engine, ch: *const Chunk, m: usize, calls: []exl3_linear.Call) !void {
     if (m == 0 or m > 128 or calls.len > exl3_linear.gmax) return error.NotADecodeWindow;
-    for (calls) |*c| c.counters = try counterOf(ch, c.layer);
-    try exl3_linear.glinear(e.lin, e.s, calls, m, ch.gz, true, true);
+    // The rows are already rotated for the EXL3 linears (a kernel wrote each call's xh). A mixed pack's plain linear
+    // takes the unrotated rows: its call carries x, not xh.
+    var exl3: [exl3_linear.gmax]exl3_linear.Call = undefined;
+    var plain: [exl3_linear.gmax]exl3_linear.Call = undefined;
+    var n_exl3: usize = 0;
+    var n_plain: usize = 0;
+    for (calls) |c| {
+        if (c.layer.plain != 0) {
+            plain[n_plain] = c;
+            n_plain += 1;
+        } else {
+            exl3[n_exl3] = c;
+            n_exl3 += 1;
+        }
+    }
+    for (exl3[0..n_exl3]) |*c| c.counters = try counterOf(ch, c.layer);
+    if (n_exl3 > 0) try exl3_linear.glinear(e.lin, e.s, exl3[0..n_exl3], m, ch.gz, true, true);
+    const mp = plainRows(e, m);
+    for (plain[0..n_plain]) |c| {
+        if (c.x == 0 or c.xh != 0 or c.ldx != @as(i64, c.layer.k) or c.ldy != @as(i64, c.layer.n)) return error.UnsupportedPlainLinear;
+        if (c.y_dtype == .bf16) {
+            try e.blas.linearBf16(c.x, c.layer.plain, c.y, mp, @as(usize, c.layer.k), @as(usize, c.layer.n));
+        } else {
+            try e.blas.linearBf16(c.x, c.layer.plain, ch.plain_tmp, mp, @as(usize, c.layer.k), @as(usize, c.layer.n));
+            try e.ops.toF32(e.s, ch.plain_tmp, c.y, mp * @as(usize, c.layer.n));
+        }
+    }
 }
 
 /// The pool's compressed-attention caches (model.py PoolCache: comp, index_k, comp_raw), by kv-source layer: the
@@ -573,16 +690,33 @@ pub const Caches = struct {
     raw_score: [64]u64 = @splat(0),
     cap: usize = 0, // positions
     slots: usize = 1, // the positional stores' slots
+    /// TF_DS_KV_SHARD: the compressed codes and scales hold this rank's part only (shard.Shard.planeRows rows: the
+    /// part's, the pad rows, the trash rows), from the part's first position; the index keys stay pool-wide.
+    shard: ?shard.Shard = null,
+    /// A sharded view: whether this rank holds its extent's compressed rows (the planes 0 when it does not: no pointer
+    /// into rows this rank does not have). null: replicated.
+    own: ?bool = null,
 
     pub fn init(e: *const Engine, a: *Arena, cap: usize, slots: usize) !Caches {
+        return initParts(e, a, cap, slots, null);
+    }
+
+    /// TF_DS_KV_SHARD: the pool's caches with owner-only compressed rows (`sh`'s parts; its pool `cap`).
+    pub fn initShard(e: *const Engine, a: *Arena, cap: usize, slots: usize, sh: shard.Shard) !Caches {
+        if (sh.pool != cap) return error.BadShard;
+        return initParts(e, a, cap, slots, sh);
+    }
+
+    fn initParts(e: *const Engine, a: *Arena, cap: usize, slots: usize, sh: ?shard.Shard) !Caches {
         const c = e.c;
-        var cs: Caches = .{ .cap = cap, .slots = slots };
+        var cs: Caches = .{ .cap = cap, .slots = slots, .shard = sh };
         for (e.w.layers, 0..) |lay, i| {
             if (lay.comp_wkv == null) continue;
             const r: usize = lay.ratio;
             const rows = cap / r + 2;
-            cs.comp_codes[i] = try a.take(rows * c.head_dim / 2);
-            cs.comp_scales[i] = try a.take(rows * c.head_dim / 16);
+            const crows = cs.compRows(r);
+            cs.comp_codes[i] = try a.take(crows * c.head_dim / 2);
+            cs.comp_scales[i] = try a.take(crows * c.head_dim / 16);
             if (lay.idx_wk != null) {
                 cs.idx_codes[i] = try a.take(rows * c.index_head_dim / 2);
                 cs.idx_scales[i] = try a.take(rows * c.index_head_dim / 32);
@@ -596,6 +730,13 @@ pub const Caches = struct {
         return cs;
     }
 
+    /// Rows of a ratio-`r` source's compressed codes (and scales) on this rank: the pool's and two, or sharded its
+    /// part's, two and the trash rows.
+    pub fn compRows(cs: *const Caches, r: usize) usize {
+        if (cs.shard) |sh| return sh.planeRows(r);
+        return cs.cap / r + 2;
+    }
+
     /// A new pool's caches, as PoolCache makes them: zeros, the index keys' E8M0 scales 127 (1.0).
     pub fn clear(cs: *const Caches, e: *const Engine) !void {
         const c = e.c;
@@ -603,8 +744,9 @@ pub const Caches = struct {
             if (lay.comp_wkv == null) continue;
             const r: usize = lay.ratio;
             const rows = cs.cap / r + 2;
-            try fill(e, cs.comp_codes[i], 0, rows * c.head_dim / 2);
-            try fill(e, cs.comp_scales[i], 0, rows * c.head_dim / 16);
+            const crows = cs.compRows(r);
+            try fill(e, cs.comp_codes[i], 0, crows * c.head_dim / 2);
+            try fill(e, cs.comp_scales[i], 0, crows * c.head_dim / 16);
             if (lay.idx_wk != null) {
                 try fill(e, cs.idx_codes[i], 0, rows * c.index_head_dim / 2);
                 try fill(e, cs.idx_scales[i], 127, rows * c.index_head_dim / 32);
@@ -624,13 +766,29 @@ pub const Caches = struct {
         var v = cs.*;
         v.slots = 1;
         v.cap = cs.cap - base;
+        if (cs.shard) |sh| {
+            // sharded: the extent ends in its part (Model.request_cap keeps an extent to one), its compressed rows
+            // from the part's first row on the owner, none on the other rank
+            v.own = sh.owns(base);
+            v.cap = sh.start(sh.owner(base)) + sh.part - base;
+        }
         for (e.w.layers, 0..) |lay, i| {
             if (lay.comp_wkv == null) continue;
             const r: usize = lay.ratio;
             if (base % r != 0) return error.BadView;
             const g = base / r;
-            v.comp_codes[i] += g * c.head_dim / 2;
-            v.comp_scales[i] += g * c.head_dim / 16;
+            if (cs.shard) |sh| {
+                if (sh.planeBase(base, r)) |lg| {
+                    v.comp_codes[i] += lg * c.head_dim / 2;
+                    v.comp_scales[i] += lg * c.head_dim / 16;
+                } else {
+                    v.comp_codes[i] = 0;
+                    v.comp_scales[i] = 0;
+                }
+            } else {
+                v.comp_codes[i] += g * c.head_dim / 2;
+                v.comp_scales[i] += g * c.head_dim / 16;
+            }
             if (lay.idx_wk != null) {
                 v.idx_codes[i] += g * c.index_head_dim / 2;
                 v.idx_scales[i] += g * c.index_head_dim / 32;
@@ -641,6 +799,30 @@ pub const Caches = struct {
             }
         }
         return v;
+    }
+
+    /// TF_DS_KV_SHARD's borrowed twins (stage 6, GLM 0118): view `v` of the extent at `base` while its filling prompt
+    /// holds twins (parts.zig: free rows in every other part, all or none). Both ranks then hold the prompt's
+    /// compressed rows, the owner in its extent and the other rank in its twin at `local` (null on the owner), so the
+    /// view is replicated on both (`own` null): every chunk stores its rows on both ranks and attends locally, with no
+    /// prompt fetch. The twin's rows have every row of the prompt because a twin is only made for a pass from 0, and
+    /// the owner keeps storing its own, so dropping the twin between chunks (a plain view again) is always safe.
+    pub fn twinned(v: Caches, cs: *const Caches, e: *const Engine, base: usize, local: ?usize) !Caches {
+        const sh = cs.shard orelse return error.NoKvShard;
+        if (sh.owns(base) != (local == null)) return error.BadPart; // (the owner has no twin; the other rank has one)
+        var t = v;
+        t.own = null;
+        const tb = local orelse return t;
+        if (!sh.owns(tb)) return error.BadPart; // (its rows are the reservation's, inside its part: the planner's)
+        const c = e.c;
+        for (e.w.layers, 0..) |lay, i| {
+            if (lay.comp_wkv == null) continue;
+            const r: usize = lay.ratio;
+            const lg = sh.planeBase(tb, r) orelse return error.BadPart;
+            t.comp_codes[i] = cs.comp_codes[i] + lg * c.head_dim / 2;
+            t.comp_scales[i] = cs.comp_scales[i] + lg * c.head_dim / 16;
+        }
+        return t;
     }
 };
 
@@ -696,9 +878,22 @@ pub fn attnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
     }
 }
 
-/// mm(layer, x, out_dtype) of m rows: the prompt GEMM beyond 128 rows, the layer's own group (GROUPED) up to 128.
+/// mm(layer, x, out_dtype) of m rows: the prompt GEMM beyond Engine.gemm_rows (128) rows, the layer's own group (GROUPED) up to it.
 fn mmRows(e: *const Engine, ch: *const Chunk, m: usize, l: weights.Linear, x: u64, ldx: usize, out: u64, out_type: tri_markov.OutType, os: usize) !void {
-    if (m > 128) return exl3_prefill.matmul(e.pf, e.t, ch.ws, l, x, .bf16, ldx, out, out_type, os, m);
+    // A mixed pack's float linear: torch's nn.Linear on bf16 rows (cublas.Blas.linearBf16), then the exact
+    // bf16 -> fp32 widen when the caller wants fp32 (torch's mm's out_dtype).
+    if (l.plain != 0) {
+        if (ldx != @as(usize, l.k) or os != @as(usize, l.n)) return error.UnsupportedPlainLinear;
+        const mp = plainRows(e, m);
+        if (out_type == .bf16) {
+            try e.blas.linearBf16(x, l.plain, out, mp, @as(usize, l.k), @as(usize, l.n));
+        } else {
+            try e.blas.linearBf16(x, l.plain, ch.plain_tmp, mp, @as(usize, l.k), @as(usize, l.n));
+            try e.ops.toF32(e.s, ch.plain_tmp, out, mp * @as(usize, l.n));
+        }
+        return;
+    }
+    if (prompt_rows.denseOnGemm(m, e.gemm_rows)) return exl3_prefill.matmul(e.pf, e.t, ch.ws, l, x, .bf16, ldx, out, out_type, os, m);
     const dt: exl3_linear.DType = switch (out_type) {
         .bf16 => .bf16,
         .fp32 => .f32,
@@ -714,6 +909,11 @@ pub fn mm(e: *const Engine, ch: *const Chunk, l: weights.Linear, x: u64, ldx: us
 /// TF_DS_REPLAY_FLOOR=1 (model.zig sets it on every rank): a small chunk whose window reaches below the floor reads it
 /// by the gather path (off: ring mode, as the served lane reads, the slot's previous request's keys below the floor).
 pub var replay_floor = false;
+
+/// TP2 splits prompt_keys row blocks and all-gathers their selections. TF_DS_IDX_SPLIT unset enables this at 65,536
+/// compressed keys; "1" enables every eligible width, other values disable it. Both ranks must agree (model.zig).
+pub var idx_split = true;
+pub var idx_split_min_comp: usize = 65536;
 
 /// attention_k: the partial pa [n, D] fp32 of this rank's heads; the chunk's keys go into the layer's window ring
 /// (bf16 [window + RING_EXTRA, head_dim]). A compressed layer also attends to its kv source's latents the indexer picks
@@ -735,8 +935,8 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     const below = floor > start -| (c.window - 1);
     const ring_mode = n <= ring_extra and !(replay_floor and below);
     const one_split = !ring_mode and n <= tri.decode_rows;
-    // attn_in: wq_a and wkv of x, one prompt GEMM each, or one group up to 128 rows
-    if (n > 128) {
+    // attn_in: wq_a and wkv of x, one prompt GEMM each, or one group up to Engine.gemm_rows rows
+    if (prompt_rows.denseOnGemm(n, e.gemm_rows)) {
         try mm(e, ch, lay.wq_a, ch.x, c.hidden, ch.qa, .bf16, lay.wq_a.n);
         try mm(e, ch, lay.wkv, ch.x, c.hidden, ch.y, .bf16, hd);
     } else {
@@ -771,11 +971,12 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     var comp: tri_attn.Comp = .none;
     var n_idx: usize = 0;
     var padded = false;
+    var n_comp_end: usize = 0;
     if (lay.ratio != 0) {
         const r: usize = lay.ratio;
         if (lay.comp_wkv != null and !kv_done) try kvSourceUpdate(e, ch, cs, sh, li);
         const src = sh.kv_layer orelse return error.NoKvSource;
-        const n_comp_end = (start + n) / r;
+        n_comp_end = (start + n) / r;
         // vis = (pos + 1) // ratio: the compressed entries row i may see (host-made: the same integers)
         var vis_host: [4096]i64 = undefined;
         if (n > vis_host.len) return error.ChunkTooLong;
@@ -793,7 +994,7 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
             padded = true;
         }
     }
-    try tri_attn.sparseAttn(e.t, .{
+    const attn: tri_attn.Attn = .{
         .q = ch.q,
         .out = ch.o,
         .rows = n,
@@ -812,7 +1013,9 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
         .scale = scale(hd),
         .window = c.window,
         .one_split = one_split,
-    });
+    };
+    // TF_DS_KV_SHARD: the extent's compressed rows are on its owner only: the picked ones fetched to the other rank
+    if (cs.own != null and n_idx > 0) try shardAttend(e, ch, cs, attn, n_comp_end) else try tri_attn.sparseAttn(e.t, attn);
     try tri_norm.ropeHeads(e.t, ch.o, rope.cos, rope.sin, ch.pos, rd, true, n, hl, hd);
     // ring[pos[-keep:] % R] = kv[-keep:] (ring mode wrote them before the attention)
     const keep: usize = if (ring_mode) 0 else @min(n, ring_rows);
@@ -827,7 +1030,7 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     const gk = hl * hd / groups;
     const uw = groups * lay.wo_a[0].n;
     var col: usize = 0;
-    if (n > 128) {
+    if (prompt_rows.denseOnGemm(n, e.gemm_rows)) {
         for (lay.wo_a[0..groups], 0..) |wo, g| {
             try mm(e, ch, wo, ch.o + g * gk * 2, hl * hd, ch.u + col * 2, .bf16, uw);
             col += wo.n;
@@ -850,6 +1053,103 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     try mm(e, ch, lay.wo_b, ch.u, uw, ch.pa, .fp32, c.hidden);
 }
 
+/// TF_DS_KV_SHARD's prompt attention (GLM 0118's sparse fetch, its final form: the chunk's history rows sent once):
+/// the owner sends what the chunk's picks read, the other rank attends over that copy for its own 32 heads; both ranks
+/// choose the same way from the same integers (shard.promptFetch) and run the same sends and receives in order.
+/// - contiguous: the visible rows [0, n_comp_end) straight from the owner's plane into the fetch buffer at the same rows
+///   (no kernel, no host read); the other rank runs the replicated launch with only its compressed pointers moved.
+/// - union: the chunk's distinct picks (dsv41_shard.cu's mark and scan; their count read on the host, both ranks alike
+///   from the replicated picks), the owner packing them in position order and the other rank renumbering its picks to
+///   them; one send and the replicated launch over the whole chunk when they fit the buffer, else per block of
+///   shard.blockRows rows (a block's union fits: at most its picks), a block of a one-pass chunk kept one pass.
+/// Either way every row reads the same bytes in the same order as replicated (shard.zig's "prompt fetch" test), so its
+/// bits are the replicated ones. The owner attends its own rows after its sends, so the other rank starts at once.
+/// Needs GPU validation of the blocked launches against the whole-chunk one (docs/port/shard-attn.md).
+/// Borrowed twins (the other part's free rows hold a copy of the filling prompt's latents, all or none, released
+/// before the first round: Caches.twinned) skip this fetch entirely: their view is replicated, own null.
+fn shardAttend(e: *const Engine, ch: *Chunk, cs: *const Caches, a: tri_attn.Attn, n_comp_end: usize) !void {
+    const kv = e.kv orelse return error.NoKvShard;
+    const own = cs.own.?;
+    const c = e.c;
+    const n = a.rows;
+    const kk = a.n_idx;
+    const cb = c.head_dim / 2;
+    const sb = c.head_dim / 16;
+    if (ch.sf_rows == 0 or n_comp_end > ch.sf_cum_rows) return error.NoKvShard;
+    const peer = kv.sh.peer();
+    const CSpan = @import("comm.zig").Span;
+    const sf: tri_attn.Comp = .{ .fp4 = .{ .codes = ch.sf_codes, .scales = ch.sf_scales } };
+    kv.stats.prompt_fetches += 1;
+    kv.stats.prompt_picks += n * kk;
+    switch (shard.promptFetch(n_comp_end, n, kk, ch.sf_rows)) {
+        .contiguous => {
+            if (own) {
+                const spans = [_]CSpan{ .{ .ptr = a.comp.fp4.codes, .bytes = n_comp_end * cb }, .{ .ptr = a.comp.fp4.scales, .bytes = n_comp_end * sb } };
+                try e.comm.sendSpans(&spans, peer, e.s);
+                try tri_attn.sparseAttn(e.t, a);
+            } else {
+                const spans = [_]CSpan{ .{ .ptr = ch.sf_codes, .bytes = n_comp_end * cb }, .{ .ptr = ch.sf_scales, .bytes = n_comp_end * sb } };
+                try e.comm.recvSpans(&spans, peer, e.s);
+                var b = a;
+                b.comp = sf;
+                try tri_attn.sparseAttn(e.t, b);
+            }
+            kv.stats.prompt_rows += n_comp_end;
+            kv.stats.prompt_bytes += n_comp_end * (cb + sb);
+        },
+        .@"union" => {
+            // (a.idx's row stride: padded to whole 16-column tiles exactly when attention() padded it)
+            const final = n > tri.decode_rows or a.one_split;
+            const kos = if (final) (kk + 15) / 16 * 16 else kk;
+            const total = try unionOf(e, ch, kv, 0, n, kk, n_comp_end);
+            const B = shard.unionBlockRows(total, n, kk, ch.sf_rows);
+            var r0: usize = 0;
+            while (r0 < n) : (r0 += B) {
+                const blk = shard.promptBlock(r0, n, B, a.h, a.hd, kk);
+                const count = if (B == n) total else try unionOf(e, ch, kv, r0, blk.m, kk, n_comp_end);
+                if (count > ch.sf_rows) return error.FetchTooLarge; // (both ranks: the same count)
+                const spans = [_]CSpan{ .{ .ptr = ch.sf_codes, .bytes = count * cb }, .{ .ptr = ch.sf_scales, .bytes = count * sb } };
+                if (own) {
+                    try shard_ops.unionCompact(&kv.k, e.s, a.comp.fp4.codes, a.comp.fp4.scales, cb, sb, ch.sf_cum, n_comp_end, ch.sf_codes, ch.sf_scales);
+                    try e.comm.sendSpans(&spans, peer, e.s);
+                } else {
+                    try shard_ops.unionRenumber(&kv.k, e.s, ch.cidx + blk.idx, kk, kk, blk.m, ch.sf_cum, n_comp_end, ch.sf_idx, kos);
+                    try e.comm.recvSpans(&spans, peer, e.s);
+                    var b = a;
+                    if (B != n) {
+                        b.q = a.q + blk.act;
+                        b.out = a.out + blk.act;
+                        b.pos = a.pos + blk.pos;
+                        b.rows = blk.m;
+                        b.one_split = final; // (a block of a one-pass chunk stays one pass, whatever its rows)
+                    }
+                    b.comp = sf;
+                    b.idx = ch.sf_idx;
+                    b.n_idx = kk;
+                    try tri_attn.sparseAttn(e.t, b);
+                }
+                kv.stats.prompt_rows += count;
+                kv.stats.prompt_bytes += count * (cb + sb);
+            }
+            if (own) try tri_attn.sparseAttn(e.t, a);
+        },
+    }
+}
+
+/// The union of rows [r0, r0 + m)'s picks below `limit` (shard.UnionRef): marked and scanned into ch.sf_cum on this
+/// rank, both ranks alike (the picks are replicated), and its count read on the host (a stream synchronize: a prompt
+/// chunk is never captured).
+fn unionOf(e: *const Engine, ch: *Chunk, kv: *shard_ops.KvShard, r0: usize, m: usize, kk: usize, limit: usize) !usize {
+    try fill32(e, ch.sf_cum, 0, limit);
+    try shard_ops.unionCount(&kv.k, e.s, ch.cidx + r0 * kk * 8, kk, kk, m, ch.sf_cum, limit, ch.sf_sums);
+    try e.s.synchronize();
+    var count: i32 = 0;
+    try e.d.check(e.d.api.cuMemcpyDtoH_v2(&count, ch.sf_sums + shard_ops.scan_segs * 4, 4), "cuMemcpyDtoH");
+    kv.stats.prompt_syncs += 1;
+    if (count < 0 or count > m * kk) return error.BadFetch;
+    return @intCast(count);
+}
+
 /// kv_source_update of a kv-source layer on the chunk (no earlier pending row: a chunk starting on a group boundary):
 /// _compress's new latents (ratio 1: RMSNorm of the bf16 projection; ratio 2: of the pairs' softmax-weighted kv), its
 /// positional store's last RAW rows, then the index keys (RMSNorm of idx_wk's projection, RoPE) and the RoPE'd latents
@@ -864,6 +1164,8 @@ fn kvSourceUpdate(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, 
     const r: usize = lay.ratio;
     const cwkv = lay.comp_wkv.?;
     if (start % r != 0) return notPorted(@src()); // the group's earlier rows from the positional store
+    // TF_DS_KV_SHARD: a sharded view ends at its part's end (an extent never crosses a part: refused, not written past)
+    if (cs.shard != null and start + n > cs.cap) return error.CrossesPart;
     const full = n / r;
     if (r == 1) {
         try mm(e, ch, cwkv, ch.x, c.hidden, ch.lat2, .bf16, hd);
@@ -906,6 +1208,8 @@ fn kvSourceUpdate(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, 
         // switch "comp": the packed cache's rows in one launch (fp4_store: store_rows' bytes)
         try tri_attn.fp4Store(e.t, ch.ik, id, cs.idx_codes[li], cs.idx_scales[li], ch.groups, full, id, 32, false);
     }
+    // TF_DS_KV_SHARD: only the extent's owner holds (and stores) its compressed rows; the other rank's view has none
+    if (cs.own != null and !cs.own.?) return;
     try e.ops.copyRows(e.s, ch.lat, hd * 2, ch.lat2, hd * 2, hd * 2, full);
     try e.exact.rope(e.s, ch.lat2, hd, hd - rd, rot.cos, rot.sin, ch.gpos, full, rd / 2, false);
     try tri_attn.fp4Store(e.t, ch.lat2, hd, cs.comp_codes[li], cs.comp_scales[li], ch.groups, full, hd, 16, true);
@@ -947,8 +1251,8 @@ fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usi
     }
     try e.exact.bf16Scale(e.s, ch.wl, ch.iw, n * ih, exact.indexScale(id, ih));
     const kk = @min(c.index_topk, n_comp_end);
-    // rows in blocks so the [rows, n_comp] keys stay bounded at long contexts
-    const rb = @max(16, @min(n, (@as(usize, 1) << 26) / (4 * @max(n_comp_end, 1))));
+    // rows in blocks so the [rows, n_comp] keys stay bounded at long contexts, each a multiple of 16 rows
+    const rb = indexRowBlock(n, n_comp_end);
     if (rb * n_comp_end > key_elems) return error.ChunkTooLong;
     const keyed = li != c.candidate_source and !(c.candidate_source < li) and kk & (kk - 1) == 0;
     const k: tri_index.IndexK = .{ .fp4 = .{ .codes = cs.idx_codes[src], .scales = cs.idx_scales[src] } };
@@ -965,8 +1269,21 @@ fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usi
     const pooled = !keyed and nbk > c.candidate_blocks;
     if (pooled and (ch.pool == 0 or nbk > ch.pool_ms)) return error.ChunkTooLong;
     const pk = @min(c.candidate_blocks, nbk);
-    var r0: usize = 0;
-    while (r0 < n) : (r0 += rb) {
+    // TP2 (idx_split): the prompt_keys layers' row blocks split between the ranks at a block boundary, rank 0 the
+    // first blocks (rows [0, h0)), rank 1 the rest (rows [h0, n)), the boundary the one that evens their rows most.
+    // Every block keeps the replicated loop's rows, offsets and launches, so each row's selection has the same bits;
+    // the gather below gives both ranks every row's.
+    const nb = (n + rb - 1) / rb;
+    var h0: usize = n;
+    for (1..@max(nb, 1)) |s| {
+        if (@max(s * rb, n - s * rb) < @max(h0, n - h0)) h0 = s * rb;
+    }
+    const big = @max(h0, n - h0); // the larger part's rows: the gather's rows a rank
+    const ke = @min(ch.cap * ch.max_comp, key_elems);
+    const split = idx_split and n_comp_end >= idx_split_min_comp and keyed and e.two == null and e.world == 2 and e.comm.world == 2 and nb >= 2 and 2 * big * kk <= ke;
+    const mine: [2]usize = if (!split) .{ 0, n } else if (e.comm.rank == 0) .{ 0, h0 } else .{ h0, n };
+    var r0: usize = mine[0];
+    while (r0 < mine[1]) : (r0 += rb) {
         // the block's rows: iq[r0:r1] and wts[r0:r1] as views (their offsets the served pointers'), vis[r0:r1] at a
         // 16-byte-aligned address (visBlock), its selection into cidx[r0:r1]
         const m = @min(n, r0 + rb) - r0;
@@ -989,6 +1306,21 @@ fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usi
                 try e.ops.applyPool(e.s, ch.score, n_comp_end, n_comp_end, cb, mrows, ch.pool_ms, m);
             }
             try e.ops.topkIndices(e.s, ch.score, n_comp_end, m, n_comp_end, kk, vr, out);
+        }
+    }
+    if (split) {
+        // `big` rows a rank into keys [2, big, kk] (free now: the blocks' launches before it on the stream are done
+        // with it): rank 0 the rows [0, big) (its own [0, h0) first), rank 1 the rows [n - big, n) (its own [h0, n)
+        // last); the rest of each part is the other rank's rows, dropped. Each rank then copies the other's rows into
+        // cidx: int64 ids moved, no arithmetic.
+        std.debug.assert(0 < h0 and h0 < n and big <= n);
+        const row = kk * 8;
+        const send = if (e.comm.rank == 0) ch.cidx else ch.cidx + (n - big) * row;
+        try e.comm.allGather(send, ch.keys, big * kk, .i64, e.s);
+        if (e.comm.rank == 0) {
+            try e.ops.copyRows(e.s, ch.keys + (big + h0 + big - n) * row, row, ch.cidx + h0 * row, row, row, n - h0);
+        } else {
+            try e.ops.copyRows(e.s, ch.keys, row, ch.cidx, row, row, h0);
         }
     }
     if (pooled and li == c.candidate_source) sh.pool = true;
@@ -1043,8 +1375,8 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
     }
     try routeSpans(e, ch, lay, shared_id, sl, kc);
     if (e.two) |t| return t.experts(e, ch, lay); // 2D: gate / up here, the intermediate's exchange, down here
-    // routed(): a chunk of fewer than EXACT_ROWS rows takes the decode window's fused path and scratch
-    if (n < exl3_experts.exact_rows) return exl3_experts.decode(e.ex, e.s, lay.experts, ch.xsd, ch.x, d, ch.pick, ch.wts, ch.pm, n, c.swiglu_limit);
+    // routed(): a chunk of fewer than EXACT_ROWS rows (Engine.window_rows) takes the decode window's fused path and scratch
+    if (prompt_rows.moeInWindow(n, e.window_rows)) return exl3_experts.decode(e.ex, e.s, lay.experts, ch.xsd, ch.x, d, ch.pick, ch.wts, ch.pm, n, c.swiglu_limit);
     try exl3_experts.prompt(e.ex, e.s, lay.experts, ch.xs, ch.x, d, ch.pick, ch.wts, ch.pm, n, c.swiglu_limit);
 }
 
@@ -1125,6 +1457,15 @@ pub const EngramHost = struct {
         const hi = (rank + 1) * cols / world;
         const k = hi - lo;
         const t = tables.layers.get(@intCast(c.engram_layers.slice()[0])) orelse return error.MissingEngramTable;
+        // a table short of any column's ids would fail one rank's reads and not the other's (the ranks split the
+        // columns): both refuse it here, before any collective, from the same tables and the same hasher
+        for (c.engram_layers.slice(), 0..) |id, l| {
+            const tl = tables.layers.get(@intCast(id)) orelse return error.MissingEngramTable;
+            if (tl.rows < hasher.rowsNeeded(l)) {
+                std.log.warn("dsv41: Engram layer {d}'s table has {d} rows; its hashes reach {d}", .{ id, tl.rows, hasher.rowsNeeded(l) });
+                return error.BadEngramTable;
+            }
+        }
         var aw: [2][]u8 = .{ &.{}, &.{} };
         var as: [2][]u8 = .{ &.{}, &.{} };
         var ar: [2][]u16 = .{ &.{}, &.{} };
@@ -1167,7 +1508,7 @@ pub const EngramHost = struct {
 /// as engramApply would at the layer. Errors land in ahead_err.
 pub fn engramReadAhead(eh: *EngramHost, c: *const Config, seq: []const i32, start: usize, n: usize, j: usize) void {
     engramAhead1(eh, c, seq, start, n, j) catch |err| {
-        eh.ahead_err = err;
+        eh.ahead_err = rankFault(err);
     };
 }
 
@@ -1175,7 +1516,7 @@ pub fn engramReadAhead(eh: *EngramHost, c: *const Config, seq: []const i32, star
 pub fn engramReadAheadAll(eh: *EngramHost, c: *const Config, seq: []const i32, start: usize, n: usize) void {
     for (0..@min(2, c.engram_layers.slice().len)) |j| {
         engramAhead1(eh, c, seq, start, n, j) catch |err| {
-            eh.ahead_err = err;
+            eh.ahead_err = rankFault(err);
             return;
         };
     }
@@ -1195,6 +1536,21 @@ fn engramAhead1(eh: *EngramHost, c: *const Config, seq: []const i32, start: usiz
     if (eh.paio) |aio| try aioGather(aio, t, eh.ahead_flat[j][0..m], eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s]) else try eh.pool.gather(t, eh.ahead_flat[j][0..m], eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s]);
     engram.decodeRows(eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s], eh.ahead_rows[j][0 .. m * t.row_w], m, t.row_w, t.row_s, 8);
     eh.ahead_ready[j] = true;
+}
+
+/// An Engram row read that failed on this rank alone (a disk or memory fault; the peer's own read went through) leaves
+/// this rank without its part of the layer's allGather while the peer waits in it, so the ranks cannot go on together:
+/// the error becomes EngramRankFault, which ends the pair (round.pair_ending) instead of failing one request. It is
+/// applied where a read's error is made or stored (engramRows, the read-ahead, TF_DS_ENGRAM_LEAD's reader). Any other
+/// error passes through unchanged.
+pub fn rankFault(err: anyerror) anyerror {
+    switch (err) {
+        error.ReadFailed, error.EndOfFile, error.OutOfMemory, error.RowOutOfRange => {
+            std.log.warn("dsv41: an Engram row read failed on this rank ({s}); the ranks end", .{@errorName(err)});
+            return error.EngramRankFault;
+        },
+        else => return err,
+    }
 }
 
 /// Layer slot l's decoded rows of chunk [start, start + n) (engramApply's host part): read ahead if ready, else here.
@@ -1218,7 +1574,8 @@ pub fn engramRows(eh: *EngramHost, l: usize, t: engram_io.Table, seq: []const i3
     }
     // (TF_DS_ENGRAM_LEAD: on this layer's ring, its reader joined; the other layer's may be reading on its own)
     const ring = if (lead) eh.lead_ring[l] else eh.paio;
-    if (ring) |aio| try aioGather(aio, t, eh.flat[0..m], eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s]) else try eh.pool.gather(t, eh.flat[0..m], eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s]);
+    const read = if (ring) |aio| aioGather(aio, t, eh.flat[0..m], eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s]) else eh.pool.gather(t, eh.flat[0..m], eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s]);
+    read catch |err| return rankFault(err);
     engram.decodeRows(eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s], eh.rows[0 .. m * t.row_w], m, t.row_w, t.row_s, 8); // the rows on 8 threads
     return eh.rows[0 .. m * t.row_w];
 }
@@ -1315,6 +1672,15 @@ pub fn aioGather(aio: *engram_aio.Aio, t: engram_io.Table, ids: []const i64, out
     nb = 0;
 }
 
+/// The rows of one block of the indexer's scores for a chunk of `n` rows over `n_comp_end` compressed keys: as many as
+/// keep the [rows, n_comp] keys within 2^26 / 4 elements, a multiple of 16 unless one block holds the whole chunk, so
+/// every later block's views (vis + r0 * 8 and the rest) start on a 16-byte boundary, the alignment the kit's index
+/// kernels were captured for (137,612 compressed keys gave 121-row blocks: MissingTritonVariant at the second). A row's
+/// scores and picks are its own, so the block size changes no bits.
+fn indexRowBlock(n: usize, n_comp_end: usize) usize {
+    return @max(16, @min(n, (@as(usize, 1) << 26) / (4 * @max(n_comp_end, 1)) / 16 * 16));
+}
+
 /// The decoder's bounded replay at its first layer (_forward_k's `replay`, CED's prefill): the layer's attention mixes
 /// (the pending MoE post fused in) and its kv-source update over every row of the chunk, then the chunk cut to its rows
 /// at positions >= replay, the streams and their pre copied down (h[first:], pre[first:]). The decoder layers then run
@@ -1337,9 +1703,15 @@ pub fn replayCut(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     std.mem.swap(u64, &ch.pre, &ch.pre_f);
     ch.start += first;
     ch.n = n;
-    // pos[first:]: a view, first * 8 bytes in (its alignment is the one the served kernels were specialized for)
+    // pos[first:]: a view, first * 8 bytes in (its alignment is the one the served kernels were specialized for). An odd
+    // `first` leaves it off a 16-byte boundary, and the kit has no variant for some launches with such a view (a short
+    // chunk's split attention: _sparse_attn_part with SPLITS > 1 and no row bases); the same positions copied, in the
+    // stream's order, to a 16-byte boundary then: the kernels read the same values from an address they were captured for.
     _ = host_pos;
-    ch.pos += first * 8;
+    if ((first * 8) % 16 != 0) {
+        try e.d.check(e.d.api.cuMemcpyDtoDAsync_v2(ch.pos1, ch.pos + first * 8, n * 8, e.s.handle), "cuMemcpyDtoDAsync");
+        ch.pos = ch.pos1;
+    } else ch.pos += first * 8;
     return true;
 }
 
@@ -1385,6 +1757,12 @@ pub fn endLayer(ch: *Chunk) void {
     std.mem.swap(u64, &ch.pre, &ch.pre_f);
 }
 
+test {
+    // the shard's host-only geometry and the launchers' declarations
+    _ = shard;
+    _ = shard_ops;
+}
+
 test "hd ** -0.5 as the served build passes it" {
     try std.testing.expectEqual(@as(u32, 0x3d3504f3), @as(u32, @bitCast(scale(512))));
 }
@@ -1393,4 +1771,26 @@ test "hd ** -0.5 as the served build passes it" {
 fn notPorted(src: std.builtin.SourceLocation) error{NotPortedYet} {
     std.debug.print("{{\"not_ported\": \"{s}:{d}\"}}\n", .{ src.file, src.line });
     return error.NotPortedYet;
+}
+
+test "rankFault: a read this rank could not make ends the pair; other errors pass through" {
+    for ([_]anyerror{ error.ReadFailed, error.EndOfFile, error.OutOfMemory, error.RowOutOfRange }) |err|
+        try std.testing.expectEqual(@as(anyerror, error.EngramRankFault), rankFault(err));
+    for ([_]anyerror{ error.EngramRankFault, error.TooManyRows, error.MissingEngramTable, error.BadSize, error.CommAborted, error.PairBroken, error.RingFailed }) |err|
+        try std.testing.expectEqual(err, rankFault(err));
+}
+
+test "the indexer's row blocks are whole 16-row multiples, so every block's views stay 16-byte aligned" {
+    // 137,612 compressed keys gave 121-row blocks before: the second block's views began at row 121 (968 bytes), off
+    // the 16-byte boundary the kit's kernels were captured for
+    try std.testing.expectEqual(@as(usize, 112), indexRowBlock(2048, 137_612));
+    var n_comp: usize = 1;
+    while (n_comp < 600_000) : (n_comp += 997) {
+        const rb = indexRowBlock(2048, n_comp);
+        try std.testing.expect(rb >= 16);
+        if (rb < 2048) try std.testing.expectEqual(@as(usize, 0), rb % 16); // several blocks: each starts on a 16-row multiple
+        try std.testing.expect(rb == 16 or rb * n_comp * 4 <= (@as(usize, 1) << 26)); // the keys stay within their bound
+    }
+    // a chunk that fits in one block is one block, whatever its size
+    try std.testing.expectEqual(@as(usize, 100), indexRowBlock(100, 10));
 }

@@ -42,7 +42,7 @@ pub const Engine = struct {
     fill_chunks: u32 = 0, // a piece's chunks (backend prefill_part; 0: a prompt pass runs whole inside addStream)
     fill_rounds: u32 = 4, // the live streams' rounds between two pieces
     fill_first: u32 = 0, // the first piece's chunks (0: fill_chunks): a short prompt then runs whole
-    cut_in: u32 = 0, // prompts of at most this many tokens cut in between pieces; set, every pass runs in pieces
+    cut_in: u32 = 0, // prompts that compute at most this many tokens (past a kept state) cut in between pieces; set, every pass runs in pieces
     rounds_since: u32 = 0,
 
     pub fn init(gpa: Allocator, cfg: *const Config, backend: be.Backend, clock: be.Clock) Engine {
@@ -81,6 +81,13 @@ pub const Engine = struct {
         return n;
     }
 
+    /// Live streams a round would advance (not finished, not paused): the prefill interleave's test.
+    pub fn runnableCount(e: *const Engine) usize {
+        var n: usize = 0;
+        for (e.live.items) |s| n += @intFromBool(!s.finished and !s.paused);
+        return n;
+    }
+
     /// Prefill a stream, draw its first token and ask for its first drafts; it takes part from the next round. While
     /// other streams decode and the backend runs passes in pieces, only the first piece runs here: the stream is then
     /// `filling` and fillStep runs the rest between rounds.
@@ -88,7 +95,9 @@ pub const Engine = struct {
         _ = e.arena.reset(.retain_capacity);
         try trail.event(e, &.{ f("ev", str("add")), f("stream", str(s.id)) });
         if (e.filling != null) {
-            if (!e.cutsIn(s.prompt_len, s.images.len > 0)) return error.FillBusy;
+            const at = @min(@as(usize, s.reuse.at), s.prompt_len);
+            if (!e.cutsIn(s.prompt_len - at, picturesPast(s.images, at))) return error.FillBusy;
+            s.cut_in = e.cut_in; // the backend holds it to the bound once it knows where the pass really resumes
             e.backend.prefill(s) catch |err| {
                 if (err == error.Cancelled) e.backend.release(s);
                 return err;
@@ -108,10 +117,19 @@ pub const Engine = struct {
         try e.started(s);
     }
 
-    /// Whether a prompt of `len` tokens runs whole between the filling stream's pieces (no images: one at a time).
-    pub fn cutsIn(e: *const Engine, len: usize, images: bool) bool {
+    /// Whether a prompt that computes `tokens` tokens (past the kept state it resumes, all of it without one) runs whole
+    /// between the filling stream's pieces. `rows`: it needs picture rows (a picture past that state); such a prompt,
+    /// like any while the filling pass has pictures of its own, does not cut in (one at a time).
+    pub fn cutsIn(e: *const Engine, tokens: usize, rows: bool) bool {
         const filling = e.filling orelse return false;
-        return e.cut_in > 0 and len <= e.cut_in and !images and filling.images.len == 0;
+        return e.cut_in > 0 and tokens <= e.cut_in and !rows and filling.images.len == 0;
+    }
+
+    /// Whether a prompt resuming at `at` needs rows for any of its pictures: one that ends past the resume point (a
+    /// picture wholly before it is in the kept state, and the pass runs no tower for it: dsv41's pictureNeedsRows).
+    pub fn picturesPast(images: []const sm.Image, at: usize) bool {
+        for (images) |img| if (@as(usize, img.at) + img.tokens > at) return true;
+        return false;
     }
 
     fn piece(e: *Engine, s: *Stream, chunks: u32) !bool {
@@ -150,11 +168,14 @@ pub const Engine = struct {
         const position: u64 = s.prompt_len;
         const drawn = try e.backend.first(s, position);
         var feed: Feed = .{ .handle = drawn };
-        if (try e.forcedNext(s)) |t| feed = .{ .value = t };
+        const forced = try e.forcedNext(s);
+        if (forced) |t| feed = .{ .value = t };
+        // tool_choice required: a drawn first token passes the gate; a forced one is committed as it is
+        if (s.gate != null and forced == null) feed = .{ .value = try e.correctCall(s, try e.readFeed(feed)) };
         var asked: ?u32 = null;
         if (e.cfg.family_mtp and s.drafts) {
             // the head reads the prompt's last row and the first token, and drafts the one after it
-            const d: u32 = @intCast(try e.rule.depth(win.who(s)));
+            const d: u32 = if (s.gate != null and s.force.items.len > 0) 0 else @intCast(try e.rule.openDepth(win.who(s)));
             asked = d;
             try e.backend.draft(&.{.{ .stream = s, .follow = &.{}, .first = feed, .rows = null, .start = s.prompt_len, .position = position + 1, .depth = d }});
             s.dropHeld(e.gpa);
@@ -420,6 +441,11 @@ pub const Engine = struct {
                         s.copy_width = if (kept == rows - 1) @min(e.cfg.max_copy, 2 * width + 1) else e.cfg.first_copy;
                     }
                 } else if (p.kind == .head) {
+                    if (e.cfg.draft_cal > 0.0) {
+                        s.observeCal(e.cfg.draft_cal, @floatFromInt(kept));
+                        s.logCal(e.cfg.cal_log, rows, kept, path.len);
+                        s.cal_n = 0;
+                    }
                     if (p.lanes) |l| if (s.odds != null) observeLanes(s, l, path);
                     const ds = try accept.depths(a, parents);
                     const chain = if (p.branch_from > 0) ds[0..p.branch_from] else ds;
@@ -441,9 +467,20 @@ pub const Engine = struct {
         }
         const budget_cut = s.thinkCut(committed.items);
         const loop_cut = sm.loopCut(s, committed.items);
-        const loop_wins = if (loop_cut) |c| budget_cut == null or c < budget_cut.? else false;
+        const call_cut = if (s.gate) |*g| try g.cut(a, committed.items) else null;
+        const loop_at = if (loop_cut) |c| c else std.math.maxInt(usize);
+        const budget_at = if (budget_cut) |c| c else std.math.maxInt(usize);
+        const call_at = if (call_cut) |c| c.at else std.math.maxInt(usize);
         var cut: ?usize = null;
-        if (loop_wins) {
+        if (call_at <= loop_at and call_at < budget_at and call_cut != null) {
+            const hit = call_cut.?;
+            cut = hit.at;
+            path = path[0 .. hit.at + 1];
+            committed.shrinkRetainingCapacity(hit.at);
+            try committed.append(a, hit.fix[0]);
+            s.force.clearRetainingCapacity();
+            if (hit.fix.len > 1) try s.force.appendSlice(e.gpa, hit.fix[1..]);
+        } else if (loop_at < budget_at and loop_cut != null) {
             cut = loop_cut;
             path = path[0 .. loop_cut.? + 1];
             committed.shrinkRetainingCapacity(loop_cut.? + 1);
@@ -582,9 +619,14 @@ pub const Engine = struct {
         }
         var current: Feed = .{ .handle = s.inflight.? };
         s.inflight = null;
-        if (try e.forcedNext(s)) |t| current = .{ .value = t };
+        const forced = try e.forcedNext(s);
+        if (forced) |t| current = .{ .value = t };
         var token: u32 = undefined;
-        if (mode == .drain) {
+        if (s.gate != null) {
+            token = try e.readFeed(current);
+            if (forced == null) token = try e.correctCall(s, token);
+            if (mode == .drain) s.mode = .verify else try e.queueNext(s, .{ .value = token });
+        } else if (mode == .drain) {
             token = try e.readFeed(current); // the last queued step: no new one
             s.mode = .verify;
         } else {
@@ -605,8 +647,10 @@ pub const Engine = struct {
     fn landInflight(e: *Engine, s: *Stream) !void {
         var current: Feed = .{ .handle = s.inflight.? };
         s.inflight = null;
-        if (try e.forcedNext(s)) |t| current = .{ .value = t };
-        const token = try e.readFeed(current);
+        const forced = try e.forcedNext(s);
+        if (forced) |t| current = .{ .value = t };
+        var token = try e.readFeed(current);
+        if (forced == null) token = try e.correctCall(s, token);
         s.rounds += 1;
         const landed = try s.commit(e.gpa, &.{token});
         s.pending = token;
@@ -623,6 +667,16 @@ pub const Engine = struct {
             const i = try log.add(&.{ f("ev", str("queue")), f("stream", str(s.id)), f("position", int(s.cache_len)), f("token", .null) });
             try e.unread.append(e.gpa, .{ .event = i, .handle = h });
         }
+    }
+
+    /// A sampled token that breaks a required tool call becomes the fix's first token; the rest are forced.
+    fn correctCall(e: *Engine, s: *Stream, token: u32) !u32 {
+        const g = &(s.gate orelse return token);
+        const hit = (try g.cut(e.arena.allocator(), &.{token})) orelse return token;
+        if (hit.at != 0 or hit.fix.len == 0) return token;
+        s.force.clearRetainingCapacity();
+        if (hit.fix.len > 1) try s.force.appendSlice(e.gpa, hit.fix[1..]);
+        return hit.fix[0];
     }
 
     /// The thinking budget's or a forced fix's token at the next position instead of the draw.

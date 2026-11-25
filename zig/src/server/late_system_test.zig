@@ -20,9 +20,16 @@ const misplaced_body =
     \\{"model":"m","max_tokens":4,"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"ok"},{"role":"system","content":"be brief"}]}
 ;
 
+const before_user_body =
+    \\{"model":"m","max_tokens":4,"messages":[{"role":"user","content":"hi"},{"role":"system","content":"be brief"},{"role":"user","content":"go"}]}
+;
+const scoped_body =
+    \\{"model":"m","max_tokens":4,"messages":[{"role":"user","content":"hi"},{"role":"system","content":"be brief","clear_at":"next_turn"},{"role":"assistant","content":"ok"}]}
+;
+
 /// Drops a system message after the first, so the late-system probe comes back as user.
-const DropLate = struct {
-    fn text(t: *@This()) model_text.Text {
+pub const DropLate = struct {
+    pub fn text(t: *@This()) model_text.Text {
         return .{ .ctx = t, .vtable = &.{ .encode = encode, .decode = decode, .token_id = tokenId, .token_string = tokenString, .vocab_size = vocabSize, .eos_ids = eosIds, .render = render, .template_source = templateSource } };
     }
 
@@ -79,22 +86,26 @@ fn textOf(v: json.Value, key: []const u8) []const u8 {
 }
 
 /// Copies the prompt the server submits, then finishes at once.
-const Capture = struct {
+pub const Capture = struct {
     prompt: []u32 = &.{},
+    cached: u32 = 0, // the tokens the backend says it restored from a kept state
+    window: u32 = 0, // its context window
+    keeps: bool = false, // it keeps prompt states (Info.prompt_cache)
 
-    fn engine(e: *@This()) api.Engine {
+    pub fn engine(e: *@This()) api.Engine {
         return .{ .ctx = e, .vtable = &.{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory } };
     }
 
-    fn info(_: *anyopaque) api.Info {
-        return .{};
+    fn info(ctx: *anyopaque) api.Info {
+        const e: *Capture = @ptrCast(@alignCast(ctx));
+        return .{ .context_window = e.window, .prompt_cache = e.keeps };
     }
 
     fn submit(ctx: *anyopaque, id: api.Id, request: *const api.Request, sink: api.Sink) api.SubmitError!void {
         const e: *Capture = @ptrCast(@alignCast(ctx));
         std.testing.allocator.free(e.prompt);
         e.prompt = std.testing.allocator.dupe(u32, request.prompt) catch return error.Busy;
-        sink.event(sink.ctx, id, &.{ .prefilled = 0 });
+        sink.event(sink.ctx, id, &.{ .prefilled = e.cached });
         sink.event(sink.ctx, id, &.{ .tokens = &.{ 'h', 'i' } });
         sink.event(sink.ctx, id, &.{ .finished = .{ .reason = .stop } });
     }
@@ -110,14 +121,22 @@ const Capture = struct {
     }
 };
 
-const Reply = struct { status: u16, body: []u8 };
+pub const Reply = struct { status: u16, body: []u8 };
 
-fn exchange(srv: *server.Server, path: []const u8, body: []const u8) !Reply {
+pub fn exchange(srv: *server.Server, path: []const u8, body: []const u8) !Reply {
+    return send(srv, "POST", path, body);
+}
+
+pub fn get(srv: *server.Server, path: []const u8) !Reply {
+    return send(srv, "GET", path, "");
+}
+
+fn send(srv: *server.Server, method: []const u8, path: []const u8, body: []const u8) !Reply {
     var pair: [2]std.c.fd_t = undefined;
     if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &pair) != 0) return error.SocketPair;
     defer _ = std.c.close(pair[0]);
     defer _ = std.c.close(pair[1]);
-    const head = try std.fmt.allocPrint(std.testing.allocator, "POST {s} HTTP/1.1\r\nHost: t\r\nContent-Length: {d}\r\n\r\n", .{ path, body.len });
+    const head = try std.fmt.allocPrint(std.testing.allocator, "{s} {s} HTTP/1.1\r\nHost: t\r\nContent-Length: {d}\r\n\r\n", .{ method, path, body.len });
     defer std.testing.allocator.free(head);
     try writeAll(pair[0], head);
     try writeAll(pair[0], body);
@@ -203,8 +222,48 @@ test "a mid-conversation system message renders the same prompt on Messages and 
     defer std.testing.allocator.free(want);
     try std.testing.expect(std.mem.indexOf(u8, counted.body, want) != null);
 
-    const misplaced = try exchange(srv, "/v1/messages", misplaced_body);
-    defer std.testing.allocator.free(misplaced.body);
-    try std.testing.expectEqual(@as(u16, 400), misplaced.status);
-    try std.testing.expect(std.mem.indexOf(u8, misplaced.body, "mid-conversation system messages must follow a user turn and precede an assistant or end") != null);
+    // A system turn may sit anywhere: after an assistant turn, last, or before the newest user turn.
+    for ([_][]const u8{ misplaced_body, before_user_body }) |body| {
+        const placed = try exchange(srv, "/v1/messages", body);
+        defer std.testing.allocator.free(placed.body);
+        try std.testing.expectEqual(@as(u16, 200), placed.status);
+    }
+    // A turn-scoped system message is still refused.
+    const scoped = try exchange(srv, "/v1/messages", scoped_body);
+    defer std.testing.allocator.free(scoped.body);
+    try std.testing.expectEqual(@as(u16, 400), scoped.status);
+    try std.testing.expect(std.mem.indexOf(u8, scoped.body, "turn-scoped system messages and per-message output_config are unsupported") != null);
+}
+
+const clear_old_body =
+    \\{"model":"m","max_tokens":4,"messages":[{"role":"user","content":"hi"}],"context_management":{"edits":[{"type":"clear_thinking_20250929","keep":"none"}]}}
+;
+const clear_new_body =
+    \\{"model":"m","max_tokens":4,"messages":[{"role":"user","content":"hi"}],"context_management":{"edits":[{"type":"clear_thinking_20251015","keep":"all"}]}}
+;
+const clear_bogus_body =
+    \\{"model":"m","max_tokens":4,"messages":[{"role":"user","content":"hi"}],"context_management":{"edits":[{"type":"clear_tool_uses_20250919"}]}}
+;
+
+test "context_management takes any clear_thinking edit and still refuses other edits" {
+    var text: DropLate = .{};
+    var backend: Capture = .{};
+    defer std.testing.allocator.free(backend.prompt);
+    var srv = try server.Server.init(std.testing.allocator, std.testing.io, backend.engine(), text.text(), .{
+        .served_name = "m",
+        .model_ids = &.{"m"},
+        .enable_thinking = false,
+        .use_drafts = false,
+    }, null);
+    defer srv.deinit();
+
+    for ([_][]const u8{ clear_old_body, clear_new_body }) |body| {
+        const ok = try exchange(srv, "/v1/messages", body);
+        defer std.testing.allocator.free(ok.body);
+        try std.testing.expectEqual(@as(u16, 200), ok.status);
+    }
+    const bogus = try exchange(srv, "/v1/messages", clear_bogus_body);
+    defer std.testing.allocator.free(bogus.body);
+    try std.testing.expectEqual(@as(u16, 400), bogus.status);
+    try std.testing.expect(std.mem.indexOf(u8, bogus.body, "context_management supports clear_thinking edits only") != null);
 }

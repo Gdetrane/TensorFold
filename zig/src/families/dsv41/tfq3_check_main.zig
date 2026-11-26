@@ -21,13 +21,16 @@
 //!   production's slot order and fma chain), then the TFQ3 layer's whole MoE (its SNR against out_P, a graph replay
 //!   against direct launches) and the times of both arms; decode-window rows (< 128) and prompt rows (>= 128).
 //!     tf-dsv41-tfq3-check seam --model DIR --kit DIR --cache DIR --tfq3-dir DIR --rank R --layer L
-//!         [--rows 1,4,16,48,127,128,2048] [--iters K] [--seed S] [--dw 0|1] [--share S] [--sets N]
+//!         [--rows 1,4,16,48,127,128,2048] [--iters K] [--seed S] [--dw 0|1] [--side 0|1] [--share S] [--sets N]
 //!   --dw 1: the TFQ3 layer's MoE takes the decode-window kernels at decode-window rows, as TF_DS_TFQ3_DW=1 serves it
-//!   (anything but 0 or 1 is refused, as the engine refuses it).
+//!   (anything but 0 or 1 is refused, as the engine refuses it). --side (round 20, with --dw 1; default 1, as the
+//!   server's TF_DS_TFQ3_DW_SIDE): 1 the shared expert on a stream of its own (tfq3.Side), 0 on the caller's.
 //!   Round 18 adds: two more ordered replays of the captured MoE on changed inputs (rows without a valid routed pick
 //!   among rows with six, then no row with one: ids -1, slot 6 valid), each judged against production and against
 //!   direct launches; rows 0, 1, R/2, R-1 alone against the batch at decode-window rows; times on N pick sets (default
 //!   8) of share S (default 0, consecutive rows in groups of 4 sharing experts), the same sets for both arms, cycled.
+//!   Round 20: a decode-window row alone must equal the batch's row bit for bit, routed slots and out (production's
+//!   and the shared output's own differences are printed, never an excuse); times and T/P printed to 4 decimals.
 //! Exit 0: every bitwise check equal and every kernel output finite; 1: a check failed (named on stdout).
 const std = @import("std");
 const cuda = @import("cuda");
@@ -141,6 +144,20 @@ fn cliDw(v: ?[]const u8) !bool {
     return tfq3.parseDw(text);
 }
 
+/// --side (round 20): omitted = 1 (the server's default); given: exactly 0 or 1.
+fn cliSide(v: ?[]const u8) !bool {
+    const text = v orelse return true;
+    if (text.len == 0) return error.BadTfq3DwSide;
+    return tfq3.parseDwSide(text);
+}
+
+test "cliSide: omitted on, 0 / 1, empty and others refused" {
+    try std.testing.expect(try cliSide(null));
+    try std.testing.expect(try cliSide("1"));
+    try std.testing.expect(!(try cliSide("0")));
+    for ([_][]const u8{ "", "2", "on", " 1" }) |bad| try std.testing.expectError(error.BadTfq3DwSide, cliSide(bad));
+}
+
 test "cliDw: omitted off, 0 / 1, empty and others refused" {
     try std.testing.expect(!(try cliDw(null)));
     try std.testing.expect(!(try cliDw("0")));
@@ -195,26 +212,18 @@ test "refPicks: invalid routed slots get distinct valid experts the row does not
     try std.testing.expectEqual(@as(i32, -1), pick[1]); // the caller's picks (T's) untouched
 }
 
-/// Round 19 (Codex): one sampled row of the rows-alone check, judged on its own (never by totals across rows). The
-/// routed slots must equal the batch's bit for bit; T's out row must equal the batch's unless production itself is not
-/// row-invariant there: its shared output alone (an EXL3 call, T's slot 6) differs from the batch's AND production's out
-/// row alone differs from its batch's.
-fn soloRowOk(routed_bad: usize, shared_eq: bool, out_eq: bool, p_out_eq: bool) bool {
-    if (routed_bad != 0) return false;
-    if (out_eq) return true;
-    return !shared_eq and !p_out_eq;
+/// One sampled row of the rows-alone check, judged on its own (round 19: never by totals across rows). Round 20
+/// (Codex): the published requirement, strictly: the routed slots and T's out row equal the batch's bit for bit.
+/// Whether the shared output and production's out row equal theirs is printed beside it as a diagnostic only.
+fn soloRowOk(routed_bad: usize, out_eq: bool) bool {
+    return routed_bad == 0 and out_eq;
 }
 
-test "soloRowOk: judged row by row, T held to production's own row invariance" {
-    try std.testing.expect(soloRowOk(0, true, true, true));
-    try std.testing.expect(!soloRowOk(1, true, true, true)); // a routed slot differs
-    try std.testing.expect(!soloRowOk(0, true, false, true)); // same shared, out differs: T's own fault
-    try std.testing.expect(!soloRowOk(0, true, false, false)); // same shared, out differs, even if production's differs
-    try std.testing.expect(!soloRowOk(0, false, false, true)); // shared differs but production's out row does not
-    try std.testing.expect(soloRowOk(0, false, false, false)); // production not row-invariant there either
-    try std.testing.expect(soloRowOk(0, false, true, false));
-    // Codex's counterexample: row A shared differs and out equal, row B shared equal and out wrong: B fails on its own
-    try std.testing.expect(soloRowOk(0, false, true, true) and !soloRowOk(0, true, false, true));
+test "soloRowOk: routed slots and out bit for bit, nothing excused" {
+    try std.testing.expect(soloRowOk(0, true));
+    try std.testing.expect(!soloRowOk(1, true)); // a routed slot differs
+    try std.testing.expect(!soloRowOk(0, false)); // out differs: whatever production's or the shared output did
+    try std.testing.expect(!soloRowOk(2, false));
 }
 
 /// Routed picks of a decode round whose consecutive rows share experts (results/s6-decode/bench/share_picks.h's rule,
@@ -709,7 +718,7 @@ fn kernelsDw(d: *const cuda.Driver, io: std.Io, sub_dir: []const u8, stream: cud
         }
         fn dw(tt: *const tfq3.Engine, s: cuda.Stream, l: tfq3.Layer, xd: u64, pd: u64, wd: u64, od: u64, rr: usize) !void {
             try tfq3.dwGateUp(tt, s, l, xd, D, pd, rr, limit);
-            try tfq3.dwDown(tt, s, l, pd, wd, od, rr);
+            try tfq3.dwDown(tt, s, l, pd, wd, od, rr, true);
         }
     };
     try H.setInputs(d, rnd, x, pick, wts, shared, r, n_experts, lay.experts, x_d, pick_d, wts_d, t.sc.shared);
@@ -825,6 +834,16 @@ fn seam(gpa: std.mem.Allocator, io: std.Io, a: *const Args) !void {
     defer gpa.free(rows);
     const iters = try a.int("iters", 10);
     if (iters == 0) return error.BadIters; // round 19: a run that times nothing is refused
+    // round 18: the timing's pick sets (--share S: rows in groups of 4 sharing experts, --sets N cycled call by call);
+    // round 20: both checked before anything loads
+    const share = try a.float("share", 0);
+    if (!(share >= 0 and share <= 1)) return error.BadShare;
+    const max_sets = 8;
+    const sets = try a.int("sets", max_sets);
+    if (sets == 0 or sets > max_sets) return error.BadSets; // round 19: 1..8, never capped quietly
+    const want_dw = try cliDw(a.get("dw")); // round 19: omitted = 0; given: exactly 0 or 1 (an empty value is refused)
+    const want_side = try cliSide(a.get("side")); // round 20: omitted = 1; given: exactly 0 or 1
+    if (a.get("side") != null and !want_dw) return error.SideWithoutDw;
     const rank = try a.int("rank", 0);
     const layer = try a.int("layer", 0);
     const tq_dir = try a.need("tfq3-dir");
@@ -886,7 +905,6 @@ fn seam(gpa: std.mem.Allocator, io: std.Io, a: *const Args) !void {
     defer for (&sbufs) |*b| b.free();
     var t: tfq3.Engine = .{ .k = &k, .tables = tables, .slot_rows = tfq3.default_slot_rows, .sc = tsc };
     // --dw 1: the decode-window kernels at decode-window rows, as the server with TF_DS_TFQ3_DW=1 (128 rows of scratch)
-    const want_dw = try cliDw(a.get("dw")); // round 19: omitted = 0; given: exactly 0 or 1 (an empty value is refused)
     var dbufs: [8]cuda.DeviceBuffer = undefined;
     if (want_dw) {
         if (!tfq3.dwShapeOk(lay.dims, lay.inter, lay.experts)) return error.Tfq3DwShape;
@@ -894,7 +912,12 @@ fn seam(gpa: std.mem.Allocator, io: std.Io, a: *const Args) !void {
         t.dw = try tfq3.allocDwScratch(d, @min(tfq3.dw_rows, max_r), lay.dims, lay.inter, lay.experts, &dbufs);
     }
     defer if (want_dw) for (&dbufs) |*b| b.free();
+    // --side (round 20): the shared expert's own stream, as the server's TF_DS_TFQ3_DW_SIDE (default on)
+    var side: ?tfq3.Side = if (want_dw and want_side) try tfq3.Side.init(d) else null;
+    defer if (side) |*x| x.deinit();
+    t.side = side;
     std.debug.print("decode-window kernels: {s}\n", .{if (want_dw) "on (TF_DS_TFQ3_DW=1)" else "off"});
+    std.debug.print("shared expert stream: {s}\n", .{if (!want_dw) "the caller's (decode-window kernels off)" else if (want_side) "its own (TF_DS_TFQ3_DW_SIDE=1)" else "the caller's (TF_DS_TFQ3_DW_SIDE=0)"});
 
     // the chunk's EXL3 scratches as prompt.Chunk makes them: the decode window's at 128 rows, the prompt's at 2048
     const window_rows = 128;
@@ -954,12 +977,6 @@ fn seam(gpa: std.mem.Allocator, io: std.Io, a: *const Args) !void {
     var ev1 = try cuda.Event.init(d, true);
     defer ev1.deinit();
 
-    // round 18: the timing's pick sets (--share S: rows in groups of 4 sharing experts, --sets N cycled call by call)
-    const share = try a.float("share", 0);
-    if (!(share >= 0 and share <= 1)) return error.BadShare;
-    const max_sets = 8;
-    const sets = try a.int("sets", max_sets);
-    if (sets == 0 or sets > max_sets) return error.BadSets; // round 19: 1..8, never capped quietly
     const set_pick_d = try pool.take(max_sets * max_r * slots * 4);
     const set_wts_d = try pool.take(max_sets * max_r * slots * 4);
     const out_s = try pool.take(max_r * D * 4); // the shared-alone, combine and rows-alone checks' output (not T's out_t)
@@ -1182,12 +1199,12 @@ fn seam(gpa: std.mem.Allocator, io: std.Io, a: *const Args) !void {
                 bad[1] += @intFromBool(!shared_eq);
                 bad[2] += @intFromBool(!out_eq);
                 bad[3] += @intFromBool(!p_out_eq);
-                const row_ok = soloRowOk(routed_bad, shared_eq, out_eq, p_out_eq);
+                const row_ok = soloRowOk(routed_bad, out_eq);
                 rows_failed += @intFromBool(!row_ok);
                 std.debug.print("rows {d} ({s}): row {d} alone vs the batch: T routed slots differing {d}, shared {s}, out {s}; production's out {s}: {s}\n", .{ r, kind, sr, routed_bad, if (shared_eq) "equal" else "differs", if (out_eq) "equal" else "differs", if (p_out_eq) "equal" else "differs", if (row_ok) "ok" else "NOT row-invariant" });
             }
             std.debug.print("rows {d} ({s}): rows 0, 1, {d}, {d} alone vs the batch: T routed slots differing {d}, shared outputs {d}, out rows {d}; production's out rows {d}; rows failing {d}{s}\n", .{ r, kind, r / 2, r - 1, bad[0], bad[1], bad[2], bad[3], rows_failed, if (same_path) "" else " (the 1-row call takes another routed path: reported only)" });
-            if (same_path) check(rows_failed == 0, "rows {d} ({s}): rows alone equal the batch, row by row: routed slots bit for bit, out bit for bit unless production's own row differs alone", .{ r, kind });
+            if (same_path) check(rows_failed == 0, "rows {d} ({s}): rows alone equal the batch, row by row: routed slots and out bit for bit", .{ r, kind });
         }
         // times of one layer's MoE on this rank (round 18: on `sets` pick sets of the same share for both arms, cycled
         // call by call; the mean of `iters` calls between two events): P's call, T's (routed + shared + combine), and
@@ -1211,7 +1228,7 @@ fn seam(gpa: std.mem.Allocator, io: std.Io, a: *const Args) !void {
                     1 => try tfq3.moe(&t, caller, &exk, stream, lay, sh, window, xsd, xs, x_d, D, pk, wt, out_t, r, limit),
                     else => if (dw_path) {
                         try tfq3.dwGateUp(&t, stream, lay, x_d, D, pk, r, limit);
-                        try tfq3.dwDown(&t, stream, lay, pk, wt, out_t, r);
+                        try tfq3.dwDown(&t, stream, lay, pk, wt, out_t, r, true);
                     } else try tfq3.routed(&t, stream, lay, x_d, D, pk, r, limit),
                 }
             }
@@ -1219,6 +1236,6 @@ fn seam(gpa: std.mem.Allocator, io: std.Io, a: *const Args) !void {
             try ev1.synchronize();
             ms[j] = try cuda.Event.elapsedMs(ev0, ev1) / @as(f32, @floatFromInt(iters));
         }
-        std.debug.print("time rows {d} ({s}), share {d:.2}, {d} pick sets, mean of {d} calls: P {d:.3} ms, T {d:.3} ms ({s} {d:.3} ms), T/P {d:.3}\n", .{ r, kind, share, n_sets, iters, ms[0], ms[1], if (dw_path) "routed + combine, decode-window kernels, without the shared expert" else "routed launches alone", ms[2], ms[1] / ms[0] });
+        std.debug.print("time rows {d} ({s}), share {d:.2}, {d} pick sets, mean of {d} calls: P {d:.4} ms, T {d:.4} ms ({s} {d:.4} ms), T/P {d:.4}\n", .{ r, kind, share, n_sets, iters, ms[0], ms[1], if (dw_path) "routed + combine, decode-window kernels, without the shared expert" else "routed launches alone", ms[2], ms[1] / ms[0] });
     }
 }

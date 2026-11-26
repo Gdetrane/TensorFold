@@ -13,12 +13,14 @@
 //                          8 members a pass on tensor cores (mma.m16n8k16), the K-parts summed in a fixed order; the
 //                          last block of a (place, 128-row band) runs the SwiGLU epilogue for every member
 //                          grid (U = min(6R, E), 2 matrices x I/16 strips / 2 a block = I/16), block 256
-//   tf_tfq3d_down_b{3,4,5} down (8 strips x 3 K-parts), inverse FWHT into ey fp32 [R, 6, D]; the last block to finish
+//   tf_tfq3d_down_k1_b{3,4,5} down (8 strips, each walking all 9 K tiles: round 21, v7; v6 split them over 3 warps
+//                          in 768-thread blocks, one an SM, whose serial tail left the SM idle: 1-row down ~160 GB/s),
+//                          inverse FWHT into ey fp32 [R, 6, D]; the last block to finish
 //                          a (row, band) writes out fp32 [R, D] = fma chain of w_q * ey_q (valid q = 0..5) then
 //                          + w_6 * shared (dsv41_tfq3.cu's tf_dsv41_tfq3_combine, bit for bit). In the first instance
 //                          launched (first = 1), block (r, y) writes out = fma(w_6, shared, 0) on its bands for a row r
 //                          without a valid pick (no member arrives for it).
-//                          grid (max(U, R), ceil(D/128 / TFQ3D_DN_BPB)), block 768
+//                          grid (max(U, R), ceil(D/128 / TFQ3D_DN_BPB)), block 256 (TFQ3D_DN_THREADS)
 // Shapes: D, I multiples of 128 with every K part nonempty (gate / up: 3 * ceil(D/512) < D/128; down:
 // 2 * ceil(I/384) < I/128), I/16 even; the host checks them. place_members has a stride of mstride >= the most pairs
 // one expert can take (6R covers any picks).
@@ -36,8 +38,24 @@
 
 namespace tfq3d {
 
-constexpr int kGuKS = 4, kGuSPB = 2, kDnKS = 3;   // gate / up: 40 K tiles -> 4 x 10; down: 9 -> 3 x 3
-constexpr int kGuKP = kGuKS - 1, kDnKP = kDnKS - 1;
+#ifndef TFQ3D_DN_KS
+#define TFQ3D_DN_KS 1    // down: K parts a strip (9 K tiles: 1 -> 1 x 9, 256 threads a block, 3 blocks an SM; v6: 3)
+#endif
+// the down kernels' names carry the split (tf_tfq3d_down_k1_b3, ...): the block size follows from it, so a host that
+// launches 256-thread blocks resolves only an image built with KS 1, and an image of v6 (768 threads) fails to load
+#define TFQ3D_CAT3(a, b, c) a##b##c
+#define TFQ3D_XCAT3(a, b, c) TFQ3D_CAT3(a, b, c)
+#define TFQ3D_DN_NAME(bits) TFQ3D_XCAT3(tf_tfq3d_down_k, TFQ3D_DN_KS, _b##bits)
+#ifndef TFQ3D_DN_MINB
+#define TFQ3D_DN_MINB (TFQ3D_DN_KS == 1 ? 3 : 1)   // down blocks an SM the registers must allow
+#endif
+#define TFQ3D_DN_THREADS (256 * TFQ3D_DN_KS)
+#ifndef TFQ3D_GU_KS
+#define TFQ3D_GU_KS 4    // gate / up: K parts a strip (40 K tiles: 4 -> 4 x 10); strips a block 8 / KS (256 threads)
+#endif
+#define TFQ3D_GU_SPB (8 / TFQ3D_GU_KS)
+constexpr int kGuKS = TFQ3D_GU_KS, kGuSPB = TFQ3D_GU_SPB, kDnKS = TFQ3D_DN_KS;
+constexpr int kGuKP = kGuKS > 1 ? kGuKS - 1 : 1, kDnKP = kDnKS > 1 ? kDnKS - 1 : 1;   // partial slots (array sizes)
 constexpr int kMMA = 8;                           // members a pass (mma N)
 
 #ifndef TFQ3D_L2PF
@@ -602,7 +620,7 @@ __global__ void __launch_bounds__(256, TFQ3D_GU_MINB) tf_tfq3d_gu_b5(
     tfq3d::gu_impl<5u>(W, scales, metas, T, X_rot, place_expert, place_count, place_members, n_places, mstride, top_k, raw, act_rot, ready, dims, inter, lim, act_mode);
 }
 
-__global__ void __launch_bounds__(768, 1) tf_tfq3d_down_b3(
+__global__ void __launch_bounds__(TFQ3D_DN_THREADS, TFQ3D_DN_MINB) TFQ3D_DN_NAME(3)(
     const uint32_t* __restrict__ W, const __half* __restrict__ scales, const Tfq3ExpertMeta* __restrict__ metas,
     const Tfq3Tables* __restrict__ T, const __half* __restrict__ act_rot, const uint32_t* __restrict__ place_expert,
     const uint32_t* __restrict__ place_count, const uint32_t* __restrict__ place_members, const uint32_t* __restrict__ n_places,
@@ -612,7 +630,7 @@ __global__ void __launch_bounds__(768, 1) tf_tfq3d_down_b3(
     tfq3d::down_impl<3u>(W, scales, metas, T, act_rot, place_expert, place_count, place_members, n_places, mstride, top_k, ey, dims, inter, picks, wts, pick_stride, experts, shared, out, ready, rows, row_need, first);
 }
 
-__global__ void __launch_bounds__(768, 1) tf_tfq3d_down_b4(
+__global__ void __launch_bounds__(TFQ3D_DN_THREADS, TFQ3D_DN_MINB) TFQ3D_DN_NAME(4)(
     const uint32_t* __restrict__ W, const __half* __restrict__ scales, const Tfq3ExpertMeta* __restrict__ metas,
     const Tfq3Tables* __restrict__ T, const __half* __restrict__ act_rot, const uint32_t* __restrict__ place_expert,
     const uint32_t* __restrict__ place_count, const uint32_t* __restrict__ place_members, const uint32_t* __restrict__ n_places,
@@ -622,7 +640,7 @@ __global__ void __launch_bounds__(768, 1) tf_tfq3d_down_b4(
     tfq3d::down_impl<4u>(W, scales, metas, T, act_rot, place_expert, place_count, place_members, n_places, mstride, top_k, ey, dims, inter, picks, wts, pick_stride, experts, shared, out, ready, rows, row_need, first);
 }
 
-__global__ void __launch_bounds__(768, 1) tf_tfq3d_down_b5(
+__global__ void __launch_bounds__(TFQ3D_DN_THREADS, TFQ3D_DN_MINB) TFQ3D_DN_NAME(5)(
     const uint32_t* __restrict__ W, const __half* __restrict__ scales, const Tfq3ExpertMeta* __restrict__ metas,
     const Tfq3Tables* __restrict__ T, const __half* __restrict__ act_rot, const uint32_t* __restrict__ place_expert,
     const uint32_t* __restrict__ place_count, const uint32_t* __restrict__ place_members, const uint32_t* __restrict__ n_places,

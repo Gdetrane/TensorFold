@@ -12,7 +12,7 @@
 //!   3. tf_dsv41_tfq3_combine: acc = 0, fma(w_q, ey_q, acc) for q = 0..5, then fma(w_6, shared, acc), production's
 //!      slot order, into the partial `out` [R, D] that the ranks gather.
 //! With TF_DS_TFQ3_DW=1 a call its caller runs as a decode window (the shared expert through EXL3's decode window,
-//! up to dw_rows rows) takes the decode-window kernels instead (tfq3_decode.cu, s6-decode v6), each distinct expert
+//! up to dw_rows rows) takes the decode-window kernels instead (tfq3_decode.cu, s6-decode v7), each distinct expert
 //! decoded once a pass of up to 8 member rows: tf_tfq3d_prep_v2 (the call's ready counters zeroed, pairs grouped by expert,
 //! x rotated), gate / up / SwiGLU per bit width the layer
 //! has, the shared expert as in 2, then down per bit width, whose last arriver for a (row, 128 columns) writes 3's
@@ -50,6 +50,11 @@ pub const routed_slots = 6; // top_k; slot 6 holds the shared expert
 pub const act_mode = 0; // tfq3_glu: bf16 operands, the clamp at the SwiGLU limit, the product rounded to bf16
 pub const dw_rows = 128; // the decode-window kernels' rows: every window EXL3's decode path takes (at most 128)
 pub const dw_bands_per_block = 1; // tfq3_decode.cu's TFQ3D_DN_BPB as the image is built
+/// Round 21 (v7): the down kernels walk each strip's whole K range in one warp (TFQ3D_DN_KS 1): 256-thread blocks,
+/// three an SM, so one block's serial tail overlaps the others' streaming (GB10, one row: down ~160 -> ~200 GB/s, the
+/// whole forked MoE 1.12 -> 1.06 x production's call). Their names carry the split, so an image built otherwise fails
+/// to load rather than run with the wrong block size.
+pub const dw_down_threads = 256;
 const piece = 64 << 20; // one direct read of a layer file
 
 /// What TF_DS_TFQ3_* asked for (every rank reads the same environment; Model.agree compares the digests).
@@ -285,7 +290,7 @@ pub const Kernels = struct {
     pub const DwKernels = struct {
         prep: cuda.Function, // tf_tfq3d_prep_v2
         gu: [3]cuda.Function, // tf_tfq3d_gu_b3, _b4, _b5
-        down: [3]cuda.Function, // tf_tfq3d_down_b3, _b4, _b5
+        down: [3]cuda.Function, // tf_tfq3d_down_k1_b3, _b4, _b5 (dw_down_threads a block)
     };
 
     pub fn load(d: *const cuda.Driver, image: []const u8) !Kernels {
@@ -304,13 +309,14 @@ pub const Kernels = struct {
     }
 
     /// The decode-window kernels from the same image (error if the image predates them: prep is resolved as
-    /// tf_tfq3d_prep_v2, the round-18 arguments, so an image from before round 18 fails here rather than run the old prep).
+    /// tf_tfq3d_prep_v2, the round-18 arguments, so an image from before round 18 fails here rather than run the old prep;
+    /// down as tf_tfq3d_down_k1_b*, so an image from before round 21 (768-thread down blocks) fails here too).
     pub fn loadDw(k: *Kernels) !void {
         const m = k.module;
         k.dw = .{
             .prep = try m.function("tf_tfq3d_prep_v2"),
             .gu = .{ try m.function("tf_tfq3d_gu_b3"), try m.function("tf_tfq3d_gu_b4"), try m.function("tf_tfq3d_gu_b5") },
-            .down = .{ try m.function("tf_tfq3d_down_b3"), try m.function("tf_tfq3d_down_b4"), try m.function("tf_tfq3d_down_b5") },
+            .down = .{ try m.function("tf_tfq3d_down_k1_b3"), try m.function("tf_tfq3d_down_k1_b4"), try m.function("tf_tfq3d_down_k1_b5") },
         };
     }
 
@@ -653,7 +659,7 @@ pub fn dwDown(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, wts: u64,
         a.add(w.row_need);
         a.add(first);
         const grid: [2]usize = .{ @max(DwScratch.places(r, e), r), (bands + dw_bands_per_block - 1) / dw_bands_per_block };
-        if (first == 1 and !first_pdl) try launch(k.down[b - 3], s, grid, 768, 0, &a) else try launchPdl(k.down[b - 3], s, grid, 768, &a);
+        if (first == 1 and !first_pdl) try launch(k.down[b - 3], s, grid, dw_down_threads, 0, &a) else try launchPdl(k.down[b - 3], s, grid, dw_down_threads, &a);
         first = 0;
     }
     if (first == 1) return error.Tfq3NoWidths; // a layer without experts: nothing would write out

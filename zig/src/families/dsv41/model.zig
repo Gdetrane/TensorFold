@@ -173,6 +173,7 @@ pub const Model = struct {
     tq_tables: ?cuda.DeviceBuffer = null,
     tq_bufs: ?[10]cuda.DeviceBuffer = null,
     tq_dw_bufs: ?[8]cuda.DeviceBuffer = null, // TF_DS_TFQ3_DW: the decode-window kernels' scratch
+    tq_side: ?tfq3.Side = null, // TF_DS_TFQ3_DW_SIDE (round 20): the shared expert's stream in decode windows
     tq_eng: tfq3.Engine = undefined,
     tq_trace: tfq3.Trace = .{},
     tq_digest: u64 = 0,
@@ -236,6 +237,7 @@ pub const Model = struct {
         m.tq_tables = null;
         m.tq_bufs = null;
         m.tq_dw_bufs = null;
+        m.tq_side = null;
         m.tq_digest = 0;
         const d = ctx.d;
         m.cfg = try Config.read(a, io, o.model_dir);
@@ -285,7 +287,7 @@ pub const Model = struct {
                 try m.tq_k.?.loadDw();
                 m.tq_digest = std.hash.Wyhash.hash(m.tq_digest, tfq3.env_dw ++ "=1");
             }
-            std.log.info("tfq3: {d} layers (mask 0x{x}) from {s}: {d:.2} GiB of TFPW sections; codebook sha256 {x}; digest {x:0>16}; per-slot kernels up to {d} rows; decode-window kernels {s}", .{ @popCount(tq_got.layers), tq_got.layers, tc.dir, @as(f64, @floatFromInt(tq_got.bytes)) / (1 << 30), sha[0..4], m.tq_digest, tc.slot_rows, if (tc.dw) "on (up to 128 rows)" else "off" });
+            std.log.info("tfq3: {d} layers (mask 0x{x}) from {s}: {d:.2} GiB of TFPW sections; codebook sha256 {x}; digest {x:0>16}; per-slot kernels up to {d} rows; decode-window kernels {s}", .{ @popCount(tq_got.layers), tq_got.layers, tc.dir, @as(f64, @floatFromInt(tq_got.bytes)) / (1 << 30), sha[0..4], m.tq_digest, tc.slot_rows, if (!tc.dw) "off" else if (tc.dw_side) "on (up to 128 rows), the shared expert on its own stream" else "on (up to 128 rows), the shared expert on the caller's stream" });
         }
         if (o.drafts and m.w.dspark == null) return error.NoDrafter;
 
@@ -388,9 +390,10 @@ pub const Model = struct {
         m.eng.window_rows = m.window_rows;
         m.eng.gemm_rows = m.gemm_rows;
         m.eng.plain_rows = o.plain_rows;
-        // (both null until set below: registered first, so an error inside the block frees what it made)
+        // (null until set below: registered first, so an error inside the block frees what it made)
         errdefer if (m.tq_bufs) |*bs| for (bs) |*b| b.free();
         errdefer if (m.tq_dw_bufs) |*bs| for (bs) |*b| b.free();
+        errdefer if (m.tq_side) |*x| x.deinit();
         if (tq_cfg) |tc| {
             // the TFQ3 layers' scratch: a prompt chunk's rows (a round's are fewer), its own device buffers
             const tl = for (m.w.layers) |lay| {
@@ -408,6 +411,11 @@ pub const Model = struct {
                 var dbufs: [8]cuda.DeviceBuffer = undefined;
                 m.tq_eng.dw = try tfq3.allocDwScratch(d, @min(tfq3.dw_rows, chunk_rows), tl.dims, tl.inter, tl.experts, &dbufs);
                 m.tq_dw_bufs = dbufs;
+                if (tc.dw_side) {
+                    // round 20: the shared expert's EXL3 call forked onto a stream of its own, joined before down
+                    m.tq_side = try tfq3.Side.init(d);
+                    m.tq_eng.side = m.tq_side;
+                }
             }
             m.eng.tq = &m.tq_eng;
         }
@@ -624,6 +632,7 @@ pub const Model = struct {
         m.arena.deinit();
         if (m.tq_bufs) |*bs| for (bs) |*b| b.free();
         if (m.tq_dw_bufs) |*bs| for (bs) |*b| b.free();
+        if (m.tq_side) |*x| x.deinit();
         if (m.tq_tables) |*b| b.free();
         if (m.tq_k) |*k| k.unload();
         m.rope_buf.free();

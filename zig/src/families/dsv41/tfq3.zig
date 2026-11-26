@@ -17,8 +17,15 @@
 //! x rotated), gate / up / SwiGLU per bit width the layer
 //! has, the shared expert as in 2, then down per bit width, whose last arriver for a (row, 128 columns) writes 3's
 //! combine (the same fma chain) into `out`; every launch a programmatic dependent (PDL).
+//! Round 20: the shared expert does not depend on the routed stages, so with TF_DS_TFQ3_DW_SIDE (on unless "0") it runs
+//! on a stream of its own (Side): forked from the caller's stream before prep (an event recorded there, waited on the
+//! side), joined back before down (an event recorded on the side after its last launch, waited on the caller's stream),
+//! and the first down launch after the join is an ordinary launch, not a programmatic dependent, so it starts only
+//! after both the gate / up launches and the shared call completed. The same launches with the same inputs in the same
+//! scratch: the outputs are the serial order's bit for bit (results/s6-decode/bench/bench_whole.cu checks it eagerly
+//! and as CUDA graphs); on GB10 it hides most of the shared call (one row: T/P 1.25 serial, 1.11 forked).
 //! Every grid depends on R (and the layer's widths) alone, so a round's CUDA graph captures it like production's
-//! launches.
+//! launches; the fork and the join are captured as the graph's edges (both streams rejoin within the call).
 const std = @import("std");
 const cuda = @import("cuda");
 const dio = @import("core").direct_io;
@@ -31,6 +38,7 @@ pub const env_layers = "TF_DS_TFQ3_LAYERS"; // optional: "0-17,23-39" (default: 
 pub const env_slot_rows = "TF_DS_TFQ3_SLOT_ROWS"; // optional: per-slot kernels up to these rows (default 16)
 pub const env_image = "TF_DS_TFQ3_IMAGE"; // optional: the kernel image (default <dir>/dsv41_tfq3.fatbin)
 pub const env_dw = "TF_DS_TFQ3_DW"; // optional: "1" runs decode windows through tf_tfq3d_* (default "0": off)
+pub const env_dw_side = "TF_DS_TFQ3_DW_SIDE"; // optional, with DW: "0" runs the shared expert on the caller's stream (default "1": its own)
 pub const tables_name = "pw_v3_tables.bin";
 pub const image_name = "dsv41_tfq3.fatbin";
 pub const default_slot_rows = 16;
@@ -51,6 +59,7 @@ pub const Config = struct {
     slot_rows: usize = default_slot_rows,
     image: ?[]const u8 = null,
     dw: bool = false, // TF_DS_TFQ3_DW: decode windows through the decode-window kernels
+    dw_side: bool = true, // TF_DS_TFQ3_DW_SIDE: with dw, the shared expert on a stream of its own (Side)
 
     pub fn has(c: Config, i: usize) bool {
         return i < max_layers and (c.layers >> @intCast(i)) & 1 == 1;
@@ -99,7 +108,15 @@ pub fn fromEnv(n_layers: usize) !?Config {
         if (s.len > 0) c.image = s;
     }
     if (std.c.getenv(env_dw)) |v| c.dw = try parseDw(std.mem.span(v));
+    if (std.c.getenv(env_dw_side)) |v| c.dw_side = try parseDwSide(std.mem.span(v));
     return c;
+}
+
+/// TF_DS_TFQ3_DW_SIDE: "0" off, "1" or empty on (the default); anything else is refused.
+pub fn parseDwSide(text: []const u8) !bool {
+    if (text.len == 0 or std.mem.eql(u8, text, "1")) return true;
+    if (std.mem.eql(u8, text, "0")) return false;
+    return error.BadTfq3DwSide;
 }
 
 /// TF_DS_TFQ3_DW: "1" on, "0" or empty off; anything else is refused.
@@ -377,6 +394,32 @@ pub const Engine = struct {
     sc: Scratch,
     trace: ?*Trace = null,
     dw: ?DwScratch = null, // TF_DS_TFQ3_DW: the decode-window kernels' scratch (null: off)
+    side: ?Side = null, // TF_DS_TFQ3_DW_SIDE: the shared expert's stream in decode windows (null: the caller's stream)
+};
+
+/// The shared expert's stream in a decode window (round 20) and its two ordering-only events. One engine, one forward
+/// thread: a call forks and joins within itself, so the events are free again when it returns (a later record
+/// replaces the earlier one; a CUDA graph's capture turns record and wait into edges).
+pub const Side = struct {
+    s: cuda.Stream,
+    fork: cuda.Event,
+    join: cuda.Event,
+
+    pub fn init(d: *const cuda.Driver) !Side {
+        var s = try cuda.Stream.init(d, true);
+        errdefer s.deinit();
+        var f = try cuda.Event.init(d, false);
+        errdefer f.deinit();
+        const j = try cuda.Event.init(d, false);
+        return .{ .s = s, .fork = f, .join = j };
+    }
+
+    pub fn deinit(sd: *Side) void {
+        sd.join.deinit();
+        sd.fork.deinit();
+        sd.s.deinit();
+        sd.* = undefined;
+    }
 };
 
 /// Who calls the TFQ3 MoE: a prompt chunk (prompt.zig) or a decode / draft-verification round (round.zig).
@@ -578,8 +621,10 @@ pub fn dwGateUp(t: *const Engine, s: cuda.Stream, lay: Layer, x: u64, x_stride: 
 
 /// The decode-window kernels' second stage, after the shared expert wrote sc.shared: down per bit width into sc.ey
 /// fp32 [r, 6, D], each (row, 128 columns) combined by its last arriver into out fp32 [r, D] as `combine` does (a row
-/// without a valid pick by the first launch: fma(w_6, shared, 0)).
-pub fn dwDown(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, wts: u64, out: u64, r: usize) !void {
+/// without a valid pick by the first launch: fma(w_6, shared, 0)). `first_pdl`: the first launch a programmatic
+/// dependent of the stream's previous kernel (the shared call or gate / up on the same stream); false after a join
+/// from another stream (Side), so it waits for everything before it to complete.
+pub fn dwDown(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, wts: u64, out: u64, r: usize, first_pdl: bool) !void {
     const k = t.k.dw orelse return error.Tfq3DwNotLoaded;
     const w = t.dw orelse return error.Tfq3DwNotLoaded;
     const d: usize = lay.dims;
@@ -607,7 +652,8 @@ pub fn dwDown(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, wts: u64,
         a.add(u(r));
         a.add(w.row_need);
         a.add(first);
-        try launchPdl(k.down[b - 3], s, .{ @max(DwScratch.places(r, e), r), (bands + dw_bands_per_block - 1) / dw_bands_per_block }, 768, &a);
+        const grid: [2]usize = .{ @max(DwScratch.places(r, e), r), (bands + dw_bands_per_block - 1) / dw_bands_per_block };
+        if (first == 1 and !first_pdl) try launch(k.down[b - 3], s, grid, 768, 0, &a) else try launchPdl(k.down[b - 3], s, grid, 768, &a);
         first = 0;
     }
     if (first == 1) return error.Tfq3NoWidths; // a layer without experts: nothing would write out
@@ -689,9 +735,28 @@ pub fn sharedPrompt(t: *const Engine, ex: *const exl3_experts.Kernels, s: cuda.S
 pub fn moe(t: *const Engine, caller: Caller, ex: *const exl3_experts.Kernels, s: cuda.Stream, lay: Layer, group: weights.Experts, window: bool, xsd: exl3_experts.DecodeScratch, xs: ?exl3_experts.Scratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) !void {
     if (t.trace) |tr| tr.note(caller, lay.index, r, routedPath(t, window, r));
     if (useDw(t, window, r)) {
+        if (t.side) |sd| {
+            // round 20: the shared expert on its own stream, forked before prep and joined before down (Side)
+            try sd.fork.record(s);
+            try sd.s.wait(sd.fork);
+            sharedDecode(t, ex, sd.s, group, xsd, x, x_stride, r, limit) catch |err| {
+                // what was queued on the side is joined anyway: nothing of this call outlives it on another stream
+                sd.join.record(sd.s) catch {};
+                s.wait(sd.join) catch {};
+                return err;
+            };
+            try sd.join.record(sd.s);
+            dwGateUp(t, s, lay, x, x_stride, pick, r, limit) catch |err| {
+                s.wait(sd.join) catch {};
+                return err;
+            };
+            try s.wait(sd.join);
+            try dwDown(t, s, lay, pick, wts, out, r, false);
+            return;
+        }
         try dwGateUp(t, s, lay, x, x_stride, pick, r, limit);
         try sharedDecode(t, ex, s, group, xsd, x, x_stride, r, limit);
-        try dwDown(t, s, lay, pick, wts, out, r);
+        try dwDown(t, s, lay, pick, wts, out, r, true);
         return;
     }
     try routed(t, s, lay, x, x_stride, pick, r, limit);
@@ -821,6 +886,13 @@ test "TF_DS_TFQ3_DW and the decode-window kernels' shapes and scratch" {
     try std.testing.expect(!try parseDw("0"));
     try std.testing.expect(!try parseDw(""));
     for ([_][]const u8{ "2", "on", "true", " 1" }) |bad| try std.testing.expectError(error.BadTfq3Dw, parseDw(bad));
+    // TF_DS_TFQ3_DW_SIDE: on unless "0"
+    try std.testing.expect(try parseDwSide(""));
+    try std.testing.expect(try parseDwSide("1"));
+    try std.testing.expect(!try parseDwSide("0"));
+    for ([_][]const u8{ "2", "off", "false", " 0" }) |bad| try std.testing.expectError(error.BadTfq3DwSide, parseDwSide(bad));
+    const cfg: Config = .{ .dir = "/x", .layers = 1 };
+    try std.testing.expect(cfg.dw_side);
     // DeepSeek-V4.1 TP2: D 5120 (40 tiles, 4 parts of 10), I 1152 (9 tiles, 3 parts of 3), 384 experts
     try std.testing.expect(dwShapeOk(5120, 1152, 384));
     try std.testing.expect(dwShapeOk(1024, 768, 7)); // the mixed-width fixture

@@ -13,7 +13,8 @@
 //!      slot order, into the partial `out` [R, D] that the ranks gather.
 //! With TF_DS_TFQ3_DW=1 a call its caller runs as a decode window (the shared expert through EXL3's decode window,
 //! up to dw_rows rows) takes the decode-window kernels instead (tfq3_decode.cu, s6-decode v6), each distinct expert
-//! read once a call: tf_tfq3d_prep (pairs grouped by expert, x rotated), gate / up / SwiGLU per bit width the layer
+//! decoded once a pass of up to 8 member rows: tf_tfq3d_prep (the call's ready counters zeroed, pairs grouped by expert,
+//! x rotated), gate / up / SwiGLU per bit width the layer
 //! has, the shared expert as in 2, then down per bit width, whose last arriver for a (row, 128 columns) writes 3's
 //! combine (the same fma chain) into `out`; every launch a programmatic dependent (PDL).
 //! Every grid depends on R (and the layer's widths) alone, so a round's CUDA graph captures it like production's
@@ -339,8 +340,8 @@ pub const DwScratch = struct {
     n_places: u64, // uint32 [1]
     row_need: u64, // uint32 [rows]: each row's valid picks
     raw: u64, // fp32 [6 * rows, 2, I]: gate / up sums before the SwiGLU epilogue
-    ready_gu: u64, // uint32 [U, I/128]: zero between calls (the last arriver resets)
-    ready_dn: u64, // uint32 [rows, D/128]: zero between calls
+    ready_gu: u64, // uint32 [U, I/128]: prep zeroes the call's range; the last arriver resets its counter
+    ready_dn: u64, // uint32 [rows, D/128]: as ready_gu
 
     pub const fields = .{ "place_expert", "place_count", "place_members", "n_places", "row_need", "raw", "ready_gu", "ready_dn" };
 
@@ -533,9 +534,9 @@ pub fn routedPath(t: *const Engine, window: bool, r: usize) Path {
     return if (perSlot(t, r)) .slot else .grouped;
 }
 
-/// The decode-window kernels' first stage: tf_tfq3d_prep (the round's (row, slot) pairs grouped by expert into the
-/// DwScratch, x bf16 [r, D] (row stride x_stride) rotated into sc.xrot), then gate / up / SwiGLU into sc.act, one launch
-/// for each bit width the layer has (3, 4, 5 in that order).
+/// The decode-window kernels' first stage: tf_tfq3d_prep (this call's ready counters zeroed, the round's (row, slot)
+/// pairs grouped by expert into the DwScratch, x bf16 [r, D] (row stride x_stride) rotated into sc.xrot), then gate /
+/// up / SwiGLU into sc.act, one launch for each bit width the layer has (3, 4, 5 in that order).
 pub fn dwGateUp(t: *const Engine, s: cuda.Stream, lay: Layer, x: u64, x_stride: usize, pick: u64, r: usize, limit: f32) !void {
     const k = t.k.dw orelse return error.Tfq3DwNotLoaded;
     const w = t.dw orelse return error.Tfq3DwNotLoaded;
@@ -553,6 +554,11 @@ pub fn dwGateUp(t: *const Engine, s: cuda.Stream, lay: Layer, x: u64, x_stride: 
     a.add(pick);
     for ([_]usize{ r, routed_slots, routed_slots + 1, e, p }) |v| a.add(u(v));
     for ([_]u64{ w.place_expert, w.place_count, w.place_members, w.n_places, w.row_need }) |v| a.add(v);
+    // the call's ready counters, zeroed by prep before anything else (a chain cut short leaves nothing for this call)
+    a.add(w.ready_gu);
+    a.add(u(DwScratch.places(r, e) * (i / 128)));
+    a.add(w.ready_dn);
+    a.add(u(r * (d / 128)));
     try launchPdl(k.prep, s, .{ 1 + (d / 128 * r + 7) / 8, 1 }, 256, &a);
     for (3..6) |b| {
         if (lay.bits_hist[b] == 0) continue;
@@ -721,7 +727,7 @@ pub fn allocScratch(d: *const cuda.Driver, rows: usize, dims: usize, inter: usiz
     return sc;
 }
 
-/// Device buffers for a DwScratch of `rows` rows, every byte zero (the ready counters must start at zero); the caller
+/// Device buffers for a DwScratch of `rows` rows, every byte zero (prep zeroes the ready counters each call anyway); the caller
 /// frees `bufs`.
 pub fn allocDwScratch(d: *const cuda.Driver, rows: usize, dims: usize, inter: usize, experts: usize, bufs: *[8]cuda.DeviceBuffer) !DwScratch {
     const sz = DwScratch.sizes(rows, dims, inter, experts);

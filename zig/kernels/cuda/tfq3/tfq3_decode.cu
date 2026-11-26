@@ -3,7 +3,8 @@
 // again from L2 / DRAM). Arithmetic as the bench file results/s6-decode/kernels/tfq3_dw.cu's v4 / v5 (bench_dw and
 // tests/dw_check.cu check this file against them and against PR #4986's per-(row, slot) kernels).
 //
-//   tf_tfq3d_prep          block 0 groups the round's (row, slot) pairs by expert, one warp in pair order: places in
+//   tf_tfq3d_prep          every block first zeroes the call's ready counters; block 0 groups the round's (row, slot)
+//                          pairs by expert, one warp in pair order: places in
 //                          the order of each expert's first pair, members in pair order (a row may name an expert
 //                          twice: both pairs are members), and each row's valid picks into row_need [R]; blocks 1..
 //                          rotate x (tf_tfq3_fwht_x's arithmetic). E <= 1024.
@@ -23,10 +24,10 @@
 // one expert can take (6R covers any picks).
 // A layer's instances run in the order 3, 4, 5 bits, each width of the layer exactly once a stage. Every kernel waits for
 // its predecessor (griddepcontrol.wait) before reading anything: launch them as programmatic dependents, the shared
-// expert between the gate / up and down stages on the same stream. Ready counters (uint32 [U, I/128] and [R, D/128],
-// zero when allocated) take device-scope acq_rel tickets and are reset by their last arriver (relaxed atomic store), so
-// a call that completes leaves them zero; a chain cut short (an error between launches) leaves partial counts: zero them
-// again before the next call.
+// expert between the gate / up and down stages on the same stream. Ready counters (uint32 [U, I/128] and [R, D/128])
+// take device-scope acq_rel tickets. prep zeroes the call's ranges of both (n_gu = U * I/128, n_dn = R * D/128) before
+// anything else, so a chain cut short (an error between launches, round 18) leaves nothing for the next call; the last
+// arriver also resets its counter (relaxed atomic store), so a call that completes leaves them zero.
 // A row's result depends only on its own x, picks and weights (fixed K split, members on separate mma columns):
 // batched == solo bit for bit (tests/dw_check.cu checks it).
 #include "tfq3_common.cuh"
@@ -42,6 +43,9 @@ constexpr int kMMA = 8;                           // members a pass (mma N)
 #endif
 #ifndef TFQ3D_DN_BPB
 #define TFQ3D_DN_BPB 1   // down: 128-row bands a block (5: a 1-row call is one wave of 48 blocks)
+#endif
+#ifndef TFQ3D_PREP_ZERO
+#define TFQ3D_PREP_ZERO 1  // 0 only for tests/dw_check.cu's negative control (the interrupted-chain check must fail)
 #endif
 #ifndef TFQ3D_GU_MINB
 #define TFQ3D_GU_MINB 2  // gate / up blocks an SM (2: 119 registers, the fastest on GB10)
@@ -498,8 +502,16 @@ __global__ void __launch_bounds__(256) tf_tfq3d_prep(
     const __nv_bfloat16* __restrict__ x, uint32_t ldx, __half* __restrict__ x_rot, uint32_t dims, const int32_t* __restrict__ picks,
     uint32_t rows, uint32_t top_k, uint32_t pick_stride, uint32_t experts, uint32_t mstride, uint32_t* __restrict__ place_expert,
     uint32_t* __restrict__ place_count, uint32_t* __restrict__ place_members, uint32_t* __restrict__ n_places,
-    uint32_t* __restrict__ row_need) {
+    uint32_t* __restrict__ row_need, uint32_t* __restrict__ ready_gu, uint32_t n_gu, uint32_t* __restrict__ ready_dn,
+    uint32_t n_dn) {
     tfq3d::pdl_wait();
+#if TFQ3D_PREP_ZERO
+    // this call's ready counters start at zero whatever an earlier call left (gate / up and down wait for this grid)
+    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x, n = gridDim.x * blockDim.x; i < n_gu + n_dn; i += n) {
+        if (i < n_gu) ready_gu[i] = 0u;
+        else ready_dn[i - n_gu] = 0u;
+    }
+#endif
     if (blockIdx.x > 0) {
         const uint32_t nb = dims >> 7, idx = (blockIdx.x - 1u) * 8u + (threadIdx.x >> 5), lane = threadIdx.x & 31u;
         if (idx >= nb * rows) return;

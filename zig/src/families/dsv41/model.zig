@@ -172,6 +172,7 @@ pub const Model = struct {
     tq_k: ?tfq3.Kernels = null,
     tq_tables: ?cuda.DeviceBuffer = null,
     tq_bufs: ?[10]cuda.DeviceBuffer = null,
+    tq_dw_bufs: ?[8]cuda.DeviceBuffer = null, // TF_DS_TFQ3_DW: the decode-window kernels' scratch
     tq_eng: tfq3.Engine = undefined,
     tq_trace: tfq3.Trace = .{},
     tq_digest: u64 = 0,
@@ -234,6 +235,7 @@ pub const Model = struct {
         m.tq_k = null;
         m.tq_tables = null;
         m.tq_bufs = null;
+        m.tq_dw_bufs = null;
         m.tq_digest = 0;
         const d = ctx.d;
         m.cfg = try Config.read(a, io, o.model_dir);
@@ -278,7 +280,12 @@ pub const Model = struct {
             const image = try std.Io.Dir.cwd().readFileAllocOptions(io, image_path, a, .limited(1 << 28), .@"16", null);
             m.tq_k = try tfq3.Kernels.load(d, image);
             m.tq_digest = tq_got.finish(sha);
-            std.log.info("tfq3: {d} layers (mask 0x{x}) from {s}: {d:.2} GiB of TFPW sections; codebook sha256 {x}; digest {x:0>16}; per-slot kernels up to {d} rows", .{ @popCount(tq_got.layers), tq_got.layers, tc.dir, @as(f64, @floatFromInt(tq_got.bytes)) / (1 << 30), sha[0..4], m.tq_digest, tc.slot_rows });
+            if (tc.dw) {
+                // the decode-window kernels: both ranks must agree, so the switch is part of the digest agree compares
+                try m.tq_k.?.loadDw();
+                m.tq_digest = std.hash.Wyhash.hash(m.tq_digest, tfq3.env_dw ++ "=1");
+            }
+            std.log.info("tfq3: {d} layers (mask 0x{x}) from {s}: {d:.2} GiB of TFPW sections; codebook sha256 {x}; digest {x:0>16}; per-slot kernels up to {d} rows; decode-window kernels {s}", .{ @popCount(tq_got.layers), tq_got.layers, tc.dir, @as(f64, @floatFromInt(tq_got.bytes)) / (1 << 30), sha[0..4], m.tq_digest, tc.slot_rows, if (tc.dw) "on (up to 128 rows)" else "off" });
         }
         if (o.drafts and m.w.dspark == null) return error.NoDrafter;
 
@@ -381,19 +388,29 @@ pub const Model = struct {
         m.eng.window_rows = m.window_rows;
         m.eng.gemm_rows = m.gemm_rows;
         m.eng.plain_rows = o.plain_rows;
+        // (both null until set below: registered first, so an error inside the block frees what it made)
+        errdefer if (m.tq_bufs) |*bs| for (bs) |*b| b.free();
+        errdefer if (m.tq_dw_bufs) |*bs| for (bs) |*b| b.free();
         if (tq_cfg) |tc| {
             // the TFQ3 layers' scratch: a prompt chunk's rows (a round's are fewer), its own device buffers
             const tl = for (m.w.layers) |lay| {
                 if (lay.tfq3) |x| break x;
             } else return error.Tfq3LayersMissing;
+            if (tc.dw and !tfq3.dwShapeOk(tl.dims, tl.inter, tl.experts)) return error.Tfq3DwShape;
             var bufs: [10]cuda.DeviceBuffer = undefined;
             const sc = try tfq3.allocScratch(d, chunk_rows, tl.dims, tl.inter, tl.experts, &bufs);
             m.tq_bufs = bufs;
             m.tq_trace = .{ .want = tc.layers };
             m.tq_eng = .{ .k = &m.tq_k.?, .tables = m.tq_tables.?.ptr, .slot_rows = tc.slot_rows, .sc = sc, .trace = &m.tq_trace };
+            if (tc.dw) {
+                // every decode window (EXL3's takes at most 128 rows) on the decode-window kernels: one arithmetic
+                // for every window size, so a row's result does not depend on the rows beside it
+                var dbufs: [8]cuda.DeviceBuffer = undefined;
+                m.tq_eng.dw = try tfq3.allocDwScratch(d, @min(tfq3.dw_rows, chunk_rows), tl.dims, tl.inter, tl.experts, &dbufs);
+                m.tq_dw_bufs = dbufs;
+            }
             m.eng.tq = &m.tq_eng;
         }
-        errdefer if (m.tq_bufs) |*bs| for (bs) |*b| b.free();
         m.ch = try prompt.Chunk.init(&m.eng, &m.arena, chunk_rows, m.request_cap);
         errdefer if (m.kvs) |*x| x.k.unload(); // (registered before the load: nothing between them leaks it)
         if (mode != .off) {
@@ -606,6 +623,7 @@ pub const Model = struct {
         if (m.kvs) |*x| x.k.unload();
         m.arena.deinit();
         if (m.tq_bufs) |*bs| for (bs) |*b| b.free();
+        if (m.tq_dw_bufs) |*bs| for (bs) |*b| b.free();
         if (m.tq_tables) |*b| b.free();
         if (m.tq_k) |*k| k.unload();
         m.rope_buf.free();

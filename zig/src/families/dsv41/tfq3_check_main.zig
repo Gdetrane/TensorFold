@@ -7,7 +7,11 @@
 //!   launches (bit for bit, new inputs after capture) and the paths' times. No model, no kit; GPU memory ~ N * 6.6 MB
 //!   plus the scratch of the largest row count.
 //!     tf-dsv41-tfq3-check kernels --tfpw FILE --tables FILE --image FATBIN --experts N --rows 1,4,16,64,256
-//!         --out DIR [--seed S] [--iters K]
+//!         --out DIR [--seed S] [--iters K] [--dw 1]
+//!   --dw 1 adds the decode-window kernels (TF_DS_TFQ3_DW) at rows <= 128: a random shared output in place of the
+//!   shared expert's, row 0 without a valid pick and row 1 with five; ey against the per-slot path (SNR > 60 dB over the
+//!   valid slots), out against a host fma replay of their own ey (bit for bit), a graph replay on new inputs against
+//!   direct launches (bit for bit), and their time against the per-slot path's routed + combine.
 //!
 //! seam: the integration on the installed kit (DESIGN 3.2 for this seam), one layer of one rank, production stopped:
 //!   production's 385-expert EXL3 call (out_P) and its slot outputs y_q (seven calls with the weight 1 on slot q
@@ -16,7 +20,8 @@
 //!   production's slot order and fma chain), then the TFQ3 layer's whole MoE (its SNR against out_P, a graph replay
 //!   against direct launches) and the times of both arms; decode-window rows (< 128) and prompt rows (>= 128).
 //!     tf-dsv41-tfq3-check seam --model DIR --kit DIR --cache DIR --tfq3-dir DIR --rank R --layer L
-//!         [--rows 1,4,16,127,128,2048] [--iters K] [--seed S]
+//!         [--rows 1,4,16,127,128,2048] [--iters K] [--seed S] [--dw 1]
+//!   --dw 1: the TFQ3 layer's MoE takes the decode-window kernels at decode-window rows, as TF_DS_TFQ3_DW=1 serves it.
 //! Exit 0: every bitwise check equal and every kernel output finite; 1: a check failed (named on stdout).
 const std = @import("std");
 const cuda = @import("cuda");
@@ -380,6 +385,13 @@ fn kernels(gpa: std.mem.Allocator, io: std.Io, a: *const Args) !void {
     const sc = try tfq3.allocScratch(d, max_r, lay.dims, lay.inter, lay.experts, &sbufs);
     defer for (&sbufs) |*b| b.free();
     var t: tfq3.Engine = .{ .k = &k, .tables = tables, .slot_rows = tfq3.default_slot_rows, .sc = sc };
+    const want_dw = try a.int("dw", 0) == 1;
+    var dbufs: [8]cuda.DeviceBuffer = undefined;
+    if (want_dw) {
+        try k.loadDw();
+        t.dw = try tfq3.allocDwScratch(d, @min(tfq3.dw_rows, max_r), lay.dims, lay.inter, lay.experts, &dbufs);
+    }
+    defer if (want_dw) for (&dbufs) |*b| b.free();
 
     const x_d = try pool.take(max_r * D * 2);
     const pick_d = try pool.take(max_r * slots * 4);
@@ -487,6 +499,8 @@ fn kernels(gpa: std.mem.Allocator, io: std.Io, a: *const Args) !void {
         const gd = firstDiff(out[0 .. r * D], out2[0 .. r * D]);
         check(gd == null and finite(out[0 .. r * D]), "rows {d}: graph replay on new inputs equals direct launches bit for bit ({s} path)", .{ r, if (r <= t.slot_rows) "per-slot" else "grouped" });
 
+        if (t.dw != null and r <= t.dw.?.rows) try kernelsDw(d, stream, &t, lay, rnd, r, n_experts, iters, x, pick, wts, shared, ey_a, ey_b, out, out2, x_d, pick_d, wts_d, out_d, &ev0, &ev1);
+
         // times: each path alone, `iters` calls
         var ms: [2]f32 = undefined;
         for ([_]usize{ std.math.maxInt(usize), 0 }, 0..) |sr, j| {
@@ -502,6 +516,114 @@ fn kernels(gpa: std.mem.Allocator, io: std.Io, a: *const Args) !void {
     }
     try meta.print(gpa, "]}}\n", .{});
     try writeFile(io, out_dir, "meta.json", meta.items);
+}
+
+/// kernels --dw 1 at `r` rows: see the header.
+fn kernelsDw(d: *const cuda.Driver, stream: cuda.Stream, t: *tfq3.Engine, lay: tfq3.Layer, rnd: std.Random, r: usize, n_experts: usize, iters: usize, x: []u16, pick: []i32, wts: []f32, shared: []f32, ey_a: []f32, ey_b: []f32, out: []f32, out2: []f32, x_d: u64, pick_d: u64, wts_d: u64, out_d: u64, ev0: *cuda.Event, ev1: *cuda.Event) !void {
+    const ne = r * tfq3.routed_slots * D;
+    const nan: u32 = 0x7fc00000;
+    const H = struct {
+        fn valid(e: i32, experts: u32) bool {
+            return e >= 0 and e < experts;
+        }
+        fn setInputs(dd: *const cuda.Driver, rn: std.Random, xx: []u16, pk: []i32, ww: []f32, sh: []f32, rr: usize, n: usize, experts: u32, xd: u64, pd: u64, wd: u64, shd: u64) !void {
+            inputs(rn, xx, pk, ww, rr, n, @intCast(experts));
+            for (0..tfq3.routed_slots) |q| pk[q] = if (q % 2 == 0) -1 else @intCast(experts); // row 0: no valid pick
+            if (rr > 1) pk[slots + 2] = -1; // row 1: five
+            for (sh[0 .. rr * D]) |*v| v.* = @floatCast(rn.floatNorm(f64) * 0.1);
+            try up(dd, xd, std.mem.sliceAsBytes(xx[0 .. rr * D]));
+            try up(dd, pd, std.mem.sliceAsBytes(pk[0 .. rr * slots]));
+            try up(dd, wd, std.mem.sliceAsBytes(ww[0 .. rr * slots]));
+            try up(dd, shd, std.mem.sliceAsBytes(sh[0 .. rr * D]));
+        }
+        fn dw(tt: *const tfq3.Engine, s: cuda.Stream, l: tfq3.Layer, xd: u64, pd: u64, wd: u64, od: u64, rr: usize) !void {
+            try tfq3.dwGateUp(tt, s, l, xd, D, pd, rr, limit);
+            try tfq3.dwDown(tt, s, l, pd, wd, od, rr);
+        }
+    };
+    try H.setInputs(d, rnd, x, pick, wts, shared, r, n_experts, lay.experts, x_d, pick_d, wts_d, t.sc.shared);
+    // the per-slot path's ey (the reference), then the decode-window kernels' ey and out on poisoned buffers
+    t.slot_rows = std.math.maxInt(usize);
+    try memset32(d, t.sc.ey, nan, ne);
+    try tfq3.routed(t, stream, lay, x_d, D, pick_d, r, limit);
+    try stream.synchronize();
+    try down(d, std.mem.sliceAsBytes(ey_a[0..ne]), t.sc.ey);
+    t.slot_rows = tfq3.default_slot_rows;
+    try memset32(d, t.sc.ey, nan, ne);
+    try memset32(d, out_d, nan, r * D);
+    try H.dw(t, stream, lay, x_d, pick_d, wts_d, out_d, r);
+    try stream.synchronize();
+    try down(d, std.mem.sliceAsBytes(ey_b[0..ne]), t.sc.ey);
+    try down(d, std.mem.sliceAsBytes(out[0 .. r * D]), out_d);
+    var s2: f64 = 0;
+    var e2: f64 = 0;
+    var fin = true;
+    var nv: usize = 0;
+    for (0..r) |row| for (0..tfq3.routed_slots) |q| {
+        if (!H.valid(pick[row * slots + q], lay.experts)) continue;
+        nv += 1;
+        const o = (row * tfq3.routed_slots + q) * D;
+        fin = fin and finite(ey_b[o..][0..D]);
+        for (0..D) |c| {
+            const ref: f64 = ey_a[o + c];
+            const df: f64 = @as(f64, ey_b[o + c]) - ref;
+            s2 += ref * ref;
+            e2 += df * df;
+        }
+    };
+    const snr = if (nv == 0) std.math.inf(f64) else 10 * std.math.log10(s2 / @max(e2, 1e-300));
+    check(fin and snr > 60, "rows {d} (decode-window kernels): every valid slot written and finite, SNR {d:.1} dB vs the per-slot path over {d} valid slots (> 60; none: nothing to judge)", .{ r, snr, nv });
+    for (0..r) |row| for (0..D) |c| {
+        var acc: f32 = 0;
+        for (0..tfq3.routed_slots) |q| {
+            if (H.valid(pick[row * slots + q], lay.experts)) acc = @mulAdd(f32, wts[row * slots + q], ey_b[(row * tfq3.routed_slots + q) * D + c], acc);
+        }
+        out2[row * D + c] = @mulAdd(f32, wts[row * slots + 6], shared[row * D + c], acc);
+    };
+    const cd = firstDiff(out[0 .. r * D], out2[0 .. r * D]);
+    check(cd == null, "rows {d} (decode-window kernels): out equals the host fma replay of their ey bit for bit (row 0 without a valid pick, row 1 with five){s}", .{ r, if (cd != null) " -- differs" else "" });
+    // a CUDA graph of the two stages, replayed on new inputs, against direct launches
+    try cuda.graph.beginCapture(stream, .thread_local);
+    const cap_err: ?anyerror = blk: {
+        H.dw(t, stream, lay, x_d, pick_d, wts_d, out_d, r) catch |e| break :blk e;
+        break :blk null;
+    };
+    var g = try cuda.graph.endCapture(stream);
+    defer g.deinit();
+    if (cap_err) |e| return e;
+    var exec = try g.instantiate();
+    defer exec.deinit();
+    try H.setInputs(d, rnd, x, pick, wts, shared, r, n_experts, lay.experts, x_d, pick_d, wts_d, t.sc.shared);
+    try memset32(d, out_d, nan, r * D);
+    try exec.launchOn(stream);
+    try exec.launchOn(stream);
+    try stream.synchronize();
+    try down(d, std.mem.sliceAsBytes(out[0 .. r * D]), out_d);
+    try memset32(d, out_d, nan, r * D);
+    try H.dw(t, stream, lay, x_d, pick_d, wts_d, out_d, r);
+    try stream.synchronize();
+    try down(d, std.mem.sliceAsBytes(out2[0 .. r * D]), out_d);
+    const gd = firstDiff(out[0 .. r * D], out2[0 .. r * D]);
+    check(gd == null and finite(out[0 .. r * D]), "rows {d} (decode-window kernels): two graph replays on new inputs equal direct launches bit for bit", .{r});
+    // times: the decode-window kernels' two stages against the per-slot path's routed launches and combine
+    var ms: [2]f32 = undefined;
+    for (0..2) |j| {
+        try ev0.record(stream);
+        for (0..iters) |_| {
+            if (j == 0) {
+                try H.dw(t, stream, lay, x_d, pick_d, wts_d, out_d, r);
+            } else {
+                t.slot_rows = std.math.maxInt(usize);
+                try tfq3.routed(t, stream, lay, x_d, D, pick_d, r, limit);
+                try tfq3.combine(t, stream, D, lay.experts, pick_d, wts_d, out_d, r);
+                t.slot_rows = tfq3.default_slot_rows;
+            }
+        }
+        try ev1.record(stream);
+        try ev1.synchronize();
+        ms[j] = try cuda.Event.elapsedMs(ev0.*, ev1.*) / @as(f32, @floatFromInt(iters));
+    }
+    std.debug.print("time rows {d}: decode-window kernels {d:.3} ms, per-slot routed + combine {d:.3} ms (this GPU, experts 0..{d})\n", .{ r, ms[0], ms[1], n_experts - 1 });
 }
 
 fn seam(gpa: std.mem.Allocator, io: std.Io, a: *const Args) !void {
@@ -568,6 +690,16 @@ fn seam(gpa: std.mem.Allocator, io: std.Io, a: *const Args) !void {
     const tsc = try tfq3.allocScratch(d, max_r, lay.dims, lay.inter, lay.experts, &sbufs);
     defer for (&sbufs) |*b| b.free();
     var t: tfq3.Engine = .{ .k = &k, .tables = tables, .slot_rows = tfq3.default_slot_rows, .sc = tsc };
+    // --dw 1: the decode-window kernels at decode-window rows, as the server with TF_DS_TFQ3_DW=1 (128 rows of scratch)
+    const want_dw = try a.int("dw", 0) == 1;
+    var dbufs: [8]cuda.DeviceBuffer = undefined;
+    if (want_dw) {
+        if (!tfq3.dwShapeOk(lay.dims, lay.inter, lay.experts)) return error.Tfq3DwShape;
+        try k.loadDw();
+        t.dw = try tfq3.allocDwScratch(d, @min(tfq3.dw_rows, max_r), lay.dims, lay.inter, lay.experts, &dbufs);
+    }
+    defer if (want_dw) for (&dbufs) |*b| b.free();
+    std.debug.print("decode-window kernels: {s}\n", .{if (want_dw) "on (TF_DS_TFQ3_DW=1)" else "off"});
 
     // the chunk's EXL3 scratches as prompt.Chunk makes them: the decode window's at 128 rows, the prompt's at 2048
     const window_rows = 128;
@@ -642,7 +774,7 @@ fn seam(gpa: std.mem.Allocator, io: std.Io, a: *const Args) !void {
 
     for (rows) |r| {
         const window = r < window_rows;
-        const kind = if (window) "decode window" else "prompt";
+        const kind = if (window) (if (tfq3.useDw(&t, true, r)) "decode window, decode-window kernels" else "decode window") else "prompt";
         const H = struct {
             fn pcall(ex: *const exl3_experts.Kernels, s: cuda.Stream, g: weights.Experts, win: bool, sd: exl3_experts.DecodeScratch, sp_: exl3_experts.Scratch, xx: u64, pk: u64, ww: u64, o: u64, rr: usize) !void {
                 if (win) return exl3_experts.decode(ex, s, g, sd, xx, D, pk, ww, o, rr, limit);

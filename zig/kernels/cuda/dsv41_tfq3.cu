@@ -1,5 +1,7 @@
 // DeepSeek-V4.1 TFQ3 routed experts (arm T): PR #4986's TFPW kernels (tfq3/tfq3.cu, tfq3/tfq3_moe.cu, verbatim at
-// 92bdd188) and the grouped prefill path (tfq3/tfq3_grouped.cu, gb10-bench prefill v3), plus the engine's combine.
+// 92bdd188) and the grouped prefill path (tfq3/tfq3_grouped.cu, gb10-bench prefill v3), plus the engine's combine and
+// the decode-window kernels (tfq3/tfq3_decode.cu, s6-decode v6: tf_tfq3d_*, used under TF_DS_TFQ3_DW=1; built with
+// their defaults TFQ3D_DN_BPB = 1 (tfq3.zig's dw_bands_per_block), TFQ3D_L2PF = 0, TFQ3D_GU_MINB = 2).
 //
 // Not embedded in the server: dsv41/tfq3.zig loads this image from $TF_DS_TFQ3_DIR at run time, so the binary's
 // embedded fatbins stay production's and the TFQ3 switch off runs exactly production's kernels.
@@ -8,6 +10,7 @@
 //   nvcc -fatbin -O3 --use_fast_math -std=c++17 -gencode=arch=compute_121,code=sm_121 -o dsv41_tfq3.fatbin dsv41_tfq3.cu
 #include "tfq3/tfq3_grouped.cu"
 #include "tfq3/tfq3_moe.cu"
+#include "tfq3/tfq3_decode.cu"
 
 extern "C" {
 

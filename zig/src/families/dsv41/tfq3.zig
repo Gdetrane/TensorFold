@@ -11,7 +11,13 @@
 //!   2. the shared expert by production's EXL3 call with one slot, pick 0 and weight 1: shared = y_6 bit for bit;
 //!   3. tf_dsv41_tfq3_combine: acc = 0, fma(w_q, ey_q, acc) for q = 0..5, then fma(w_6, shared, acc), production's
 //!      slot order, into the partial `out` [R, D] that the ranks gather.
-//! Every grid depends on R alone, so a round's CUDA graph captures it like production's launches.
+//! With TF_DS_TFQ3_DW=1 a call its caller runs as a decode window (the shared expert through EXL3's decode window,
+//! up to dw_rows rows) takes the decode-window kernels instead (tfq3_decode.cu, s6-decode v6), each distinct expert
+//! read once a call: tf_tfq3d_prep (pairs grouped by expert, x rotated), gate / up / SwiGLU per bit width the layer
+//! has, the shared expert as in 2, then down per bit width, whose last arriver for a (row, 128 columns) writes 3's
+//! combine (the same fma chain) into `out`; every launch a programmatic dependent (PDL).
+//! Every grid depends on R (and the layer's widths) alone, so a round's CUDA graph captures it like production's
+//! launches.
 const std = @import("std");
 const cuda = @import("cuda");
 const dio = @import("core").direct_io;
@@ -23,6 +29,7 @@ pub const env_dir = "TF_DS_TFQ3_DIR";
 pub const env_layers = "TF_DS_TFQ3_LAYERS"; // optional: "0-17,23-39" (default: every layer with both rank files)
 pub const env_slot_rows = "TF_DS_TFQ3_SLOT_ROWS"; // optional: per-slot kernels up to these rows (default 16)
 pub const env_image = "TF_DS_TFQ3_IMAGE"; // optional: the kernel image (default <dir>/dsv41_tfq3.fatbin)
+pub const env_dw = "TF_DS_TFQ3_DW"; // optional: "1" runs decode windows through tf_tfq3d_* (default "0": off)
 pub const tables_name = "pw_v3_tables.bin";
 pub const image_name = "dsv41_tfq3.fatbin";
 pub const default_slot_rows = 16;
@@ -32,6 +39,8 @@ pub const gu_smem = 49152; // tfq3gp_smem_bytes<3>(true, true)
 pub const down_smem = 36864; // tfq3gp_smem_bytes<3>(false, true)
 pub const routed_slots = 6; // top_k; slot 6 holds the shared expert
 pub const act_mode = 0; // tfq3_glu: bf16 operands, the clamp at the SwiGLU limit, the product rounded to bf16
+pub const dw_rows = 128; // the decode-window kernels' rows: every window EXL3's decode path takes (at most 128)
+pub const dw_bands_per_block = 1; // tfq3_decode.cu's TFQ3D_DN_BPB as the image is built
 const piece = 64 << 20; // one direct read of a layer file
 
 /// What TF_DS_TFQ3_* asked for (every rank reads the same environment; Model.agree compares the digests).
@@ -40,6 +49,7 @@ pub const Config = struct {
     layers: u64, // bit i: layer i's routed experts from TFPW (before the files are checked)
     slot_rows: usize = default_slot_rows,
     image: ?[]const u8 = null,
+    dw: bool = false, // TF_DS_TFQ3_DW: decode windows through the decode-window kernels
 
     pub fn has(c: Config, i: usize) bool {
         return i < max_layers and (c.layers >> @intCast(i)) & 1 == 1;
@@ -87,7 +97,15 @@ pub fn fromEnv(n_layers: usize) !?Config {
         const s = std.mem.span(v);
         if (s.len > 0) c.image = s;
     }
+    if (std.c.getenv(env_dw)) |v| c.dw = try parseDw(std.mem.span(v));
     return c;
+}
+
+/// TF_DS_TFQ3_DW: "1" on, "0" or empty off; anything else is refused.
+pub fn parseDw(text: []const u8) !bool {
+    if (text.len == 0 or std.mem.eql(u8, text, "0")) return false;
+    if (std.mem.eql(u8, text, "1")) return true;
+    return error.BadTfq3Dw;
 }
 
 /// A layer's TFPW experts on the device: the file's three sections as they are (the kernels read the 64-byte metas,
@@ -244,6 +262,13 @@ pub const Kernels = struct {
     gp_gu: cuda.Function,
     gp_down: cuda.Function,
     combine: cuda.Function,
+    dw: ?DwKernels = null, // TF_DS_TFQ3_DW: resolved by loadDw only, so the switch off loads an image without them
+
+    pub const DwKernels = struct {
+        prep: cuda.Function, // tf_tfq3d_prep
+        gu: [3]cuda.Function, // tf_tfq3d_gu_b3, _b4, _b5
+        down: [3]cuda.Function, // tf_tfq3d_down_b3, _b4, _b5
+    };
 
     pub fn load(d: *const cuda.Driver, image: []const u8) !Kernels {
         var m = try cuda.Module.load(d, image);
@@ -257,6 +282,16 @@ pub const Kernels = struct {
             .gp_gu = try m.function("tf_dsv41_tfq3_gp_gu"),
             .gp_down = try m.function("tf_dsv41_tfq3_gp_down"),
             .combine = try m.function("tf_dsv41_tfq3_combine"),
+        };
+    }
+
+    /// The decode-window kernels from the same image (error if the image predates them).
+    pub fn loadDw(k: *Kernels) !void {
+        const m = k.module;
+        k.dw = .{
+            .prep = try m.function("tf_tfq3d_prep"),
+            .gu = .{ try m.function("tf_tfq3d_gu_b3"), try m.function("tf_tfq3d_gu_b4"), try m.function("tf_tfq3d_gu_b5") },
+            .down = .{ try m.function("tf_tfq3d_down_b3"), try m.function("tf_tfq3d_down_b4"), try m.function("tf_tfq3d_down_b5") },
         };
     }
 
@@ -294,6 +329,43 @@ pub const Scratch = struct {
     }
 };
 
+/// The decode-window kernels' own buffers for up to `rows` rows (U = places(rows, experts) distinct experts at most);
+/// x rotated, act, ey and the shared output are the Scratch's (its rows must be at least these).
+pub const DwScratch = struct {
+    rows: usize,
+    place_expert: u64, // uint32 [U]
+    place_count: u64, // uint32 [U]
+    place_members: u64, // uint32 [U, 6 * rows]: member stride 6 * rows, any picks (a row may name an expert twice)
+    n_places: u64, // uint32 [1]
+    row_need: u64, // uint32 [rows]: each row's valid picks
+    raw: u64, // fp32 [6 * rows, 2, I]: gate / up sums before the SwiGLU epilogue
+    ready_gu: u64, // uint32 [U, I/128]: zero between calls (the last arriver resets)
+    ready_dn: u64, // uint32 [rows, D/128]: zero between calls
+
+    pub const fields = .{ "place_expert", "place_count", "place_members", "n_places", "row_need", "raw", "ready_gu", "ready_dn" };
+
+    pub fn places(rows: usize, experts: usize) usize {
+        return @min(rows * routed_slots, experts);
+    }
+
+    /// Bytes of each buffer in `fields` order.
+    pub fn sizes(rows: usize, d: usize, i: usize, experts: usize) [8]usize {
+        const p = rows * routed_slots;
+        const n = places(rows, experts);
+        return .{ 4 * n, 4 * n, 4 * n * p, 4, 4 * rows, 4 * p * 2 * i, 4 * n * (i / 128), 4 * rows * (d / 128) };
+    }
+};
+
+/// Whether the decode-window kernels take a layer of this shape: D and I multiples of 128 with every K part nonempty
+/// (gate / up: four parts of D/128 tiles, down: three of I/128), I/16 even (two strips a block), and at most 1024
+/// experts (the prep kernel's tables).
+pub fn dwShapeOk(dims: usize, inter: usize, experts: usize) bool {
+    if (dims % 128 != 0 or inter % 128 != 0 or (inter / 16) % 2 != 0 or experts == 0 or experts > 1024) return false;
+    const g = dims / 128;
+    const n = inter / 128;
+    return 3 * ((g + 3) / 4) < g and 2 * ((n + 2) / 3) < n;
+}
+
 /// What a TFQ3 engine runs on: the kernels, the codebook, the dispatch rows and a scratch, plus the shared expert's
 /// one-slot views of the chunk's EXL3 scratches.
 pub const Engine = struct {
@@ -302,10 +374,14 @@ pub const Engine = struct {
     slot_rows: usize,
     sc: Scratch,
     trace: ?*Trace = null,
+    dw: ?DwScratch = null, // TF_DS_TFQ3_DW: the decode-window kernels' scratch (null: off)
 };
 
 /// Who calls the TFQ3 MoE: a prompt chunk (prompt.zig) or a decode / draft-verification round (round.zig).
 pub const Caller = enum(u1) { prompt, round };
+
+/// Which routed path a call takes: per (row, slot), grouped, or the decode-window kernels (TF_DS_TFQ3_DW).
+pub const Path = enum { slot, grouped, window };
 
 /// Evidence that whole passes go through every TFQ3 layer (round 14). Per caller (prompt chunk, round) one pass is
 /// followed from its `begin` (round.forward, Model.fillChunk) to the next: it must see the lowest TFQ3 layer first and
@@ -318,12 +394,12 @@ pub const Caller = enum(u1) { prompt, round };
 pub const Trace = struct {
     want: u64 = 0,
     pass: [2]Pass = .{ .{}, .{} },
-    lines: [2][3]u32 = .{ .{ 0, 0, 0 }, .{ 0, 0, 0 } },
-    complete: [2][3]u64 = .{ .{ 0, 0, 0 }, .{ 0, 0, 0 } },
+    lines: [2][4]u32 = .{ .{ 0, 0, 0, 0 }, .{ 0, 0, 0, 0 } },
+    complete: [2][4]u64 = .{ .{ 0, 0, 0, 0 }, .{ 0, 0, 0, 0 } },
 
     pub const max_lines = 256;
-    const Pass = struct { open: bool = false, mask: u64 = 0, last: i16 = -1, r: usize = 0, per_slot: bool = false };
-    const bucket_name = [_][]const u8{ "1-row", "2-to-slot_rows-row (per-slot path)", "larger (grouped path)" };
+    const Pass = struct { open: bool = false, mask: u64 = 0, last: i16 = -1, r: usize = 0, path: Path = .slot };
+    const bucket_name = [_][]const u8{ "1-row", "2-to-slot_rows-row (per-slot path)", "larger (grouped path)", "decode-window path (TF_DS_TFQ3_DW)" };
 
     /// A new pass of `caller` starts: whatever the last one saw no longer counts (a stretch replayed from a CUDA graph
     /// calls no host moe(), so the layers one pass saw and the next pass's never add up to a complete one).
@@ -332,7 +408,7 @@ pub const Trace = struct {
     }
 
     /// The bucket and the count of a pass that became complete with this call, if one did.
-    pub fn step(tr: *Trace, caller: Caller, layer: u8, r: usize, per_slot: bool) ?struct { b: usize, n: u64, log: bool, r: usize } {
+    pub fn step(tr: *Trace, caller: Caller, layer: u8, r: usize, path: Path) ?struct { b: usize, n: u64, log: bool, r: usize } {
         if (tr.want == 0 or layer >= 64) return null;
         const bit = @as(u64, 1) << @intCast(layer);
         if (tr.want & bit == 0) return null;
@@ -340,7 +416,7 @@ pub const Trace = struct {
         const p = &tr.pass[c];
         if (!p.open) return null;
         if (layer == @ctz(tr.want) and p.mask == 0) {
-            p.* = .{ .open = true, .mask = bit, .last = @intCast(layer), .r = r, .per_slot = per_slot };
+            p.* = .{ .open = true, .mask = bit, .last = @intCast(layer), .r = r, .path = path };
         } else if (p.mask != 0 and @as(i16, @intCast(layer)) > p.last and (p.r == r or (caller == .prompt and r <= p.r))) {
             p.mask |= bit;
             p.last = @intCast(layer);
@@ -350,7 +426,11 @@ pub const Trace = struct {
         }
         if (p.mask != tr.want) return null;
         const start_r = p.r;
-        const b: usize = if (p.r == 1) 0 else if (p.per_slot) 1 else 2;
+        const b: usize = switch (p.path) {
+            .window => 3,
+            .slot => if (p.r == 1) 0 else 1,
+            .grouped => if (p.r == 1) 0 else 2,
+        };
         p.* = .{};
         tr.complete[c][b] += 1;
         const log = tr.lines[c][b] < max_lines;
@@ -358,8 +438,8 @@ pub const Trace = struct {
         return .{ .b = b, .n = tr.complete[c][b], .log = log, .r = start_r };
     }
 
-    pub fn note(tr: *Trace, caller: Caller, layer: u8, r: usize, per_slot: bool) void {
-        const g = tr.step(caller, layer, r, per_slot) orelse return; // one forward thread per rank, as in round 13
+    pub fn note(tr: *Trace, caller: Caller, layer: u8, r: usize, path: Path) void {
+        const g = tr.step(caller, layer, r, path) orelse return; // one forward thread per rank, as in round 13
         if (!g.log) return;
         std.log.info("tfq3 trace: a {s} pass of {d} rows, {s} shape, went through all {d} TFQ3 layers in order (mask 0x{x}); complete passes of this shape: {d}{s}", .{ @tagName(caller), g.r, bucket_name[g.b], @popCount(tr.want), tr.want, g.n, if (g.n == max_lines) "; further passes are not logged" else "" });
     }
@@ -371,7 +451,7 @@ test "trace: only a whole pass in order, one caller and row count, is complete" 
         fn pass(t: *Trace, c: Caller, layers: []const u8, r: usize) ?u64 {
             var last: ?u64 = null;
             t.begin(c);
-            for (layers) |l| if (t.step(c, l, r, r <= 16)) |g| {
+            for (layers) |l| if (t.step(c, l, r, if (r <= 16) Path.slot else .grouped)) |g| {
                 last = g.n;
             };
             return last;
@@ -381,38 +461,46 @@ test "trace: only a whole pass in order, one caller and row count, is complete" 
     try std.testing.expectEqual(@as(?u64, null), T.pass(&tr, .round, &.{ 0, 1 }, 4)); // cut short
     try std.testing.expectEqual(@as(?u64, null), T.pass(&tr, .round, &.{3}, 4)); // the rest, in the next pass: not complete
     tr.begin(.round); // no begin between: the steps of one pass only
-    for ([_]u8{ 0, 1, 3, 0, 1, 3 }) |l| _ = tr.step(.round, l, 4, true);
+    for ([_]u8{ 0, 1, 3, 0, 1, 3 }) |l| _ = tr.step(.round, l, 4, .slot);
     try std.testing.expectEqual(@as(u64, 2), tr.complete[1][1]); // one more: the second 0 is no new start
     try std.testing.expectEqual(@as(?u64, null), T.pass(&tr, .round, &.{ 0, 3, 1 }, 4)); // out of order
     try std.testing.expectEqual(@as(?u64, null), T.pass(&tr, .round, &.{ 0, 1 }, 4) orelse T.pass(&tr, .round, &.{3}, 5)); // row count changed
     try std.testing.expectEqual(@as(?u64, null), T.pass(&tr, .prompt, &.{ 1, 3 }, 2048)); // no start
     // a prompt chunk's rows shrink at its replay cut: still one pass; they never grow
     tr.begin(.prompt);
-    try std.testing.expect(tr.step(.prompt, 0, 2048, false) == null and tr.step(.prompt, 1, 2048, false) == null);
-    try std.testing.expectEqual(@as(usize, 2048), tr.step(.prompt, 3, 700, false).?.r);
+    try std.testing.expect(tr.step(.prompt, 0, 2048, .grouped) == null and tr.step(.prompt, 1, 2048, .grouped) == null);
+    try std.testing.expectEqual(@as(usize, 2048), tr.step(.prompt, 3, 700, .grouped).?.r);
     tr.begin(.prompt);
-    try std.testing.expect(tr.step(.prompt, 0, 700, false) == null and tr.step(.prompt, 1, 700, false) == null);
-    try std.testing.expect(tr.step(.prompt, 3, 2048, false) == null);
+    try std.testing.expect(tr.step(.prompt, 0, 700, .grouped) == null and tr.step(.prompt, 1, 700, .grouped) == null);
+    try std.testing.expect(tr.step(.prompt, 3, 2048, .grouped) == null);
     tr.complete[0][2] = 0;
     // two callers interleaved: each pass is followed on its own
     tr.begin(.prompt);
     tr.begin(.round);
-    try std.testing.expect(tr.step(.prompt, 0, 2048, false) == null);
-    try std.testing.expect(tr.step(.round, 0, 1, true) == null);
-    try std.testing.expect(tr.step(.prompt, 1, 2048, false) == null);
-    try std.testing.expect(tr.step(.round, 1, 1, true) == null);
-    try std.testing.expectEqual(@as(u64, 1), tr.step(.prompt, 3, 2048, false).?.n);
-    const g = tr.step(.round, 3, 1, true).?;
+    try std.testing.expect(tr.step(.prompt, 0, 2048, .grouped) == null);
+    try std.testing.expect(tr.step(.round, 0, 1, .slot) == null);
+    try std.testing.expect(tr.step(.prompt, 1, 2048, .grouped) == null);
+    try std.testing.expect(tr.step(.round, 1, 1, .slot) == null);
+    try std.testing.expectEqual(@as(u64, 1), tr.step(.prompt, 3, 2048, .grouped).?.n);
+    const g = tr.step(.round, 3, 1, .slot).?;
     try std.testing.expectEqual(@as(usize, 0), g.b);
     try std.testing.expectEqual(@as(u64, 3), T.pass(&tr, .round, &.{ 0, 1, 3 }, 4).?); // the 4-row bucket's third
     tr.lines[1][1] = Trace.max_lines; // the line cap: still counted, no longer logged
     var last: ?u64 = null;
     tr.begin(.round);
-    for ([_]u8{ 0, 1, 3 }) |l| if (tr.step(.round, l, 4, true)) |h| {
+    for ([_]u8{ 0, 1, 3 }) |l| if (tr.step(.round, l, 4, .slot)) |h| {
         try std.testing.expect(!h.log);
         last = h.n;
     };
     try std.testing.expectEqual(@as(?u64, 4), last);
+    // the decode-window path: its own bucket at any row count, 1 row included
+    tr.begin(.round);
+    for ([_]u8{ 0, 1 }) |l| try std.testing.expect(tr.step(.round, l, 1, .window) == null);
+    const w = tr.step(.round, 3, 1, .window).?;
+    try std.testing.expectEqual(@as(usize, 3), w.b);
+    tr.begin(.round);
+    for ([_]u8{ 0, 1 }) |l| try std.testing.expect(tr.step(.round, l, 16, .window) == null);
+    try std.testing.expectEqual(@as(u64, 2), tr.step(.round, 3, 16, .window).?.n);
 }
 
 fn u(v: usize) u32 {
@@ -423,9 +511,99 @@ fn launch(f: cuda.Function, s: cuda.Stream, grid: [2]usize, block: usize, shared
     try cuda.launch.launch(f, .{ .grid = .{ .x = u(grid[0]), .y = u(grid[1]) }, .block = .{ .x = u(block) }, .shared = shared }, s, args);
 }
 
+fn launchPdl(f: cuda.Function, s: cuda.Stream, grid: [2]usize, block: usize, args: *cuda.Args) !void {
+    try cuda.launch.launch(f, .{ .grid = .{ .x = u(grid[0]), .y = u(grid[1]) }, .block = .{ .x = u(block) }, .pdl = true }, s, args);
+}
+
 /// Which routed path `r` rows take.
 pub fn perSlot(t: *const Engine, r: usize) bool {
     return r <= t.slot_rows;
+}
+
+/// Whether a call takes the decode-window kernels: switched on, a call its caller runs as a decode window (the shared
+/// expert through EXL3's decode path), and no more rows than their scratch.
+pub fn useDw(t: *const Engine, window: bool, r: usize) bool {
+    const w = t.dw orelse return false;
+    return window and r <= w.rows;
+}
+
+/// The routed path a call takes (the trace's bucket).
+pub fn routedPath(t: *const Engine, window: bool, r: usize) Path {
+    if (useDw(t, window, r)) return .window;
+    return if (perSlot(t, r)) .slot else .grouped;
+}
+
+/// The decode-window kernels' first stage: tf_tfq3d_prep (the round's (row, slot) pairs grouped by expert into the
+/// DwScratch, x bf16 [r, D] (row stride x_stride) rotated into sc.xrot), then gate / up / SwiGLU into sc.act, one launch
+/// for each bit width the layer has (3, 4, 5 in that order).
+pub fn dwGateUp(t: *const Engine, s: cuda.Stream, lay: Layer, x: u64, x_stride: usize, pick: u64, r: usize, limit: f32) !void {
+    const k = t.k.dw orelse return error.Tfq3DwNotLoaded;
+    const w = t.dw orelse return error.Tfq3DwNotLoaded;
+    const d: usize = lay.dims;
+    const i: usize = lay.inter;
+    const e: usize = lay.experts;
+    if (r == 0 or r > w.rows or r > t.sc.rows) return error.Tfq3RowsOverScratch;
+    if (!dwShapeOk(d, i, e)) return error.UnsupportedShape;
+    const p = r * routed_slots;
+    var a: cuda.Args = .{};
+    a.add(x);
+    a.add(u(x_stride));
+    a.add(t.sc.xrot);
+    a.add(u(d));
+    a.add(pick);
+    for ([_]usize{ r, routed_slots, routed_slots + 1, e, p }) |v| a.add(u(v));
+    for ([_]u64{ w.place_expert, w.place_count, w.place_members, w.n_places, w.row_need }) |v| a.add(v);
+    try launchPdl(k.prep, s, .{ 1 + (d / 128 * r + 7) / 8, 1 }, 256, &a);
+    for (3..6) |b| {
+        if (lay.bits_hist[b] == 0) continue;
+        a = .{};
+        for ([_]u64{ lay.words, lay.scales, lay.metas, t.tables, t.sc.xrot, w.place_expert, w.place_count, w.place_members, w.n_places }) |v| a.add(v);
+        a.add(u(p));
+        a.add(u(routed_slots));
+        for ([_]u64{ w.raw, t.sc.act, w.ready_gu }) |v| a.add(v);
+        a.add(u(d));
+        a.add(u(i));
+        a.add(limit);
+        a.add(@as(u32, act_mode));
+        try launchPdl(k.gu[b - 3], s, .{ DwScratch.places(r, e), i / 16 }, 256, &a);
+    }
+}
+
+/// The decode-window kernels' second stage, after the shared expert wrote sc.shared: down per bit width into sc.ey
+/// fp32 [r, 6, D], each (row, 128 columns) combined by its last arriver into out fp32 [r, D] as `combine` does (a row
+/// without a valid pick by the first launch: fma(w_6, shared, 0)).
+pub fn dwDown(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, wts: u64, out: u64, r: usize) !void {
+    const k = t.k.dw orelse return error.Tfq3DwNotLoaded;
+    const w = t.dw orelse return error.Tfq3DwNotLoaded;
+    const d: usize = lay.dims;
+    const i: usize = lay.inter;
+    const e: usize = lay.experts;
+    if (r == 0 or r > w.rows or r > t.sc.rows) return error.Tfq3RowsOverScratch;
+    if (!dwShapeOk(d, i, e)) return error.UnsupportedShape;
+    const p = r * routed_slots;
+    const bands = d / 128;
+    var first: u32 = 1;
+    for (3..6) |b| {
+        if (lay.bits_hist[b] == 0) continue;
+        var a: cuda.Args = .{};
+        for ([_]u64{ lay.words, lay.scales, lay.metas, t.tables, t.sc.act, w.place_expert, w.place_count, w.place_members, w.n_places }) |v| a.add(v);
+        a.add(u(p));
+        a.add(u(routed_slots));
+        a.add(t.sc.ey);
+        a.add(u(d));
+        a.add(u(i));
+        a.add(pick);
+        a.add(wts);
+        a.add(u(routed_slots + 1));
+        a.add(u(e));
+        for ([_]u64{ t.sc.shared, out, w.ready_dn }) |v| a.add(v);
+        a.add(u(r));
+        a.add(w.row_need);
+        a.add(first);
+        try launchPdl(k.down[b - 3], s, .{ @max(DwScratch.places(r, e), r), (bands + dw_bands_per_block - 1) / dw_bands_per_block }, 768, &a);
+        first = 0;
+    }
+    if (first == 1) return error.Tfq3NoWidths; // a layer without experts: nothing would write out
 }
 
 /// The routed slots 0..5 of `r` rows into t.sc.ey: x bf16 [r, D] (row stride x_stride), pick int32 [r, 7].
@@ -502,7 +680,13 @@ pub fn sharedPrompt(t: *const Engine, ex: *const exl3_experts.Kernels, s: cuda.S
 /// A TFQ3 layer's MoE partial: routed slots, the shared expert (decode window or prompt path, as production's call for
 /// these rows would take), the combine into `out`.
 pub fn moe(t: *const Engine, caller: Caller, ex: *const exl3_experts.Kernels, s: cuda.Stream, lay: Layer, group: weights.Experts, window: bool, xsd: exl3_experts.DecodeScratch, xs: ?exl3_experts.Scratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) !void {
-    if (t.trace) |tr| tr.note(caller, lay.index, r, perSlot(t, r));
+    if (t.trace) |tr| tr.note(caller, lay.index, r, routedPath(t, window, r));
+    if (useDw(t, window, r)) {
+        try dwGateUp(t, s, lay, x, x_stride, pick, r, limit);
+        try sharedDecode(t, ex, s, group, xsd, x, x_stride, r, limit);
+        try dwDown(t, s, lay, pick, wts, out, r);
+        return;
+    }
     try routed(t, s, lay, x, x_stride, pick, r, limit);
     if (window) {
         try sharedDecode(t, ex, s, group, xsd, x, x_stride, r, limit);
@@ -533,6 +717,24 @@ pub fn allocScratch(d: *const cuda.Driver, rows: usize, dims: usize, inter: usiz
     @memset(zeros, 0);
     try bufs[4].upload(0, std.mem.sliceAsBytes(zeros));
     // the uploads above are the legacy stream's: done before any kernel of a non-blocking stream reads them
+    try d.check(d.api.cuCtxSynchronize(), "cuCtxSynchronize");
+    return sc;
+}
+
+/// Device buffers for a DwScratch of `rows` rows, every byte zero (the ready counters must start at zero); the caller
+/// frees `bufs`.
+pub fn allocDwScratch(d: *const cuda.Driver, rows: usize, dims: usize, inter: usize, experts: usize, bufs: *[8]cuda.DeviceBuffer) !DwScratch {
+    const sz = DwScratch.sizes(rows, dims, inter, experts);
+    var sc: DwScratch = undefined;
+    sc.rows = rows;
+    var made: usize = 0;
+    errdefer for (bufs[0..made]) |*b| b.free();
+    inline for (DwScratch.fields, 0..) |f, j| {
+        bufs[j] = try cuda.DeviceBuffer.alloc(d, sz[j]);
+        made += 1;
+        try bufs[j].fill8(0, null);
+        @field(sc, f) = bufs[j].ptr;
+    }
     try d.check(d.api.cuCtxSynchronize(), "cuCtxSynchronize");
     return sc;
 }
@@ -605,6 +807,26 @@ test "TFPW header checks: layer, rank tag, shape, bounds" {
     var a2: Loaded = .{};
     a2.add(8, h);
     try std.testing.expect(a2.finish(sha) != a0.digest);
+}
+
+test "TF_DS_TFQ3_DW and the decode-window kernels' shapes and scratch" {
+    try std.testing.expect(try parseDw("1"));
+    try std.testing.expect(!try parseDw("0"));
+    try std.testing.expect(!try parseDw(""));
+    for ([_][]const u8{ "2", "on", "true", " 1" }) |bad| try std.testing.expectError(error.BadTfq3Dw, parseDw(bad));
+    // DeepSeek-V4.1 TP2: D 5120 (40 tiles, 4 parts of 10), I 1152 (9 tiles, 3 parts of 3), 384 experts
+    try std.testing.expect(dwShapeOk(5120, 1152, 384));
+    try std.testing.expect(dwShapeOk(1024, 768, 7)); // the mixed-width fixture
+    try std.testing.expect(!dwShapeOk(640, 1152, 384)); // 5 tiles in 4 parts of 2: the last part empty
+    try std.testing.expect(dwShapeOk(5120, 1280, 384)); // 10 tiles in 3 parts of 4: the last part 2
+    try std.testing.expect(!dwShapeOk(5120, 512, 384)); // 4 tiles in 3 parts of 2: the last part empty
+    try std.testing.expect(!dwShapeOk(5120, 1152, 1025));
+    try std.testing.expect(!dwShapeOk(5100, 1152, 384));
+    // 128 rows: 384 places, members 384 x 768, raw 768 x 2 x 1152 fp32, counters 384 x 9 and 128 x 40
+    const sz = DwScratch.sizes(dw_rows, 5120, 1152, 384);
+    try std.testing.expectEqual([8]usize{ 1536, 1536, 1179648, 4, 512, 7077888, 13824, 20480 }, sz);
+    try std.testing.expectEqual(@as(usize, 6), DwScratch.places(1, 384));
+    try std.testing.expectEqual(@as(usize, 7), DwScratch.places(2, 7));
 }
 
 test "file names" {

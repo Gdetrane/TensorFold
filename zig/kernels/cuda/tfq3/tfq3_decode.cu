@@ -3,7 +3,7 @@
 // again from L2 / DRAM). Arithmetic as the bench file results/s6-decode/kernels/tfq3_dw.cu's v4 / v5 (bench_dw and
 // tests/dw_check.cu check this file against them and against PR #4986's per-(row, slot) kernels).
 //
-//   tf_tfq3d_prep          every block first zeroes the call's ready counters; block 0 groups the round's (row, slot)
+//   tf_tfq3d_prep_v2       every block first zeroes the call's ready counters; block 0 groups the round's (row, slot)
 //                          pairs by expert, one warp in pair order: places in
 //                          the order of each expert's first pair, members in pair order (a row may name an expert
 //                          twice: both pairs are members), and each row's valid picks into row_need [R]; blocks 1..
@@ -28,6 +28,8 @@
 // take device-scope acq_rel tickets. prep zeroes the call's ranges of both (n_gu = U * I/128, n_dn = R * D/128) before
 // anything else, so a chain cut short (an error between launches, round 18) leaves nothing for the next call; the last
 // arriver also resets its counter (relaxed atomic store), so a call that completes leaves them zero.
+// The _v2 suffix (round 19): prep took four more arguments in round 18 under the same name, and an image from before
+// would load and ignore them; the engine resolves only tf_tfq3d_prep_v2, so such an image fails to load in DW mode.
 // A row's result depends only on its own x, picks and weights (fixed K split, members on separate mma columns):
 // batched == solo bit for bit (tests/dw_check.cu checks it).
 #include "tfq3_common.cuh"
@@ -498,7 +500,7 @@ __device__ __forceinline__ void down_impl(
 
 extern "C" {
 
-__global__ void __launch_bounds__(256) tf_tfq3d_prep(
+__global__ void __launch_bounds__(256) tf_tfq3d_prep_v2(
     const __nv_bfloat16* __restrict__ x, uint32_t ldx, __half* __restrict__ x_rot, uint32_t dims, const int32_t* __restrict__ picks,
     uint32_t rows, uint32_t top_k, uint32_t pick_stride, uint32_t experts, uint32_t mstride, uint32_t* __restrict__ place_expert,
     uint32_t* __restrict__ place_count, uint32_t* __restrict__ place_members, uint32_t* __restrict__ n_places,

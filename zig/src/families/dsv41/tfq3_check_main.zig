@@ -133,6 +133,90 @@ fn inputs(rnd: std.Random, x: []u16, pick: []i32, wts: []f32, r: usize, n: usize
     }
 }
 
+/// Round 19 (Codex): --dw on the command line: omitted is off; a value must be exactly "0" or "1" (the engine's
+/// TF_DS_TFQ3_DW keeps its empty-as-off reading; a script that expands an empty variable into --dw is refused here).
+fn cliDw(v: ?[]const u8) !bool {
+    const text = v orelse return false;
+    if (text.len == 0) return error.BadTfq3Dw;
+    return tfq3.parseDw(text);
+}
+
+test "cliDw: omitted off, 0 / 1, empty and others refused" {
+    try std.testing.expect(!(try cliDw(null)));
+    try std.testing.expect(!(try cliDw("0")));
+    try std.testing.expect(try cliDw("1"));
+    try std.testing.expectError(error.BadTfq3Dw, cliDw(""));
+    try std.testing.expectError(error.BadTfq3Dw, cliDw("2"));
+    try std.testing.expectError(error.BadTfq3Dw, cliDw("true"));
+}
+
+/// Round 19 (Codex): production's reference calls never see a -1 routed id (its decode combine reads the slot's payload
+/// left in its scratch for one): each invalid routed slot of a row gets a valid expert < n that the row does not hold,
+/// with weight 0. fma(0, y, acc) = acc for a finite y, so production's out is the chain over the valid slots; y_q of such
+/// a slot is a real expert's output, never judged (validate skips T's invalid picks). T's call under test keeps the -1.
+fn refPicks(pick: []const i32, wts: []const f32, pp: []i32, pw: []f32, r: usize, n: usize) void {
+    @memcpy(pp[0 .. r * slots], pick[0 .. r * slots]);
+    @memcpy(pw[0 .. r * slots], wts[0 .. r * slots]);
+    for (0..r) |row| {
+        const cur = pp[row * slots ..][0..slots];
+        var next: usize = 0;
+        for (0..tfq3.routed_slots) |q| {
+            if (cur[q] >= 0 and cur[q] < n) continue;
+            while (true) : (next += 1) {
+                var held = false;
+                for (cur[0..tfq3.routed_slots]) |p| held = held or p == @as(i32, @intCast(next));
+                if (!held) break;
+            }
+            cur[q] = @intCast(next);
+            pw[row * slots + q] = 0;
+            next += 1;
+        }
+    }
+}
+
+fn upRefPicks(d: *const cuda.Driver, pick: []const i32, wts: []const f32, pp: []i32, pw: []f32, pp_d: u64, pw_d: u64, r: usize, n: usize) !void {
+    refPicks(pick, wts, pp, pw, r, n);
+    try up(d, pp_d, std.mem.sliceAsBytes(pp[0 .. r * slots]));
+    try up(d, pw_d, std.mem.sliceAsBytes(pw[0 .. r * slots]));
+}
+
+test "refPicks: invalid routed slots get distinct valid experts the row does not hold, weight 0; valid ones unchanged" {
+    const pick = [_]i32{ 3, -1, 0, -1, 7, -1, 16 } ++ [_]i32{ -1, -1, -1, -1, -1, -1, 16 } ++ [_]i32{ 1, 2, 3, 4, 5, 6, 16 };
+    const wts: [3 * slots]f32 = @splat(0.25);
+    var pp: [3 * slots]i32 = undefined;
+    var pw: [3 * slots]f32 = undefined;
+    refPicks(&pick, &wts, &pp, &pw, 3, 16);
+    try std.testing.expectEqualSlices(i32, &.{ 3, 1, 0, 2, 7, 4, 16 }, pp[0..slots]);
+    try std.testing.expectEqualSlices(f32, &.{ 0.25, 0, 0.25, 0, 0.25, 0, 0.25 }, pw[0..slots]);
+    try std.testing.expectEqualSlices(i32, &.{ 0, 1, 2, 3, 4, 5, 16 }, pp[slots..][0..slots]);
+    try std.testing.expectEqualSlices(f32, &.{ 0, 0, 0, 0, 0, 0, 0.25 }, pw[slots..][0..slots]);
+    try std.testing.expectEqualSlices(i32, pick[2 * slots ..][0..slots], pp[2 * slots ..][0..slots]);
+    try std.testing.expectEqualSlices(f32, wts[2 * slots ..][0..slots], pw[2 * slots ..][0..slots]);
+    try std.testing.expectEqual(@as(i32, -1), pick[1]); // the caller's picks (T's) untouched
+}
+
+/// Round 19 (Codex): one sampled row of the rows-alone check, judged on its own (never by totals across rows). The
+/// routed slots must equal the batch's bit for bit; T's out row must equal the batch's unless production itself is not
+/// row-invariant there: its shared output alone (an EXL3 call, T's slot 6) differs from the batch's AND production's out
+/// row alone differs from its batch's.
+fn soloRowOk(routed_bad: usize, shared_eq: bool, out_eq: bool, p_out_eq: bool) bool {
+    if (routed_bad != 0) return false;
+    if (out_eq) return true;
+    return !shared_eq and !p_out_eq;
+}
+
+test "soloRowOk: judged row by row, T held to production's own row invariance" {
+    try std.testing.expect(soloRowOk(0, true, true, true));
+    try std.testing.expect(!soloRowOk(1, true, true, true)); // a routed slot differs
+    try std.testing.expect(!soloRowOk(0, true, false, true)); // same shared, out differs: T's own fault
+    try std.testing.expect(!soloRowOk(0, true, false, false)); // same shared, out differs, even if production's differs
+    try std.testing.expect(!soloRowOk(0, false, false, true)); // shared differs but production's out row does not
+    try std.testing.expect(soloRowOk(0, false, false, false)); // production not row-invariant there either
+    try std.testing.expect(soloRowOk(0, false, true, false));
+    // Codex's counterexample: row A shared differs and out equal, row B shared equal and out wrong: B fails on its own
+    try std.testing.expect(soloRowOk(0, false, true, true) and !soloRowOk(0, true, false, true));
+}
+
 /// Routed picks of a decode round whose consecutive rows share experts (results/s6-decode/bench/share_picks.h's rule,
 /// another generator): rows in groups of 4 (one reply's token and drafts); row 0 of a group draws six distinct experts;
 /// row r > 0 takes, for each slot, with probability `share` an expert of row r-1 it does not hold yet, else a uniform
@@ -366,6 +450,20 @@ fn readFile(gpa: std.mem.Allocator, io: std.Io, path: []const u8) ![]align(16) u
     return std.Io.Dir.cwd().readFileAllocOptions(io, path, gpa, .limited(1 << 28), .@"16", null);
 }
 
+/// Round 19 (Codex): kernels mode writes into a new or empty directory only.
+fn freshOutDir(io: std.Io, path: []const u8) !void {
+    var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |e| switch (e) {
+        error.FileNotFound => return std.Io.Dir.cwd().createDirPath(io, path),
+        else => return e,
+    };
+    defer dir.close(io);
+    var it = dir.iterate();
+    if (try it.next(io)) |entry| {
+        std.debug.print("--out {s} is not empty ({s}): give a new or empty directory\n", .{ path, entry.name });
+        return error.OutDirNotEmpty;
+    }
+}
+
 fn writeFile(io: std.Io, dir: []const u8, name: []const u8, bytes: []const u8) !void {
     var pb: [1024]u8 = undefined;
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&pb, "{s}/{s}", .{ dir, name }), .data = bytes });
@@ -418,7 +516,9 @@ fn kernels(gpa: std.mem.Allocator, io: std.Io, a: *const Args) !void {
     const rows = try a.rows(gpa, "1,4,16,17,64,256");
     defer gpa.free(rows);
     const iters = try a.int("iters", 20);
+    if (iters == 0) return error.BadIters; // round 19: a run that times nothing is refused
     const out_dir = try a.need("out");
+    try freshOutDir(io, out_dir); // round 19: no dump of an earlier run can stand in for this one's
     const tfpw = try a.need("tfpw");
     const rank: usize = if (a.get("rank")) |v| try std.fmt.parseInt(usize, v, 10) else if (std.mem.indexOf(u8, tfpw, "rank1") != null) 1 else 0;
     var max_r: usize = 0;
@@ -450,7 +550,7 @@ fn kernels(gpa: std.mem.Allocator, io: std.Io, a: *const Args) !void {
     const sc = try tfq3.allocScratch(d, max_r, lay.dims, lay.inter, lay.experts, &sbufs);
     defer for (&sbufs) |*b| b.free();
     var t: tfq3.Engine = .{ .k = &k, .tables = tables, .slot_rows = tfq3.default_slot_rows, .sc = sc };
-    const want_dw = try tfq3.parseDw(a.get("dw") orelse "0"); // 0 or 1, as the engine reads TF_DS_TFQ3_DW
+    const want_dw = try cliDw(a.get("dw")); // round 19: omitted = 0; given: exactly 0 or 1 (an empty value is refused)
     var dbufs: [8]cuda.DeviceBuffer = undefined;
     if (want_dw) {
         try k.loadDw();
@@ -487,6 +587,8 @@ fn kernels(gpa: std.mem.Allocator, io: std.Io, a: *const Args) !void {
 
     var meta: std.ArrayList(u8) = .empty;
     defer meta.deinit(gpa);
+    var dw_rows: std.ArrayList(usize) = .empty;
+    defer dw_rows.deinit(gpa);
     try meta.print(gpa, "{{\"tfpw\": \"{s}\", \"rank\": {d}, \"layer\": {d}, \"experts\": {d}, \"rows\": [", .{ tfpw, rank, sub.layer, n_experts });
 
     for (rows, 0..) |r, ri| {
@@ -564,6 +666,7 @@ fn kernels(gpa: std.mem.Allocator, io: std.Io, a: *const Args) !void {
         const gd = firstDiff(out[0 .. r * D], out2[0 .. r * D]);
         check(gd == null and finite(out[0 .. r * D]), "rows {d}: graph replay on new inputs equals direct launches bit for bit ({s} path)", .{ r, if (r <= t.slot_rows) "per-slot" else "grouped" });
 
+        if (t.dw != null and r <= t.dw.?.rows) try dw_rows.append(gpa, r);
         if (t.dw != null and r <= t.dw.?.rows) try kernelsDw(d, io, sub_dir, stream, &t, lay, rnd, r, n_experts, iters, x, pick, wts, shared, ey_a, ey_b, out, out2, x_d, pick_d, wts_d, out_d, &ev0, &ev1);
 
         // times: each path alone, `iters` calls
@@ -579,6 +682,9 @@ fn kernels(gpa: std.mem.Allocator, io: std.Io, a: *const Args) !void {
         }
         std.debug.print("time rows {d}: per-slot {d:.3} ms, grouped {d:.3} ms (this GPU, experts 0..{d})\n", .{ r, ms[0], ms[1], n_experts - 1 });
     }
+    // round 19: the judge requires the decode-window dumps of exactly these rows when "dw" is true
+    try meta.print(gpa, "], \"dw\": {}, \"dw_rows\": [", .{t.dw != null});
+    for (dw_rows.items, 0..) |r, i| try meta.print(gpa, "{s}{d}", .{ if (i == 0) "" else ", ", r });
     try meta.print(gpa, "]}}\n", .{});
     try writeFile(io, out_dir, "meta.json", meta.items);
 }
@@ -718,6 +824,7 @@ fn seam(gpa: std.mem.Allocator, io: std.Io, a: *const Args) !void {
     const rows = try a.rows(gpa, "1,4,16,48,127,128,2048");
     defer gpa.free(rows);
     const iters = try a.int("iters", 10);
+    if (iters == 0) return error.BadIters; // round 19: a run that times nothing is refused
     const rank = try a.int("rank", 0);
     const layer = try a.int("layer", 0);
     const tq_dir = try a.need("tfq3-dir");
@@ -779,7 +886,7 @@ fn seam(gpa: std.mem.Allocator, io: std.Io, a: *const Args) !void {
     defer for (&sbufs) |*b| b.free();
     var t: tfq3.Engine = .{ .k = &k, .tables = tables, .slot_rows = tfq3.default_slot_rows, .sc = tsc };
     // --dw 1: the decode-window kernels at decode-window rows, as the server with TF_DS_TFQ3_DW=1 (128 rows of scratch)
-    const want_dw = try tfq3.parseDw(a.get("dw") orelse "0"); // 0 or 1, as the engine reads TF_DS_TFQ3_DW
+    const want_dw = try cliDw(a.get("dw")); // round 19: omitted = 0; given: exactly 0 or 1 (an empty value is refused)
     var dbufs: [8]cuda.DeviceBuffer = undefined;
     if (want_dw) {
         if (!tfq3.dwShapeOk(lay.dims, lay.inter, lay.experts)) return error.Tfq3DwShape;
@@ -816,6 +923,8 @@ fn seam(gpa: std.mem.Allocator, io: std.Io, a: *const Args) !void {
     const pick_d = try pool.take(max_r * slots * 4);
     const wts_d = try pool.take(max_r * slots * 4);
     const w1_d = try pool.take(max_r * slots * 4);
+    const pick_pd = try pool.take(max_r * slots * 4); // round 19: production's reference picks (pRefPicks)
+    const wts_pd = try pool.take(max_r * slots * 4);
     const out_p = try pool.take(max_r * D * 4);
     const out_t = try pool.take(max_r * D * 4);
     const x = try gpa.alloc(u16, max_r * D);
@@ -826,6 +935,10 @@ fn seam(gpa: std.mem.Allocator, io: std.Io, a: *const Args) !void {
     defer gpa.free(wts);
     const hot = try gpa.alloc(f32, max_r * slots);
     defer gpa.free(hot);
+    const pick_p = try gpa.alloc(i32, max_r * slots);
+    defer gpa.free(pick_p);
+    const wts_p = try gpa.alloc(f32, max_r * slots);
+    defer gpa.free(wts_p);
     const ref = try gpa.alloc(f32, max_r * D);
     defer gpa.free(ref);
     const got_out = try gpa.alloc(f32, max_r * D);
@@ -846,7 +959,7 @@ fn seam(gpa: std.mem.Allocator, io: std.Io, a: *const Args) !void {
     if (!(share >= 0 and share <= 1)) return error.BadShare;
     const max_sets = 8;
     const sets = try a.int("sets", max_sets);
-    if (sets == 0) return error.BadSets;
+    if (sets == 0 or sets > max_sets) return error.BadSets; // round 19: 1..8, never capped quietly
     const set_pick_d = try pool.take(max_sets * max_r * slots * 4);
     const set_wts_d = try pool.take(max_sets * max_r * slots * 4);
     const out_s = try pool.take(max_r * D * 4); // the shared-alone, combine and rows-alone checks' output (not T's out_t)
@@ -915,7 +1028,8 @@ fn seam(gpa: std.mem.Allocator, io: std.Io, a: *const Args) !void {
         try up(d, x_d, std.mem.sliceAsBytes(x[0 .. r * D]));
         try up(d, pick_d, std.mem.sliceAsBytes(pick[0 .. r * slots]));
         try up(d, wts_d, std.mem.sliceAsBytes(wts[0 .. r * slots]));
-        try Ref.run(d, &exk, stream, full, window, xsd, xs, x_d, pick_d, wts_d, w1_d, out_p, r, ref, ys, hot);
+        try upRefPicks(d, pick, wts, pick_p, wts_p, pick_pd, wts_pd, r, c.experts);
+        try Ref.run(d, &exk, stream, full, window, xsd, xs, x_d, pick_pd, wts_pd, w1_d, out_p, r, ref, ys, hot);
 
         // 1. the shared expert alone (T's call) must be y_6, bit for bit
         try memset32(d, t.sc.shared, nan, r * D);
@@ -980,7 +1094,8 @@ fn seam(gpa: std.mem.Allocator, io: std.Io, a: *const Args) !void {
             try up(d, x_d, std.mem.sliceAsBytes(x[0 .. r * D]));
             try up(d, pick_d, std.mem.sliceAsBytes(pick[0 .. r * slots]));
             try up(d, wts_d, std.mem.sliceAsBytes(wts[0 .. r * slots]));
-            try Ref.run(d, &exk, stream, full, window, xsd, xs, x_d, pick_d, wts_d, w1_d, out_p, r, ref, ys, hot);
+            try upRefPicks(d, pick, wts, pick_p, wts_p, pick_pd, wts_pd, r, c.experts);
+            try Ref.run(d, &exk, stream, full, window, xsd, xs, x_d, pick_pd, wts_pd, w1_d, out_p, r, ref, ys, hot);
             try Poison.all(d, &t, out_t, r);
             try exec.launchOn(stream);
             try stream.synchronize();
@@ -1003,7 +1118,8 @@ fn seam(gpa: std.mem.Allocator, io: std.Io, a: *const Args) !void {
                 try up(d, x_d, std.mem.sliceAsBytes(x[0 .. r * D]));
                 try up(d, pick_d, std.mem.sliceAsBytes(pick[0 .. r * slots]));
                 try up(d, wts_d, std.mem.sliceAsBytes(wts[0 .. r * slots]));
-                try Ref.run(d, &exk, stream, full, window, xsd, xs, x_d, pick_d, wts_d, w1_d, out_p, r, ref, ys, hot);
+                try upRefPicks(d, pick, wts, pick_p, wts_p, pick_pd, wts_pd, r, c.experts);
+                try Ref.run(d, &exk, stream, full, window, xsd, xs, x_d, pick_pd, wts_pd, w1_d, out_p, r, ref, ys, hot);
                 try Poison.all(d, &t, out_t, r);
                 try exec.launchOn(stream);
                 try stream.synchronize();
@@ -1019,23 +1135,28 @@ fn seam(gpa: std.mem.Allocator, io: std.Io, a: *const Args) !void {
         }
 
         // 6. (round 18) rows alone against the batch, at decode-window rows: T's routed slots, shared output and out for
-        //    rows 0, 1, r/2 and r-1 run as 1-row calls (row 1 without a valid routed pick); bit for bit where the 1-row
-        //    call takes the batch's routed path (else reported only); production's out alone against its batch, for
-        //    reference (T's out can equal only where its shared output, production's EXL3 call, does)
+        //    rows 0, 1, r/2 and r-1 run as 1-row calls (row 1 without a valid routed pick); judged where the 1-row call
+        //    takes the batch's routed path (else reported only). Round 19 (Codex): judged row by row (soloRowOk), never
+        //    by totals: on every sampled row the routed slots equal the batch's bit for bit, and T's out row equals the
+        //    batch's unless production itself differs there (its shared output alone, an EXL3 call, differs from the
+        //    batch's AND production's own out row alone differs from its batch's): T is held to production's own row
+        //    invariance, row by row
         if (window and r > 1) {
             inputs(rnd, x, pick, wts, r, c.experts, @intCast(c.experts));
             for (0..tfq3.routed_slots) |q| pick[1 * slots + q] = -1;
             try up(d, x_d, std.mem.sliceAsBytes(x[0 .. r * D]));
             try up(d, pick_d, std.mem.sliceAsBytes(pick[0 .. r * slots]));
             try up(d, wts_d, std.mem.sliceAsBytes(wts[0 .. r * slots]));
+            try upRefPicks(d, pick, wts, pick_p, wts_p, pick_pd, wts_pd, r, c.experts);
             try Poison.all(d, &t, out_t, r);
             try tfq3.moe(&t, caller, &exk, stream, lay, sh, window, xsd, xs, x_d, D, pick_d, wts_d, out_t, r, limit);
-            try P.pcall(&exk, stream, full, window, xsd, xs, x_d, pick_d, wts_d, out_p, r);
+            try P.pcall(&exk, stream, full, window, xsd, xs, x_d, pick_pd, wts_pd, out_p, r);
             try stream.synchronize();
             const tb = try Poison.get(d, &t, out_t, r, t_ey, t_sh, t_out);
             try down(d, std.mem.sliceAsBytes(ref[0 .. r * D]), out_p);
             const same_path = tfq3.routedPath(&t, true, 1) == tfq3.routedPath(&t, window, r);
             var bad = [4]usize{ 0, 0, 0, 0 }; // routed slots, shared, out (T), out (P)
+            var rows_failed: usize = 0; // rows soloRowOk refuses
             const solo_rows = [_]usize{ 0, 1, r / 2, r - 1 };
             for (solo_rows) |sr| {
                 const xo = x_d + sr * D * 2;
@@ -1045,26 +1166,34 @@ fn seam(gpa: std.mem.Allocator, io: std.Io, a: *const Args) !void {
                 try tfq3.moe(&t, .round, &exk, stream, lay, sh, true, xsd, xs, xo, D, po, wo, out_s, 1, limit);
                 try stream.synchronize();
                 const t1 = try Poison.get(d, &t, out_s, 1, g_ey, g_sh, g_out);
+                var routed_bad: usize = 0;
                 for (0..tfq3.routed_slots) |q| {
                     const e = pick[sr * slots + q];
                     if (e < 0 or e >= c.experts) continue;
-                    if (firstDiff(t1.ey[q * D ..][0..D], tb.ey[(sr * tfq3.routed_slots + q) * D ..][0..D]) != null) bad[0] += 1;
+                    if (firstDiff(t1.ey[q * D ..][0..D], tb.ey[(sr * tfq3.routed_slots + q) * D ..][0..D]) != null) routed_bad += 1;
                 }
-                if (firstDiff(t1.shared[0..D], tb.shared[sr * D ..][0..D]) != null) bad[1] += 1;
-                if (firstDiff(t1.out[0..D], tb.out[sr * D ..][0..D]) != null) bad[2] += 1;
-                try P.pcall(&exk, stream, full, true, xsd, xs, xo, po, wo, out_s, 1);
+                const shared_eq = firstDiff(t1.shared[0..D], tb.shared[sr * D ..][0..D]) == null;
+                const out_eq = firstDiff(t1.out[0..D], tb.out[sr * D ..][0..D]) == null;
+                try P.pcall(&exk, stream, full, true, xsd, xs, xo, pick_pd + sr * slots * 4, wts_pd + sr * slots * 4, out_s, 1);
                 try stream.synchronize();
                 try down(d, std.mem.sliceAsBytes(got_out[0..D]), out_s);
-                if (firstDiff(got_out[0..D], ref[sr * D ..][0..D]) != null) bad[3] += 1;
+                const p_out_eq = firstDiff(got_out[0..D], ref[sr * D ..][0..D]) == null;
+                bad[0] += routed_bad;
+                bad[1] += @intFromBool(!shared_eq);
+                bad[2] += @intFromBool(!out_eq);
+                bad[3] += @intFromBool(!p_out_eq);
+                const row_ok = soloRowOk(routed_bad, shared_eq, out_eq, p_out_eq);
+                rows_failed += @intFromBool(!row_ok);
+                std.debug.print("rows {d} ({s}): row {d} alone vs the batch: T routed slots differing {d}, shared {s}, out {s}; production's out {s}: {s}\n", .{ r, kind, sr, routed_bad, if (shared_eq) "equal" else "differs", if (out_eq) "equal" else "differs", if (p_out_eq) "equal" else "differs", if (row_ok) "ok" else "NOT row-invariant" });
             }
-            std.debug.print("rows {d} ({s}): rows 0, 1, {d}, {d} alone vs the batch: T routed slots differing {d}, shared outputs {d}, out rows {d}; production's out rows {d}{s}\n", .{ r, kind, r / 2, r - 1, bad[0], bad[1], bad[2], bad[3], if (same_path) "" else " (the 1-row call takes another routed path: reported only)" });
-            if (same_path) check(bad[0] == 0 and bad[2] <= bad[1], "rows {d} ({s}): rows alone equal the batch: routed slots bit for bit, out bit for bit wherever the shared output is", .{ r, kind });
+            std.debug.print("rows {d} ({s}): rows 0, 1, {d}, {d} alone vs the batch: T routed slots differing {d}, shared outputs {d}, out rows {d}; production's out rows {d}; rows failing {d}{s}\n", .{ r, kind, r / 2, r - 1, bad[0], bad[1], bad[2], bad[3], rows_failed, if (same_path) "" else " (the 1-row call takes another routed path: reported only)" });
+            if (same_path) check(rows_failed == 0, "rows {d} ({s}): rows alone equal the batch, row by row: routed slots bit for bit, out bit for bit unless production's own row differs alone", .{ r, kind });
         }
         // times of one layer's MoE on this rank (round 18: on `sets` pick sets of the same share for both arms, cycled
         // call by call; the mean of `iters` calls between two events): P's call, T's (routed + shared + combine), and
         // T's routed part without the shared expert (the decode-window kernels' two stages with their combine, or the
         // per-slot / grouped routed launches alone)
-        const n_sets = @min(sets, max_sets);
+        const n_sets = sets;
         for (0..n_sets) |si| {
             sharePicks(rnd, pick, wts, r, c.experts, @intCast(c.experts), share);
             try up(d, set_pick_d + si * max_r * slots * 4, std.mem.sliceAsBytes(pick[0 .. r * slots]));

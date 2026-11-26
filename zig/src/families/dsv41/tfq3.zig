@@ -13,7 +13,7 @@
 //!      slot order, into the partial `out` [R, D] that the ranks gather.
 //! With TF_DS_TFQ3_DW=1 a call its caller runs as a decode window (the shared expert through EXL3's decode window,
 //! up to dw_rows rows) takes the decode-window kernels instead (tfq3_decode.cu, s6-decode v6), each distinct expert
-//! decoded once a pass of up to 8 member rows: tf_tfq3d_prep (the call's ready counters zeroed, pairs grouped by expert,
+//! decoded once a pass of up to 8 member rows: tf_tfq3d_prep_v2 (the call's ready counters zeroed, pairs grouped by expert,
 //! x rotated), gate / up / SwiGLU per bit width the layer
 //! has, the shared expert as in 2, then down per bit width, whose last arriver for a (row, 128 columns) writes 3's
 //! combine (the same fma chain) into `out`; every launch a programmatic dependent (PDL).
@@ -266,7 +266,7 @@ pub const Kernels = struct {
     dw: ?DwKernels = null, // TF_DS_TFQ3_DW: resolved by loadDw only, so the switch off loads an image without them
 
     pub const DwKernels = struct {
-        prep: cuda.Function, // tf_tfq3d_prep
+        prep: cuda.Function, // tf_tfq3d_prep_v2
         gu: [3]cuda.Function, // tf_tfq3d_gu_b3, _b4, _b5
         down: [3]cuda.Function, // tf_tfq3d_down_b3, _b4, _b5
     };
@@ -286,11 +286,12 @@ pub const Kernels = struct {
         };
     }
 
-    /// The decode-window kernels from the same image (error if the image predates them).
+    /// The decode-window kernels from the same image (error if the image predates them: prep is resolved as
+    /// tf_tfq3d_prep_v2, the round-18 arguments, so an image from before round 18 fails here rather than run the old prep).
     pub fn loadDw(k: *Kernels) !void {
         const m = k.module;
         k.dw = .{
-            .prep = try m.function("tf_tfq3d_prep"),
+            .prep = try m.function("tf_tfq3d_prep_v2"),
             .gu = .{ try m.function("tf_tfq3d_gu_b3"), try m.function("tf_tfq3d_gu_b4"), try m.function("tf_tfq3d_gu_b5") },
             .down = .{ try m.function("tf_tfq3d_down_b3"), try m.function("tf_tfq3d_down_b4"), try m.function("tf_tfq3d_down_b5") },
         };
@@ -534,7 +535,7 @@ pub fn routedPath(t: *const Engine, window: bool, r: usize) Path {
     return if (perSlot(t, r)) .slot else .grouped;
 }
 
-/// The decode-window kernels' first stage: tf_tfq3d_prep (this call's ready counters zeroed, the round's (row, slot)
+/// The decode-window kernels' first stage: tf_tfq3d_prep_v2 (this call's ready counters zeroed, the round's (row, slot)
 /// pairs grouped by expert into the DwScratch, x bf16 [r, D] (row stride x_stride) rotated into sc.xrot), then gate /
 /// up / SwiGLU into sc.act, one launch for each bit width the layer has (3, 4, 5 in that order).
 pub fn dwGateUp(t: *const Engine, s: cuda.Stream, lay: Layer, x: u64, x_stride: usize, pick: u64, r: usize, limit: f32) !void {

@@ -46,6 +46,7 @@ namespace tfq3d {
 #define TFQ3D_CAT3(a, b, c) a##b##c
 #define TFQ3D_XCAT3(a, b, c) TFQ3D_CAT3(a, b, c)
 #define TFQ3D_DN_NAME(bits) TFQ3D_XCAT3(tf_tfq3d_down_k, TFQ3D_DN_KS, _b##bits)
+#define TFQ3D_DN_FUSED_NAME TFQ3D_XCAT3(tf_tfq3d_down_k, TFQ3D_DN_KS, _fused)
 #ifndef TFQ3D_DN_MINB
 #define TFQ3D_DN_MINB (TFQ3D_DN_KS == 1 ? 3 : 1)   // down blocks an SM the registers must allow
 #endif
@@ -231,7 +232,7 @@ __device__ __forceinline__ uint32_t mma_src(uint32_t lane) {
     return (t & 1u) | ((g & 3u) << 1) | ((t >> 1) << 3) | ((g >> 2) << 4);
 }
 
-template <uint32_t BITS>
+template <uint32_t BITS, bool DOUBLE_BUF = true>
 __device__ __forceinline__ void mv(const uint32_t* __restrict__ w_base, const __half* __restrict__ sc_base, uint32_t bc0,
                                     uint32_t bc1, const uint32_t* lut, const uint2* c64, const __half* __restrict__ xm,
                                     uint32_t lane, const uint32_t (&w0)[BITS * 2u], uint32_t st0, float (&acc)[4]) {
@@ -240,11 +241,16 @@ __device__ __forceinline__ void mv(const uint32_t* __restrict__ w_base, const __
     const uint32_t src = mma_src(lane), boff = (lane & 3u) * 4u;
     uint32_t st = st0;
     acc[0] = acc[1] = acc[2] = acc[3] = 0.0f;
-    uint32_t wc[NW], wn[NW];
+    uint32_t wc[NW];
 #pragma unroll
     for (uint32_t i = 0u; i < NW; ++i) wc[i] = w0[i];
     for (uint32_t bc = bc0; bc < bc1; ++bc) {
-        if (bc + 1u < bc1) ldw<BITS>(w_base, bc + 1u, lane, wn);
+        uint32_t wn[DOUBLE_BUF ? NW : 1u];
+        if constexpr (DOUBLE_BUF) {
+            if (bc + 1u < bc1) ldw<BITS>(w_base, bc + 1u, lane, wn);
+        } else {
+            if (bc > bc0) ldw<BITS>(w_base, bc, lane, wc);
+        }
         const float sc = __half2float(__ldg(&sc_base[bc]));
         float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         __half2 q0a, q0b, q1a, q1b;
@@ -281,8 +287,10 @@ __device__ __forceinline__ void mv(const uint32_t* __restrict__ w_base, const __
 #undef TFQ3DW_MMA
 #pragma unroll
         for (int i = 0; i < 4; ++i) acc[i] = fmaf(d[i], sc, acc[i]);
+        if constexpr (DOUBLE_BUF) {
 #pragma unroll
-        for (uint32_t i = 0u; i < NW; ++i) wc[i] = wn[i];
+            for (uint32_t i = 0u; i < NW; ++i) wc[i] = wn[i];
+        }
     }
 }
 
@@ -513,6 +521,267 @@ __device__ __forceinline__ void down_impl(
     }
 }
 
+template <uint32_t BITS, bool DOUBLE_BUF>
+__device__ __forceinline__ void gu_stage(
+    const uint32_t* __restrict__ W, const __half* __restrict__ scales, const Tfq3ExpertMeta& em,
+    const Tfq3Tables* __restrict__ T, const __half* __restrict__ X_rot, uint32_t cnt,
+    const uint32_t* __restrict__ mem, uint32_t slot_stride, float* __restrict__ raw,
+    uint32_t dims, uint32_t inter, uint32_t strip, uint32_t br, uint32_t sg, uint32_t mat,
+    uint32_t warp, uint32_t lane, uint32_t ks, uint32_t sl,
+    float (&part)[kGuSPB][kGuKP][4][32], uint32_t* s_lut, uint2* s_c64) {
+    constexpr int KS = kGuKS;
+    constexpr uint32_t wpb = BITS * 2u;
+    const uint32_t n_bc = dims >> 7, kp = (n_bc + KS - 1) / KS;
+    const uint32_t bc0 = min(ks * kp, n_bc), bc1 = min(bc0 + kp, n_bc);
+    const uint32_t* w = W + (mat ? em.up_word_off : em.gate_word_off) + static_cast<uint64_t>(strip) * n_bc * wpb * 32ull;
+    const __half* scp = scales + (mat ? em.up_sc_off : em.gate_sc_off) + static_cast<uint64_t>(br) * n_bc;
+    uint32_t w0[wpb];
+    if (bc0 < bc1) ldw<BITS>(w, bc0, lane, w0);
+    const uint32_t st0 = tfq3_init_st<BITS>(w, bc0, lane);
+    l2_prefetch<wpb>(w, bc0 + 1u, bc1, lane);
+    load_tables<BITS>(T, s_lut, s_c64, threadIdx.x, blockDim.x);
+    __syncthreads();
+    const uint32_t g = lane >> 2, t = lane & 3u;
+    for (uint32_t c0 = 0; c0 < cnt; c0 += kMMA) {
+        const uint32_t mc = min(static_cast<uint32_t>(kMMA), cnt - c0);
+        const __half* xm = g < mc ? X_rot + static_cast<uint64_t>(mem[c0 + g] / slot_stride) * dims : nullptr;
+        float acc[4];
+        mv<BITS, DOUBLE_BUF>(w, scp, bc0, bc1, s_lut, s_c64, xm, lane, w0, st0, acc);
+        if (ks != 0) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) part[sl][ks - 1][i][lane] = acc[i];
+        }
+        __syncthreads();
+        if (ks == 0) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+#pragma unroll
+                for (int k = 0; k < KS - 1; ++k) acc[i] += part[sl][k][i][lane];
+            }
+#pragma unroll
+            for (uint32_t j = 0; j < 2u; ++j) {
+                const uint32_t m = 2u * t + j;
+                if (m < mc) {
+                    float* o = raw + (static_cast<uint64_t>(mem[c0 + m]) * 2u + mat) * inter + br * 128u + sg * 16u + g;
+                    o[0] = acc[j];
+                    o[8] = acc[2 + j];
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+__device__ __forceinline__ void gu_fused_impl(
+    const uint32_t* __restrict__ W, const __half* __restrict__ scales, const Tfq3ExpertMeta* __restrict__ metas,
+    const Tfq3Tables* __restrict__ T, const __half* __restrict__ X_rot, const uint32_t* __restrict__ place_expert,
+    const uint32_t* __restrict__ place_count, const uint32_t* __restrict__ place_members, const uint32_t* __restrict__ n_places,
+    uint32_t mstride, uint32_t slot_stride, float* __restrict__ raw, __half* __restrict__ act_rot, uint32_t* __restrict__ ready,
+    uint32_t dims, uint32_t inter, float lim, uint32_t act_mode) {
+    using namespace tfq3d;
+    constexpr int KS = kGuKS, SPB = kGuSPB;
+    __shared__ float part[SPB][kGuKP][4][32];
+    __shared__ uint32_t s_lut[1024];
+    __shared__ uint2 s_c64[64];
+    __shared__ uint32_t s_last;
+    pdl_wait();
+    const uint32_t place = blockIdx.x;
+    if (place >= n_places[0]) return;
+    const uint32_t per_mat = (inter >> 4) / SPB, mat = blockIdx.y / per_mat, sp = blockIdx.y - mat * per_mat;
+    const uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, ks = warp % KS, sl = warp / KS;
+    const uint32_t strip = sp * SPB + sl, br = strip >> 3, sg = strip & 7u;
+    const Tfq3ExpertMeta em = metas[place_expert[place]];
+    const uint32_t cnt = place_count[place];
+    const uint32_t* mem = place_members + static_cast<uint64_t>(place) * mstride;
+    if (em.b_bits == 3u) {
+        gu_stage<3u, true>(W, scales, em, T, X_rot, cnt, mem, slot_stride, raw, dims, inter, strip, br, sg, mat, warp, lane, ks, sl, part, s_lut, s_c64);
+    } else if (em.b_bits == 4u) {
+        gu_stage<4u, false>(W, scales, em, T, X_rot, cnt, mem, slot_stride, raw, dims, inter, strip, br, sg, mat, warp, lane, ks, sl, part, s_lut, s_c64);
+    } else {
+        gu_stage<5u, false>(W, scales, em, T, X_rot, cnt, mem, slot_stride, raw, dims, inter, strip, br, sg, mat, warp, lane, ks, sl, part, s_lut, s_c64);
+    }
+    const uint32_t nbands = inter >> 7, arrivals = 2u * 8u / SPB;
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        uint32_t* c = ready + static_cast<uint64_t>(place) * nbands + br;
+        const uint32_t old = ticket(c);
+        s_last = old == arrivals - 1u;
+        if (s_last) ticket_reset(c);
+    }
+    __syncthreads();
+    if (!s_last) return;
+    __threadfence();
+    const uint32_t r0 = br * 128u, nw = blockDim.x >> 5;
+    for (uint32_t m = warp; m < cnt; m += nw) {
+        const uint32_t p = mem[m];
+        const float* tg_g = raw + (static_cast<uint64_t>(p) * 2u + 0u) * inter + r0;
+        const float* tg_u = raw + (static_cast<uint64_t>(p) * 2u + 1u) * inter + r0;
+        float4 gv = make_float4(__ldcg(tg_g + lane), __ldcg(tg_g + lane + 32u), __ldcg(tg_g + lane + 64u), __ldcg(tg_g + lane + 96u));
+        float4 uv = make_float4(__ldcg(tg_u + lane), __ldcg(tg_u + lane + 32u), __ldcg(tg_u + lane + 64u), __ldcg(tg_u + lane + 96u));
+        tfq3_fwht128_simd4(gv, lane);
+        tfq3_fwht128_simd4(uv, lane);
+        float4 z;
+        z.x = tfq3_glu(gv.x * tfq3_sgn(0x9E3779B9u, r0 + lane + 0u), uv.x * tfq3_sgn(0x9E3779B9u, r0 + lane + 0u), lim, act_mode) * tfq3_sgn(0x12345678u, r0 + lane + 0u);
+        z.y = tfq3_glu(gv.y * tfq3_sgn(0x9E3779B9u, r0 + lane + 32u), uv.y * tfq3_sgn(0x9E3779B9u, r0 + lane + 32u), lim, act_mode) * tfq3_sgn(0x12345678u, r0 + lane + 32u);
+        z.z = tfq3_glu(gv.z * tfq3_sgn(0x9E3779B9u, r0 + lane + 64u), uv.z * tfq3_sgn(0x9E3779B9u, r0 + lane + 64u), lim, act_mode) * tfq3_sgn(0x12345678u, r0 + lane + 64u);
+        z.w = tfq3_glu(gv.w * tfq3_sgn(0x9E3779B9u, r0 + lane + 96u), uv.w * tfq3_sgn(0x9E3779B9u, r0 + lane + 96u), lim, act_mode) * tfq3_sgn(0x12345678u, r0 + lane + 96u);
+        tfq3_fwht128_simd4(z, lane);
+        __half* dst = act_rot + static_cast<uint64_t>(p) * inter + r0;
+        dst[lane + 0u] = __float2half(z.x);
+        dst[lane + 32u] = __float2half(z.y);
+        dst[lane + 64u] = __float2half(z.z);
+        dst[lane + 96u] = __float2half(z.w);
+    }
+}
+
+template <uint32_t BITS, bool DOUBLE_BUF>
+__device__ __forceinline__ void down_stage(
+    const uint32_t* __restrict__ W, const __half* __restrict__ scales, const Tfq3ExpertMeta& em,
+    const Tfq3Tables* __restrict__ T, const __half* __restrict__ act_rot, uint32_t cnt,
+    const uint32_t* __restrict__ mem, uint32_t top_k, uint32_t slot_stride, uint32_t shared_fused,
+    float* __restrict__ ey, uint32_t dims, uint32_t inter, const int32_t* __restrict__ picks,
+    const float* __restrict__ wts, uint32_t pick_stride, uint32_t routed_experts, float* __restrict__ shared,
+    float* __restrict__ out, uint32_t* __restrict__ ready, const uint32_t* __restrict__ row_need,
+    uint32_t br0, uint32_t br1, uint32_t nbands, uint32_t warp, uint32_t lane, uint32_t ks, uint32_t sg,
+    float (&part)[8][kDnKP][4][32], float (&tg_y)[kMMA][128], uint32_t* s_lut, uint2* s_c64, uint32_t* s_done) {
+    constexpr int KS = kDnKS;
+    constexpr uint32_t wpb = BITS * 2u;
+    const uint32_t n_bc = inter >> 7, kp = (n_bc + KS - 1) / KS;
+    const uint32_t bc0 = min(ks * kp, n_bc), bc1 = min(bc0 + kp, n_bc);
+    const uint32_t* wd = W + em.down_word_off + static_cast<uint64_t>(sg) * n_bc * wpb * 32ull;
+    const uint64_t band_words = 8ull * n_bc * wpb * 32ull;
+    uint32_t w0[wpb];
+    if (bc0 < bc1) ldw<BITS>(wd + br0 * band_words, bc0, lane, w0);
+    uint32_t st0 = tfq3_init_st<BITS>(wd + br0 * band_words, bc0, lane);
+    l2_prefetch<wpb>(wd + br0 * band_words, bc0 + 1u, bc1, lane);
+    for (uint32_t br = br0 + 1u; br < br1; ++br) l2_prefetch<wpb>(wd + br * band_words, bc0, bc1, lane);
+    load_tables<BITS>(T, s_lut, s_c64, threadIdx.x, blockDim.x);
+    __syncthreads();
+    const uint32_t g = lane >> 2, t = lane & 3u;
+    for (uint32_t br = br0; br < br1; ++br) {
+        const uint32_t r0 = br * 128u;
+        const uint32_t* w = wd + br * band_words;
+        const __half* scp = scales + em.down_sc_off + static_cast<uint64_t>(br) * n_bc;
+        if (br != br0) {
+            if (bc0 < bc1) ldw<BITS>(w, bc0, lane, w0);
+            st0 = tfq3_init_st<BITS>(w, bc0, lane);
+        }
+        for (uint32_t c0 = 0; c0 < cnt; c0 += kMMA) {
+            const uint32_t mc = min(static_cast<uint32_t>(kMMA), cnt - c0);
+            const __half* xm = g < mc ? act_rot + static_cast<uint64_t>(mem[c0 + g]) * inter : nullptr;
+            float acc[4];
+            mv<BITS, DOUBLE_BUF>(w, scp, bc0, bc1, s_lut, s_c64, xm, lane, w0, st0, acc);
+            if (ks != 0) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) part[sg][ks - 1][i][lane] = acc[i];
+            }
+            __syncthreads();
+            if (ks == 0) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+#pragma unroll
+                    for (int k = 0; k < KS - 1; ++k) acc[i] += part[sg][k][i][lane];
+                }
+#pragma unroll
+                for (uint32_t j = 0; j < 2u; ++j) {
+                    const uint32_t m = 2u * t + j;
+                    if (m < mc) { tg_y[m][sg * 16u + g] = acc[j]; tg_y[m][sg * 16u + g + 8u] = acc[2 + j]; }
+                }
+            }
+            __syncthreads();
+            for (uint32_t m = warp; m < mc; m += 8u * KS) {
+                float4 v = make_float4(tg_y[m][lane], tg_y[m][lane + 32u], tg_y[m][lane + 64u], tg_y[m][lane + 96u]);
+                tfq3_fwht128_simd4(v, lane);
+                const uint32_t pr = mem[c0 + m], row = pr / slot_stride, s = pr - row * slot_stride;
+                float* base = (s < top_k)
+                    ? (ey + (static_cast<uint64_t>(row) * top_k + s) * dims + r0)
+                    : (shared + static_cast<uint64_t>(row) * dims + r0);
+                if (s < top_k || (shared_fused && shared)) {
+                    base[lane + 0u] = v.x * tfq3_sgn(0x9E3779B9u, r0 + lane + 0u);
+                    base[lane + 32u] = v.y * tfq3_sgn(0x9E3779B9u, r0 + lane + 32u);
+                    base[lane + 64u] = v.z * tfq3_sgn(0x9E3779B9u, r0 + lane + 64u);
+                    base[lane + 96u] = v.w * tfq3_sgn(0x9E3779B9u, r0 + lane + 96u);
+                }
+            }
+            __syncthreads();
+            __threadfence();
+            __syncthreads();
+            if (threadIdx.x < mc) {
+                const uint32_t row = mem[c0 + threadIdx.x] / slot_stride, need = row_need[row];
+                uint32_t* c = ready + static_cast<uint64_t>(row) * nbands + br;
+                const uint32_t old = ticket(c);
+                s_done[threadIdx.x] = old == need - 1u;
+                if (old == need - 1u) ticket_reset(c);
+            }
+            __syncthreads();
+            for (uint32_t m = warp; m < mc; m += 8u * KS) {
+                if (!s_done[m]) continue;
+                __threadfence();
+                const uint32_t row = mem[c0 + m] / slot_stride;
+                const float* wr = wts + static_cast<uint64_t>(row) * pick_stride;
+                const int32_t* pk = picks + static_cast<uint64_t>(row) * pick_stride;
+                float a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                for (uint32_t q = 0; q < top_k; ++q) {
+                    if (!(pk[q] >= 0 && static_cast<uint32_t>(pk[q]) < routed_experts)) continue;
+                    const float* y = ey + (static_cast<uint64_t>(row) * top_k + q) * dims + r0 + lane;
+                    const float wq = wr[q];
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) a[i] = __fmaf_rn(wq, __ldcg(y + 32 * i), a[i]);
+                }
+                float* o = out + static_cast<uint64_t>(row) * dims + r0 + lane;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float sh = shared ? __ldcg(shared + static_cast<uint64_t>(row) * dims + r0 + lane + 32 * i) : 0.0f;
+                    o[32 * i] = __fmaf_rn(wr[top_k], sh, a[i]);
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+__device__ __forceinline__ void down_fused_impl(
+    const uint32_t* __restrict__ W, const __half* __restrict__ scales, const Tfq3ExpertMeta* __restrict__ metas,
+    const Tfq3Tables* __restrict__ T, const __half* __restrict__ act_rot, const uint32_t* __restrict__ place_expert,
+    const uint32_t* __restrict__ place_count, const uint32_t* __restrict__ place_members, const uint32_t* __restrict__ n_places,
+    uint32_t mstride, uint32_t top_k, uint32_t slot_stride, uint32_t shared_fused, float* __restrict__ ey, uint32_t dims,
+    uint32_t inter, const int32_t* __restrict__ picks, const float* __restrict__ wts, uint32_t pick_stride,
+    uint32_t routed_experts, float* __restrict__ shared, float* __restrict__ out, uint32_t* __restrict__ ready,
+    uint32_t rows, const uint32_t* __restrict__ row_need, uint32_t first) {
+    using namespace tfq3d;
+    constexpr int KS = kDnKS;
+    constexpr uint32_t BPB = TFQ3D_DN_BPB;
+    __shared__ float part[8][kDnKP][4][32];
+    __shared__ float tg_y[kMMA][128];
+    __shared__ uint32_t s_lut[1024];
+    __shared__ uint2 s_c64[64];
+    __shared__ uint32_t s_done[kMMA];
+    const uint32_t place = blockIdx.x;
+    const uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, ks = warp % KS, sg = warp / KS, nbands = dims >> 7;
+    const uint32_t br0 = blockIdx.y * BPB, br1 = min(br0 + BPB, nbands);
+    pdl_wait();
+    if (!shared_fused && first && place < rows && row_need[place] == 0u) {
+        const float w6 = wts[static_cast<uint64_t>(place) * pick_stride + top_k];
+        for (uint32_t br = br0; br < br1; ++br)
+            for (uint32_t c = threadIdx.x; c < 128u; c += blockDim.x) {
+                const uint64_t o = static_cast<uint64_t>(place) * dims + br * 128u + c;
+                out[o] = __fmaf_rn(w6, shared ? shared[o] : 0.0f, 0.0f);
+            }
+    }
+    if (place >= n_places[0]) return;
+    const Tfq3ExpertMeta em = metas[place_expert[place]];
+    const uint32_t cnt = place_count[place];
+    const uint32_t* mem = place_members + static_cast<uint64_t>(place) * mstride;
+    if (em.b_bits == 3u) {
+        down_stage<3u, true>(W, scales, em, T, act_rot, cnt, mem, top_k, slot_stride, shared_fused, ey, dims, inter, picks, wts, pick_stride, routed_experts, shared, out, ready, row_need, br0, br1, nbands, warp, lane, ks, sg, part, tg_y, s_lut, s_c64, s_done);
+    } else if (em.b_bits == 4u) {
+        down_stage<4u, false>(W, scales, em, T, act_rot, cnt, mem, top_k, slot_stride, shared_fused, ey, dims, inter, picks, wts, pick_stride, routed_experts, shared, out, ready, row_need, br0, br1, nbands, warp, lane, ks, sg, part, tg_y, s_lut, s_c64, s_done);
+    } else {
+        down_stage<5u, false>(W, scales, em, T, act_rot, cnt, mem, top_k, slot_stride, shared_fused, ey, dims, inter, picks, wts, pick_stride, routed_experts, shared, out, ready, row_need, br0, br1, nbands, warp, lane, ks, sg, part, tg_y, s_lut, s_c64, s_done);
+    }
+}
+
 
 }  // namespace tfq3d
 
@@ -648,6 +917,103 @@ __global__ void __launch_bounds__(TFQ3D_DN_THREADS, TFQ3D_DN_MINB) TFQ3D_DN_NAME
     const float* __restrict__ wts, uint32_t pick_stride, uint32_t experts, const float* __restrict__ shared,
     float* __restrict__ out, uint32_t* __restrict__ ready, uint32_t rows, const uint32_t* __restrict__ row_need, uint32_t first) {
     tfq3d::down_impl<5u>(W, scales, metas, T, act_rot, place_expert, place_count, place_members, n_places, mstride, top_k, ey, dims, inter, picks, wts, pick_stride, experts, shared, out, ready, rows, row_need, first);
+}
+
+__global__ void __launch_bounds__(256) tf_tfq3d_prep_v3(
+    const __nv_bfloat16* __restrict__ x, uint32_t ldx, __half* __restrict__ x_rot, uint32_t dims, const int32_t* __restrict__ picks,
+    uint32_t rows, uint32_t routed_slots, uint32_t pick_stride, uint32_t routed_experts, uint32_t shared_fused, uint32_t mstride,
+    uint32_t* __restrict__ place_expert, uint32_t* __restrict__ place_count, uint32_t* __restrict__ place_members,
+    uint32_t* __restrict__ n_places, uint32_t* __restrict__ row_need, uint32_t* __restrict__ ready_gu, uint32_t n_gu,
+    uint32_t* __restrict__ ready_dn, uint32_t n_dn) {
+    tfq3d::pdl_wait();
+#if TFQ3D_PREP_ZERO
+    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x, n = gridDim.x * blockDim.x; i < n_gu + n_dn; i += n) {
+        if (i < n_gu) ready_gu[i] = 0u;
+        else ready_dn[i - n_gu] = 0u;
+    }
+#endif
+    if (blockIdx.x > 0) {
+        const uint32_t nb = dims >> 7, idx = (blockIdx.x - 1u) * 8u + (threadIdx.x >> 5), lane = threadIdx.x & 31u;
+        if (idx >= nb * rows) return;
+        const uint32_t r = idx / nb, bc = idx - r * nb, c0 = bc * 128u;
+        const __nv_bfloat16* src = x + static_cast<uint64_t>(r) * ldx + c0;
+        float4 v = make_float4(
+            __bfloat162float(src[lane + 0u]) * tfq3_sgn(0x12345678u, c0 + lane + 0u),
+            __bfloat162float(src[lane + 32u]) * tfq3_sgn(0x12345678u, c0 + lane + 32u),
+            __bfloat162float(src[lane + 64u]) * tfq3_sgn(0x12345678u, c0 + lane + 64u),
+            __bfloat162float(src[lane + 96u]) * tfq3_sgn(0x12345678u, c0 + lane + 96u));
+        tfq3_fwht128_simd4(v, lane);
+        __half* dst = x_rot + static_cast<uint64_t>(r) * dims + c0;
+        dst[lane + 0u] = __float2half(v.x); dst[lane + 32u] = __float2half(v.y);
+        dst[lane + 64u] = __float2half(v.z); dst[lane + 96u] = __float2half(v.w);
+        return;
+    }
+    const uint32_t total_experts = routed_experts + (shared_fused ? 1u : 0u);
+    __shared__ uint32_t seen[1024], place_of[1024];
+    for (uint32_t e = threadIdx.x; e < total_experts; e += blockDim.x) seen[e] = 0u;
+    for (uint32_t r = threadIdx.x; r < rows; r += blockDim.x) {
+        const int32_t* pk = picks + static_cast<uint64_t>(r) * pick_stride;
+        uint32_t n = shared_fused ? 1u : 0u;
+        for (uint32_t q = 0; q < routed_slots; ++q) n += pk[q] >= 0 && static_cast<uint32_t>(pk[q]) < routed_experts;
+        row_need[r] = n;
+    }
+    __syncthreads();
+    if (threadIdx.x >= 32u) return;
+    const uint32_t lane = threadIdx.x, lt = (1u << lane) - 1u;
+    const uint32_t slots_total = routed_slots + (shared_fused ? 1u : 0u), P = rows * slots_total;
+    uint32_t np = 0;
+    for (uint32_t p0 = 0; p0 < P; p0 += 32u) {
+        const uint32_t p = p0 + lane;
+        int32_t e = -1;
+        if (p < P) {
+            const uint32_t r = p / slots_total, s = p - r * slots_total;
+            if (s < routed_slots) {
+                const int32_t v = picks[static_cast<uint64_t>(r) * pick_stride + s];
+                if (v >= 0 && static_cast<uint32_t>(v) < routed_experts) e = v;
+            } else {
+                e = static_cast<int32_t>(routed_experts);
+            }
+        }
+        const uint32_t peers = __match_any_sync(0xFFFFFFFFu, e);
+        const uint32_t rank = e >= 0 ? seen[e] + __popc(peers & lt) : 0u;
+        const bool lead = e >= 0 && rank == 0u;
+        const uint32_t leads = __ballot_sync(0xFFFFFFFFu, lead);
+        if (lead) {
+            const uint32_t pl = np + __popc(leads & lt);
+            place_of[e] = pl;
+            place_expert[pl] = static_cast<uint32_t>(e);
+        }
+        np += __popc(leads);
+        __syncwarp();
+        if (e >= 0) {
+            place_members[static_cast<uint64_t>(place_of[e]) * mstride + rank] = p;
+            if ((peers >> lane) == 1u) seen[e] += __popc(peers);
+        }
+        __syncwarp();
+    }
+    for (uint32_t e = lane; e < total_experts; e += 32u)
+        if (seen[e]) place_count[place_of[e]] = seen[e];
+    if (lane == 0) n_places[0] = np;
+}
+
+__global__ void __launch_bounds__(256, TFQ3D_GU_MINB) tf_tfq3d_gu_fused(
+    const uint32_t* __restrict__ W, const __half* __restrict__ scales, const Tfq3ExpertMeta* __restrict__ metas,
+    const Tfq3Tables* __restrict__ T, const __half* __restrict__ X_rot, const uint32_t* __restrict__ place_expert,
+    const uint32_t* __restrict__ place_count, const uint32_t* __restrict__ place_members, const uint32_t* __restrict__ n_places,
+    uint32_t mstride, uint32_t slot_stride, float* __restrict__ raw, __half* __restrict__ act_rot, uint32_t* __restrict__ ready,
+    uint32_t dims, uint32_t inter, float lim, uint32_t act_mode) {
+    tfq3d::gu_fused_impl(W, scales, metas, T, X_rot, place_expert, place_count, place_members, n_places, mstride, slot_stride, raw, act_rot, ready, dims, inter, lim, act_mode);
+}
+
+__global__ void __launch_bounds__(TFQ3D_DN_THREADS, TFQ3D_DN_MINB) TFQ3D_DN_FUSED_NAME(
+    const uint32_t* __restrict__ W, const __half* __restrict__ scales, const Tfq3ExpertMeta* __restrict__ metas,
+    const Tfq3Tables* __restrict__ T, const __half* __restrict__ act_rot, const uint32_t* __restrict__ place_expert,
+    const uint32_t* __restrict__ place_count, const uint32_t* __restrict__ place_members, const uint32_t* __restrict__ n_places,
+    uint32_t mstride, uint32_t top_k, uint32_t slot_stride, uint32_t shared_fused, float* __restrict__ ey, uint32_t dims,
+    uint32_t inter, const int32_t* __restrict__ picks, const float* __restrict__ wts, uint32_t pick_stride,
+    uint32_t routed_experts, float* __restrict__ shared, float* __restrict__ out, uint32_t* __restrict__ ready,
+    uint32_t rows, const uint32_t* __restrict__ row_need, uint32_t first) {
+    tfq3d::down_fused_impl(W, scales, metas, T, act_rot, place_expert, place_count, place_members, n_places, mstride, top_k, slot_stride, shared_fused, ey, dims, inter, picks, wts, pick_stride, routed_experts, shared, out, ready, rows, row_need, first);
 }
 
 }  // extern "C"

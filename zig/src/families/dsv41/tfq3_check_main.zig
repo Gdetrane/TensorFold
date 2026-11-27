@@ -317,6 +317,10 @@ const Verdict = struct { ok: bool, min_db: f64, why: []const u8 };
 /// the final output equal bit for bit to the fma chain over T's own slots and shared output (host replay, the kernel's
 /// order). The same function judges the real runs and the negative controls.
 fn validate(o: TOut, ys: []const f32, pick: []const i32, wts: []const f32, r: usize, experts: usize, min_db: f64) Verdict {
+    return validateFused(o, ys, pick, wts, r, experts, min_db, false);
+}
+
+fn validateFused(o: TOut, ys: []const f32, pick: []const i32, wts: []const f32, r: usize, experts: usize, min_db: f64, fused_shared: bool) Verdict {
     var lo: f64 = std.math.inf(f64);
     for (0..r) |row| for (0..tfq3.routed_slots) |q| {
         const e = pick[row * slots + q];
@@ -326,7 +330,16 @@ fn validate(o: TOut, ys: []const f32, pick: []const i32, wts: []const f32, r: us
         lo = @min(lo, snrDb(ys[q * r * D + row * D ..][0..D], got));
     };
     if (!(lo > min_db)) return .{ .ok = false, .min_db = lo, .why = "a routed slot is far from production's slot (wrong expert, slot or rank half)" };
-    if (firstDiff(o.shared[0 .. r * D], ys[6 * r * D ..][0 .. r * D]) != null) return .{ .ok = false, .min_db = lo, .why = "the shared output differs from production's slot 6" };
+    if (fused_shared) {
+        if (!finite(o.shared[0 .. r * D])) return .{ .ok = false, .min_db = lo, .why = "the fused shared output is not finite (not written)" };
+        for (0..r) |row| {
+            const sh_db = snrDb(ys[6 * r * D + row * D ..][0..D], o.shared[row * D ..][0..D]);
+            lo = @min(lo, sh_db);
+            if (!(sh_db > min_db)) return .{ .ok = false, .min_db = lo, .why = "the fused shared output is far from production's slot 6" };
+        }
+    } else if (firstDiff(o.shared[0 .. r * D], ys[6 * r * D ..][0 .. r * D]) != null) {
+        return .{ .ok = false, .min_db = lo, .why = "the shared output differs from production's slot 6" };
+    }
     for (0..r) |row| for (0..D) |c| {
         var acc: f32 = 0;
         for (0..tfq3.routed_slots) |q| {
@@ -411,6 +424,23 @@ test "validate: a consistent T output passes; a skipped slot, a shuffled expert,
     shared[5] = -shared[5];
     out[D + 9] = @bitCast(@as(u32, @bitCast(out[D + 9])) ^ 1);
     try std.testing.expect(!validate(o, ys, pick, wts, r, n_exp, 5).ok);
+    // fused_shared: non-identical shared output within SNR > min_db passes, NaN or wrong shared fails
+    Fill.run(ys, ey, shared, out, pick, wts, r, rnd, 0.2);
+    for (shared) |*s| s.* += 0.1 * @as(f32, @floatCast(rnd.floatNorm(f64)));
+    for (0..r) |row| for (0..D) |cc| {
+        var acc: f32 = 0;
+        for (0..6) |q| if (pick[row * slots + q] >= 0) {
+            acc = @mulAdd(f32, wts[row * slots + q], ey[(row * 6 + q) * D + cc], acc);
+        };
+        out[row * D + cc] = @mulAdd(f32, wts[row * slots + 6], shared[row * D + cc], acc);
+    };
+    try std.testing.expect(!validate(o, ys, pick, wts, r, n_exp, 5).ok);
+    try std.testing.expect(validateFused(o, ys, pick, wts, r, n_exp, 5, true).ok);
+    const saved_sh = shared[0];
+    shared[0] = std.math.nan(f32);
+    try std.testing.expect(!validateFused(o, ys, pick, wts, r, n_exp, 5, true).ok);
+    shared[0] = -saved_sh * 100.0;
+    try std.testing.expect(!validateFused(o, ys, pick, wts, r, n_exp, 5, true).ok);
 }
 
 fn snrDb(ref: []const f32, x: []const f32) f64 {
@@ -478,8 +508,8 @@ fn writeFile(io: std.Io, dir: []const u8, name: []const u8, bytes: []const u8) !
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&pb, "{s}/{s}", .{ dir, name }), .data = bytes });
 }
 
-/// The first `n` experts of one rank's TFPW file on the device (every meta, the words and scales the n experts use).
-fn loadSubset(gpa: std.mem.Allocator, pool: *Pool, path: []const u8, rank: usize, n: usize) !struct { lay: tfq3.Layer, layer: u32 } {
+/// The first `n` routed experts (plus expert `n` when `fused_shared` is true) of one rank's TFPW file on the device.
+fn loadSubset(gpa: std.mem.Allocator, pool: *Pool, path: []const u8, rank: usize, n: usize, fused_shared: bool) !struct { lay: tfq3.Layer, layer: u32 } {
     const pz = try std.fs.path.joinZ(gpa, &.{path});
     defer gpa.free(pz);
     var f = try dio.File.open(pz);
@@ -490,15 +520,16 @@ fn loadSubset(gpa: std.mem.Allocator, pool: *Pool, path: []const u8, rank: usize
     defer std.heap.page_allocator.free(buf);
     const h = std.mem.bytesToValue(fmt.TfpwHeader, (try f.read(buf, 0, @sizeOf(fmt.TfpwHeader)))[0..@sizeOf(fmt.TfpwHeader)]);
     try tfq3.checkHeader(h, @intCast(end), h.layer_idx, rank, h.num_experts, h.hidden_size, h.moe_inter);
-    if (n == 0 or n > h.num_experts) return error.BadExperts;
+    const load_n = n + @intFromBool(fused_shared);
+    if (n == 0 or load_n > h.num_experts) return error.BadExperts;
     const small = try f.read(buf, h.off_meta, @intCast(h.off_weights - h.off_meta));
     const meta_bytes = @as(usize, h.num_experts) * @sizeOf(fmt.TfpwExpertMeta);
     const metas: []align(1) const fmt.TfpwExpertMeta = std.mem.bytesAsSlice(fmt.TfpwExpertMeta, small[0..meta_bytes]);
-    var lay: tfq3.Layer = .{ .words = 0, .scales = 0, .metas = 0, .experts = h.num_experts, .dims = h.hidden_size, .inter = h.moe_inter };
+    var lay: tfq3.Layer = .{ .words = 0, .scales = 0, .metas = 0, .experts = @intCast(n), .dims = h.hidden_size, .inter = h.moe_inter, .has_fused_shared = fused_shared };
     try tfq3.checkMetas(h, metas, &lay.bits_hist);
     var w_end: u64 = 0;
     var s_end: u64 = 0;
-    for (metas[0..n]) |m| {
+    for (metas[0..load_n]) |m| {
         const gu = fmt.tensorWords(h.moe_inter, h.hidden_size, m.b_bits);
         const dn = fmt.tensorWords(h.hidden_size, h.moe_inter, m.b_bits);
         w_end = @max(w_end, @max(m.gate_word_off + gu, @max(m.up_word_off + gu, m.down_word_off + dn)));
@@ -522,6 +553,7 @@ fn loadSubset(gpa: std.mem.Allocator, pool: *Pool, path: []const u8, rank: usize
 
 fn kernels(gpa: std.mem.Allocator, io: std.Io, a: *const Args) !void {
     const n_experts = try a.int("experts", 24);
+    const fused_shared = try cliDw(a.get("fused-shared"));
     const rows = try a.rows(gpa, "1,4,16,17,64,256");
     defer gpa.free(rows);
     const iters = try a.int("iters", 20);
@@ -544,7 +576,7 @@ fn kernels(gpa: std.mem.Allocator, io: std.Io, a: *const Args) !void {
     var pool: Pool = .{ .d = d, .gpa = gpa };
     defer pool.deinit();
 
-    const sub = try loadSubset(gpa, &pool, tfpw, rank, n_experts);
+    const sub = try loadSubset(gpa, &pool, tfpw, rank, n_experts, fused_shared);
     const lay = sub.lay;
     const tbl = try readFile(gpa, io, try a.need("tables"));
     defer gpa.free(tbl); // []align(16) u8: freed with its alignment
@@ -556,14 +588,15 @@ fn kernels(gpa: std.mem.Allocator, io: std.Io, a: *const Args) !void {
     var k = try tfq3.Kernels.load(d, image);
     defer k.unload();
     var sbufs: [10]cuda.DeviceBuffer = undefined;
-    const sc = try tfq3.allocScratch(d, max_r, lay.dims, lay.inter, lay.experts, &sbufs);
+    const sc = try tfq3.allocScratchFor(d, max_r, lay.dims, lay.inter, lay.experts, lay.has_fused_shared, &sbufs);
     defer for (&sbufs) |*b| b.free();
     var t: tfq3.Engine = .{ .k = &k, .tables = tables, .slot_rows = tfq3.default_slot_rows, .sc = sc };
     const want_dw = try cliDw(a.get("dw")); // round 19: omitted = 0; given: exactly 0 or 1 (an empty value is refused)
     var dbufs: [8]cuda.DeviceBuffer = undefined;
     if (want_dw) {
         try k.loadDw();
-        t.dw = try tfq3.allocDwScratch(d, @min(tfq3.dw_rows, max_r), lay.dims, lay.inter, lay.experts, &dbufs);
+        if (lay.has_fused_shared) try k.loadDwFused();
+        t.dw = try tfq3.allocDwScratchFor(d, @min(tfq3.dw_rows, max_r), lay.dims, lay.inter, lay.experts, lay.has_fused_shared, &dbufs);
     }
     defer if (want_dw) for (&dbufs) |*b| b.free();
 
@@ -692,7 +725,7 @@ fn kernels(gpa: std.mem.Allocator, io: std.Io, a: *const Args) !void {
         std.debug.print("time rows {d}: per-slot {d:.3} ms, grouped {d:.3} ms (this GPU, experts 0..{d})\n", .{ r, ms[0], ms[1], n_experts - 1 });
     }
     // round 19: the judge requires the decode-window dumps of exactly these rows when "dw" is true
-    try meta.print(gpa, "], \"dw\": {}, \"dw_rows\": [", .{t.dw != null});
+    try meta.print(gpa, "], \"dw\": {}, \"fused_shared\": {}, \"dw_rows\": [", .{ t.dw != null, lay.has_fused_shared });
     for (dw_rows.items, 0..) |r, i| try meta.print(gpa, "{s}{d}", .{ if (i == 0) "" else ", ", r });
     try meta.print(gpa, "]}}\n", .{});
     try writeFile(io, out_dir, "meta.json", meta.items);
@@ -717,6 +750,7 @@ fn kernelsDw(d: *const cuda.Driver, io: std.Io, sub_dir: []const u8, stream: cud
             try up(dd, shd, std.mem.sliceAsBytes(sh[0 .. rr * D]));
         }
         fn dw(tt: *const tfq3.Engine, s: cuda.Stream, l: tfq3.Layer, xd: u64, pd: u64, wd: u64, od: u64, rr: usize) !void {
+            if (l.has_fused_shared) return tfq3.dwFused(tt, s, l, xd, D, pd, wd, od, rr, limit);
             try tfq3.dwGateUp(tt, s, l, xd, D, pd, rr, limit);
             try tfq3.dwDown(tt, s, l, pd, wd, od, rr, true);
         }
@@ -726,14 +760,18 @@ fn kernelsDw(d: *const cuda.Driver, io: std.Io, sub_dir: []const u8, stream: cud
     t.slot_rows = std.math.maxInt(usize);
     try memset32(d, t.sc.ey, nan, ne);
     try tfq3.routed(t, stream, lay, x_d, D, pick_d, r, limit);
+    if (lay.has_fused_shared) try tfq3.sharedTfq3(t, stream, lay, pick_d, r, limit);
     try stream.synchronize();
     try down(d, std.mem.sliceAsBytes(ey_a[0..ne]), t.sc.ey);
+    if (lay.has_fused_shared) try down(d, std.mem.sliceAsBytes(shared[0 .. r * D]), t.sc.shared);
     t.slot_rows = tfq3.default_slot_rows;
     try memset32(d, t.sc.ey, nan, ne);
+    if (lay.has_fused_shared) try memset32(d, t.sc.shared, nan, r * D);
     try memset32(d, out_d, nan, r * D);
     try H.dw(t, stream, lay, x_d, pick_d, wts_d, out_d, r);
     try stream.synchronize();
     try down(d, std.mem.sliceAsBytes(ey_b[0..ne]), t.sc.ey);
+    if (lay.has_fused_shared) try down(d, std.mem.sliceAsBytes(shared[0 .. r * D]), t.sc.shared);
     try down(d, std.mem.sliceAsBytes(out[0 .. r * D]), out_d);
     var s2: f64 = 0;
     var e2: f64 = 0;
@@ -795,10 +833,13 @@ fn kernelsDw(d: *const cuda.Driver, io: std.Io, sub_dir: []const u8, stream: cud
     t.slot_rows = std.math.maxInt(usize);
     try memset32(d, t.sc.ey, nan, ne);
     try tfq3.routed(t, stream, lay, x_d, D, pick_d, r, limit);
+    if (lay.has_fused_shared) try tfq3.sharedTfq3(t, stream, lay, pick_d, r, limit);
     try stream.synchronize();
     try down(d, std.mem.sliceAsBytes(ey_a[0..ne]), t.sc.ey);
+    if (lay.has_fused_shared) try down(d, std.mem.sliceAsBytes(shared[0 .. r * D]), t.sc.shared);
     t.slot_rows = tfq3.default_slot_rows;
     try memset32(d, t.sc.ey, nan, ne);
+    if (lay.has_fused_shared) try memset32(d, t.sc.shared, nan, r * D);
     try H.dw(t, stream, lay, x_d, pick_d, wts_d, out_d, r);
     try stream.synchronize();
     try down(d, std.mem.sliceAsBytes(ey_b[0..ne]), t.sc.ey);
@@ -808,6 +849,11 @@ fn kernelsDw(d: *const cuda.Driver, io: std.Io, sub_dir: []const u8, stream: cud
     try writeFile(io, sub_dir, "dw_picks.i32", std.mem.sliceAsBytes(pick[0 .. r * slots]));
     try writeFile(io, sub_dir, "ey_dw_slot.f32", std.mem.sliceAsBytes(ey_a[0..ne]));
     try writeFile(io, sub_dir, "ey_dw.f32", std.mem.sliceAsBytes(ey_b[0..ne]));
+    if (lay.has_fused_shared) {
+        try writeFile(io, sub_dir, "dw_shared_slot.f32", std.mem.sliceAsBytes(shared[0 .. r * D]));
+        try down(d, std.mem.sliceAsBytes(shared[0 .. r * D]), t.sc.shared);
+        try writeFile(io, sub_dir, "dw_shared.f32", std.mem.sliceAsBytes(shared[0 .. r * D]));
+    }
     // times (every pick valid): the decode-window kernels' two stages against the per-slot path's routed launches and combine
     var ms: [2]f32 = undefined;
     for (0..2) |j| {
@@ -818,6 +864,7 @@ fn kernelsDw(d: *const cuda.Driver, io: std.Io, sub_dir: []const u8, stream: cud
             } else {
                 t.slot_rows = std.math.maxInt(usize);
                 try tfq3.routed(t, stream, lay, x_d, D, pick_d, r, limit);
+                if (lay.has_fused_shared) try tfq3.sharedTfq3(t, stream, lay, pick_d, r, limit);
                 try tfq3.combine(t, stream, D, lay.experts, pick_d, wts_d, out_d, r);
                 t.slot_rows = tfq3.default_slot_rows;
             }
@@ -901,19 +948,20 @@ fn seam(gpa: std.mem.Allocator, io: std.Io, a: *const Args) !void {
     var k = try tfq3.Kernels.load(d, try readFile(aa, io, a.get("image") orelse try std.fs.path.join(aa, &.{ tq_dir, tfq3.image_name })));
     defer k.unload();
     var sbufs: [10]cuda.DeviceBuffer = undefined;
-    const tsc = try tfq3.allocScratch(d, max_r, lay.dims, lay.inter, lay.experts, &sbufs);
+    const tsc = try tfq3.allocScratchFor(d, max_r, lay.dims, lay.inter, lay.experts, lay.has_fused_shared, &sbufs);
     defer for (&sbufs) |*b| b.free();
     var t: tfq3.Engine = .{ .k = &k, .tables = tables, .slot_rows = tfq3.default_slot_rows, .sc = tsc };
     // --dw 1: the decode-window kernels at decode-window rows, as the server with TF_DS_TFQ3_DW=1 (128 rows of scratch)
     var dbufs: [8]cuda.DeviceBuffer = undefined;
     if (want_dw) {
-        if (!tfq3.dwShapeOk(lay.dims, lay.inter, lay.experts)) return error.Tfq3DwShape;
+        if (!tfq3.dwShapeOk(lay.dims, lay.inter, lay.experts + @intFromBool(lay.has_fused_shared))) return error.Tfq3DwShape;
         try k.loadDw();
-        t.dw = try tfq3.allocDwScratch(d, @min(tfq3.dw_rows, max_r), lay.dims, lay.inter, lay.experts, &dbufs);
+        if (lay.has_fused_shared) try k.loadDwFused();
+        t.dw = try tfq3.allocDwScratchFor(d, @min(tfq3.dw_rows, max_r), lay.dims, lay.inter, lay.experts, lay.has_fused_shared, &dbufs);
     }
     defer if (want_dw) for (&dbufs) |*b| b.free();
     // --side (round 20): the shared expert's own stream, as the server's TF_DS_TFQ3_DW_SIDE (default on)
-    var side: ?tfq3.Side = if (want_dw and want_side) try tfq3.Side.init(d) else null;
+    var side: ?tfq3.Side = if (want_dw and want_side and !lay.has_fused_shared) try tfq3.Side.init(d) else null;
     defer if (side) |*x| x.deinit();
     t.side = side;
     std.debug.print("decode-window kernels: {s}\n", .{if (want_dw) "on (TF_DS_TFQ3_DW=1)" else "off"});
@@ -1048,13 +1096,21 @@ fn seam(gpa: std.mem.Allocator, io: std.Io, a: *const Args) !void {
         try upRefPicks(d, pick, wts, pick_p, wts_p, pick_pd, wts_pd, r, c.experts);
         try Ref.run(d, &exk, stream, full, window, xsd, xs, x_d, pick_pd, wts_pd, w1_d, out_p, r, ref, ys, hot);
 
-        // 1. the shared expert alone (T's call) must be y_6, bit for bit
+        // 1. the shared expert alone (T's call) must be y_6 (bit for bit for EXL3, or > min_db SNR for fused TFQ3)
         try memset32(d, t.sc.shared, nan, r * D);
-        if (window) try tfq3.sharedDecode(&t, &exk, stream, sh, xsd, x_d, D, r, limit) else try tfq3.sharedPrompt(&t, &exk, stream, sh, xs, x_d, D, r, limit);
+        if (lay.has_fused_shared) {
+            try tfq3.routed(&t, stream, lay, x_d, D, pick_d, r, limit);
+            try tfq3.sharedTfq3(&t, stream, lay, pick_d, r, limit);
+        } else if (window) try tfq3.sharedDecode(&t, &exk, stream, sh, xsd, x_d, D, r, limit) else try tfq3.sharedPrompt(&t, &exk, stream, sh, xs, x_d, D, r, limit);
         try stream.synchronize();
         try down(d, std.mem.sliceAsBytes(got_out[0 .. r * D]), t.sc.shared);
-        const s6 = firstDiff(got_out[0 .. r * D], ys[6 * r * D ..][0 .. r * D]);
-        check(s6 == null, "rows {d} ({s}): the shared-only call equals production's slot 6 bit for bit", .{ r, kind });
+        if (lay.has_fused_shared) {
+            const sh_snr = snrDb(ys[6 * r * D ..][0 .. r * D], got_out[0 .. r * D]);
+            check(finite(got_out[0 .. r * D]) and sh_snr > min_db, "rows {d} ({s}): the fused TFQ3 shared call matches production's slot 6 (SNR {d:.2} dB > {d})", .{ r, kind, sh_snr, min_db });
+        } else {
+            const s6 = firstDiff(got_out[0 .. r * D], ys[6 * r * D ..][0 .. r * D]);
+            check(s6 == null, "rows {d} ({s}): the shared-only call equals production's slot 6 bit for bit", .{ r, kind });
+        }
         // 2. T's combine of production's y_0..y_5 and y_6 must be out_P, bit for bit (production's slot order and chain)
         for (0..r) |row| for (0..tfq3.routed_slots) |q| @memcpy(ey[(row * tfq3.routed_slots + q) * D ..][0..D], ys[q * r * D + row * D ..][0..D]);
         try up(d, t.sc.ey, std.mem.sliceAsBytes(ey[0 .. r * tfq3.routed_slots * D]));
@@ -1070,17 +1126,21 @@ fn seam(gpa: std.mem.Allocator, io: std.Io, a: *const Args) !void {
         try tfq3.moe(&t, caller, &exk, stream, lay, sh, window, xsd, xs, x_d, D, pick_d, wts_d, out_t, r, limit);
         try stream.synchronize();
         const te = try Poison.get(d, &t, out_t, r, t_ey, t_sh, t_out);
-        const v = validate(te, ys, pick, wts, r, c.experts, min_db);
+        const v = validateFused(te, ys, pick, wts, r, c.experts, min_db, lay.has_fused_shared);
         const snr_tp = snrDb(ref[0 .. r * D], te.out);
         check(v.ok and snr_tp > min_db, "rows {d} ({s}): arm T's MoE (eager): routed slots vs production's min SNR {d:.2} dB (> {d}), shared = slot 6, out = fma chain of T's slots, out vs production's {d:.2} dB {s}", .{ r, kind, v.min_db, min_db, snr_tp, v.why });
 
         // 4. negative controls: the same judge must fail them
         //    a skipped routed write: shared and combine only, the routed slots left poisoned
         try Poison.all(d, &t, out_t, r);
-        if (window) try tfq3.sharedDecode(&t, &exk, stream, sh, xsd, x_d, D, r, limit) else try tfq3.sharedPrompt(&t, &exk, stream, sh, xs, x_d, D, r, limit);
+        if (lay.has_fused_shared) {
+            try tfq3.routed(&t, stream, lay, x_d, D, pick_d, r, limit);
+            try memset32(d, t.sc.ey, nan, r * tfq3.routed_slots * D);
+            try tfq3.sharedTfq3(&t, stream, lay, pick_d, r, limit);
+        } else if (window) try tfq3.sharedDecode(&t, &exk, stream, sh, xsd, x_d, D, r, limit) else try tfq3.sharedPrompt(&t, &exk, stream, sh, xs, x_d, D, r, limit);
         try tfq3.combine(&t, stream, D, lay.experts, pick_d, wts_d, out_t, r);
         try stream.synchronize();
-        const ca = validate(try Poison.get(d, &t, out_t, r, g_ey, g_sh, g_out), ys, pick, wts, r, c.experts, min_db);
+        const ca = validateFused(try Poison.get(d, &t, out_t, r, g_ey, g_sh, g_out), ys, pick, wts, r, c.experts, min_db, lay.has_fused_shared);
         check(!ca.ok, "rows {d} ({s}): control, routed write skipped: the judge fails it ({s})", .{ r, kind, ca.why });
         //    a shuffled expert: every routed pick moved to the next expert, judged against the true picks' slots
         @memcpy(pick_s[0 .. r * slots], pick[0 .. r * slots]);
@@ -1091,7 +1151,7 @@ fn seam(gpa: std.mem.Allocator, io: std.Io, a: *const Args) !void {
         try Poison.all(d, &t, out_t, r);
         try tfq3.moe(&t, caller, &exk, stream, lay, sh, window, xsd, xs, x_d, D, pick_s_d, wts_d, out_t, r, limit);
         try stream.synchronize();
-        const cb = validate(try Poison.get(d, &t, out_t, r, g_ey, g_sh, g_out), ys, pick, wts, r, c.experts, min_db);
+        const cb = validateFused(try Poison.get(d, &t, out_t, r, g_ey, g_sh, g_out), ys, pick, wts, r, c.experts, min_db, lay.has_fused_shared);
         check(!cb.ok, "rows {d} ({s}): control, shuffled experts: the judge fails it (min SNR {d:.2} dB; {s})", .{ r, kind, cb.min_db, cb.why });
 
         // 5. the MoE as a CUDA graph on new inputs: poisoned before the replay and before the eager run, all three outputs
@@ -1117,7 +1177,7 @@ fn seam(gpa: std.mem.Allocator, io: std.Io, a: *const Args) !void {
             try exec.launchOn(stream);
             try stream.synchronize();
             const ge = try Poison.get(d, &t, out_t, r, g_ey, g_sh, g_out);
-            const gv = validate(ge, ys, pick, wts, r, c.experts, min_db);
+            const gv = validateFused(ge, ys, pick, wts, r, c.experts, min_db, lay.has_fused_shared);
             try Poison.all(d, &t, out_t, r);
             try tfq3.moe(&t, caller, &exk, stream, lay, sh, window, xsd, xs, x_d, D, pick_d, wts_d, out_t, r, limit);
             try stream.synchronize();
@@ -1141,7 +1201,7 @@ fn seam(gpa: std.mem.Allocator, io: std.Io, a: *const Args) !void {
                 try exec.launchOn(stream);
                 try stream.synchronize();
                 const ge2 = try Poison.get(d, &t, out_t, r, g_ey, g_sh, g_out);
-                const gv2 = validate(ge2, ys, pick, wts, r, c.experts, min_db);
+                const gv2 = validateFused(ge2, ys, pick, wts, r, c.experts, min_db, lay.has_fused_shared);
                 try Poison.all(d, &t, out_t, r);
                 try tfq3.moe(&t, caller, &exk, stream, lay, sh, window, xsd, xs, x_d, D, pick_d, wts_d, out_t, r, limit);
                 try stream.synchronize();
@@ -1227,8 +1287,12 @@ fn seam(gpa: std.mem.Allocator, io: std.Io, a: *const Args) !void {
                     0 => try P.pcall(&exk, stream, full, window, xsd, xs, x_d, pk, wt, out_p, r),
                     1 => try tfq3.moe(&t, caller, &exk, stream, lay, sh, window, xsd, xs, x_d, D, pk, wt, out_t, r, limit),
                     else => if (dw_path) {
-                        try tfq3.dwGateUp(&t, stream, lay, x_d, D, pk, r, limit);
-                        try tfq3.dwDown(&t, stream, lay, pk, wt, out_t, r, true);
+                        if (lay.has_fused_shared) {
+                            try tfq3.dwFused(&t, stream, lay, x_d, D, pk, wt, out_t, r, limit);
+                        } else {
+                            try tfq3.dwGateUp(&t, stream, lay, x_d, D, pk, r, limit);
+                            try tfq3.dwDown(&t, stream, lay, pk, wt, out_t, r, true);
+                        }
                     } else try tfq3.routed(&t, stream, lay, x_d, D, pk, r, limit),
                 }
             }

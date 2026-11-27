@@ -285,6 +285,10 @@ pub const Model = struct {
             if (tc.dw) {
                 // the decode-window kernels: both ranks must agree, so the switch is part of the digest agree compares
                 try m.tq_k.?.loadDw();
+                for (m.w.layers) |lay| if (lay.tfq3) |tl| if (tl.has_fused_shared) {
+                    try m.tq_k.?.loadDwFused();
+                    break;
+                };
                 m.tq_digest = std.hash.Wyhash.hash(m.tq_digest, tfq3.env_dw ++ "=1");
             }
             std.log.info("tfq3: {d} layers (mask 0x{x}) from {s}: {d:.2} GiB of TFPW sections; codebook sha256 {x}; digest {x:0>16}; per-slot kernels up to {d} rows; decode-window kernels {s}", .{ @popCount(tq_got.layers), tq_got.layers, tc.dir, @as(f64, @floatFromInt(tq_got.bytes)) / (1 << 30), sha[0..4], m.tq_digest, tc.slot_rows, if (!tc.dw) "off" else if (tc.dw_side) "on (up to 128 rows), the shared expert on its own stream" else "on (up to 128 rows), the shared expert on the caller's stream" });
@@ -399,9 +403,14 @@ pub const Model = struct {
             const tl = for (m.w.layers) |lay| {
                 if (lay.tfq3) |x| break x;
             } else return error.Tfq3LayersMissing;
-            if (tc.dw and !tfq3.dwShapeOk(tl.dims, tl.inter, tl.experts)) return error.Tfq3DwShape;
+            var any_fused = false;
+            var all_fused = true;
+            for (m.w.layers) |lay| if (lay.tfq3) |x| {
+                if (x.has_fused_shared) any_fused = true else all_fused = false;
+            };
+            if (tc.dw and !tfq3.dwShapeOk(tl.dims, tl.inter, tl.experts + @intFromBool(any_fused))) return error.Tfq3DwShape;
             var bufs: [10]cuda.DeviceBuffer = undefined;
-            const sc = try tfq3.allocScratch(d, chunk_rows, tl.dims, tl.inter, tl.experts, &bufs);
+            const sc = try tfq3.allocScratchFor(d, chunk_rows, tl.dims, tl.inter, tl.experts, any_fused, &bufs);
             m.tq_bufs = bufs;
             m.tq_trace = .{ .want = tc.layers };
             m.tq_eng = .{ .k = &m.tq_k.?, .tables = m.tq_tables.?.ptr, .slot_rows = tc.slot_rows, .sc = sc, .trace = &m.tq_trace };
@@ -409,9 +418,9 @@ pub const Model = struct {
                 // every decode window (EXL3's takes at most 128 rows) on the decode-window kernels: one arithmetic
                 // for every window size, so a row's result does not depend on the rows beside it
                 var dbufs: [8]cuda.DeviceBuffer = undefined;
-                m.tq_eng.dw = try tfq3.allocDwScratch(d, @min(tfq3.dw_rows, chunk_rows), tl.dims, tl.inter, tl.experts, &dbufs);
+                m.tq_eng.dw = try tfq3.allocDwScratchFor(d, @min(tfq3.dw_rows, chunk_rows), tl.dims, tl.inter, tl.experts, any_fused, &dbufs);
                 m.tq_dw_bufs = dbufs;
-                if (tc.dw_side) {
+                if (tc.dw_side and !all_fused) {
                     // round 20: the shared expert's EXL3 call forked onto a stream of its own, joined before down
                     m.tq_side = try tfq3.Side.init(d);
                     m.tq_eng.side = m.tq_side;

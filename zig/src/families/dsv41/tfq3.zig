@@ -137,11 +137,12 @@ pub const Layer = struct {
     words: u64,
     scales: u64,
     metas: u64,
-    experts: u32,
+    experts: u32, // routed expert count (e.g. 384); fused shared expert lives at index `experts` when `has_fused_shared`
     dims: u32,
     inter: u32,
     bits_hist: [6]u32 = @splat(0), // experts by bit width (index 3..5)
     index: u8 = 0, // the model layer
+    has_fused_shared: bool = false, // true when TFPW holds num_experts == experts + 1 (slot 6 at index `experts`)
 };
 
 /// The file name of layer `i`, rank `rank`.
@@ -157,10 +158,11 @@ pub fn headerKey(h: fmt.TfpwHeader) fmt.TfpwHeader {
 }
 
 /// The checks a TFPW header passes before its sections are read: shape, layer, rank tag and section bounds.
+/// Accepts `experts` (legacy routed-only) or `experts + 1` (routed + fused shared expert at index `experts`).
 pub fn checkHeader(h: fmt.TfpwHeader, file_len: u64, layer: usize, rank: usize, experts: u32, dims: u32, inter: u32) !void {
     if (h.magic != fmt.magic_tfpw or h.version != fmt.format_version) return error.InvalidTfq3Shard;
     if (h.layer_idx != layer) return error.Tfq3WrongLayer;
-    if (h.num_experts != experts or h.hidden_size != dims or h.moe_inter != inter) return error.Tfq3WrongShape;
+    if ((h.num_experts != experts and h.num_experts != experts + 1) or h.hidden_size != dims or h.moe_inter != inter) return error.Tfq3WrongShape;
     var tag_buf: [16]u8 = undefined;
     const tag = try std.fmt.bufPrint(&tag_buf, "tp2.r{d}", .{rank});
     const end = std.mem.indexOfScalar(u8, &h.meta_tag, 0) orelse h.meta_tag.len;
@@ -235,9 +237,10 @@ pub fn loadLayer(gpa: std.mem.Allocator, d: *const cuda.Driver, w: *weights.Weig
     const h = std.mem.bytesToValue(fmt.TfpwHeader, head[0..@sizeOf(fmt.TfpwHeader)]);
     try checkHeader(h, file_len, i, rank, experts, dims, inter);
 
-    var lay: Layer = .{ .words = 0, .scales = 0, .metas = 0, .experts = experts, .dims = dims, .inter = inter, .index = @intCast(i) };
+    const fused = h.num_experts == experts + 1;
+    var lay: Layer = .{ .words = 0, .scales = 0, .metas = 0, .experts = experts, .dims = dims, .inter = inter, .index = @intCast(i), .has_fused_shared = fused };
     // metas and scales (under 1 MiB together): one read of [off_meta, off_weights)
-    const meta_bytes: usize = @as(usize, experts) * @sizeOf(fmt.TfpwExpertMeta);
+    const meta_bytes: usize = @as(usize, h.num_experts) * @sizeOf(fmt.TfpwExpertMeta);
     const sc_bytes: usize = @intCast(h.scale_halfs * 2);
     const small_len: usize = @intCast(h.off_weights - h.off_meta);
     if (dio.span(h.off_meta, small_len) > buf.len) return error.InvalidTfq3Shard;
@@ -291,6 +294,9 @@ pub const Kernels = struct {
         prep: cuda.Function, // tf_tfq3d_prep_v2
         gu: [3]cuda.Function, // tf_tfq3d_gu_b3, _b4, _b5
         down: [3]cuda.Function, // tf_tfq3d_down_k1_b3, _b4, _b5 (dw_down_threads a block)
+        prep_v3: ?cuda.Function = null, // tf_tfq3d_prep_v3 (385-expert fused shared slot 6)
+        gu_fused: ?cuda.Function = null, // tf_tfq3d_gu_fused (block-uniform 3/4/5-bit dispatch)
+        down_fused: ?cuda.Function = null, // tf_tfq3d_down_k1_fused (3-PDL fused shared + combine)
     };
 
     pub fn load(d: *const cuda.Driver, image: []const u8) !Kernels {
@@ -317,7 +323,18 @@ pub const Kernels = struct {
             .prep = try m.function("tf_tfq3d_prep_v2"),
             .gu = .{ try m.function("tf_tfq3d_gu_b3"), try m.function("tf_tfq3d_gu_b4"), try m.function("tf_tfq3d_gu_b5") },
             .down = .{ try m.function("tf_tfq3d_down_k1_b3"), try m.function("tf_tfq3d_down_k1_b4"), try m.function("tf_tfq3d_down_k1_b5") },
+            .prep_v3 = m.function("tf_tfq3d_prep_v3") catch null,
+            .gu_fused = m.function("tf_tfq3d_gu_fused") catch null,
+            .down_fused = m.function("tf_tfq3d_down_k1_fused") catch null,
         };
+    }
+
+    pub fn loadDwFused(k: *Kernels) !void {
+        if (k.dw == null) try k.loadDw();
+        const m = k.module;
+        k.dw.?.prep_v3 = try m.function("tf_tfq3d_prep_v3");
+        k.dw.?.gu_fused = try m.function("tf_tfq3d_gu_fused");
+        k.dw.?.down_fused = try m.function("tf_tfq3d_down_k1_fused");
     }
 
     pub fn unload(k: *Kernels) void {
@@ -347,25 +364,32 @@ pub const Scratch = struct {
 
     pub const fields = .{ "xrot", "act", "ey", "shared", "pick1", "wts1", "pair_src", "expert_off", "tiles", "n_tiles" };
 
-    /// Bytes of each buffer in `fields` order.
-    pub fn sizes(rows: usize, d: usize, i: usize, experts: usize) [10]usize {
+    /// Bytes of each buffer in `fields` order (`fused_shared`: `act` covers slot 6 and `expert_off` covers expert `experts`).
+    pub fn sizesFor(rows: usize, d: usize, i: usize, experts: usize, fused_shared: bool) [10]usize {
         const p = rows * routed_slots;
-        return .{ 2 * rows * d, 2 * p * i, 4 * p * d, 4 * rows * d, 4 * rows, 4 * rows, 4 * p, 4 * (experts + 1), 16 * maxTiles(p, experts), 4 };
+        const p_act = rows * (routed_slots + @as(usize, @intFromBool(fused_shared)));
+        const e_off = experts + 1 + @as(usize, @intFromBool(fused_shared));
+        return .{ 2 * rows * d, 2 * p_act * i, 4 * p * d, 4 * rows * d, 4 * rows, 4 * rows, 4 * p, 4 * e_off, 16 * maxTiles(p, experts), 4 };
+    }
+
+    pub fn sizes(rows: usize, d: usize, i: usize, experts: usize) [10]usize {
+        return sizesFor(rows, d, i, experts, false);
     }
 };
 
-/// The decode-window kernels' own buffers for up to `rows` rows (U = places(rows, experts) distinct experts at most);
-/// x rotated, act, ey and the shared output are the Scratch's (its rows must be at least these).
+/// The decode-window kernels' own buffers for up to `rows` rows (U = places(rows, experts) distinct experts at most,
+/// plus 1 when `fused_shared` includes slot 6); x rotated, act, ey and the shared output are the Scratch's.
 pub const DwScratch = struct {
     rows: usize,
     place_expert: u64, // uint32 [U]
     place_count: u64, // uint32 [U]
-    place_members: u64, // uint32 [U, 6 * rows]: member stride 6 * rows, any picks (a row may name an expert twice)
+    place_members: u64, // uint32 [U, slots_total * rows]: member stride slots_total * rows
     n_places: u64, // uint32 [1]
-    row_need: u64, // uint32 [rows]: each row's valid picks
-    raw: u64, // fp32 [6 * rows, 2, I]: gate / up sums before the SwiGLU epilogue
+    row_need: u64, // uint32 [rows]: each row's valid picks (plus 1 when fused_shared)
+    raw: u64, // fp32 [slots_total * rows, 2, I]: gate / up sums before the SwiGLU epilogue
     ready_gu: u64, // uint32 [U, I/128]: prep zeroes the call's range; the last arriver resets its counter
     ready_dn: u64, // uint32 [rows, D/128]: as ready_gu
+    fused_shared: bool = false,
 
     pub const fields = .{ "place_expert", "place_count", "place_members", "n_places", "row_need", "raw", "ready_gu", "ready_dn" };
 
@@ -373,11 +397,19 @@ pub const DwScratch = struct {
         return @min(rows * routed_slots, experts);
     }
 
+    pub fn placesFor(rows: usize, experts: usize, fused_shared: bool) usize {
+        return places(rows, experts) + @intFromBool(fused_shared);
+    }
+
     /// Bytes of each buffer in `fields` order.
-    pub fn sizes(rows: usize, d: usize, i: usize, experts: usize) [8]usize {
-        const p = rows * routed_slots;
-        const n = places(rows, experts);
+    pub fn sizesFor(rows: usize, d: usize, i: usize, experts: usize, fused_shared: bool) [8]usize {
+        const p = rows * (routed_slots + @as(usize, @intFromBool(fused_shared)));
+        const n = placesFor(rows, experts, fused_shared);
         return .{ 4 * n, 4 * n, 4 * n * p, 4, 4 * rows, 4 * p * 2 * i, 4 * n * (i / 128), 4 * rows * (d / 128) };
+    }
+
+    pub fn sizes(rows: usize, d: usize, i: usize, experts: usize) [8]usize {
+        return sizesFor(rows, d, i, experts, false);
     }
 };
 
@@ -736,11 +768,123 @@ pub fn sharedPrompt(t: *const Engine, ex: *const exl3_experts.Kernels, s: cuda.S
     try exl3_experts.prompt(ex, s, group, one, x, x_stride, t.sc.pick1, t.sc.wts1, t.sc.shared, r, limit);
 }
 
-/// A TFQ3 layer's MoE partial: routed slots, the shared expert (decode window or prompt path, as production's call for
-/// these rows would take), the combine into `out`.
+/// Fused 3-PDL decode-window path (round 22): prep_v3, gu_fused, down_k1_fused. Runs routed slots 0..5 AND the
+/// 4/5-bit TFQ3 shared expert (slot 6 at expert index `lay.experts`) on one stream with zero side stream, zero
+/// `s.wait`, and unconditional PDL (`first_pdl = true`).
+pub fn dwFused(t: *const Engine, s: cuda.Stream, lay: Layer, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) !void {
+    const k = t.k.dw orelse return error.Tfq3DwNotLoaded;
+    const prep_v3 = k.prep_v3 orelse return error.Tfq3DwFusedNotLoaded;
+    const gu_fused = k.gu_fused orelse return error.Tfq3DwFusedNotLoaded;
+    const down_fused = k.down_fused orelse return error.Tfq3DwFusedNotLoaded;
+    const w = t.dw orelse return error.Tfq3DwNotLoaded;
+    if (!w.fused_shared) return error.Tfq3DwScratchNotFused;
+    const d: usize = lay.dims;
+    const i: usize = lay.inter;
+    const e: usize = lay.experts;
+    if (r == 0 or r > w.rows or r > t.sc.rows) return error.Tfq3RowsOverScratch;
+    if (!dwShapeOk(d, i, e + 1)) return error.UnsupportedShape;
+    const slot_stride = routed_slots + 1;
+    const p = r * slot_stride;
+    const u_max = DwScratch.placesFor(r, e, true);
+    const bands = d / 128;
+
+    var a: cuda.Args = .{};
+    a.add(x);
+    a.add(u(x_stride));
+    a.add(t.sc.xrot);
+    a.add(u(d));
+    a.add(pick);
+    for ([_]usize{ r, routed_slots, slot_stride, e, 1, p }) |v| a.add(u(v));
+    for ([_]u64{ w.place_expert, w.place_count, w.place_members, w.n_places, w.row_need }) |v| a.add(v);
+    a.add(w.ready_gu);
+    a.add(u(u_max * (i / 128)));
+    a.add(w.ready_dn);
+    a.add(u(r * bands));
+    try launchPdl(prep_v3, s, .{ 1 + (bands * r + 7) / 8, 1 }, 256, &a);
+
+    a = .{};
+    for ([_]u64{ lay.words, lay.scales, lay.metas, t.tables, t.sc.xrot, w.place_expert, w.place_count, w.place_members, w.n_places }) |v| a.add(v);
+    a.add(u(p));
+    a.add(u(slot_stride));
+    for ([_]u64{ w.raw, t.sc.act, w.ready_gu }) |v| a.add(v);
+    a.add(u(d));
+    a.add(u(i));
+    a.add(limit);
+    a.add(@as(u32, act_mode));
+    try launchPdl(gu_fused, s, .{ u_max, i / 16 }, 256, &a);
+
+    a = .{};
+    for ([_]u64{ lay.words, lay.scales, lay.metas, t.tables, t.sc.act, w.place_expert, w.place_count, w.place_members, w.n_places }) |v| a.add(v);
+    a.add(u(p));
+    a.add(u(routed_slots));
+    a.add(u(slot_stride));
+    a.add(@as(u32, 1));
+    a.add(t.sc.ey);
+    a.add(u(d));
+    a.add(u(i));
+    a.add(pick);
+    a.add(wts);
+    a.add(u(slot_stride));
+    a.add(u(e));
+    for ([_]u64{ t.sc.shared, out, w.ready_dn }) |v| a.add(v);
+    a.add(u(r));
+    a.add(w.row_need);
+    a.add(@as(u32, 1));
+    try launchPdl(down_fused, s, .{ @max(u_max, r), (bands + dw_bands_per_block - 1) / dw_bands_per_block }, dw_down_threads, &a);
+}
+
+/// Slot 6 (expert index `lay.experts`) from a 385-expert TFPW layer into `t.sc.shared`, reusing `t.sc.xrot`
+/// produced by `routed()`. Used on prompt chunks (`>= 128` rows) or when `TF_DS_TFQ3_DW=0`.
+pub fn sharedTfq3(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, r: usize, limit: f32) !void {
+    if (!lay.has_fused_shared) return error.Tfq3NoFusedShared;
+    const d: usize = lay.dims;
+    const i: usize = lay.inter;
+    const e_total: usize = lay.experts + 1;
+    const sl = routed_slots + 1;
+    if (r == 0 or r > t.sc.rows) return error.Tfq3RowsOverScratch;
+    if (d % 128 != 0 or i % 128 != 0) return error.UnsupportedShape;
+    const pick_slot6 = pick + routed_slots * 4;
+    if (perSlot(t, r)) {
+        var a: cuda.Args = .{};
+        for ([_]u64{ lay.words, lay.scales, lay.metas, t.tables, t.sc.xrot, pick_slot6, t.sc.act }) |v| a.add(v);
+        for ([_]usize{ d, i, e_total, 1, sl }) |v| a.add(u(v));
+        a.add(limit);
+        a.add(@as(u32, act_mode));
+        try launch(t.k.gu, s, .{ i / 128, r }, 256, 0, &a);
+        a = .{};
+        for ([_]u64{ lay.words, lay.scales, lay.metas, t.tables, t.sc.act, pick_slot6, t.sc.shared }) |v| a.add(v);
+        for ([_]usize{ d, i, e_total, 1, sl, 1, 1 }) |v| a.add(u(v));
+        try launch(t.k.down, s, .{ d / 128, r }, 256, 0, &a);
+        return;
+    }
+    if (e_total > 1024) return error.UnsupportedShape;
+    const mt = maxTiles(r, e_total);
+    var a: cuda.Args = .{};
+    a.add(pick_slot6);
+    for ([_]usize{ r, 1, sl, e_total, bm }) |v| a.add(u(v));
+    for ([_]u64{ t.sc.pair_src, t.sc.expert_off, t.sc.tiles, t.sc.n_tiles }) |v| a.add(v);
+    try launch(t.k.group, s, .{ 1, 1 }, 1024, 0, &a);
+    a = .{};
+    for ([_]u64{ lay.words, lay.scales, lay.metas, t.tables, t.sc.xrot, t.sc.pair_src, t.sc.tiles, t.sc.n_tiles, t.sc.act }) |v| a.add(v);
+    for ([_]usize{ d, i, 1 }) |v| a.add(u(v));
+    a.add(limit);
+    a.add(@as(u32, act_mode));
+    try launch(t.k.gp_gu, s, .{ i / 128, mt }, 256, gu_smem, &a);
+    a = .{};
+    for ([_]u64{ lay.words, lay.scales, lay.metas, t.tables, t.sc.act, t.sc.pair_src, t.sc.tiles, t.sc.n_tiles, t.sc.shared }) |v| a.add(v);
+    for ([_]usize{ d, i, 1, 1, 1 }) |v| a.add(u(v));
+    try launch(t.k.gp_down, s, .{ d / 128, mt }, 256, down_smem, &a);
+}
+
+/// A TFQ3 layer's MoE partial: routed slots, the shared expert (fused 4/5-bit TFQ3 when `lay.has_fused_shared`, else
+/// production's EXL3 decode window or prompt path), and the combine into `out`.
 pub fn moe(t: *const Engine, caller: Caller, ex: *const exl3_experts.Kernels, s: cuda.Stream, lay: Layer, group: weights.Experts, window: bool, xsd: exl3_experts.DecodeScratch, xs: ?exl3_experts.Scratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) !void {
     if (t.trace) |tr| tr.note(caller, lay.index, r, routedPath(t, window, r));
     if (useDw(t, window, r)) {
+        if (lay.has_fused_shared) {
+            try dwFused(t, s, lay, x, x_stride, pick, wts, out, r, limit);
+            return;
+        }
         if (t.side) |sd| {
             // round 20: the shared expert on its own stream, forked before prep and joined before down (Side)
             try sd.fork.record(s);
@@ -766,7 +910,9 @@ pub fn moe(t: *const Engine, caller: Caller, ex: *const exl3_experts.Kernels, s:
         return;
     }
     try routed(t, s, lay, x, x_stride, pick, r, limit);
-    if (window) {
+    if (lay.has_fused_shared) {
+        try sharedTfq3(t, s, lay, pick, r, limit);
+    } else if (window) {
         try sharedDecode(t, ex, s, group, xsd, x, x_stride, r, limit);
     } else {
         try sharedPrompt(t, ex, s, group, xs orelse return error.NoPromptScratch, x, x_stride, r, limit);
@@ -775,8 +921,8 @@ pub fn moe(t: *const Engine, caller: Caller, ex: *const exl3_experts.Kernels, s:
 }
 
 /// Device buffers for a Scratch of `rows` rows, pick1 zeroed and wts1 set to 1.0; the caller frees `bufs`.
-pub fn allocScratch(d: *const cuda.Driver, rows: usize, dims: usize, inter: usize, experts: usize, bufs: *[10]cuda.DeviceBuffer) !Scratch {
-    const sz = Scratch.sizes(rows, dims, inter, experts);
+pub fn allocScratchFor(d: *const cuda.Driver, rows: usize, dims: usize, inter: usize, experts: usize, fused_shared: bool, bufs: *[10]cuda.DeviceBuffer) !Scratch {
+    const sz = Scratch.sizesFor(rows, dims, inter, experts, fused_shared);
     var sc: Scratch = undefined;
     sc.rows = rows;
     var made: usize = 0;
@@ -799,12 +945,17 @@ pub fn allocScratch(d: *const cuda.Driver, rows: usize, dims: usize, inter: usiz
     return sc;
 }
 
+pub fn allocScratch(d: *const cuda.Driver, rows: usize, dims: usize, inter: usize, experts: usize, bufs: *[10]cuda.DeviceBuffer) !Scratch {
+    return allocScratchFor(d, rows, dims, inter, experts, false, bufs);
+}
+
 /// Device buffers for a DwScratch of `rows` rows, every byte zero (prep zeroes the ready counters each call anyway); the caller
 /// frees `bufs`.
-pub fn allocDwScratch(d: *const cuda.Driver, rows: usize, dims: usize, inter: usize, experts: usize, bufs: *[8]cuda.DeviceBuffer) !DwScratch {
-    const sz = DwScratch.sizes(rows, dims, inter, experts);
+pub fn allocDwScratchFor(d: *const cuda.Driver, rows: usize, dims: usize, inter: usize, experts: usize, fused_shared: bool, bufs: *[8]cuda.DeviceBuffer) !DwScratch {
+    const sz = DwScratch.sizesFor(rows, dims, inter, experts, fused_shared);
     var sc: DwScratch = undefined;
     sc.rows = rows;
+    sc.fused_shared = fused_shared;
     var made: usize = 0;
     errdefer for (bufs[0..made]) |*b| b.free();
     inline for (DwScratch.fields, 0..) |f, j| {
@@ -815,6 +966,10 @@ pub fn allocDwScratch(d: *const cuda.Driver, rows: usize, dims: usize, inter: us
     }
     try d.check(d.api.cuCtxSynchronize(), "cuCtxSynchronize");
     return sc;
+}
+
+pub fn allocDwScratch(d: *const cuda.Driver, rows: usize, dims: usize, inter: usize, experts: usize, bufs: *[8]cuda.DeviceBuffer) !DwScratch {
+    return allocDwScratchFor(d, rows, dims, inter, experts, false, bufs);
 }
 
 test "TF_DS_TFQ3_LAYERS: ranges, single layers, all" {
@@ -918,4 +1073,118 @@ test "file names" {
     var b: [64]u8 = undefined;
     try std.testing.expectEqualStrings("layer_03.rank1.tffpw", try fileName(&b, 3, 1));
     try std.testing.expectEqualStrings("layer_39.rank0.tffpw", try fileName(&b, 39, 0));
+}
+
+test "385-expert TFPW header/meta bounds and fused DwScratch / Scratch sizes" {
+    var h: fmt.TfpwHeader = std.mem.zeroes(fmt.TfpwHeader);
+    h.magic = fmt.magic_tfpw;
+    h.version = fmt.format_version;
+    h.layer_idx = 2;
+    h.num_experts = 385;
+    h.num_tensors = 385 * 3;
+    h.hidden_size = 5120;
+    h.moe_inter = 1152;
+    const gw3 = fmt.tensorWords(1152, 5120, 3);
+    const dn3 = fmt.tensorWords(5120, 1152, 3);
+    const gw5 = fmt.tensorWords(1152, 5120, 5);
+    const dn5 = fmt.tensorWords(5120, 1152, 5);
+    const sc_gu = fmt.tensorScales(1152, 5120);
+    const sc_dn = fmt.tensorScales(5120, 1152);
+    h.stream_words = 384 * (2 * gw3 + dn3) + (2 * gw5 + dn5);
+    h.scale_halfs = 385 * (2 * sc_gu + sc_dn);
+    h.off_meta = @sizeOf(fmt.TfpwHeader);
+    h.off_scales = 32768;
+    h.off_weights = 884736;
+    @memcpy(h.meta_tag[0..14], "fused5b tp2.r0");
+    const len: u64 = h.off_weights + h.stream_words * 4;
+    // checkHeader accepts both 384 (routed-only) and 385 (routed + fused shared), rejects 383 and 386
+    try checkHeader(h, len, 2, 0, 384, 5120, 1152);
+    try checkHeader(h, len, 2, 0, 385, 5120, 1152);
+    try std.testing.expectError(error.Tfq3WrongShape, checkHeader(h, len, 2, 0, 383, 5120, 1152));
+    try std.testing.expectError(error.Tfq3WrongShape, checkHeader(h, len, 2, 0, 386, 5120, 1152));
+
+    const r0_w: u64 = 384 * (2 * gw3 + dn3);
+    const m_shared: fmt.TfpwExpertMeta = .{
+        .b_bits = 5,
+        .heat_rank = 0,
+        .gate_word_off = r0_w,
+        .up_word_off = r0_w + gw5,
+        .down_word_off = r0_w + 2 * gw5,
+        .gate_sc_off = @intCast(384 * (2 * sc_gu + sc_dn)),
+        .up_sc_off = @intCast(384 * (2 * sc_gu + sc_dn) + sc_gu),
+        .down_sc_off = @intCast(384 * (2 * sc_gu + sc_dn) + 2 * sc_gu),
+        .gate_snr_db = 29.35,
+        .up_snr_db = 29.35,
+        .down_snr_db = 29.30,
+        .reserved = .{ 0, 0 },
+    };
+    var hist: [6]u32 = @splat(0);
+    try checkMetas(h, &.{m_shared}, &hist);
+    try std.testing.expectEqual(@as(u32, 1), hist[5]);
+
+    // Fused DwScratch and Scratch sizing (slot_stride = 7, places = min(6R, 384) + 1)
+    try std.testing.expectEqual(@as(usize, 7), DwScratch.placesFor(1, 384, true));
+    try std.testing.expectEqual(@as(usize, 385), DwScratch.placesFor(128, 384, true));
+    const dw_sz = DwScratch.sizesFor(dw_rows, 5120, 1152, 384, true);
+    try std.testing.expectEqual([8]usize{ 1540, 1540, 385 * 896 * 4, 4, 512, 896 * 2 * 1152 * 4, 385 * 9 * 4, 20480 }, dw_sz);
+    const sc_sz = Scratch.sizesFor(16, 5120, 1152, 384, true);
+    try std.testing.expectEqual(@as(usize, 2 * 16 * 7 * 1152), sc_sz[1]); // act covers 7 slots
+    try std.testing.expectEqual(@as(usize, 4 * 386), sc_sz[7]); // expert_off covers 385 experts + end
+}
+
+test "fused shared dispatch invariants: dwFused errors cleanly when fused kernels or fused scratch absent" {
+    const k_unfused: Kernels = .{
+        .module = undefined,
+        .fwht_x = undefined,
+        .gu = undefined,
+        .down = undefined,
+        .group = undefined,
+        .gp_gu = undefined,
+        .gp_down = undefined,
+        .combine = undefined,
+        .dw = .{ .prep = undefined, .gu = .{ undefined, undefined, undefined }, .down = .{ undefined, undefined, undefined } },
+    };
+    const eng_no_fused_k: Engine = .{
+        .k = &k_unfused,
+        .tables = 0,
+        .slot_rows = 16,
+        .sc = std.mem.zeroes(Scratch),
+        .dw = .{
+            .rows = 128,
+            .place_expert = 0,
+            .place_count = 0,
+            .place_members = 0,
+            .n_places = 0,
+            .row_need = 0,
+            .raw = 0,
+            .ready_gu = 0,
+            .ready_dn = 0,
+            .fused_shared = true,
+        },
+    };
+    const lay_fused: Layer = .{ .words = 0, .scales = 0, .metas = 0, .experts = 384, .dims = 5120, .inter = 1152, .has_fused_shared = true };
+    try std.testing.expectError(error.Tfq3DwFusedNotLoaded, dwFused(&eng_no_fused_k, undefined, lay_fused, 0, 5120, 0, 0, 0, 1, 10.0));
+
+    const k_fused: Kernels = .{
+        .module = undefined,
+        .fwht_x = undefined,
+        .gu = undefined,
+        .down = undefined,
+        .group = undefined,
+        .gp_gu = undefined,
+        .gp_down = undefined,
+        .combine = undefined,
+        .dw = .{
+            .prep = undefined,
+            .gu = .{ undefined, undefined, undefined },
+            .down = .{ undefined, undefined, undefined },
+            .prep_v3 = undefined,
+            .gu_fused = undefined,
+            .down_fused = undefined,
+        },
+    };
+    var eng_unfused_sc = eng_no_fused_k;
+    eng_unfused_sc.k = &k_fused;
+    eng_unfused_sc.dw.?.fused_shared = false;
+    try std.testing.expectError(error.Tfq3DwScratchNotFused, dwFused(&eng_unfused_sc, undefined, lay_fused, 0, 5120, 0, 0, 0, 1, 10.0));
 }

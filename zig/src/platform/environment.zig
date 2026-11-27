@@ -288,7 +288,11 @@ const stock_rules = [_]Rule{
     .{ .name = "TF_GLM_INDEX_CUDA", .scope = .glm, .kind = .word, .words = &.{ "1", "0", "scores" }, .forms = "1 (both kernels), 0 (neither) or scores (scores only; unset or blank is both)" },
     .{ .name = "TF_GLM_KV_HOST_GIB", .scope = .glm, .kind = .real, .forms = "a finite GiB amount of at least 0 (unset or blank uses one full window and 16 rows a page)" },
     .{ .name = "TF_GLM_INDEX_SPLIT", .scope = .glm, .kind = .u32, .forms = "a whole prompt position from 0 to 4294967295 (split from that position; 0 never splits; default 2048)" },
-    .{ .name = "TF_GLM_LM_Q8", .scope = .metal, .kind = .flag, .forms = "0 or 1 (draft-only INT8 g64 lm_head instead of INT4 g64; default 0)" },
+    .{ .name = "TF_GLM_LM_Q8", .scope = .metal, .kind = .flag, .forms = "0 or 1 (draft-only INT8 g64 lm_head instead of INT4 g64; default 1)" },
+    .{ .name = "TF_GLM_AMX_PREFILL", .scope = .metal, .kind = .flag, .forms = "0 or 1 (concurrent CPU AMX prefill co-processor; default 1)" },
+    .{ .name = "TF_GLM_PREFILL_SP", .scope = .metal, .kind = .flag, .forms = "0 or 1 (Megatron Sequence-Parallel TP>=3 prefill; default 1)" },
+    .{ .name = "TF_GLM_PREFILL_2MB", .scope = .metal, .kind = .flag, .forms = "0 or 1 (2-microbatch RDMA-overlapped TP>=3 prefill; default 0)" },
+    .{ .name = "TF_GLM_MOE_ATOMIC", .scope = .metal, .kind = .flag, .forms = "0 or 1 (deterministic atomic MoE prompt down kernel; default 1)" },
 };
 
 pub const rules = stock_rules ++ @import("environment_safe_rules.zig").rules ++ @import("environment_dsv41_rules.zig").rules;

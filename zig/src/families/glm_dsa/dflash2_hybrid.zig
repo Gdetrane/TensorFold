@@ -28,7 +28,7 @@ pub fn readDf2Tree(seq_u: []const u32, seq_f: []const f32, depth: u32, use_tree:
         plan.probs[k] = rp;
         if (par != @as(i32, @intCast(k)) - 1) {
             has_branch = true;
-            if (rp >= 0.16) branch_strong = true;
+            if (rp >= 0.10) branch_strong = true;
         }
         plan.n += 1;
     }
@@ -286,18 +286,14 @@ pub fn afterFused(d: *df2.Drafter, e: anytype, slot: u32, base_pos: u32, tok0: u
     for (sl.last6) |v| sum6 += v;
     const long_ctx = s.prompt.items.len > d.c.window;
     const should_switch = if (long_ctx)
-        (sl.df2_rounds == 1 and kept <= 1) or
-            (sl.df2_rounds == 2 and sl.df2_toks <= 5) or
-            (sl.df2_rounds == 3 and sl.df2_toks <= 9) or
-            (sl.df2_rounds == 4 and sl.df2_toks <= 12) or
-            (sl.df2_rounds >= 6 and sum6 < 20)
+        (sl.df2_rounds == 3 and sl.df2_toks <= 6) or
+            (sl.df2_rounds == 4 and sl.df2_toks <= 9) or
+            (sl.df2_rounds >= 6 and sum6 < 16 and sl.df2_toks * 6 < sl.df2_rounds * 17)
     else
-        (sl.df2_rounds == 1 and kept <= 1) or
-            (sl.df2_rounds == 2 and sl.df2_toks <= 5) or
-            (sl.df2_rounds == 3 and sl.df2_toks <= 9) or
-            (sl.df2_rounds == 4 and sl.df2_toks <= 13) or
-            (sl.df2_rounds == 5 and sl.df2_toks <= 16) or
-            (sl.df2_rounds >= 6 and sum6 < 19);
+        (sl.df2_rounds == 3 and sl.df2_toks <= 6) or
+            (sl.df2_rounds == 4 and sl.df2_toks <= 9) or
+            (sl.df2_rounds == 5 and sl.df2_toks <= 12) or
+            (sl.df2_rounds >= 6 and sum6 < 15 and sl.df2_toks * 6 < sl.df2_rounds * 17);
     if (should_switch and sl.hist_n > 0 and s.len + pred_depth + 1 <= e.context) {
         if (d.tp_rank == 0) std.log.info("glm_dsa hybrid: slot {d} DFlash2 {d} tok/{d} rounds (last6={d}) -> switching to Native MTP", .{
             slot, sl.df2_toks, sl.df2_rounds, sum6,

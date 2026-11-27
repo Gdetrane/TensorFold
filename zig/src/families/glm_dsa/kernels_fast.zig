@@ -265,7 +265,7 @@ pub fn routerRoute1(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, w: Ref, 
     inline for (.{ x, w }, 0..) |r, i| bind(e, i, r);
     e.setValue(a, 2);
     bind(e, 3, logits);
-    dispOr(e, gate, 6, .{ .width = 128 }, .{ .width = 256 });
+    dispOr(e, gate, 6, .{ .width = 256 }, .{ .width = 64 });
     e.barrier();
     e.setPipeline(p.router_route_1);
     inline for (.{ logits, bias }, 0..) |r, i| bind(e, i, r);
@@ -279,7 +279,7 @@ pub fn routerGemv(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, w: Ref, a:
     inline for (.{ x, w }, 0..) |r, i| bind(e, i, r);
     e.setValue(a, 2);
     bind(e, 3, logits);
-    e.dispatchGroups(.{ .width = 128 }, .{ .width = 256 });
+    e.dispatchGroups(.{ .width = 256 }, .{ .width = 64 });
 }
 
 pub fn routerRouteJobsOnly(p: *const Pipelines, e: mtl.ComputeEncoder, logits: Ref, bias: Ref, a: RouterFusedArgs, pick: Ref, wts: Ref, groups: Ref, members: Ref, wts9: Ref, dispatch: Ref, keep_meta: ?mtl.Buffer) void {
@@ -464,9 +464,7 @@ pub fn fp8Gemv(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, w: mtl.Buffer
     e.setBuffer(w, 0, 1);
     e.setValue(a, 2);
     bind(e, 3, y);
-    const gx: usize = if (a.rows == 2 or a.rows == 3 or a.rows == 5) (a.outs + 3) / 4 else if (a.rows == 1 or a.rows == 4) (a.outs + 7) / 8 else (a.outs + 15) / 16;
-    const th: usize = if (a.rows == 2 or a.rows == 3 or a.rows == 5) 64 else if (a.rows == 1 or a.rows == 4) 128 else 256;
-    dispOr(e, gate, slot, .{ .width = gx }, .{ .width = th });
+    dispOr(e, gate, slot, .{ .width = (a.outs + 7) / 8 }, .{ .width = 128 });
 }
 
 pub fn fp8Gemv3(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, w: mtl.Buffer, a: Fp8Mat3Args, y: Ref, gate: ?mtl.Buffer) void {
@@ -475,8 +473,7 @@ pub fn fp8Gemv3(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, w: mtl.Buffe
     e.setBuffer(w, 0, 1);
     e.setValue(a, 2);
     bind(e, 3, y);
-    const th: usize = if (a.rows >= 3 and a.rows <= 5) 64 else if (a.rows <= 2) 128 else 256;
-    dispOr(e, gate, 1, .{ .width = a.g0 + a.g1 + a.g2 }, .{ .width = th });
+    dispOr(e, gate, 1, .{ .width = a.g0 + a.g1 + a.g2 }, .{ .width = 128 });
 }
 
 pub fn fp8OPack(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, w: mtl.Buffer, a: Fp8MatArgs, y: Ref, pack_info: [4]u32, send_base: Ref, gate: ?mtl.Buffer) void {
@@ -487,9 +484,7 @@ pub fn fp8OPack(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, w: mtl.Buffe
     bind(e, 3, y);
     e.setValue(pack_info, 4);
     bind(e, 5, send_base);
-    const gx: usize = if (a.rows >= 3 and a.rows <= 5) (a.outs + 3) / 4 else (a.outs + 15) / 16;
-    const th: usize = if (a.rows >= 3 and a.rows <= 5) 64 else if (a.rows <= 2) 128 else 256;
-    dispOr(e, gate, 5, .{ .width = gx }, .{ .width = th });
+    dispOr(e, gate, 5, .{ .width = (a.outs + 7) / 8 }, .{ .width = 128 });
 }
 
 pub fn mlaAbsorbU2(p: *const Pipelines, e: mtl.ComputeEncoder, q: Ref, weights: mtl.Buffer, rows: Ref, a: anytype, qlat: Ref, qrope: Ref, inv: Ref, gate: ?mtl.Buffer) void {

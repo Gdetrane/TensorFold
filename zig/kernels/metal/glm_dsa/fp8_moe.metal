@@ -559,3 +559,28 @@ kernel void glm_fp8_moe_combine_pack_bf16(const device float4* z4 [[buffer(0)]],
     for (uint p = 0u; p < pack.y; ++p) if (p != pack.x) send_base[ulong(p) * pack.z + idx2] = pk;
   }
 }
+#if __METAL_VERSION__ >= 320
+#define MOE_COH_F4 const coherent(device) device float4*
+#else
+#define MOE_COH_F4 const device float4*
+#endif
+// Dequant deterministic int32 fixed-point (2^18) atomic MoE down in-place + optional coherent CPU AMX shared add.
+kernel void glm_fp8_moe_add_amx(MOE_COH_F4 sh4 [[buffer(0)]], device float4* out4 [[buffer(1)]],
+                                constant uint2& cfg [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
+  if (gid >= cfg.x) return;
+  const int4 q = reinterpret_cast<device int4*>(out4)[gid];
+  const float4 v = float4(q) * (1.0f / 262144.0f);
+  out4[gid] = (cfg.y != 0u) ? (v + sh4[gid]) : v;
+}
+// Routed topk-only weighted combine (slots 0..topk-1) + add coherent CPU AMX shared expert (after 1-TG glm_amx_wait).
+kernel void glm_fp8_moe_combine_amx(const device float4* z4 [[buffer(0)]], const device float* wts9 [[buffer(1)]],
+                                    constant Fp8MoeArgs& a [[buffer(2)]], device float4* out4 [[buffer(3)]],
+                                    MOE_COH_F4 sh4 [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+                                    uint t [[thread_index_in_threadgroup]]) {
+  const uint r = tg.y, i4 = tg.x * 64u + t, hid4 = a.hidden >> 2;
+  if (r >= a.rows || i4 >= hid4) return;
+  float4 sum = float4(0.0f);
+  const ulong bs = ulong(r) * a.slots;
+  for (uint k = 0u; k < a.topk; ++k) sum = fma(float4(wts9[bs + k]), z4[(bs + k) * hid4 + i4], sum);
+  out4[ulong(r) * hid4 + i4] = sum + sh4[ulong(r) * hid4 + i4];
+}

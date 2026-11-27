@@ -32,58 +32,27 @@ inline float df_sum32(float v) {
   return v;
 }
 
-// Stage 1: Q=2 K-split BF16 router GEMV (128 TGs x 256t, 2 experts/TG, +34% faster on 80-core M3 Ultra, 0 bit diffs!).
+// Stage 1: Unified exact float4 BF16 router GEMV (256 TGs x 64t, 1-exp/TG, literal 0-bit parity across R=1..8!).
 template <uint R>
 inline void df_router_gemv(const device float4* X4, const device uint4* W4, constant RouterFusedArgs& a,
                            device float* logits, uint g, uint sg, uint lane, threadgroup float* part) {
-  const uint e0 = g * 2u;
-  if (e0 >= 256u) return;
-  const uint row_u4 = a.hidden >> 3, x_s4 = a.hidden >> 2, iters = a.hidden >> 11;
-  float s[2][R];
+  if (g >= 256u) return;
+  const uint row_u4 = a.hidden >> 3, x_s4 = a.hidden >> 2, iters = a.hidden >> 9;
+  const device uint4* We = W4 + ulong(g) * row_u4;
+  float s[R];
   #pragma clang loop unroll(full)
-  for (uint q = 0u; q < 2u; ++q) for (uint r = 0u; r < R; ++r) s[q][r] = 0.0f;
+  for (uint r = 0u; r < R; ++r) s[r] = 0.0f;
   for (uint c = 0u; c < iters; ++c) {
-    const uint idx = c * 256u + sg * 32u + lane;
-    if (R >= 7u) {
-      const uint4 q0 = W4[ulong(e0) * row_u4 + idx], q1 = W4[ulong(e0 + 1u) * row_u4 + idx];
-      const float4 w00 = df_bf16x4(q0.x, q0.y), w01 = df_bf16x4(q0.z, q0.w);
-      const float4 w10 = df_bf16x4(q1.x, q1.y), w11 = df_bf16x4(q1.z, q1.w);
-      #pragma clang loop unroll(full)
-      for (uint r = 0u; r < R; ++r) {
-        const ulong rx = ulong(r) * x_s4 + idx * 2u;
-        const float4 x0 = X4[rx], x1 = X4[rx + 1u];
-        s[0][r] += dot(w00, x0) + dot(w01, x1);
-        s[1][r] += dot(w10, x0) + dot(w11, x1);
-      }
-    } else {
-      float4 x0[R], x1[R];
-      #pragma clang loop unroll(full)
-      for (uint r = 0u; r < R; ++r) {
-        const ulong rx = ulong(r) * x_s4 + idx * 2u;
-        x0[r] = X4[rx]; x1[r] = X4[rx + 1u];
-      }
-      #pragma clang loop unroll(full)
-      for (uint q = 0u; q < 2u; ++q) {
-        const uint4 qw = W4[ulong(e0 + q) * row_u4 + idx];
-        const float4 w0 = df_bf16x4(qw.x, qw.y), w1 = df_bf16x4(qw.z, qw.w);
-        #pragma clang loop unroll(full)
-        for (uint r = 0u; r < R; ++r) s[q][r] += dot(w0, x0[r]) + dot(w1, x1[r]);
-      }
-    }
+    const uint idx = c * 64u + sg * 32u + lane;
+    const uint4 qw = We[idx];
+    const float4 w0 = df_bf16x4(qw.x, qw.y), w1 = df_bf16x4(qw.z, qw.w);
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < R; ++r) { const ulong rx = ulong(r) * x_s4 + idx * 2u; s[r] += dot(w0, X4[rx]) + dot(w1, X4[rx + 1u]); }
   }
   #pragma clang loop unroll(full)
-  for (uint q = 0u; q < 2u; ++q) for (uint r = 0u; r < R; ++r) {
-    const float sv = df_sum32(s[q][r]);
-    if (lane == 0u) part[(q * R + r) * 8u + sg] = sv;
-  }
+  for (uint r = 0u; r < R; ++r) { const float sv = df_sum32(s[r]); if (lane == 0u) part[r * 2u + sg] = sv; }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (sg == 0u && lane < 2u * R) {
-    const uint q = lane / R, r = lane - q * R;
-    float tot = part[lane * 8u];
-    #pragma clang loop unroll(full)
-    for (uint k = 1u; k < 8u; ++k) tot += part[lane * 8u + k];
-    logits[r * 256u + e0 + q] = tot;
-  }
+  if (sg == 0u && lane < R) logits[lane * 256u + g] = part[lane * 2u] + part[lane * 2u + 1u];
 }
 
 // Stage 2 (after hardware encoder barrier): 1-TG top-8 route + optional SIMD prefix-scan MoE jobs (100% race-free!).

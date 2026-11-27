@@ -213,18 +213,26 @@ pub const Drafter = struct {
         return null;
     }
 
-    /// Capture target layer post-layer residual `s_h` ([rows, 6144] f32) into this rank's K-slice of `taps_loc`.
+    /// Tail of a prompt chunk inside DFlash2's sliding KV window (capped at `<= 2048` to fit RDMA slot).
+    pub fn promptTail(d: *const Drafter, rows: u32) struct { off: u32, len: u32 } {
+        const lim = @min(d.c.window, 2048);
+        const len = @min(rows, lim);
+        return .{ .off = rows - len, .len = len };
+    }
+
+    /// Capture target layer post-layer residual `s_h` ([rows, 6144] f32) tail into this rank's K-slice of `taps_loc`.
     pub fn tap(d: *const Drafter, e: mtl.ComputeEncoder, layer: u32, s_h: Ref, rows: u32) void {
         const ti = d.tapIndex(layer) orelse return;
         const tap_lo = ti * d.c.hidden;
         const ov_lo = @max(tap_lo, d.k_lo);
         const ov_hi = @min(tap_lo + d.c.hidden, d.k_lo + d.k_loc);
         if (ov_lo >= ov_hi) return;
+        const tl = d.promptTail(rows);
         e.setPipeline(d.pipes.tap);
-        e.setBuffer(s_h.buf, s_h.off, 0);
+        e.setBuffer(s_h.buf, s_h.off + @as(usize, tl.off) * d.c.hidden * 4, 0);
         e.setBuffer(d.taps_loc, 0, 1);
-        e.setValue(TapArgs{ .rows = rows, .hidden = d.c.hidden, .k_lo = d.k_lo, .k_loc = d.k_loc, .tap_idx = ti }, 2);
-        e.dispatchThreads(.{ .width = ov_hi - ov_lo, .height = rows }, .{ .width = 256 });
+        e.setValue(TapArgs{ .rows = tl.len, .hidden = d.c.hidden, .k_lo = d.k_lo, .k_loc = d.k_loc, .tap_idx = ti }, 2);
+        e.dispatchThreads(.{ .width = ov_hi - ov_lo, .height = tl.len }, .{ .width = 256 });
     }
 
     fn gemv(d: *const Drafter, e: mtl.ComputeEncoder, x_ref: Ref, w: mtl.Buffer, out: Ref, rows: u32, K: u32, N: u32, in_bf16: bool, pack_info: [4]u32, pack_base: ?Ref) void {
@@ -281,18 +289,19 @@ pub const Drafter = struct {
         e.dispatchGroups(.{ .width = (N + 15) / 16 }, .{ .width = 256 });
     }
 
-    /// Launch async 32-core ANE `fc` right after target layer 75 during prompt prefill; returns wait val.
+    /// Launch async 32-core ANE `fc` right after target layer 75 during prompt prefill (tail `<= 520` rows!).
     pub fn startAneFc(d: *Drafter, queue: mtl.Queue, cb: *mtl.CommandBuffer, enc: *mtl.ComputeEncoder, dispatch: mtl.DispatchType, rows: u32) ?u64 {
         const a = d.ane orelse return null;
-        if (a.failed.load(.acquire) or rows < 64 or rows > ane_mod.max_slices * ane_mod.slice_rows) return null;
+        const len = d.promptTail(rows).len;
+        if (a.failed.load(.acquire) or len < 64 or len > ane_mod.max_slices * ane_mod.slice_rows) return null;
         enc.barrier();
-        const used = (rows + ane_mod.slice_rows - 1) / ane_mod.slice_rows;
+        const used = (len + ane_mod.slice_rows - 1) / ane_mod.slice_rows;
         enc.setPipeline(d.pipes.ane_pack);
         for (0..a.chunks) |c| {
             for (0..used) |sl| {
                 enc.setBuffer(d.taps_loc, 0, 0);
                 enc.setBuffer(a.inputs[c][sl].buffer, 0, 1);
-                enc.setValue(AneArgs{ .rows = rows, .channels = ane_mod.chunk_k, .s_ane = ane_mod.slice_rows, .row0 = @intCast(sl * ane_mod.slice_rows), .src_stride = d.k_loc, .src_off = @intCast(c * ane_mod.chunk_k), .add = 0 }, 2);
+                enc.setValue(AneArgs{ .rows = len, .channels = ane_mod.chunk_k, .s_ane = ane_mod.slice_rows, .row0 = @intCast(sl * ane_mod.slice_rows), .src_stride = d.k_loc, .src_off = @intCast(c * ane_mod.chunk_k), .add = 0 }, 2);
                 enc.dispatchThreads(.{ .width = ane_mod.slice_rows, .height = ane_mod.chunk_k }, .{ .width = 16, .height = 16 });
             }
         }

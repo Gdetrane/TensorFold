@@ -68,7 +68,7 @@ pub const Engine = struct {
         e.queue = if (want_m4) (e.device.queue4() catch try e.device.queue()) else try e.device.queue();
         if (e.queue.isMetal4()) std.log.info("glm_dsa: Metal 4 command queue", .{});
         try frags.check(e.device, e.queue, gpa); // the fragment layout nax.h gives the prompt MMA kernels
-        const slot_bytes = gpu.prompt_rows * 6144 * 4;
+        const slot_bytes = @min(gpu.prompt_rows, 2048) * 6144 * 4;
         e.pair = if (settings) |sp| try pr.Pair.init(gpa, io, e.device, sp, slot_bytes) else try pr.Pair.initSingle(gpa, e.device, slot_bytes);
         const text = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(gpa, "{s}/config.json", .{dir}), gpa, .limited(1 << 20));
         var c = try cfg.parse(gpa, text);
@@ -213,6 +213,7 @@ pub const Engine = struct {
         defer pool.pop();
         const s0 = e.scratch(0);
         const profile_prompt = @import("sys").environment.read(bool, "TF_GLM_PROMPT_PROFILE", false) catch false;
+        if (n <= 8 and !every and !profile_prompt) return slot_mod.chunkSmall(e, i, at, n, last);
         if (profile_prompt) {
             try pw.backboneProfiled(&e.m, e.queue, &s0, q, n, at);
             const cb = e.queue.commandBuffer();
@@ -227,9 +228,11 @@ pub const Engine = struct {
             s.len = at + n;
             return if (last) u32s(q.picks, n)[n - 1] else null;
         }
+        if (e.m.amx) |a| a.beginBatch();
+        defer if (e.m.amx) |a| a.endBatch();
         var cb = e.queue.commandBuffer();
         var enc = cb.compute(e.dispatch);
-        const tap_d = if (e.dflash2) |d| (if (at + n > toks.len -| (d.c.window + df2.block_size)) d else null) else null;
+        const tap_d = if (e.dflash2) |d| (if (at + n > toks.len -| @min(d.c.window, 2048)) d else null) else null;
         const ane_wait = try pw.backboneTap(&e.m, &s0, q, e.queue, &cb, &enc, e.dispatch, n, at, tap_d);
         var k: u32 = if (every) 0 else n - 1;
         while (k < n and (last or every)) : (k += R) {
@@ -254,7 +257,10 @@ pub const Engine = struct {
             enc.barrier();
             if (mr > 0) try pw.draft(&e.m, &s0, q, enc, mr, at - carry);
         }
-        if (tap_d) |d| d.absorb(e.pair, e.queue, &cb, &enc, e.dispatch, i, at, 0, n, ane_wait, false);
+        if (tap_d) |d| {
+            const tl = d.promptTail(n);
+            d.absorb(e.pair, e.queue, &cb, &enc, e.dispatch, i, at + tl.off, 0, tl.len, ane_wait, false);
+        }
         enc.end();
         try e.finish(cb);
         s.len = at + n;

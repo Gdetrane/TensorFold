@@ -334,7 +334,7 @@ pub const Backend = struct {
             e.slots[w0_slot].cal0_scale = if (cal0.was_mtp) std.math.clamp((cal0.hit0 + 8.0) / (cal0.pred0 + 8.0), 0.82, 1.02) else 1.0;
             e.slots[w0_slot].cal_scale = sc1;
             const long_c = e.cacheLen(w0_slot) >= 2048;
-            const cap_d: u32 = if (!long_c and cal0.was_mtp and cal0.pred >= 2.5 and sc1 < 0.82) 2 else if (long_c or (cal0.was_mtp and sc1 < 0.94)) 4 else 5;
+            const cap_d: u32 = if (long_c or (cal0.was_mtp and sc1 < 0.94)) 4 else 5;
             pred_depth = @min(cap_d, room);
             break :blk pred_depth > 0;
         };

@@ -10,6 +10,7 @@ const gpu = @import("gpu.zig");
 const ly = @import("layer.zig");
 const wt = @import("weights.zig");
 const hfw = @import("hf_weights.zig");
+const amx_mod = @import("amx_prefill.zig");
 const st = ex.safetensors;
 const pack = ex.pack;
 const Ref = kn.Ref;
@@ -52,6 +53,7 @@ pub const Model = struct {
     bytes: u64 = 0,
     limit: u64,
     device: mtl.Device,
+    amx: ?*amx_mod.Context = null,
     mtp_gate_thresh: f32 = 0.26,
 
     /// Load this rank's slice of `dir` (auto-detecting native HF FP8 vs EXLR8), refused past `limit` bytes.
@@ -75,6 +77,8 @@ pub const Model = struct {
         };
         const want_mtp = mtp and c.mtp > 0 and c.pp == 1;
         if (is_hf) {
+            m.amx = try amx_mod.Context.tryInit(gpa, device, c.hidden, c.localHalves() * 128);
+            errdefer if (m.amx) |a| a.deinit();
             const bq = try device.queue();
             defer bq.deinit();
             var store = try hfw.Store.init(gpa, io, dir);
@@ -133,10 +137,12 @@ pub const Model = struct {
                 var fm_mut = fm;
                 fm_mut.deinit();
             }
+            var amx_mut = loaded.amx_w;
+            amx_mut.deinit(m.gpa);
             return error.OverLoadLimit;
         }
-        const l = try ly.Layer.initWithFp8Queue(m.gpa, device, bq, loaded.layer, &p, loaded.fp8_moe, slots, context, mtl.ResourceOptions.private);
-        m.bytes += l.k.bytes.length() + moe_bytes + l.cache.length() + if (l.index_cache) |b| b.length() else 0;
+        const l = try ly.Layer.initWithFp8AmxQueue(m.gpa, device, bq, loaded.layer, &p, loaded.fp8_moe, loaded.amx_w, loaded.amx_jobs, slots, context, mtl.ResourceOptions.private);
+        m.bytes += l.k.bytes.length() + moe_bytes + l.amx_w.bytes() + l.cache.length() + if (l.index_cache) |b| b.length() else 0;
         return l;
     }
 
@@ -197,14 +203,14 @@ pub const Model = struct {
     fn layerGated(m: *Model, L: *const ly.Layer, s: *const gpu.Scratch, e: mtl.ComputeEncoder, rows: u32, last_pos: u32, next: Ref, gate: ?mtl.Buffer, gate_meta: ?mtl.Buffer, tree_args: kn.TreeArgs, keep_meta: ?mtl.Buffer) !void {
         const p = m.pair;
         const hid = m.c.hidden;
-        const xh_off4: u32 = if (rows >= 2 and rows <= 8) @intCast(gpu.max_rows * (hid / 4)) else 0;
+        const xh_off4: u32 = if (rows >= 1 and rows <= 8) @intCast(gpu.max_rows * (hid / 4)) else 0;
         const pk1 = p.packTarget();
         const attn_packed = try ly.attentionGated(&m.K, L, s, e, &m.c, rows, last_pos, null, .{ .buf = s.x }, p.part(), pk1.info, pk1.base, gate, tree_args);
         e.barrier();
         const xh1 = if (attn_packed)
             p.addRmsPrepackedXhGated(e, .{ .buf = s.h }, L.k.at(L.w.post_norm), .{ .buf = s.x }, rows, hid, m.c.eps, xh_off4, gate_meta)
         else
-            p.addRmsXh(e, .{ .buf = s.h }, L.k.at(L.w.post_norm), .{ .buf = s.x }, rows, hid, m.c.eps, xh_off4);
+            p.addRmsMineXh(e, p.part(), .{ .buf = s.h }, L.k.at(L.w.post_norm), .{ .buf = s.x }, rows, hid, m.c.eps, xh_off4);
         e.barrier();
         if (xh_off4 != 0 and !xh1) {
             kn.fast.castXh(&m.K.k.fast_p, e, .{ .buf = s.x }, s.xhRef(hid), (rows * hid) / 4);
@@ -222,7 +228,7 @@ pub const Model = struct {
         const xh2 = if (mlp_packed)
             p.addRmsPrepackedXhGated(e, .{ .buf = s.h }, next, .{ .buf = s.x }, rows, hid, m.c.eps, xh_off4, gate_meta)
         else
-            p.addRmsXh(e, .{ .buf = s.h }, next, .{ .buf = s.x }, rows, hid, m.c.eps, xh_off4);
+            p.addRmsMineXh(e, p.part(), .{ .buf = s.h }, next, .{ .buf = s.x }, rows, hid, m.c.eps, xh_off4);
         e.barrier();
         if (xh_off4 != 0 and !xh2) {
             kn.fast.castXh(&m.K.k.fast_p, e, .{ .buf = s.x }, s.xhRef(hid), (rows * hid) / 4);
@@ -250,7 +256,7 @@ pub const Model = struct {
         e.barrier();
         const L0 = &m.layers[0];
         var g0 = m.glue(hid, hid);
-        if (rows >= 2 and rows <= 8) g0.pad0 = @intCast(gpu.max_rows * (hid / 4));
+        if (rows >= 1 and rows <= 8) g0.pad0 = @intCast(gpu.max_rows * (hid / 4));
         kn.addRms(&m.K.k, e, .{ .buf = s.h }, .{ .buf = s.y }, L0.k.at(L0.w.in_norm), g0, .{ .buf = s.x }, rows);
         e.barrier();
         for (m.layers, 0..) |*L, i| {
@@ -353,8 +359,8 @@ pub const Model = struct {
             .{ if (L.fp8_q_b) |q| (q.outs + 7) / 8 else 1, 1, 1, 0 },
             .{ if (L.fp8_wq_b) |q| (q.outs + 7) / 8 else 1, 1, 1, 0 },
             .{ c.i_heads, 1, 1, 0 },
-            .{ (hid + 15) / 16, 1, 1, 0 },
-            .{ 128, 1, 1, 0 },
+            .{ (hid + 7) / 8, 1, 1, 0 },
+            .{ 256, 1, 1, 0 },
             .{ (loc + 7) / 8, gpu.slots, 1, 0 },
             .{ (hid + 15) / 16, 1, 1, 0 },
             .{ (n_voc + 15) / 16, 1, 1, 0 },
@@ -419,7 +425,7 @@ pub const Model = struct {
                 try ly.linear(&m.K, L, e, t.eh, L.groups[ly.Layer.eh_g], .{ .buf = m.head.cat }, 2 * hid, .{ .buf = s.rot }, p.part(), hid, rows);
             }
             e.barrier();
-            const xh_off4: u32 = if (rows >= 2 and rows <= 8) @intCast(gpu.max_rows * (hid / 4)) else 0;
+            const xh_off4: u32 = if (rows >= 1 and rows <= 8) @intCast(gpu.max_rows * (hid / 4)) else 0;
             const xh_ok = p.addRmsReplaceXhGated(e, .{ .buf = s.h }, L.k.at(L.w.in_norm), .{ .buf = s.x }, rows, hid, m.c.eps, prepacked, xh_off4, gate_meta);
             e.barrier();
             if (xh_off4 != 0 and !xh_ok) {
@@ -430,7 +436,7 @@ pub const Model = struct {
             try ly.linear(&m.K, L, e, t.eh, L.groups[ly.Layer.eh_g], .{ .buf = m.head.cat }, 2 * hid, .{ .buf = s.rot }, .{ .buf = s.h }, hid, rows);
             e.barrier();
             var g0 = m.glue(hid, hid);
-            if (rows >= 2 and rows <= 8) g0.pad0 = @intCast(gpu.max_rows * (hid / 4));
+            if (rows >= 1 and rows <= 8) g0.pad0 = @intCast(gpu.max_rows * (hid / 4));
             kn.addRms(&m.K.k, e, .{ .buf = s.h }, .{ .buf = s.y }, L.k.at(L.w.in_norm), g0, .{ .buf = s.x }, rows);
             e.barrier();
         }
@@ -447,6 +453,7 @@ pub const Model = struct {
         m.logits.deinit();
         m.head.cat.deinit();
         m.head.prev.deinit();
+        if (m.amx) |a| a.deinit();
         m.K.deinit();
     }
 };

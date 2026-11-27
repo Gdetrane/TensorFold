@@ -52,6 +52,31 @@ pub const Experts = struct {
     shared_down: [2]u64 = .{ 0, 0 },
 };
 
+pub fn emptyExperts(dims: usize, width: usize, down_k: usize, down_n: usize) Experts {
+    return .{
+        .trellis = 0,
+        .gate_ptr = 0,
+        .up_ptr = 0,
+        .down_ptr = 0,
+        .gate_k2 = 0,
+        .up_k2 = 0,
+        .down_k2 = 0,
+        .suh_g = 0,
+        .suh_u = 0,
+        .svh_g = 0,
+        .svh_u = 0,
+        .suh_d = 0,
+        .svh_d = 0,
+        .count = 0,
+        .dims = @intCast(dims),
+        .width = @intCast(width),
+        .k2_gu = .{ 0, 0 },
+        .k2_d = .{ 0, 0 },
+        .down_k = @intCast(down_k),
+        .down_n = @intCast(down_n),
+    };
+}
+
 pub const Layer = struct {
     idx: u32,
     ratio: u8,
@@ -576,7 +601,9 @@ const Loader = struct {
         };
     }
 
-    fn block(L: *Loader, c: Config, s: plan.Split, p: []const u8, i: usize, n_experts: usize) !Layer {
+    /// One layer or draft block from `p` (layers.<i> or mtp.<j>). `n_experts == null` skips EXL3 experts completely
+    /// (used when a TFQ3 layer carries its fused shared expert in TFPW).
+    fn block(L: *Loader, c: Config, s: plan.Split, p: []const u8, i: usize, n_experts: ?usize) !Layer {
         var nb: [256]u8 = undefined;
         const gl = s.groups(c);
         var lay: Layer = .{ .idx = @intCast(i), .ratio = c.ratios[i] };
@@ -633,7 +660,10 @@ const Loader = struct {
         lay.gate_w = try L.plain(try std.fmt.bufPrint(&nb, "{s}.ffn.gate.weight", .{p}), .f16);
         lay.gate_b = try L.plain(try std.fmt.bufPrint(&nb, "{s}.ffn.gate.bias", .{p}), .f32);
         const xp = s.expertParts(c);
-        lay.experts = try L.experts(p, n_experts, xp.half, xp.gu, xp.dcols, c.hidden);
+        lay.experts = if (n_experts) |ne|
+            try L.experts(p, ne, xp.half, xp.gu, xp.dcols, c.hidden)
+        else
+            emptyExperts(c.hidden, xp.gu[1] - xp.gu[0], xp.half[1] - xp.half[0], if (xp.dcols) |dc| dc[1] - dc[0] else c.hidden);
         if (c.engram_layers.has(i)) {
             lay.engram_wkv = try L.linear(try std.fmt.bufPrint(&nb, "{s}.engram.wkv", .{p}), s.engramCols(c), s.range(s.engramRows(c)));
             if (s.pair != null) lay.engram_wkv.?.plan_n = @intCast((c.hc + 1) * c.hidden);
@@ -708,11 +738,15 @@ pub fn loadWith(gpa: std.mem.Allocator, d: *const cuda.Driver, src: Source, c: C
     for (0..c.layers) |i| {
         const on = if (tq) |t| t.has(i) else false;
         const p = try std.fmt.bufPrint(&nb, "layers.{d}", .{i});
-        w.layers[i] = try L.block(c, s, p, i, if (on) 0 else c.experts);
-        if (!on) continue;
+        if (!on) {
+            w.layers[i] = try L.block(c, s, p, i, c.experts);
+            continue;
+        }
         const xp = s.expertParts(c);
-        try L.widenK2(p, c.experts, xp.half, xp.gu, xp.dcols, &w.layers[i].experts);
-        w.layers[i].tfq3 = try tfq3.loadLayer(gpa, d, &w, tq.?.dir, i, s.rank, @intCast(c.experts), @intCast(c.hidden), @intCast(xp.gu[1] - xp.gu[0]), &tq_host, got.?);
+        const tl = try tfq3.loadLayer(gpa, d, &w, tq.?.dir, i, s.rank, @intCast(c.experts), @intCast(c.hidden), @intCast(xp.gu[1] - xp.gu[0]), &tq_host, got.?);
+        w.layers[i] = try L.block(c, s, p, i, if (tl.has_fused_shared) null else @as(?usize, 0));
+        if (!tl.has_fused_shared) try L.widenK2(p, c.experts, xp.half, xp.gu, xp.dcols, &w.layers[i].experts);
+        w.layers[i].tfq3 = tl;
     }
     if (dspark and c.dspark_block > 0) {
         const blocks = try gpa.alloc(Layer, c.draft_layers);

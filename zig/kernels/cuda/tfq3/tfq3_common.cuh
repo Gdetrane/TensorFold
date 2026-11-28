@@ -1,5 +1,7 @@
 #pragma once
-// Shared TFQ3 (2D-AffineCoset/half4 + 2D FWHT-128) CUDA device primitives.
+// Shared TFQ3 r23 (2/3/4/5-bit 2D-AffineCoset/half4 + 2D FWHT-128) CUDA device primitives.
+// Backward-compatible with r22 PWV3 (2-bit tables packed into pad0[0..1] and pad1[0..1536))
+// and r22 TFPW (down_bits packed into Tfq3ExpertMeta.reserved[0]: 0 => inherit b_bits).
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <stdint.h>
@@ -8,13 +10,16 @@ struct Tfq3Tables {
     uint32_t magic;
     uint32_t version;
     float    a3, b3, a4, b4, a5, b5;
-    uint32_t pad[8];
-    uint32_t lut3_u32[256];
-    uint32_t lut4_u32[1024];
-    uint32_t lut5_u32[1024];
-    uint2    c64_3[64];
-    uint2    c64_4[64];
-    uint2    c64_5[64];
+    float    a2, b2;            // offset 32..40 (was pad[0..1])
+    uint32_t pad[6];            // offset 40..64
+    uint32_t lut3_u32[256];     // offset 64..1088
+    uint32_t lut4_u32[1024];    // offset 1088..5184
+    uint32_t lut5_u32[1024];    // offset 5184..9280
+    uint2    c64_3[64];         // offset 9280..9792
+    uint2    c64_4[64];         // offset 9792..10304
+    uint2    c64_5[64];         // offset 10304..10816
+    uint32_t lut2_u32[256];     // offset 10816..11840 (16 sub-codebooks x 16 centroids)
+    uint2    c64_2[64];         // offset 11840..12352
 };
 
 struct Tfq3ExpertMeta {
@@ -29,8 +34,13 @@ struct Tfq3ExpertMeta {
     float    gate_snr_db;
     float    up_snr_db;
     float    down_snr_db;
-    uint32_t reserved[2];
+    uint32_t down_bits;         // reserved[0]: 0 => inherit b_bits; else {2,3,4,5}
+    uint32_t reserved1;         // reserved[1]
 };
+
+__device__ __host__ __forceinline__ uint32_t tfq3_down_bits(const Tfq3ExpertMeta& em) {
+    return em.down_bits ? em.down_bits : em.b_bits;
+}
 
 __device__ __forceinline__ float tfq3_sgn(uint32_t seed, uint32_t i) {
     uint32_t h = (seed ^ i) * 2654435761u;
@@ -89,6 +99,35 @@ __device__ __forceinline__ float tfq3_glu(float g, float u, float lim, uint32_t 
     float sg = gv / (1.0f + __expf(-gv));
     if (act_mode != 0u) sg = __bfloat162float(__float2bfloat16(sg));
     return __bfloat162float(__float2bfloat16(sg * uv));
+}
+
+__device__ __forceinline__ void tfq3_q8_2b(
+    uint32_t& st, uint32_t m16, const Tfq3Tables* __restrict__ T,
+    __half2& q0a, __half2& q0b, __half2& q1a, __half2& q1b
+) {
+    uint32_t h0 = st * 0x9E3779B1u;
+    uint2 cs0 = __ldg(&T->c64_2[(h0 >> 16) & 63u]);
+    __half2 s0 = tfq3_u32_to_h2(cs0.x), t0 = tfq3_u32_to_h2(cs0.y);
+    uint32_t sym0 = (m16 >> 12) & 15u;
+    q0a = __hfma2(tfq3_u32_to_h2(__ldg(&T->lut2_u32[((sym0 << 4) ^ (h0 >> 24)) & 255u])), s0, t0);
+    st = (st << 4) | sym0;
+
+    uint32_t h1 = st * 0x9E3779B1u;
+    uint32_t sym1 = (m16 >> 8) & 15u;
+    q0b = __hfma2(tfq3_u32_to_h2(__ldg(&T->lut2_u32[((sym1 << 4) ^ (h1 >> 24)) & 255u])), s0, t0);
+    st = (st << 4) | sym1;
+
+    uint32_t h2 = st * 0x9E3779B1u;
+    uint2 cs2 = __ldg(&T->c64_2[(h2 >> 16) & 63u]);
+    __half2 s2 = tfq3_u32_to_h2(cs2.x), t2 = tfq3_u32_to_h2(cs2.y);
+    uint32_t sym2 = (m16 >> 4) & 15u;
+    q1a = __hfma2(tfq3_u32_to_h2(__ldg(&T->lut2_u32[((sym2 << 4) ^ (h2 >> 24)) & 255u])), s2, t2);
+    st = (st << 4) | sym2;
+
+    uint32_t h3 = st * 0x9E3779B1u;
+    uint32_t sym3 = m16 & 15u;
+    q1b = __hfma2(tfq3_u32_to_h2(__ldg(&T->lut2_u32[((sym3 << 4) ^ (h3 >> 24)) & 255u])), s2, t2);
+    st = (st << 4) | sym3;
 }
 
 __device__ __forceinline__ void tfq3_q8_4b(
@@ -185,6 +224,7 @@ __device__ __forceinline__ void tfq3_q8_5b(
 template <uint32_t BITS>
 __device__ __forceinline__ uint32_t tfq3_init_st(const uint32_t* __restrict__ w_base, uint32_t bc0, uint32_t lane) {
     if (bc0 == 0u) return 0x13579BDFu ^ (lane * 0x9E3779B1u);
+    if constexpr (BITS == 2u) return __ldg(&reinterpret_cast<const uint4*>(w_base)[static_cast<uint64_t>(bc0 - 1u) * 32ull + lane]).w;
     if constexpr (BITS == 4u) return __ldg(&reinterpret_cast<const uint4*>(w_base)[(static_cast<uint64_t>(bc0) * 2ull - 1ull) * 32ull + lane]).w;
     return __ldg(&w_base[(static_cast<uint64_t>(bc0) * (BITS * 2u) - 1ull) * 32ull + lane]);
 }
@@ -213,7 +253,19 @@ __device__ __forceinline__ void tfq3_mv_range1(
     for (uint32_t bc = bc0; bc < bc1; ++bc) {
         float ba0 = 0.0f, ba1 = 0.0f;
         __half2 q0a, q0b, q1a, q1b;
-        if constexpr (BITS == 4u) {
+        if constexpr (BITS == 2u) {
+            const uint4* w4 = reinterpret_cast<const uint4*>(w_base);
+            uint4 v = __ldg(&w4[static_cast<uint64_t>(bc) * 32ull + lane]);
+            uint32_t cb = (bc << 7) + static_cast<uint32_t>(home.x);
+            tfq3_q8_2b(st, v.x >> 16,     T, q0a, q0b, q1a, q1b); tfq3_dot1_acc(q0a, q0b, q1a, q1b, xr, cb +   0u, ba0, ba1);
+            tfq3_q8_2b(st, v.x & 0xFFFFu, T, q0a, q0b, q1a, q1b); tfq3_dot1_acc(q0a, q0b, q1a, q1b, xr, cb +  16u, ba0, ba1);
+            tfq3_q8_2b(st, v.y >> 16,     T, q0a, q0b, q1a, q1b); tfq3_dot1_acc(q0a, q0b, q1a, q1b, xr, cb +  32u, ba0, ba1);
+            tfq3_q8_2b(st, v.y & 0xFFFFu, T, q0a, q0b, q1a, q1b); tfq3_dot1_acc(q0a, q0b, q1a, q1b, xr, cb +  48u, ba0, ba1);
+            tfq3_q8_2b(st, v.z >> 16,     T, q0a, q0b, q1a, q1b); tfq3_dot1_acc(q0a, q0b, q1a, q1b, xr, cb +  64u, ba0, ba1);
+            tfq3_q8_2b(st, v.z & 0xFFFFu, T, q0a, q0b, q1a, q1b); tfq3_dot1_acc(q0a, q0b, q1a, q1b, xr, cb +  80u, ba0, ba1);
+            tfq3_q8_2b(st, v.w >> 16,     T, q0a, q0b, q1a, q1b); tfq3_dot1_acc(q0a, q0b, q1a, q1b, xr, cb +  96u, ba0, ba1);
+            tfq3_q8_2b(st, v.w & 0xFFFFu, T, q0a, q0b, q1a, q1b); tfq3_dot1_acc(q0a, q0b, q1a, q1b, xr, cb + 112u, ba0, ba1);
+        } else if constexpr (BITS == 4u) {
             const uint4* w4 = reinterpret_cast<const uint4*>(w_base);
             uint32_t cb = (bc << 7) + static_cast<uint32_t>(home.x);
             #pragma unroll

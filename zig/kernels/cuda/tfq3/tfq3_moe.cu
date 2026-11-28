@@ -1,4 +1,4 @@
-// TensorFold TFQ3 (3/4/5-bit HeatAlloc TFPW) Routed MoE CUDA Kernels (GLM-5.3-Flash & Qwen3.8-Flash-Next).
+// TensorFold TFQ3 r23 (2/3/4/5-bit + down_bits) Routed MoE CUDA Kernels.
 #include "tfq3_common.cuh"
 
 __device__ __forceinline__ void tfq3_mv1_dispatch(
@@ -6,10 +6,12 @@ __device__ __forceinline__ void tfq3_mv1_dispatch(
     uint32_t n_bc, const Tfq3Tables* __restrict__ T, const __half* __restrict__ xr,
     uint32_t lane, int2 home, float& a0, float& a1
 ) {
-    if (bits == 4u) {
-        tfq3_mv_range1<4u>(w_base, sc_base, 0u, n_bc, T, xr, lane, home, a0, a1);
+    if (bits == 2u) {
+        tfq3_mv_range1<2u>(w_base, sc_base, 0u, n_bc, T, xr, lane, home, a0, a1);
     } else if (bits == 3u) {
         tfq3_mv_range1<3u>(w_base, sc_base, 0u, n_bc, T, xr, lane, home, a0, a1);
+    } else if (bits == 4u) {
+        tfq3_mv_range1<4u>(w_base, sc_base, 0u, n_bc, T, xr, lane, home, a0, a1);
     } else {
         tfq3_mv_range1<5u>(w_base, sc_base, 0u, n_bc, T, xr, lane, home, a0, a1);
     }
@@ -17,7 +19,6 @@ __device__ __forceinline__ void tfq3_mv1_dispatch(
 
 extern "C" {
 
-// Fused MoE gate+up -> inv-FWHT-128 -> SwiGLU -> fwd-FWHT-128 -> act_rot[slot_flat, inter].
 __global__ void tf_tfq3_moe_gu_swiglu(
     const uint32_t* __restrict__ W,
     const __half* __restrict__ scales,
@@ -79,7 +80,6 @@ __global__ void tf_tfq3_moe_gu_swiglu(
     }
 }
 
-// Fused MoE down -> inv-FWHT-128 -> ey[row, slot, dims] (bf16 or f32); grid=(dims/128, rows*top_k), block=256.
 __global__ void tf_tfq3_moe_down(
     const uint32_t* __restrict__ W,
     const __half* __restrict__ scales,
@@ -102,7 +102,7 @@ __global__ void tf_tfq3_moe_down(
     if (eid < 0 || static_cast<uint32_t>(eid) >= experts) return;
 
     Tfq3ExpertMeta em = metas[eid];
-    uint32_t bits = em.b_bits, wpb = bits * 2u, n_bc = inter >> 7;
+    uint32_t bits = tfq3_down_bits(em), wpb = bits * 2u, n_bc = inter >> 7;
     uint32_t sg = threadIdx.x >> 5, lane = threadIdx.x & 31u;
     uint32_t strip = br * 8u + sg, r0 = br * 128u;
     int2 home = tfq3_frag_home(lane);

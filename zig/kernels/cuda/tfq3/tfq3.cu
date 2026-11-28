@@ -1,4 +1,4 @@
-// TensorFold TFQ3 (3/4/5-bit 2D-AffineCoset/half4 + 2D FWHT-128) Dense CUDA Kernels.
+// TensorFold TFQ3 r23 (2/3/4/5-bit 2D-AffineCoset/half4 + 2D FWHT-128) Dense CUDA Kernels.
 #include "common/qmm_frag.cuh"
 #include "tfq3_common.cuh"
 
@@ -46,7 +46,19 @@ __device__ __forceinline__ void tfq3_wmma_bc(
 ) {
     float b0[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     __half2 q0a, q0b, q1a, q1b;
-    if constexpr (BITS == 4u) {
+    if constexpr (BITS == 2u) {
+        const uint4* p = reinterpret_cast<const uint4*>(w_s + static_cast<uint64_t>(bc) * 4ull * 32ull);
+        uint4 v = __ldg(&p[lane]);
+        uint32_t mv[8] = {v.x >> 16, v.x & 0xFFFFu, v.y >> 16, v.y & 0xFFFFu,
+                          v.z >> 16, v.z & 0xFFFFu, v.w >> 16, v.w & 0xFFFFu};
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            tfq3_q8_2b(st, mv[j], T, q0a, q0b, q1a, q1b);
+            tfq3_stage_b24(tg_b_warp, q0a, q0b, q1a, q1b, home);
+            __syncwarp();
+            tfq3_mma_f16_16x16x16(b0, tg_a, j, tg_b_warp, lane);
+        }
+    } else if constexpr (BITS == 4u) {
         const uint4* p = reinterpret_cast<const uint4*>(w_s + static_cast<uint64_t>(bc) * 8ull * 32ull);
         for (uint32_t h = 0u; h < 2u; ++h) {
             uint4 v = __ldg(&p[h * 32u + lane]);
@@ -95,7 +107,6 @@ __device__ __forceinline__ void tfq3_wmma_bc(
     for (int i = 0; i < 8; ++i) acc[i] = fmaf(b0[i], fsv, acc[i]);
 }
 
-// Split-K=8 BM=16 MMA (4 warps = 64 output rows/CTA, grid=(N/64, 8, ceil(rows/16)), block=128); bit-exact across rows.
 template <uint32_t BITS>
 __device__ void tfq3_wmma_sk8_impl(
     const uint32_t* __restrict__ W, const __half* __restrict__ scales,
@@ -138,7 +149,6 @@ __device__ void tfq3_wmma_sk8_impl(
     }
 }
 
-// Fused BM=16 MMA + inv-FWHT-128 (8 warps = 128 rows/CTA, grid=(N/128, ceil(rows/16)), block=256) for lm_head/prefill.
 template <uint32_t BITS>
 __device__ void tfq3_wmma_fused_impl(
     const uint32_t* __restrict__ W, const __half* __restrict__ scales,
@@ -186,7 +196,6 @@ __device__ void tfq3_wmma_fused_impl(
     }
 }
 
-// BM=64, BN=128 Tensor Core prefill + fused inv-FWHT-128 (4x weight reuse, block=256).
 template <uint32_t BITS>
 __device__ void tfq3_wmma_prefill64_impl(
     const uint32_t* __restrict__ W, const __half* __restrict__ scales,
@@ -227,7 +236,20 @@ __device__ void tfq3_wmma_prefill64_impl(
             for (int i = 0; i < 8; ++i) b0[ms][i] = 0.0f;
         }
         __half2 q0a, q0b, q1a, q1b;
-        if constexpr (BITS == 4u) {
+        if constexpr (BITS == 2u) {
+            const uint4* p = reinterpret_cast<const uint4*>(w_s + static_cast<uint64_t>(bc) * 4ull * 32ull);
+            uint4 v = __ldg(&p[lane]);
+            uint32_t mv[8] = {v.x >> 16, v.x & 0xFFFFu, v.y >> 16, v.y & 0xFFFFu,
+                              v.z >> 16, v.z & 0xFFFFu, v.w >> 16, v.w & 0xFFFFu};
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                tfq3_q8_2b(st, mv[j], T, q0a, q0b, q1a, q1b);
+                tfq3_stage_b24(sm.ab.b[sg], q0a, q0b, q1a, q1b, home);
+                __syncwarp();
+                #pragma unroll
+                for (int ms = 0; ms < 4; ++ms) if (ms * 16u < nb) tfq3_mma_f16_16x16x16(b0[ms], sm.ab.a + ms * 16u * 136u, j, sm.ab.b[sg], lane);
+            }
+        } else if constexpr (BITS == 4u) {
             const uint4* p = reinterpret_cast<const uint4*>(w_s + static_cast<uint64_t>(bc) * 8ull * 32ull);
             for (uint32_t h = 0u; h < 2u; ++h) {
                 uint4 v = __ldg(&p[h * 32u + lane]);
@@ -343,6 +365,7 @@ __global__ void tf_tfq3_wmma_sk8_##B##b(const uint32_t* W, const __half* S, cons
 __global__ void tf_tfq3_wmma_fused_##B##b(const uint32_t* W, const __half* S, const Tfq3Tables* T, const __half* X, void* O, uint32_t rows, uint32_t k, uint32_t ldo, uint32_t sr, uint32_t ro, uint32_t f32) { tfq3_wmma_fused_impl<B>(W, S, T, X, O, rows, k, ldo, sr, ro, f32); } \
 __global__ void tf_tfq3_wmma_prefill64_##B##b(const uint32_t* W, const __half* S, const Tfq3Tables* T, const __half* X, void* O, uint32_t rows, uint32_t k, uint32_t ldo, uint32_t sr, uint32_t ro, uint32_t f32) { tfq3_wmma_prefill64_impl<B>(W, S, T, X, O, rows, k, ldo, sr, ro, f32); }
 
+TF_TFQ3_DENSE_INST(2)
 TF_TFQ3_DENSE_INST(3)
 TF_TFQ3_DENSE_INST(4)
 TF_TFQ3_DENSE_INST(5)

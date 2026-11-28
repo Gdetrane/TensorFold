@@ -275,6 +275,13 @@ pub const Model = struct {
             }
             const tbl = try std.Io.Dir.cwd().readFileAllocOptions(io, try std.fs.path.join(a, &.{ tc.dir, tfq3.tables_name }), a, .limited(1 << 20), .@"16", null);
             try tfq3_format.validateTables(tbl);
+            for (m.w.layers) |lay| if (lay.tfq3) |tl| if (tl.has2Bit()) {
+                if (!tfq3_format.tablesHave2Bit(tbl)) {
+                    std.log.err("tfq3: layer {d} uses 2-bit weights but {s} lacks r23 lut2/c64_2 tables", .{ tl.index, tfq3.tables_name });
+                    return error.Tfq3TablesMissing2Bit;
+                }
+                break;
+            };
             var sha: [32]u8 = undefined;
             std.crypto.hash.sha2.Sha256.hash(tbl, &sha, .{});
             m.tq_tables = try cuda.DeviceBuffer.fromHost(d, tbl);
@@ -442,6 +449,7 @@ pub const Model = struct {
         m.blas = try cublas.Blas.open(m.stream, m.ch.blas_ws);
         errdefer m.blas.close();
         m.eng.blas = &m.blas;
+        if (m.eng.tq != null) m.tq_eng.blas = &m.blas;
         m.rings = try a.alloc(u64, c.layers);
         m.ring_view = try a.alloc(u64, c.layers);
         for (m.rings) |*r| {

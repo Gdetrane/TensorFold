@@ -38,6 +38,7 @@ const dio = @import("core").direct_io;
 const ds = @import("dsv41");
 const tfq3 = ds.tfq3;
 const fmt = ds.tfq3_format;
+const cublas = ds.cublas;
 const weights = ds.weights;
 const exl3_experts = ds.exl3_experts;
 const exl3_linear = ds.exl3_linear;
@@ -526,12 +527,12 @@ fn loadSubset(gpa: std.mem.Allocator, pool: *Pool, path: []const u8, rank: usize
     const meta_bytes = @as(usize, h.num_experts) * @sizeOf(fmt.TfpwExpertMeta);
     const metas: []align(1) const fmt.TfpwExpertMeta = std.mem.bytesAsSlice(fmt.TfpwExpertMeta, small[0..meta_bytes]);
     var lay: tfq3.Layer = .{ .words = 0, .scales = 0, .metas = 0, .experts = @intCast(n), .dims = h.hidden_size, .inter = h.moe_inter, .has_fused_shared = fused_shared };
-    try tfq3.checkMetas(h, metas, &lay.bits_hist);
+    try tfq3.checkMetasDetailed(h, metas, @intCast(n), &lay.bits_hist, &lay.down_bits_hist, &lay.routed_bits_hist, &lay.routed_down_bits_hist);
     var w_end: u64 = 0;
     var s_end: u64 = 0;
     for (metas[0..load_n]) |m| {
         const gu = fmt.tensorWords(h.moe_inter, h.hidden_size, m.b_bits);
-        const dn = fmt.tensorWords(h.hidden_size, h.moe_inter, m.b_bits);
+        const dn = fmt.tensorWords(h.hidden_size, h.moe_inter, m.downBits());
         w_end = @max(w_end, @max(m.gate_word_off + gu, @max(m.up_word_off + gu, m.down_word_off + dn)));
         s_end = @max(s_end, @max(m.gate_sc_off + fmt.tensorScales(h.moe_inter, h.hidden_size), @max(m.up_sc_off + fmt.tensorScales(h.moe_inter, h.hidden_size), m.down_sc_off + fmt.tensorScales(h.hidden_size, h.moe_inter))));
     }
@@ -547,7 +548,7 @@ fn loadSubset(gpa: std.mem.Allocator, pool: *Pool, path: []const u8, rank: usize
         try up(pool.d, lay.words + done, try f.read(buf, h.off_weights + done, k));
         done += k;
     }
-    std.debug.print("{s}: layer {d}, experts 0..{d} of {d} ({d:.1} MB of words), bits 3/4/5: {d}/{d}/{d}\n", .{ path, h.layer_idx, n - 1, h.num_experts, @as(f64, @floatFromInt(w_end * 4)) / 1e6, lay.bits_hist[3], lay.bits_hist[4], lay.bits_hist[5] });
+    std.debug.print("{s}: layer {d}, experts 0..{d} of {d} ({d:.1} MB of words), bits 2/3/4/5: {d}/{d}/{d}/{d}\n", .{ path, h.layer_idx, n - 1, h.num_experts, @as(f64, @floatFromInt(w_end * 4)) / 1e6, lay.bits_hist[2], lay.bits_hist[3], lay.bits_hist[4], lay.bits_hist[5] });
     return .{ .lay = lay, .layer = h.layer_idx };
 }
 
@@ -934,7 +935,7 @@ fn seam(gpa: std.mem.Allocator, io: std.Io, a: *const Args) !void {
     defer if (host) |b| std.heap.page_allocator.free(b);
     var got: tfq3.Loaded = .{};
     const lay = try tfq3.loadLayer(gpa, d, &w, tq_dir, layer, rank, @intCast(c.experts), @intCast(c.hidden), sh.width, &host, &got);
-    std.debug.print("TFPW layer {d} rank {d}: {d:.2} GiB, bits 3/4/5: {d}/{d}/{d}\n", .{ layer, rank, @as(f64, @floatFromInt(got.bytes)) / (1 << 30), lay.bits_hist[3], lay.bits_hist[4], lay.bits_hist[5] });
+    std.debug.print("TFPW layer {d} rank {d}: {d:.2} GiB, bits 2/3/4/5: {d}/{d}/{d}/{d}\n", .{ layer, rank, @as(f64, @floatFromInt(got.bytes)) / (1 << 30), lay.bits_hist[2], lay.bits_hist[3], lay.bits_hist[4], lay.bits_hist[5] });
 
     // kernels: production's EXL3 experts from the kit, the TFQ3 image and codebook from the TFQ3 directory
     const cub = try std.fs.path.join(aa, &.{ kit, "cubins", "experts.cubin" });
@@ -943,6 +944,7 @@ fn seam(gpa: std.mem.Allocator, io: std.Io, a: *const Args) !void {
     defer exk.unload();
     const tbl = try readFile(aa, io, try std.fs.path.join(aa, &.{ tq_dir, tfq3.tables_name }));
     try fmt.validateTables(tbl);
+    if (lay.has2Bit() and !fmt.tablesHave2Bit(tbl)) return error.Tfq3TablesMissing2Bit;
     const tables = try pool.take(tbl.len);
     try up(d, tables, tbl);
     var k = try tfq3.Kernels.load(d, try readFile(aa, io, a.get("image") orelse try std.fs.path.join(aa, &.{ tq_dir, tfq3.image_name })));
@@ -950,7 +952,10 @@ fn seam(gpa: std.mem.Allocator, io: std.Io, a: *const Args) !void {
     var sbufs: [10]cuda.DeviceBuffer = undefined;
     const tsc = try tfq3.allocScratchFor(d, max_r, lay.dims, lay.inter, lay.experts, lay.has_fused_shared, &sbufs);
     defer for (&sbufs) |*b| b.free();
-    var t: tfq3.Engine = .{ .k = &k, .tables = tables, .slot_rows = tfq3.default_slot_rows, .sc = tsc };
+    const blas_ws = try pool.take(cublas.Blas.workspace_bytes);
+    var blas = try cublas.Blas.open(stream, blas_ws);
+    defer blas.close();
+    var t: tfq3.Engine = .{ .k = &k, .tables = tables, .slot_rows = tfq3.default_slot_rows, .sc = tsc, .blas = &blas };
     // --dw 1: the decode-window kernels at decode-window rows, as the server with TF_DS_TFQ3_DW=1 (128 rows of scratch)
     var dbufs: [8]cuda.DeviceBuffer = undefined;
     if (want_dw) {

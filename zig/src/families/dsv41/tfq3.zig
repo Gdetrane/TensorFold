@@ -30,6 +30,7 @@ const std = @import("std");
 const cuda = @import("cuda");
 const dio = @import("core").direct_io;
 const fmt = @import("tfq3_format.zig");
+const cublas = @import("cublas.zig");
 const weights = @import("weights.zig");
 const exl3_experts = @import("exl3_experts.zig");
 
@@ -43,9 +44,16 @@ pub const tables_name = "pw_v3_tables.bin";
 pub const image_name = "dsv41_tfq3.fatbin";
 pub const default_slot_rows = 16;
 pub const max_layers = 64;
-pub const bm = 48; // the grouped path's pairs a tile (BM = 16 * MS, MS = 3)
+pub const bm = 48; // legacy grouped path's pairs a tile (BM = 16 * MS, MS = 3); also upper-bounds Scratch.tiles
 pub const gu_smem = 49152; // tfq3gp_smem_bytes<3>(true, true)
 pub const down_smem = 36864; // tfq3gp_smem_bytes<3>(false, true)
+pub const bm_v2 = 64; // r23 Opt 1 register-direct grouped path's pairs a tile (BM = 16 * MS, MS = 4)
+pub const gu_smem_small = 42496; // tfq3_v2::smem_bytes_v2<4, true>(true): 2b or 3b specialized (256-entry LUT)
+pub const down_smem_small = 26112; // tfq3_v2::smem_bytes_v2<4, true>(false): 2b or 3b specialized
+pub const gu_smem_v2 = 45568; // tfq3_v2::smem_bytes_v2<4, false>(true): generic 2/3/4/5b (1024-entry LUT)
+pub const down_smem_v2 = 29184; // tfq3_v2::smem_bytes_v2<4, false>(false): generic 2/3/4/5b
+pub const shared_fast_min_rows = 256; // r23 Opt 2 dense shared dequant + cublasGemmEx threshold (GB10 crossover between 128 and 512)
+pub const shared_dequant_alpha: f32 = 1.0 / 64.0; // undoes exact 64x denormal-free prescale in tf_tfq3_dequant_f16
 pub const routed_slots = 6; // top_k; slot 6 holds the shared expert
 pub const act_mode = 0; // tfq3_glu: bf16 operands, the clamp at the SwiGLU limit, the product rounded to bf16
 pub const dw_rows = 128; // the decode-window kernels' rows: every window EXL3's decode path takes (at most 128)
@@ -140,9 +148,16 @@ pub const Layer = struct {
     experts: u32, // routed expert count (e.g. 384); fused shared expert lives at index `experts` when `has_fused_shared`
     dims: u32,
     inter: u32,
-    bits_hist: [6]u32 = @splat(0), // experts by bit width (index 3..5)
+    bits_hist: [6]u32 = @splat(0), // all experts by gate/up bit width (index 2..5)
+    down_bits_hist: [6]u32 = @splat(0), // all experts by down bit width (index 2..5)
+    routed_bits_hist: [6]u32 = @splat(0), // routed experts [0..experts) by gate/up bit width
+    routed_down_bits_hist: [6]u32 = @splat(0), // routed experts [0..experts) by down bit width
     index: u8 = 0, // the model layer
     has_fused_shared: bool = false, // true when TFPW holds num_experts == experts + 1 (slot 6 at index `experts`)
+
+    pub fn has2Bit(self: Layer) bool {
+        return self.bits_hist[2] > 0 or self.down_bits_hist[2] > 0;
+    }
 };
 
 /// The file name of layer `i`, rank `rank`.
@@ -174,15 +189,29 @@ pub fn checkHeader(h: fmt.TfpwHeader, file_len: u64, layer: usize, rank: usize, 
     if (h.off_meta < @sizeOf(fmt.TfpwHeader) or meta_end > h.off_scales or sc_end > h.off_weights or w_end > file_len) return error.InvalidTfq3Shard;
 }
 
-/// Each expert's descriptor inside the sections (fmt.validateTfpw's per-expert checks).
-pub fn checkMetas(h: fmt.TfpwHeader, metas: []align(1) const fmt.TfpwExpertMeta, hist: *[6]u32) !void {
+/// Each expert's descriptor inside the sections (fmt.validateTfpw's per-expert checks, including 2-bit and down_bits).
+pub fn checkMetasDetailed(
+    h: fmt.TfpwHeader,
+    metas: []align(1) const fmt.TfpwExpertMeta,
+    n_routed: u32,
+    hist: *[6]u32,
+    down_hist: *[6]u32,
+    routed_hist: *[6]u32,
+    routed_down_hist: *[6]u32,
+) !void {
     const sc_gu = fmt.tensorScales(h.moe_inter, h.hidden_size);
     const sc_dn = fmt.tensorScales(h.hidden_size, h.moe_inter);
-    for (metas) |m| {
-        if (!fmt.validBits(m.b_bits)) return error.InvalidTfq3Shard;
+    for (metas, 0..) |m, idx| {
+        const db = m.downBits();
+        if (!fmt.validBits(m.b_bits) or !fmt.validBits(db)) return error.InvalidTfq3Shard;
         hist[m.b_bits] += 1;
+        down_hist[db] += 1;
+        if (idx < n_routed) {
+            routed_hist[m.b_bits] += 1;
+            routed_down_hist[db] += 1;
+        }
         const gu_w = fmt.tensorWords(h.moe_inter, h.hidden_size, m.b_bits);
-        const dn_w = fmt.tensorWords(h.hidden_size, h.moe_inter, m.b_bits);
+        const dn_w = fmt.tensorWords(h.hidden_size, h.moe_inter, db);
         if (try std.math.add(u64, m.gate_word_off, gu_w) > h.stream_words) return error.InvalidTfq3Shard;
         if (try std.math.add(u64, m.up_word_off, gu_w) > h.stream_words) return error.InvalidTfq3Shard;
         if (try std.math.add(u64, m.down_word_off, dn_w) > h.stream_words) return error.InvalidTfq3Shard;
@@ -190,6 +219,14 @@ pub fn checkMetas(h: fmt.TfpwHeader, metas: []align(1) const fmt.TfpwExpertMeta,
         if (try std.math.add(u64, m.up_sc_off, sc_gu) > h.scale_halfs) return error.InvalidTfq3Shard;
         if (try std.math.add(u64, m.down_sc_off, sc_dn) > h.scale_halfs) return error.InvalidTfq3Shard;
     }
+}
+
+/// Backward-compatible wrapper over `checkMetasDetailed`.
+pub fn checkMetas(h: fmt.TfpwHeader, metas: []align(1) const fmt.TfpwExpertMeta, hist: *[6]u32) !void {
+    var dh: [6]u32 = @splat(0);
+    var rh: [6]u32 = @splat(0);
+    var rdh: [6]u32 = @splat(0);
+    try checkMetasDetailed(h, metas, h.num_experts, hist, &dh, &rh, &rdh);
 }
 
 /// What the load of every TFQ3 layer read: the layers really loaded, the files' shared header fields and the codebook,
@@ -246,7 +283,7 @@ pub fn loadLayer(gpa: std.mem.Allocator, d: *const cuda.Driver, w: *weights.Weig
     if (dio.span(h.off_meta, small_len) > buf.len) return error.InvalidTfq3Shard;
     const small = try f.read(buf, h.off_meta, small_len);
     const metas: []align(1) const fmt.TfpwExpertMeta = std.mem.bytesAsSlice(fmt.TfpwExpertMeta, small[0..meta_bytes]);
-    try checkMetas(h, metas, &lay.bits_hist);
+    try checkMetasDetailed(h, metas, experts, &lay.bits_hist, &lay.down_bits_hist, &lay.routed_bits_hist, &lay.routed_down_bits_hist);
     const sc_at: usize = @intCast(h.off_scales - h.off_meta);
     var sec: [2]cuda.DeviceBuffer = undefined;
     sec[0] = try cuda.DeviceBuffer.fromHost(d, small[0..meta_bytes]);
@@ -278,7 +315,7 @@ pub fn loadLayer(gpa: std.mem.Allocator, d: *const cuda.Driver, w: *weights.Weig
     return lay;
 }
 
-/// The kernels of dsv41_tfq3.cu.
+/// The kernels of dsv41_tfq3.cu (r22 baseline + r23 Opt 1/Opt 2 prefill + 2-bit decode).
 pub const Kernels = struct {
     module: cuda.Module,
     fwht_x: cuda.Function,
@@ -288,15 +325,27 @@ pub const Kernels = struct {
     gp_gu: cuda.Function,
     gp_down: cuda.Function,
     combine: cuda.Function,
+    // r23 Opt 1 (register-direct BM=64 grouped prefill) & Opt 2 (dense shared dequant + fused epilogues)
+    gp_gu_b3: ?cuda.Function = null,
+    gp_down_b3: ?cuda.Function = null,
+    gp_gu_b2: ?cuda.Function = null,
+    gp_down_b2: ?cuda.Function = null,
+    gp_gu_v2: ?cuda.Function = null,
+    gp_down_v2: ?cuda.Function = null,
+    dequant_f16: ?cuda.Function = null,
+    shared_glu_fwht: ?cuda.Function = null,
+    shared_down_fwht: ?cuda.Function = null,
     dw: ?DwKernels = null, // TF_DS_TFQ3_DW: resolved by loadDw only, so the switch off loads an image without them
 
     pub const DwKernels = struct {
         prep: cuda.Function, // tf_tfq3d_prep_v2
         gu: [3]cuda.Function, // tf_tfq3d_gu_b3, _b4, _b5
         down: [3]cuda.Function, // tf_tfq3d_down_k1_b3, _b4, _b5 (dw_down_threads a block)
+        gu_b2: ?cuda.Function = null, // tf_tfq3d_gu_b2 (r23)
+        down_b2: ?cuda.Function = null, // tf_tfq3d_down_k1_b2 (r23)
         prep_v3: ?cuda.Function = null, // tf_tfq3d_prep_v3 (385-expert fused shared slot 6)
-        gu_fused: ?cuda.Function = null, // tf_tfq3d_gu_fused (block-uniform 3/4/5-bit dispatch)
-        down_fused: ?cuda.Function = null, // tf_tfq3d_down_k1_fused (3-PDL fused shared + combine)
+        gu_fused: ?cuda.Function = null, // tf_tfq3d_gu_fused (block-uniform 2/3/4/5-bit dispatch)
+        down_fused: ?cuda.Function = null, // tf_tfq3d_down_k1_fused (3-PDL fused shared + combine + down_bits)
     };
 
     pub fn load(d: *const cuda.Driver, image: []const u8) !Kernels {
@@ -311,6 +360,15 @@ pub const Kernels = struct {
             .gp_gu = try m.function("tf_dsv41_tfq3_gp_gu"),
             .gp_down = try m.function("tf_dsv41_tfq3_gp_down"),
             .combine = try m.function("tf_dsv41_tfq3_combine"),
+            .gp_gu_b3 = m.function("tf_dsv41_tfq3_gp_gu_b3") catch null,
+            .gp_down_b3 = m.function("tf_dsv41_tfq3_gp_down_b3") catch null,
+            .gp_gu_b2 = m.function("tf_dsv41_tfq3_gp_gu_b2") catch null,
+            .gp_down_b2 = m.function("tf_dsv41_tfq3_gp_down_b2") catch null,
+            .gp_gu_v2 = m.function("tf_dsv41_tfq3_gp_gu_v2") catch null,
+            .gp_down_v2 = m.function("tf_dsv41_tfq3_gp_down_v2") catch null,
+            .dequant_f16 = m.function("tf_tfq3_dequant_f16") catch null,
+            .shared_glu_fwht = m.function("tf_tfq3_shared_glu_fwht") catch null,
+            .shared_down_fwht = m.function("tf_tfq3_shared_down_fwht") catch null,
         };
     }
 
@@ -323,6 +381,8 @@ pub const Kernels = struct {
             .prep = try m.function("tf_tfq3d_prep_v2"),
             .gu = .{ try m.function("tf_tfq3d_gu_b3"), try m.function("tf_tfq3d_gu_b4"), try m.function("tf_tfq3d_gu_b5") },
             .down = .{ try m.function("tf_tfq3d_down_k1_b3"), try m.function("tf_tfq3d_down_k1_b4"), try m.function("tf_tfq3d_down_k1_b5") },
+            .gu_b2 = m.function("tf_tfq3d_gu_b2") catch null,
+            .down_b2 = m.function("tf_tfq3d_down_k1_b2") catch null,
             .prep_v3 = m.function("tf_tfq3d_prep_v3") catch null,
             .gu_fused = m.function("tf_tfq3d_gu_fused") catch null,
             .down_fused = m.function("tf_tfq3d_down_k1_fused") catch null,
@@ -342,10 +402,14 @@ pub const Kernels = struct {
     }
 };
 
-/// The grouped path's tiles at most for `pairs` (row, slot) pairs over `experts` experts: whole BM tiles plus one
-/// partial tile an expert.
+/// The grouped path's tiles at most for `pairs` (row, slot) pairs over `experts` experts with block size `block_m`.
+pub fn maxTilesFor(pairs: usize, experts: usize, block_m: usize) usize {
+    return (pairs + block_m - 1) / block_m + @min(experts, pairs);
+}
+
+/// The grouped path's tiles at most for `pairs` (row, slot) pairs over `experts` experts (bm=48 upper bound for Scratch).
 pub fn maxTiles(pairs: usize, experts: usize) usize {
-    return (pairs + bm - 1) / bm + @min(experts, pairs);
+    return maxTilesFor(pairs, experts, bm);
 }
 
 /// One chunk's buffers for up to `rows` rows (device addresses; the caller owns them).
@@ -433,6 +497,7 @@ pub const Engine = struct {
     trace: ?*Trace = null,
     dw: ?DwScratch = null, // TF_DS_TFQ3_DW: the decode-window kernels' scratch (null: off)
     side: ?Side = null, // TF_DS_TFQ3_DW_SIDE: the shared expert's stream in decode windows (null: the caller's stream)
+    blas: ?*const cublas.Blas = null, // r23 Opt 2: cuBLAS handle for dense shared expert GEMM (r >= 128)
 };
 
 /// The shared expert's stream in a decode window (round 20) and its two ordering-only events. One engine, one forward
@@ -642,8 +707,9 @@ pub fn dwGateUp(t: *const Engine, s: cuda.Stream, lay: Layer, x: u64, x_stride: 
     a.add(w.ready_dn);
     a.add(u(r * (d / 128)));
     try launchPdl(k.prep, s, .{ 1 + (d / 128 * r + 7) / 8, 1 }, 256, &a);
-    for (3..6) |b| {
+    for (2..6) |b| {
         if (lay.bits_hist[b] == 0) continue;
+        const f = if (b == 2) (k.gu_b2 orelse return error.Tfq3Dw2BitNotLoaded) else k.gu[b - 3];
         a = .{};
         for ([_]u64{ lay.words, lay.scales, lay.metas, t.tables, t.sc.xrot, w.place_expert, w.place_count, w.place_members, w.n_places }) |v| a.add(v);
         a.add(u(p));
@@ -653,7 +719,7 @@ pub fn dwGateUp(t: *const Engine, s: cuda.Stream, lay: Layer, x: u64, x_stride: 
         a.add(u(i));
         a.add(limit);
         a.add(@as(u32, act_mode));
-        try launchPdl(k.gu[b - 3], s, .{ DwScratch.places(r, e), i / 16 }, 256, &a);
+        try launchPdl(f, s, .{ DwScratch.places(r, e), i / 16 }, 256, &a);
     }
 }
 
@@ -672,9 +738,12 @@ pub fn dwDown(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, wts: u64,
     if (!dwShapeOk(d, i, e)) return error.UnsupportedShape;
     const p = r * routed_slots;
     const bands = d / 128;
+    const use_dn_hist = (lay.down_bits_hist[2] + lay.down_bits_hist[3] + lay.down_bits_hist[4] + lay.down_bits_hist[5]) > 0;
+    const hist = if (use_dn_hist) lay.down_bits_hist else lay.bits_hist;
     var first: u32 = 1;
-    for (3..6) |b| {
-        if (lay.bits_hist[b] == 0) continue;
+    for (2..6) |b| {
+        if (hist[b] == 0) continue;
+        const f = if (b == 2) (k.down_b2 orelse return error.Tfq3Dw2BitNotLoaded) else k.down[b - 3];
         var a: cuda.Args = .{};
         for ([_]u64{ lay.words, lay.scales, lay.metas, t.tables, t.sc.act, w.place_expert, w.place_count, w.place_members, w.n_places }) |v| a.add(v);
         a.add(u(p));
@@ -691,14 +760,54 @@ pub fn dwDown(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, wts: u64,
         a.add(w.row_need);
         a.add(first);
         const grid: [2]usize = .{ @max(DwScratch.places(r, e), r), (bands + dw_bands_per_block - 1) / dw_bands_per_block };
-        if (first == 1 and !first_pdl) try launch(k.down[b - 3], s, grid, dw_down_threads, 0, &a) else try launchPdl(k.down[b - 3], s, grid, dw_down_threads, &a);
+        if (first == 1 and !first_pdl) try launch(f, s, grid, dw_down_threads, 0, &a) else try launchPdl(f, s, grid, dw_down_threads, &a);
         first = 0;
     }
     if (first == 1) return error.Tfq3NoWidths; // a layer without experts: nothing would write out
 }
 
-/// The routed slots 0..5 of `r` rows into t.sc.ey: x bf16 [r, D] (row stride x_stride), pick int32 [r, 7].
-pub fn routed(t: *const Engine, s: cuda.Stream, lay: Layer, x: u64, x_stride: usize, pick: u64, r: usize, limit: f32) !void {
+/// Rotates x bf16 [r, D] (row stride x_stride) into t.sc.xrot fp16 [r, D].
+pub fn fwhtX(t: *const Engine, s: cuda.Stream, dims: usize, x: u64, x_stride: usize, r: usize) !void {
+    if (r == 0 or r > t.sc.rows) return error.Tfq3RowsOverScratch;
+    if (dims % 128 != 0) return error.UnsupportedShape;
+    var a: cuda.Args = .{};
+    a.add(x);
+    a.add(t.sc.xrot);
+    a.add(u(dims));
+    a.add(u(x_stride));
+    try launch(t.k.fwht_x, s, .{ dims / 128, r }, 32, 0, &a);
+}
+
+/// Selects the fastest available grouped gate/up kernel + dynamic smem for `lay`'s routed experts.
+fn selectGpGu(k: *const Kernels, lay: Layer) struct { f: cuda.Function, smem: u32, block_m: usize } {
+    if (k.gp_gu_v2) |v2| {
+        if (lay.routed_bits_hist[3] == lay.experts and lay.experts > 0) {
+            if (k.gp_gu_b3) |b3| return .{ .f = b3, .smem = gu_smem_small, .block_m = bm_v2 };
+        }
+        if (lay.routed_bits_hist[2] == lay.experts and lay.experts > 0) {
+            if (k.gp_gu_b2) |b2| return .{ .f = b2, .smem = gu_smem_small, .block_m = bm_v2 };
+        }
+        return .{ .f = v2, .smem = gu_smem_v2, .block_m = bm_v2 };
+    }
+    return .{ .f = k.gp_gu, .smem = gu_smem, .block_m = bm };
+}
+
+/// Selects the fastest available grouped down kernel + dynamic smem for `lay`'s routed experts.
+fn selectGpDown(k: *const Kernels, lay: Layer) struct { f: cuda.Function, smem: u32, block_m: usize } {
+    if (k.gp_down_v2) |v2| {
+        if (lay.routed_down_bits_hist[3] == lay.experts and lay.experts > 0) {
+            if (k.gp_down_b3) |b3| return .{ .f = b3, .smem = down_smem_small, .block_m = bm_v2 };
+        }
+        if (lay.routed_down_bits_hist[2] == lay.experts and lay.experts > 0) {
+            if (k.gp_down_b2) |b2| return .{ .f = b2, .smem = down_smem_small, .block_m = bm_v2 };
+        }
+        return .{ .f = v2, .smem = down_smem_v2, .block_m = bm_v2 };
+    }
+    return .{ .f = k.gp_down, .smem = down_smem, .block_m = bm };
+}
+
+/// The routed slots 0..5 of `r` rows into t.sc.ey, assuming t.sc.xrot already holds FWHT(x).
+pub fn routedNoFwht(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, r: usize, limit: f32) !void {
     const d: usize = lay.dims;
     const i: usize = lay.inter;
     const e: usize = lay.experts;
@@ -706,13 +815,7 @@ pub fn routed(t: *const Engine, s: cuda.Stream, lay: Layer, x: u64, x_stride: us
     if (r == 0 or r > t.sc.rows) return error.Tfq3RowsOverScratch;
     if (d % 128 != 0 or i % 128 != 0) return error.UnsupportedShape;
     var a: cuda.Args = .{};
-    a.add(x);
-    a.add(t.sc.xrot);
-    a.add(u(d));
-    a.add(u(x_stride));
-    try launch(t.k.fwht_x, s, .{ d / 128, r }, 32, 0, &a);
     if (perSlot(t, r)) {
-        a = .{};
         for ([_]u64{ lay.words, lay.scales, lay.metas, t.tables, t.sc.xrot, pick, t.sc.act }) |v| a.add(v);
         for ([_]usize{ d, i, e, routed_slots, sl }) |v| a.add(u(v));
         a.add(limit);
@@ -725,10 +828,16 @@ pub fn routed(t: *const Engine, s: cuda.Stream, lay: Layer, x: u64, x_stride: us
         return;
     }
     if (e > 1024) return error.UnsupportedShape; // tf_tfq3g_group's one block
-    const mt = maxTiles(r * routed_slots, e);
-    a = .{};
+    const gu_sel = selectGpGu(t.k, lay);
+    const dn_sel = selectGpDown(t.k, lay);
+    const use_bm = if (gu_sel.block_m == dn_sel.block_m) gu_sel.block_m else bm;
+    const gu_f = if (use_bm == bm_v2) gu_sel.f else t.k.gp_gu;
+    const gu_sm = if (use_bm == bm_v2) gu_sel.smem else gu_smem;
+    const dn_f = if (use_bm == bm_v2) dn_sel.f else t.k.gp_down;
+    const dn_sm = if (use_bm == bm_v2) dn_sel.smem else down_smem;
+    const mt = maxTilesFor(r * routed_slots, e, use_bm);
     a.add(pick);
-    for ([_]usize{ r, routed_slots, sl, e, bm }) |v| a.add(u(v));
+    for ([_]usize{ r, routed_slots, sl, e, use_bm }) |v| a.add(u(v));
     for ([_]u64{ t.sc.pair_src, t.sc.expert_off, t.sc.tiles, t.sc.n_tiles }) |v| a.add(v);
     try launch(t.k.group, s, .{ 1, 1 }, 1024, 0, &a);
     a = .{};
@@ -736,11 +845,17 @@ pub fn routed(t: *const Engine, s: cuda.Stream, lay: Layer, x: u64, x_stride: us
     for ([_]usize{ d, i, routed_slots }) |v| a.add(u(v));
     a.add(limit);
     a.add(@as(u32, act_mode));
-    try launch(t.k.gp_gu, s, .{ i / 128, mt }, 256, gu_smem, &a);
+    try launch(gu_f, s, .{ i / 128, mt }, 256, gu_sm, &a);
     a = .{};
     for ([_]u64{ lay.words, lay.scales, lay.metas, t.tables, t.sc.act, t.sc.pair_src, t.sc.tiles, t.sc.n_tiles, t.sc.ey }) |v| a.add(v);
     for ([_]usize{ d, i, routed_slots, routed_slots, 1 }) |v| a.add(u(v));
-    try launch(t.k.gp_down, s, .{ d / 128, mt }, 256, down_smem, &a);
+    try launch(dn_f, s, .{ d / 128, mt }, 256, dn_sm, &a);
+}
+
+/// The routed slots 0..5 of `r` rows into t.sc.ey: x bf16 [r, D] (row stride x_stride), pick int32 [r, 7].
+pub fn routed(t: *const Engine, s: cuda.Stream, lay: Layer, x: u64, x_stride: usize, pick: u64, r: usize, limit: f32) !void {
+    try fwhtX(t, s, lay.dims, x, x_stride, r);
+    try routedNoFwht(t, s, lay, pick, r, limit);
 }
 
 /// out fp32 [r, D] = sum over q < 6 of w_q * ey_q, then + w_6 * shared, as fma's from 0 in that order.
@@ -833,8 +948,89 @@ pub fn dwFused(t: *const Engine, s: cuda.Stream, lay: Layer, x: u64, x_stride: u
     try launchPdl(down_fused, s, .{ @max(u_max, r), (bands + dw_bands_per_block - 1) / dw_bands_per_block }, dw_down_threads, &a);
 }
 
+/// Scratch bytes needed inside `t.sc.ey` for Opt 2 dense shared expert (W_f16 [2*I, D] fp16 + 4KB-aligned C_buf fp32).
+pub fn sharedFastScratchBytes(r: usize, d: usize, i: usize) struct { c_off: usize, total: usize } {
+    const w_bytes = 2 * i * d * 2;
+    const c_off = (w_bytes + 4095) & ~@as(usize, 4095);
+    const c_bytes = r * @max(2 * i, d) * 4;
+    return .{ .c_off = c_off, .total = c_off + c_bytes };
+}
+
+/// True when r23 Opt 2 fast dense shared path (`dequant_f16` + `cublasGemmEx` + fused epilogues) can safely borrow `t.sc.ey`.
+pub fn canUseSharedFast(t: *const Engine, lay: Layer, r: usize) bool {
+    if (!lay.has_fused_shared or r < shared_fast_min_rows) return false;
+    if (t.blas == null or t.k.dequant_f16 == null or t.k.shared_glu_fwht == null or t.k.shared_down_fwht == null) return false;
+    const d: usize = lay.dims;
+    const i: usize = lay.inter;
+    if (d % 128 != 0 or i % 128 != 0) return false;
+    const need = sharedFastScratchBytes(r, d, i).total;
+    const ey_cap = 4 * t.sc.rows * routed_slots * d;
+    return ey_cap >= need;
+}
+
+/// Opt 2 fast dense shared expert (`r >= 128`, reusing `t.sc.xrot` and borrowing `t.sc.ey` BEFORE `routedNoFwht` writes it).
+pub fn sharedTfq3Fast(t: *const Engine, s: cuda.Stream, lay: Layer, r: usize, limit: f32) !void {
+    if (!lay.has_fused_shared) return error.Tfq3NoFusedShared;
+    const blas = t.blas orelse return error.Tfq3SharedFastUnavailable;
+    const dq = t.k.dequant_f16 orelse return error.Tfq3SharedFastUnavailable;
+    const glu_k = t.k.shared_glu_fwht orelse return error.Tfq3SharedFastUnavailable;
+    const dn_k = t.k.shared_down_fwht orelse return error.Tfq3SharedFastUnavailable;
+    const d: usize = lay.dims;
+    const i: usize = lay.inter;
+    if (r == 0 or r > t.sc.rows) return error.Tfq3RowsOverScratch;
+    const sc_need = sharedFastScratchBytes(r, d, i);
+    if (4 * t.sc.rows * routed_slots * d < sc_need.total) return error.Tfq3SharedFastScratchTooSmall;
+    const w_f16 = t.sc.ey;
+    const c_buf = t.sc.ey + sc_need.c_off;
+    const row_blks = (r + 7) / 8;
+
+    // 1. Dequant gate|up [2*I, D] fp16 (64x prescaled)
+    var a: cuda.Args = .{};
+    for ([_]u64{ lay.words, lay.scales, lay.metas, t.tables }) |v| a.add(v);
+    a.add(lay.experts);
+    a.add(@as(u32, 0));
+    a.add(w_f16);
+    a.add(u(d));
+    a.add(u(i));
+    try launch(dq, s, .{ 2 * i / 128, 4 }, 256, 0, &a);
+
+    // 2. cuBLAS C_gu[r, 2*I] = (1/64) * X_rot[r, D] @ W_gu[2*I, D]^T
+    try blas.gemmF16ToF32(t.sc.xrot, w_f16, c_buf, r, d, 2 * i, shared_dequant_alpha);
+
+    // 3. Fused inv-FWHT + SwiGLU + fwd-FWHT -> t.sc.act [r, I] fp16
+    a = .{};
+    a.add(c_buf);
+    a.add(t.sc.act);
+    a.add(u(r));
+    a.add(u(i));
+    a.add(limit);
+    a.add(@as(u32, act_mode));
+    try launch(glu_k, s, .{ i / 128, row_blks }, 256, 0, &a);
+
+    // 4. Dequant down [D, I] fp16 (64x prescaled)
+    a = .{};
+    for ([_]u64{ lay.words, lay.scales, lay.metas, t.tables }) |v| a.add(v);
+    a.add(lay.experts);
+    a.add(@as(u32, 1));
+    a.add(w_f16);
+    a.add(u(d));
+    a.add(u(i));
+    try launch(dq, s, .{ d / 128, 3 }, 256, 0, &a);
+
+    // 5. cuBLAS C_dn[r, D] = (1/64) * act_rot[r, I] @ W_dn[D, I]^T
+    try blas.gemmF16ToF32(t.sc.act, w_f16, c_buf, r, i, d, shared_dequant_alpha);
+
+    // 6. inv-FWHT + row sign -> t.sc.shared [r, D] fp32
+    a = .{};
+    a.add(c_buf);
+    a.add(t.sc.shared);
+    a.add(u(r));
+    a.add(u(d));
+    try launch(dn_k, s, .{ d / 128, row_blks }, 256, 0, &a);
+}
+
 /// Slot 6 (expert index `lay.experts`) from a 385-expert TFPW layer into `t.sc.shared`, reusing `t.sc.xrot`
-/// produced by `routed()`. Used on prompt chunks (`>= 128` rows) or when `TF_DS_TFQ3_DW=0`.
+/// produced by `routed()` without touching `t.sc.ey`. Used when `r < 128`, `TF_DS_TFQ3_DW=0`, or standalone tests.
 pub fn sharedTfq3(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, r: usize, limit: f32) !void {
     if (!lay.has_fused_shared) return error.Tfq3NoFusedShared;
     const d: usize = lay.dims;
@@ -858,10 +1054,16 @@ pub fn sharedTfq3(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, r: us
         return;
     }
     if (e_total > 1024) return error.UnsupportedShape;
-    const mt = maxTiles(r, e_total);
+    const use_v2 = t.k.gp_gu_v2 != null and t.k.gp_down_v2 != null;
+    const use_bm: usize = if (use_v2) bm_v2 else bm;
+    const gu_f = if (use_v2) t.k.gp_gu_v2.? else t.k.gp_gu;
+    const gu_sm: u32 = if (use_v2) gu_smem_v2 else gu_smem;
+    const dn_f = if (use_v2) t.k.gp_down_v2.? else t.k.gp_down;
+    const dn_sm: u32 = if (use_v2) down_smem_v2 else down_smem;
+    const mt = maxTilesFor(r, e_total, use_bm);
     var a: cuda.Args = .{};
     a.add(pick_slot6);
-    for ([_]usize{ r, 1, sl, e_total, bm }) |v| a.add(u(v));
+    for ([_]usize{ r, 1, sl, e_total, use_bm }) |v| a.add(u(v));
     for ([_]u64{ t.sc.pair_src, t.sc.expert_off, t.sc.tiles, t.sc.n_tiles }) |v| a.add(v);
     try launch(t.k.group, s, .{ 1, 1 }, 1024, 0, &a);
     a = .{};
@@ -869,11 +1071,11 @@ pub fn sharedTfq3(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, r: us
     for ([_]usize{ d, i, 1 }) |v| a.add(u(v));
     a.add(limit);
     a.add(@as(u32, act_mode));
-    try launch(t.k.gp_gu, s, .{ i / 128, mt }, 256, gu_smem, &a);
+    try launch(gu_f, s, .{ i / 128, mt }, 256, gu_sm, &a);
     a = .{};
     for ([_]u64{ lay.words, lay.scales, lay.metas, t.tables, t.sc.act, t.sc.pair_src, t.sc.tiles, t.sc.n_tiles, t.sc.shared }) |v| a.add(v);
     for ([_]usize{ d, i, 1, 1, 1 }) |v| a.add(u(v));
-    try launch(t.k.gp_down, s, .{ d / 128, mt }, 256, down_smem, &a);
+    try launch(dn_f, s, .{ d / 128, mt }, 256, dn_sm, &a);
 }
 
 /// A TFQ3 layer's MoE partial: routed slots, the shared expert (fused 4/5-bit TFQ3 when `lay.has_fused_shared`, else
@@ -907,6 +1109,15 @@ pub fn moe(t: *const Engine, caller: Caller, ex: *const exl3_experts.Kernels, s:
         try dwGateUp(t, s, lay, x, x_stride, pick, r, limit);
         try sharedDecode(t, ex, s, group, xsd, x, x_stride, r, limit);
         try dwDown(t, s, lay, pick, wts, out, r, true);
+        return;
+    }
+    if (lay.has_fused_shared and !window and canUseSharedFast(t, lay, r)) {
+        // r23 Opt 2: rotate x once, run dense shared via cublasGemmEx (safely borrowing t.sc.ey before routed writes it),
+        // then run Opt 1 BM=64 routed experts reusing t.sc.xrot, then combine. Zero extra VRAM!
+        try fwhtX(t, s, lay.dims, x, x_stride, r);
+        try sharedTfq3Fast(t, s, lay, r, limit);
+        try routedNoFwht(t, s, lay, pick, r, limit);
+        try combine(t, s, lay.dims, lay.experts, pick, wts, out, r);
         return;
     }
     try routed(t, s, lay, x, x_stride, pick, r, limit);
@@ -1028,8 +1239,23 @@ test "TFPW header checks: layer, rank tag, shape, bounds" {
     bad.down_sc_off = 414720 - 359;
     try std.testing.expectError(error.InvalidTfq3Shard, checkMetas(h, &.{bad}, &hist));
     bad = m;
-    bad.b_bits = 2;
+    bad.b_bits = 1;
     try std.testing.expectError(error.InvalidTfq3Shard, checkMetas(h, &.{bad}, &hist));
+    bad = m;
+    bad.b_bits = 2;
+    bad.reserved = .{ 3, 0 }; // 2.33b: w1/w3 @ 2b, w2 @ 3b
+    var dh: [6]u32 = @splat(0);
+    var rh: [6]u32 = @splat(0);
+    var rdh: [6]u32 = @splat(0);
+    try checkMetasDetailed(h, &.{bad}, 1, &hist, &dh, &rh, &rdh);
+    try std.testing.expectEqual(@as(u32, 1), rh[2]);
+    try std.testing.expectEqual(@as(u32, 1), rdh[3]);
+    // Opt 2 scratch sizing guard: 2048-row Scratch ey (251.7 MB) comfortably fits W_f16 (23.6 MB) + C_buf (41.9 MB)
+    const need2048 = sharedFastScratchBytes(2048, 5120, 1152);
+    try std.testing.expect(need2048.total <= 4 * 2048 * routed_slots * 5120);
+    // While a tiny 128-row Scratch ey (15.7 MB) is cleanly rejected by canUseSharedFast
+    const need128 = sharedFastScratchBytes(128, 5120, 1152);
+    try std.testing.expect(need128.total > 4 * 128 * routed_slots * 5120);
     // the digest: the same headers and codebook on both ranks give one value, a different layer set another
     var a0: Loaded = .{};
     a0.add(7, h);

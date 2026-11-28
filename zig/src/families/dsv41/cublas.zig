@@ -1,7 +1,7 @@
 //! cuBLAS (not Lt) by dlopen, for the fp32 GEMMs the served build runs through torch.matmul: the MoE gate's logits and
-//! the indexer's weights of prompt chunks, the DSpark confidence head. torch calls cublasSgemm_v2 on one handle with
-//! CUBLAS_DEFAULT_MATH and a 32 MiB workspace (the recording's cuBLAS log); the same call on the same library picks the
-//! same algorithm.
+//! the indexer's weights of prompt chunks, the DSpark confidence head, plus TFQ3 r23 Opt 2 dense shared expert fp16->fp32 GEMM.
+//! torch calls cublasSgemm_v2 on one handle with CUBLAS_DEFAULT_MATH and a 32 MiB workspace (the recording's cuBLAS log);
+//! the same call on the same library picks the same algorithm.
 const std = @import("std");
 const cuda = @import("cuda");
 
@@ -71,6 +71,15 @@ pub const Blas = struct {
         const zero: f32 = 0;
         const bf16_type: c_int = 14; // CUDA_R_16BF
         try b.check(b.api.cublasGemmEx(b.handle, .t, .n, @intCast(n), @intCast(rows), @intCast(k), &one, w, bf16_type, @intCast(k), x, bf16_type, @intCast(k), &zero, out, bf16_type, @intCast(n), 68, 99));
+    }
+
+    /// Row-major out fp32 [rows, n] = alpha * x fp16 [rows, k] @ w fp16 [n, k]^T via TensorOp (CUDA_R_16F -> CUDA_R_32F).
+    /// Used by TFQ3 r23 Opt 2 dense shared expert on prompt chunks (r >= 128).
+    pub fn gemmF16ToF32(b: *const Blas, x: u64, w: u64, out: u64, rows: usize, k: usize, n: usize, alpha: f32) Error!void {
+        const zero: f32 = 0;
+        const f16_type: c_int = 2; // CUDA_R_16F
+        const f32_type: c_int = 0; // CUDA_R_32F
+        try b.check(b.api.cublasGemmEx(b.handle, .t, .n, @intCast(n), @intCast(rows), @intCast(k), &alpha, w, f16_type, @intCast(k), x, f16_type, @intCast(k), &zero, out, f32_type, @intCast(n), 68, 99));
     }
 
     /// torch.matmul of x [rows, k] fp32 (row-major) and w [n, k] fp32 transposed: out [rows, n] fp32, as torch issues

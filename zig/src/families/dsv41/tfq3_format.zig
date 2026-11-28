@@ -1,4 +1,4 @@
-//! Shared TFQ3 binary format headers, validators, and directory discovery (PWV3, TFPN, TFPW v3).
+//! Shared TFQ3 binary format headers, validators, and directory discovery (PWV3 r22/r23, TFPN, TFPW v3 with 2-bit & down_bits).
 const std = @import("std");
 
 pub const magic_tables: u32 = 0x33565750; // "PWV3"
@@ -7,6 +7,7 @@ pub const magic_tfpw: u32 = 0x57504654; // "TFPW"
 pub const format_version: u32 = 3;
 pub const section_align: u64 = 16384;
 pub const tables_min_bytes: usize = 10816;
+pub const tables_r23_bytes: usize = 12352; // + lut2_u32[256] (1024 B) + c64_2[64] (512 B)
 pub const tables_file_bytes: usize = 16384;
 
 pub const TfpnHeader = extern struct {
@@ -70,7 +71,11 @@ pub const TfpwExpertMeta = extern struct {
     gate_snr_db: f32,
     up_snr_db: f32,
     down_snr_db: f32,
-    reserved: [2]u32,
+    reserved: [2]u32, // reserved[0]: down_bits (0 => inherit b_bits, else {2,3,4,5})
+
+    pub fn downBits(self: TfpwExpertMeta) u32 {
+        return if (self.reserved[0] != 0) self.reserved[0] else self.b_bits;
+    }
 };
 
 comptime {
@@ -81,7 +86,7 @@ comptime {
 }
 
 pub fn validBits(bits: u32) bool {
-    return bits == 3 or bits == 4 or bits == 5;
+    return bits == 2 or bits == 3 or bits == 4 or bits == 5;
 }
 
 pub fn tensorWords(r: u32, c: u32, bits: u32) u64 {
@@ -101,7 +106,25 @@ pub fn canonicalName(name: []const u8) []const u8 {
     return s;
 }
 
-/// Validates a `pw_v3_tables.bin` buffer (magic, version, minimum active length, finite header scales and LUTs).
+/// Returns true if a validated `pw_v3_tables.bin` buffer carries populated r23 2-bit tables (`a2`/`b2`, `lut2_u32`, `c64_2`).
+pub fn tablesHave2Bit(bytes: []const u8) bool {
+    if (bytes.len < tables_r23_bytes) return false;
+    const a2: f32 = @bitCast(std.mem.readInt(u32, bytes[32..36], .little));
+    const b2: f32 = @bitCast(std.mem.readInt(u32, bytes[36..40], .little));
+    if (!std.math.isFinite(a2) or !std.math.isFinite(b2) or (a2 == 0 and b2 == 0)) return false;
+    var any_nz = false;
+    var at: usize = tables_min_bytes;
+    while (at < tables_r23_bytes) : (at += 4) {
+        if (std.mem.readInt(u32, bytes[at..][0..4], .little) != 0) {
+            any_nz = true;
+            break;
+        }
+    }
+    return any_nz;
+}
+
+/// Validates a `pw_v3_tables.bin` buffer (magic, version, minimum active length, finite header scales and LUTs,
+/// plus r23 2-bit `a2`/`b2`/`lut2_u32`/`c64_2` when present).
 pub fn validateTables(bytes: []const u8) !void {
     if (bytes.len < tables_min_bytes) return error.InvalidTfq3Tables;
     const magic = std.mem.readInt(u32, bytes[0..4], .little);
@@ -114,6 +137,17 @@ pub fn validateTables(bytes: []const u8) !void {
     var at: usize = 64;
     while (at < tables_min_bytes) : (at += 2) {
         if ((std.mem.readInt(u16, bytes[at..][0..2], .little) & 0x7c00) == 0x7c00) return error.InvalidTfq3Tables;
+    }
+    if (bytes.len >= tables_r23_bytes) {
+        const a2: f32 = @bitCast(std.mem.readInt(u32, bytes[32..36], .little));
+        const b2: f32 = @bitCast(std.mem.readInt(u32, bytes[36..40], .little));
+        if (!std.math.isFinite(a2) or !std.math.isFinite(b2)) return error.InvalidTfq3Tables;
+        if (a2 != 0 or b2 != 0) {
+            var p: usize = tables_min_bytes;
+            while (p < tables_r23_bytes) : (p += 2) {
+                if ((std.mem.readInt(u16, bytes[p..][0..2], .little) & 0x7c00) == 0x7c00) return error.InvalidTfq3Tables;
+            }
+        }
     }
 }
 
@@ -169,9 +203,10 @@ pub fn validateTfpw(bytes: []const u8, expect_experts: ?u32, expect_hidden: ?u32
     const sc_gu = tensorScales(h.moe_inter, h.hidden_size);
     const sc_dn = tensorScales(h.hidden_size, h.moe_inter);
     for (metas) |m| {
-        if (!validBits(m.b_bits)) return error.InvalidTfq3Shard;
+        const db = m.downBits();
+        if (!validBits(m.b_bits) or !validBits(db)) return error.InvalidTfq3Shard;
         const gu_w = tensorWords(h.moe_inter, h.hidden_size, m.b_bits);
-        const dn_w = tensorWords(h.hidden_size, h.moe_inter, m.b_bits);
+        const dn_w = tensorWords(h.hidden_size, h.moe_inter, db);
         if ((std.math.add(u64, m.gate_word_off, gu_w) catch return error.InvalidTfq3Shard) > h.stream_words) return error.InvalidTfq3Shard;
         if ((std.math.add(u64, m.up_word_off, gu_w) catch return error.InvalidTfq3Shard) > h.stream_words) return error.InvalidTfq3Shard;
         if ((std.math.add(u64, m.down_word_off, dn_w) catch return error.InvalidTfq3Shard) > h.stream_words) return error.InvalidTfq3Shard;
@@ -227,11 +262,22 @@ pub fn freePaths(gpa: std.mem.Allocator, paths: [][]u8) void {
     gpa.free(paths);
 }
 
-test "tfq3 format validates PWV3, TFPN, and TFPW headers and rejects corruption" {
+test "tfq3 format validates PWV3 (r22 + r23 2-bit), TFPN, and TFPW (including 2b and 2.33b down_bits)" {
     var tbl: [tables_file_bytes]u8 = @splat(0);
     std.mem.writeInt(u32, tbl[0..4], magic_tables, .little);
     std.mem.writeInt(u32, tbl[4..8], format_version, .little);
     try validateTables(&tbl);
+    try std.testing.expect(!tablesHave2Bit(&tbl));
+    // Populate r23 2-bit a2, b2 and lut2_u32
+    std.mem.writeInt(u32, tbl[32..36], @bitCast(@as(f32, 0.26)), .little);
+    std.mem.writeInt(u32, tbl[36..40], @bitCast(@as(f32, 0.45)), .little);
+    std.mem.writeInt(u16, tbl[tables_min_bytes..][0..2], 0x3c00, .little); // fp16 1.0
+    try validateTables(&tbl);
+    try std.testing.expect(tablesHave2Bit(&tbl));
+    // NaN/Inf in lut2_u32 rejected
+    std.mem.writeInt(u16, tbl[tables_min_bytes..][0..2], 0x7c00, .little);
+    try std.testing.expectError(error.InvalidTfq3Tables, validateTables(&tbl));
+    std.mem.writeInt(u16, tbl[tables_min_bytes..][0..2], 0x3c00, .little);
     try std.testing.expectError(error.InvalidTfq3Tables, validateTables(tbl[0..1024]));
     std.mem.writeInt(u32, tbl[4..8], 2, .little);
     try std.testing.expectError(error.InvalidTfq3Tables, validateTables(&tbl));
@@ -263,17 +309,17 @@ test "tfq3 format validates PWV3, TFPN, and TFPW headers and rejects corruption"
     @memcpy(tfpn[@sizeOf(TfpnHeader)..][0..@sizeOf(TfpnTensorMeta)], std.mem.asBytes(&meta));
     const parsed = try validateTfpn(tfpn);
     try std.testing.expectEqualStrings("lm_head", parsed.metas[0].nameSlice());
-    // Out-of-bounds word_off rejected
     meta.word_off = 1;
     @memcpy(tfpn[@sizeOf(TfpnHeader)..][0..@sizeOf(TfpnTensorMeta)], std.mem.asBytes(&meta));
     try std.testing.expectError(error.InvalidTfq3Shard, validateTfpn(tfpn));
 
-    // Valid minimal TFPW (1 expert: hidden=128, inter=128 @ 3b -> 1536 words each x 3 = 4608 words = 18432B)
+    // Valid minimal TFPW (1 expert: 2.33b with b_bits=2, down_bits=3 via reserved[0])
     const tfpw_size: usize = 4 * @as(usize, @intCast(section_align));
     const tfpw = try std.testing.allocator.alloc(u8, tfpw_size);
     defer std.testing.allocator.free(tfpw);
     @memset(tfpw, 0);
-    const gw = tensorWords(128, 128, 3);
+    const gw2 = tensorWords(128, 128, 2);
+    const dn3 = tensorWords(128, 128, 3);
     const wh = TfpwHeader{
         .magic = magic_tfpw,
         .version = format_version,
@@ -284,7 +330,7 @@ test "tfq3 format validates PWV3, TFPN, and TFPW headers and rejects corruption"
         .moe_inter = 128,
         .reserved0 = 0,
         .raw_fp8_bytes = 0,
-        .stream_words = gw * 3,
+        .stream_words = gw2 * 2 + dn3,
         .scale_halfs = 3,
         .off_meta = @sizeOf(TfpwHeader),
         .off_scales = section_align,
@@ -294,15 +340,17 @@ test "tfq3 format validates PWV3, TFPN, and TFPW headers and rejects corruption"
     };
     @memcpy(tfpw[0..@sizeOf(TfpwHeader)], std.mem.asBytes(&wh));
     var em = std.mem.zeroes(TfpwExpertMeta);
-    em.b_bits = 3;
+    em.b_bits = 2;
+    em.reserved = .{ 3, 0 };
     em.gate_word_off = 0;
-    em.up_word_off = gw;
-    em.down_word_off = gw * 2;
+    em.up_word_off = gw2;
+    em.down_word_off = gw2 * 2;
     em.gate_sc_off = 0;
     em.up_sc_off = 1;
     em.down_sc_off = 2;
     @memcpy(tfpw[@sizeOf(TfpwHeader)..][0..@sizeOf(TfpwExpertMeta)], std.mem.asBytes(&em));
     const pw = try validateTfpw(tfpw, 1, 128, 128);
-    try std.testing.expectEqual(@as(u32, 3), pw.metas[0].b_bits);
+    try std.testing.expectEqual(@as(u32, 2), pw.metas[0].b_bits);
+    try std.testing.expectEqual(@as(u32, 3), pw.metas[0].downBits());
     try std.testing.expectError(error.InvalidTfq3Shard, validateTfpw(tfpw, 2, 128, 128));
 }

@@ -268,13 +268,15 @@ pub const Drafter = struct {
             e.dispatchGroups(.{ .width = N / 2 }, .{ .width = 256 });
             return;
         }
-        if (in_mode == 2 and pack_base == null and (N % 16 == 0) and (K % 512 == 0)) {
+        if (in_mode == 2 and (N % 16 == 0) and (K % 512 == 0)) {
             e.setPipeline(d.pipes.q8_gemv_q2_xh);
             e.setBuffer(x_ref.buf, x_ref.off, 0);
             e.setBuffer(q.w, 0, 1);
             e.setBuffer(q.s, 0, 2);
             e.setValue(args, 3);
             e.setBuffer(out.buf, out.off, 4);
+            const pb = pack_base orelse out;
+            e.setBuffer(pb.buf, pb.off, 5);
             e.dispatchGroups(.{ .width = N / 16 }, .{ .width = 256 });
             return;
         }

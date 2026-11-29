@@ -97,4 +97,14 @@ pub fn glmTargets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std
         }) });
         b.step(p[0], p[2]).dependOn(&b.addInstallArtifact(exe, .{}).step);
     }
+    const parity_mod = b.createModule(.{
+        .root_source_file = b.path("zig/tests/glm_dsa_decode_parity_test.zig"),
+        .target = target,
+        .optimize = .ReleaseSafe,
+        .link_libc = true,
+        .imports = &.{ .{ .name = "metal", .module = metal }, .{ .name = "tensorfold", .module = engine } },
+    });
+    const parity_run = b.addRunArtifact(b.addTest(.{ .root_module = parity_mod }));
+    parity_run.has_side_effects = true;
+    b.step("test-glm-dsa-decode-parity", "GLM-5.3 Metal decode 0-bit parity: FP8 GEMV, router, short/straddle-256/tree MLA").dependOn(&parity_run.step);
 }

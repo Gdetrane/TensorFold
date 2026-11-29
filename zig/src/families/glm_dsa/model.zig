@@ -343,8 +343,8 @@ pub const Model = struct {
         const n_voc = m.vocab.part[1] - m.vocab.part[0];
         var gx_x: u32 = 1;
         if (L.fp8_x_n >= 2) {
-            gx_x = (L.fp8_x[0].?.outs + 7) / 8 + (L.fp8_x[1].?.outs + 7) / 8 + (if (L.fp8_x_n >= 3) (L.fp8_x[2].?.outs + 7) / 8 else 0);
-        } else if (L.fp8_x_n == 1) gx_x = (L.fp8_x[0].?.outs + 7) / 8;
+            gx_x = (L.fp8_x[0].?.outs + 3) / 4 + (L.fp8_x[1].?.outs + 3) / 4 + (if (L.fp8_x_n >= 3) (L.fp8_x[2].?.outs + 3) / 4 else 0);
+        } else if (L.fp8_x_n == 1) gx_x = (L.fp8_x[0].?.outs + 3) / 4;
         const fuse_uv = L.k.fast_dense and c.nope == 192 and c.v_dim == 256 and c.kv_lora == 512;
         const att_grid: [4]u32 = if (last_pos < 256 and nh >= 8 and fuse_uv)
             .{ nh * 4, 1, 1, 0 }
@@ -356,11 +356,11 @@ pub const Model = struct {
         a.grids = .{
             .{ (hid + 15) / 16, 1, 1, 0 },
             .{ gx_x, 1, 1, 0 },
-            .{ if (L.fp8_q_b) |q| (q.outs + 7) / 8 else 1, 1, 1, 0 },
-            .{ if (L.fp8_wq_b) |q| (q.outs + 7) / 8 else 1, 1, 1, 0 },
+            .{ if (L.fp8_q_b) |q| (q.outs + 3) / 4 else 1, 1, 1, 0 },
+            .{ if (L.fp8_wq_b) |q| (q.outs + 3) / 4 else 1, 1, 1, 0 },
             .{ c.i_heads, 1, 1, 0 },
-            .{ (hid + 7) / 8, 1, 1, 0 },
-            .{ 256, 1, 1, 0 },
+            .{ (hid + 3) / 4, 1, 1, 0 },
+            .{ 128, 1, 1, 0 },
             .{ (loc + 7) / 8, gpu.slots, 1, 0 },
             .{ (hid + 15) / 16, 1, 1, 0 },
             .{ (n_voc + 15) / 16, 1, 1, 0 },

@@ -25,63 +25,63 @@ inline float af_sum32(float v) {
   return v;
 }
 
-// Unified constant-arg FP8 R=1..8 hardware 8x8 Split-K=4 uint4 BK=64 half-MMA (0-bit parity across R=1..8!).
+// Unified constant-arg FP8 R=1..8 zero-barrier Q=1 128t (4 outs/TG, 512B bursts, 0-bit parity across R=1..8!).
 template <uint R, bool PACK>
-inline void af_fp8_mma_8x8_sk4(const device half4* Xh, const device uchar* W, ulong wo, ulong so, uint outs, uint ins,
-                               uint x_stride, uint y_stride, uint yc, uint sb_cols, device float* Y, uint4 pk,
-                               device uint2* send_base, uint lg, uint sg, uint lane,
-                               threadgroup half (&sW)[4][8][72], threadgroup float (&sO)[4][64]) {
-  const uint n0 = lg * 8u;
-  if (n0 >= outs) return;
-  const device half* X = reinterpret_cast<const device half*>(Xh);
+inline void af_fp8_dir1_128(const device half4* Xh, const device uchar* W, ulong wo, ulong so, uint outs, uint ins,
+                            uint x_stride, uint y_stride, uint yc, uint sb_cols, device float* Y, uint4 pk,
+                            device uint2* send_base, uint lg, uint sg, uint lane, uint tid, threadgroup float* y_stg) {
+  const uint o = lg * 4u + sg;
+  const bool act = o < outs;
+  if (!PACK && !act) return;
+  const uint c512 = ins >> 9, sub_sb = lane >> 3, xs4 = x_stride >> 2;
   const device float* S = reinterpret_cast<const device float*>(W + so);
-  simdgroup_matrix<float, 8, 8> acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-  const uint sb_r = n0 >> 7, w_row = lane >> 2, w_col16 = (lane & 3u) << 4;
-  const device uchar* W_row = W + wo + ulong(n0 + w_row) * ins;
-  for (uint kb = sg; kb < sb_cols; kb += 4u) {
-    const uint k0 = kb * 128u;
-    const float sc = S[sb_r * sb_cols + kb] * 256.0f;
-    simdgroup_matrix<float, 8, 8> blk = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    #pragma clang loop unroll(full)
-    for (uint ks = 0u; ks < 2u; ++ks) {
-      const uint4 q0 = *reinterpret_cast<const device uint4*>(W_row + k0 + ks * 64u + w_col16);
-      threadgroup half4* d0 = reinterpret_cast<threadgroup half4*>(&sW[sg][w_row][w_col16]);
-      d0[0] = af_fp8x4_h(q0.x); d0[1] = af_fp8x4_h(q0.y); d0[2] = af_fp8x4_h(q0.z); d0[3] = af_fp8x4_h(q0.w);
-      simdgroup_barrier(mem_flags::mem_threadgroup);
+  const ulong row0 = wo + ulong(act ? o : 0u) * ins, sc0 = ulong(act ? (o >> 7) : 0u) * sb_cols;
+  float acc[R];
+  #pragma clang loop unroll(full)
+  for (uint r = 0u; r < R; ++r) acc[r] = 0.0f;
+  if (act) {
+    for (uint c = 0u; c < c512; ++c) {
+      const float s0 = S[sc0 + c * 4u + sub_sb] * 256.0f;
+      const uint4 q0 = *reinterpret_cast<const device uint4*>(W + row0 + c * 512u + lane * 16u);
+      const half4 w0 = af_fp8x4_h(q0.x), w1 = af_fp8x4_h(q0.y), w2 = af_fp8x4_h(q0.z), w3 = af_fp8x4_h(q0.w);
       #pragma clang loop unroll(full)
-      for (uint kk = 0u; kk < 8u; ++kk) {
-        simdgroup_matrix<half, 8, 8> ma, mb;
-        simdgroup_load(ma, X + k0 + ks * 64u + kk * 8u, x_stride);
-        simdgroup_load(mb, &sW[sg][0][kk * 8u], 72, ulong2(0, 0), true);
-        simdgroup_multiply_accumulate(blk, ma, mb, blk);
+      for (uint r = 0u; r < R; ++r) {
+        const ulong xb = ulong(r) * xs4 + c * 128u + lane * 4u;
+        const half4 x0 = Xh[xb], x1 = Xh[xb + 1u], x2 = Xh[xb + 2u], x3 = Xh[xb + 3u];
+        acc[r] = fma(float(dot(w0, x0)) + float(dot(w1, x1)) + float(dot(w2, x2)) + float(dot(w3, x3)), s0, acc[r]);
       }
-      simdgroup_barrier(mem_flags::mem_threadgroup);
     }
-    acc.thread_elements()[0] = fma(blk.thread_elements()[0], sc, acc.thread_elements()[0]); acc.thread_elements()[1] = fma(blk.thread_elements()[1], sc, acc.thread_elements()[1]);
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < R; ++r) {
+      const float v = af_sum32(acc[r]);
+      if (lane == 0u) {
+        if (PACK) y_stg[r * 4u + sg] = v;
+        else Y[ulong(r) * y_stride + yc + o] = v;
+      }
+    }
   }
-  simdgroup_store(acc, &sO[sg][0], 8);
+  if (!PACK) return;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (sg == 0u && lane < R * 2u) {
-    const uint r = lane >> 1, q = lane & 1u, idx = r * 8u + q * 4u;
-    const float v0 = sO[0][idx] + sO[1][idx] + sO[2][idx] + sO[3][idx], v1 = sO[0][idx + 1u] + sO[1][idx + 1u] + sO[2][idx + 1u] + sO[3][idx + 1u];
-    const float v2 = sO[0][idx + 2u] + sO[1][idx + 2u] + sO[2][idx + 2u] + sO[3][idx + 2u], v3 = sO[0][idx + 3u] + sO[1][idx + 3u] + sO[2][idx + 3u] + sO[3][idx + 3u];
-    const ulong at0 = ulong(r) * y_stride + yc + n0 + q * 4u;
+  if (tid < R && (lg * 4u + 3u) < outs) {
+    const uint r = tid, sb = r * 4u;
+    const float v0 = y_stg[sb], v1 = y_stg[sb + 1u], v2 = y_stg[sb + 2u], v3 = y_stg[sb + 3u];
+    const ulong at0 = ulong(r) * y_stride + yc + lg * 4u;
     *reinterpret_cast<device float4*>(Y + at0) = float4(v0, v1, v2, v3);
-    if (PACK && pk.y > 1u) {
+    if (pk.y > 1u) {
       const uint2 p2 = uint2(af_bf16x2(v0, v1), af_bf16x2(v2, v3));
       for (uint p = 0u; p < pk.y; ++p) if (p != pk.x) send_base[ulong(p) * pk.z + (at0 >> 2)] = p2;
     }
   }
 }
 
-#define AF_FP8_MMA(R) \
-  kernel void glm_fp8_gemv_##R(const device half4* Xh [[buffer(0)]], const device uchar* W [[buffer(1)]], constant Fp8MatArgs& a [[buffer(2)]], device float* Y [[buffer(3)]], uint g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) { threadgroup half sW[4][8][72]; threadgroup float sO[4][64]; af_fp8_mma_8x8_sk4<R, false>(Xh, W, a.w_off, a.s_off, a.outs, a.ins, a.x_stride, a.y_stride, a.y_col, a.sb_cols, Y, uint4(0u), nullptr, g, sg, lane, sW, sO); } \
-  kernel void glm_fp8_o_pack_##R(const device half4* Xh [[buffer(0)]], const device uchar* W [[buffer(1)]], constant Fp8MatArgs& a [[buffer(2)]], device float* Y [[buffer(3)]], constant uint4& pk [[buffer(4)]], device uint2* send_base [[buffer(5)]], uint g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) { threadgroup half sW[4][8][72]; threadgroup float sO[4][64]; af_fp8_mma_8x8_sk4<R, true>(Xh, W, a.w_off, a.s_off, a.outs, a.ins, a.x_stride, a.y_stride, a.y_col, a.sb_cols, Y, pk, send_base, g, sg, lane, sW, sO); }
-AF_FP8_MMA(1) AF_FP8_MMA(2) AF_FP8_MMA(3) AF_FP8_MMA(4) AF_FP8_MMA(5) AF_FP8_MMA(6) AF_FP8_MMA(7) AF_FP8_MMA(8)
+#define AF_FP8_DIR(R) \
+  kernel void glm_fp8_gemv_##R(const device half4* Xh [[buffer(0)]], const device uchar* W [[buffer(1)]], constant Fp8MatArgs& a [[buffer(2)]], device float* Y [[buffer(3)]], uint g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]) { af_fp8_dir1_128<R, false>(Xh, W, a.w_off, a.s_off, a.outs, a.ins, a.x_stride, a.y_stride, a.y_col, a.sb_cols, Y, uint4(0u), nullptr, g, sg, lane, tid, nullptr); } \
+  kernel void glm_fp8_o_pack_##R(const device half4* Xh [[buffer(0)]], const device uchar* W [[buffer(1)]], constant Fp8MatArgs& a [[buffer(2)]], device float* Y [[buffer(3)]], constant uint4& pk [[buffer(4)]], device uint2* send_base [[buffer(5)]], uint g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]) { threadgroup float y_stg[R * 4u]; af_fp8_dir1_128<R, true>(Xh, W, a.w_off, a.s_off, a.outs, a.ins, a.x_stride, a.y_stride, a.y_col, a.sb_cols, Y, pk, send_base, g, sg, lane, tid, y_stg); }
+AF_FP8_DIR(1) AF_FP8_DIR(2) AF_FP8_DIR(3) AF_FP8_DIR(4) AF_FP8_DIR(5) AF_FP8_DIR(6) AF_FP8_DIR(7) AF_FP8_DIR(8)
 
 #define AF_FP8_GEMV3_SEL(a, g) ulong wo, so; uint outs, yc, lg; if (g < a.g0) { wo = a.w0; so = a.s0; outs = a.o0; yc = a.yc0; lg = g; } else if (g < a.g0 + a.g1) { wo = a.w1; so = a.s1; outs = a.o1; yc = a.yc1; lg = g - a.g0; } else { wo = a.w2; so = a.s2; outs = a.o2; yc = a.yc2; lg = g - a.g0 - a.g1; }
-#define AF_FP8_GEMV3_MMA(R) kernel void glm_fp8_gemv3_##R(const device half4* Xh [[buffer(0)]], const device uchar* W [[buffer(1)]], constant Fp8Mat3Args& a [[buffer(2)]], device float* Y [[buffer(3)]], uint g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) { AF_FP8_GEMV3_SEL(a, g); threadgroup half sW[4][8][72]; threadgroup float sO[4][64]; af_fp8_mma_8x8_sk4<R, false>(Xh, W, wo, so, outs, a.ins, a.x_stride, a.y_stride, yc, a.sb_cols, Y, uint4(0u), nullptr, lg, sg, lane, sW, sO); }
-AF_FP8_GEMV3_MMA(1) AF_FP8_GEMV3_MMA(2) AF_FP8_GEMV3_MMA(3) AF_FP8_GEMV3_MMA(4) AF_FP8_GEMV3_MMA(5) AF_FP8_GEMV3_MMA(6) AF_FP8_GEMV3_MMA(7) AF_FP8_GEMV3_MMA(8)
+#define AF_FP8_GEMV3_DIR(R) kernel void glm_fp8_gemv3_##R(const device half4* Xh [[buffer(0)]], const device uchar* W [[buffer(1)]], constant Fp8Mat3Args& a [[buffer(2)]], device float* Y [[buffer(3)]], uint g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]) { AF_FP8_GEMV3_SEL(a, g); af_fp8_dir1_128<R, false>(Xh, W, wo, so, outs, a.ins, a.x_stride, a.y_stride, yc, a.sb_cols, Y, uint4(0u), nullptr, lg, sg, lane, tid, nullptr); }
+AF_FP8_GEMV3_DIR(1) AF_FP8_GEMV3_DIR(2) AF_FP8_GEMV3_DIR(3) AF_FP8_GEMV3_DIR(4) AF_FP8_GEMV3_DIR(5) AF_FP8_GEMV3_DIR(6) AF_FP8_GEMV3_DIR(7) AF_FP8_GEMV3_DIR(8)
 
 // Single-read split-KV merge into half4 olat (grid=(heads, rows), 128t): eliminates 16x partial reloads in merge_uv!
 kernel void glm_mla_merge_h4(const device float* partial [[buffer(0)]], constant MlaArgs& a [[buffer(1)]],

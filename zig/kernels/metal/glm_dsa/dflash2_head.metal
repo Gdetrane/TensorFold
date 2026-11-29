@@ -75,7 +75,7 @@ kernel void df2_lm_q4_mma_7(const device float4* X4 [[buffer(0)]], const device 
                             uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                             uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]) {
   constexpr uint LD = 72u;
-  threadgroup half xs[8u * LD];
+  threadgroup half xs[2][8u * LD];
   threadgroup half ws[4u * 16u * LD];
   threadgroup half* w16 = ws + sg * 16u * LD;
   const uint V = a.vocab_loc, K = a.K, rows = min(a.rows, 7u), n_tgs = a.n_tgs;
@@ -86,10 +86,10 @@ kernel void df2_lm_q4_mma_7(const device float4* X4 [[buffer(0)]], const device 
   simdgroup_matrix<float, 8, 8> acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
   simdgroup_matrix<float, 8, 8> acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
   for (uint kb = 0u; kb < k_steps; ++kb) {
-    const uint k_base = kb * 64u;
+    const uint k_base = kb * 64u, cur = kb & 1u;
     if (tid < 112u) {
       const uint r = tid >> 4, c4 = tid & 15u;
-      *reinterpret_cast<threadgroup half4*>(&xs[r * LD + c4 * 4u]) =
+      *reinterpret_cast<threadgroup half4*>(&xs[cur][r * LD + c4 * 4u]) =
           (r < rows) ? half4(clamp(X4[ulong(r) * k4 + (k_base >> 2) + c4], -65504.0f, 65504.0f)) : half4(0.0h);
     }
     if (sg_act && (o0 + lr) < V) {
@@ -113,15 +113,16 @@ kernel void df2_lm_q4_mma_7(const device float4* X4 [[buffer(0)]], const device 
       #pragma clang loop unroll(full)
       for (uint ks = 0u; ks < 8u; ++ks) {
         simdgroup_matrix<half, 8, 8> ma, mb0, mb1;
-        simdgroup_load(ma, xs + ks * 8u, LD, ulong2(0, 0), false);
+        simdgroup_load(ma, xs[cur] + ks * 8u, LD, ulong2(0, 0), false);
         simdgroup_load(mb0, w16 + ks * 8u, LD, ulong2(0, 0), true);
         simdgroup_load(mb1, w16 + 8u * LD + ks * 8u, LD, ulong2(0, 0), true);
         simdgroup_multiply_accumulate(acc0, ma, mb0, acc0);
         simdgroup_multiply_accumulate(acc1, ma, mb1, acc1);
       }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   threadgroup float* tv = reinterpret_cast<threadgroup float*>(ws);
   if (sg_act) {
     threadgroup float* stg = tv + 7u * 64u + sg * 128u;
@@ -424,7 +425,7 @@ kernel void df2_lm_q8_mma_7(const device float4* X4 [[buffer(0)]], const device 
                             uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                             uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]) {
   constexpr uint LD = 72u;
-  threadgroup half xs[8u * LD];
+  threadgroup half xs[2][8u * LD];
   threadgroup half ws[4u * 16u * LD];
   threadgroup half* w16 = ws + sg * 16u * LD;
   const uint V = a.vocab_loc, K = a.K, rows = min(a.rows, 7u), n_tgs = a.n_tgs, o0 = tg * 64u + sg * 16u;
@@ -433,10 +434,10 @@ kernel void df2_lm_q8_mma_7(const device float4* X4 [[buffer(0)]], const device 
   simdgroup_matrix<float, 8, 8> acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
   simdgroup_matrix<float, 8, 8> acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
   for (uint kb = 0u; kb < k_steps; ++kb) {
-    const uint k_base = kb * 64u;
+    const uint k_base = kb * 64u, cur = kb & 1u;
     if (tid < 112u) {
       const uint r = tid >> 4, c4 = tid & 15u;
-      *reinterpret_cast<threadgroup half4*>(&xs[r * LD + c4 * 4u]) =
+      *reinterpret_cast<threadgroup half4*>(&xs[cur][r * LD + c4 * 4u]) =
           (r < rows) ? half4(clamp(X4[ulong(r) * k4 + (k_base >> 2) + c4], -65504.0f, 65504.0f)) : half4(0.0h);
     }
     if (sg_act && (o0 + lr) < V) {
@@ -454,15 +455,16 @@ kernel void df2_lm_q8_mma_7(const device float4* X4 [[buffer(0)]], const device 
       #pragma clang loop unroll(full)
       for (uint ks = 0u; ks < 8u; ++ks) {
         simdgroup_matrix<half, 8, 8> ma, mb0, mb1;
-        simdgroup_load(ma, xs + ks * 8u, LD, ulong2(0, 0), false);
+        simdgroup_load(ma, xs[cur] + ks * 8u, LD, ulong2(0, 0), false);
         simdgroup_load(mb0, w16 + ks * 8u, LD, ulong2(0, 0), true);
         simdgroup_load(mb1, w16 + 8u * LD + ks * 8u, LD, ulong2(0, 0), true);
         simdgroup_multiply_accumulate(acc0, ma, mb0, acc0);
         simdgroup_multiply_accumulate(acc1, ma, mb1, acc1);
       }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   threadgroup float* tv = reinterpret_cast<threadgroup float*>(ws);
   if (sg_act) {
     threadgroup float* stg = tv + 7u * 64u + sg * 128u;

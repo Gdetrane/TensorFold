@@ -352,17 +352,16 @@ pub fn attendDecode(p: *const Pipelines, e: mtl.ComputeEncoder, qlat: Ref, qrope
         fast.attendShort8sg(&p.fast_p, e, qlat, qrope, rows, cache, sa, olat);
     }
     const use_flash = last_pos >= 32 and a.heads >= 8 and (a.heads % 8 == 0);
-    const use_16h = use_flash and !straddle_256 and a.tree.base == 0xFFFFFFFF and (a.heads % 16 == 0) and last_pos >= 256 and gate == null;
     const max_ns: u32 = @min(@as(u32, 64), (16 * splits) / @max(@as(u32, 1), a.rows));
     const ns: u32 = if (last_pos < 32) 1 else if (use_flash) @min(max_ns, if (last_pos < 128) @as(u32, 8) else @as(u32, 16)) else if (last_pos < 512) 8 else splits;
     var ma = a;
     ma.pad2 = ns;
     if (straddle_256) ma.pad0 = 1.0;
-    e.setPipeline(if (use_16h) p.attend_flash_decode_16h else if (use_flash) p.attend_flash_decode else p.attend_decode);
+    e.setPipeline(if (use_flash) p.attend_flash_decode else p.attend_decode);
     inline for (.{ qlat, qrope, rows, keys, cache }, 0..) |r, i| bind(e, i, r);
     e.setValue(ma, 5);
     bind(e, 6, if (ns == 1) olat else partial);
-    const gx = if (use_16h) a.heads / 16 else if (use_flash) a.heads / 8 else (a.heads + 7) / 8;
+    const gx = if (use_flash) a.heads / 8 else (a.heads + 7) / 8;
     fast.dispOr(e, gate, 11, .{ .width = gx, .height = ns, .depth = a.rows }, .{ .width = 256 });
     if (ns == 1) return false;
     e.barrier();

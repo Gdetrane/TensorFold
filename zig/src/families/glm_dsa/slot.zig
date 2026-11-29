@@ -18,6 +18,7 @@ pub const Draft = struct { slot: u32, prompt: bool, follow: []const u32, depth: 
 
 pub const Slot = struct {
     used: bool = false,
+    draft_enabled: bool = true,
     /// Cache rows written (the stream's tokens so far).
     len: u32 = 0,
     prompt: std.ArrayList(u32) = .empty,

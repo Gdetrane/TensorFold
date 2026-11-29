@@ -183,6 +183,7 @@ pub const Engine = struct {
         if (i >= e.slots.len or prompt.len == 0 or prompt.len + max_depth + R + 1 > e.context) return error.ContextFull;
         const s = &e.slots[i];
         s.used = true;
+        s.draft_enabled = true;
         s.len = 0;
         s.open = 0;
         s.held_n = 0;
@@ -316,7 +317,7 @@ pub const Engine = struct {
         defer e.queue.roundEnd();
         const cb = e.queue.commandBuffer();
         const enc = cb.compute(e.win_dispatch);
-        const tap_w = if (e.dflash2) |d| (if (wins.len == 1 and d.slots[wins[0].slot].use_mtp) null else d) else null;
+        const tap_w = if (e.dflash2) |d| (if (wins.len == 1 and (!e.slots[wins[0].slot].draft_enabled or d.slots[wins[0].slot].use_mtp)) null else d) else null;
         try e.m.backboneTap(&s0, enc, rows, top, .{ .buf = e.pass[0].ids }, tap_w);
         if (e.hasMtp()) {
             for (u32s(e.pass[2].idx, rows), 0..) |*x, r| x.* = @intCast(r);
@@ -473,7 +474,7 @@ pub const Engine = struct {
             if (kept > s.open) return error.KeepOutOfStep;
             settle(s, kept);
         } else if (kept != s.kept) return error.KeepOutOfStep;
-        if (e.dflash2) |d| if (!d.slots[i].use_mtp and d.slots[i].end < s.len) {
+        if (e.dflash2) |d| if (s.draft_enabled and !d.slots[i].use_mtp and d.slots[i].end < s.len) {
             e.gpu_ms = try d.absorbAndDraft(&e.m, e.queue, e.win_dispatch, i, d.slots[i].end, s.win_row, s.len - d.slots[i].end, 0, 0, 0, e.use_tree, &s.held, &s.held_probs);
         };
     }

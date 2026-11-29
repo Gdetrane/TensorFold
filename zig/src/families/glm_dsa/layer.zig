@@ -223,7 +223,7 @@ fn matArgs(m: Fp8Mat, rows: u32, x_stride: u32, y_stride: u32, y_col: u32) kn.fa
 }
 
 fn mat3Args(m0: Fp8Mat, m1: Fp8Mat, m2: ?Fp8Mat, rows: u32, x_stride: u32, y_stride: u32, yc0: u32, yc1: u32, yc2: u32) kn.fast.Fp8Mat3Args {
-    const per_tg: u32 = 8;
+    const per_tg: u32 = 4;
     const g0 = (m0.outs + per_tg - 1) / per_tg;
     const g1 = (m1.outs + per_tg - 1) / per_tg;
     const g2: u32 = if (m2) |m| (m.outs + per_tg - 1) / per_tg else 0;

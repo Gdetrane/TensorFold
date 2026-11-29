@@ -122,8 +122,10 @@ inline float mlap_sum(float v) {
   for (ushort d = 16; d > 0; d >>= 1) v += simd_shuffle_xor(v, d);
   return v;
 }
+inline uint mlap_tree_base(constant MlaArgs& a, uint pos) { return (a.tree_base == 0xFFFFFFFEu) ? (pos - a.tree_p1) : a.tree_base; }
+inline uint mlap_tree_kid(uint k_ord, uint tb, uint anc) { return (k_ord < tb) ? k_ord : (tb + ((anc >> (4u * (k_ord - tb))) & 0xFu)); }
 
-// 16-head x 16-key per-SG bank-conflict-free Flash-MLA (31.8 KB TG, 2 TG barriers vs 5, 0-bit exact, -10.1%!).
+// 16-head x 16-key per-SG bank-conflict-free Flash-MLA (31.8 KB TG, 2 TG barriers, 0-bit exact vs 8h, tree+straddle!).
 template <bool SPLIT>
 inline void glm_mla_flash_16h_impl(const device float* qlat, const device float* qrope, const device MlaRow* rows,
                                    const device uint* keys, const device bfloat* cache, constant MlaArgs& a,
@@ -137,15 +139,18 @@ inline void glm_mla_flash_16h_impl(const device float* qlat, const device float*
   threadgroup bfloat* kr_sg = reinterpret_cast<threadgroup bfloat*>(kr_sg_u4 + sg * 16u);
   if (r >= a.rows || h0 + 16u > a.heads) return;
   const MlaRow row = rows[r];
+  if (SPLIT && a.pad0 != 0.0f && row.pos < 256u) {
+    if (s == 0u && tid < 16u) dst_buf[((ulong(r) * a.heads + h0 + tid) * a.pad2) * (LAT + 2u) + 1u] = -1.0f;
+    return;
+  }
   const bool direct = row.pos < 2048u;
   const uint nkeys = direct ? (row.pos + 1u) : row.nkeys;
   const uint ns = SPLIT ? a.pad2 : 1u;
   uint k_start = 0u, k_end = nkeys;
   if (SPLIT) {
-    const uint chunk = (nkeys + ns - 1u) / ns;
-    const uint span = max(16u, (chunk + 15u) & ~15u);
-    k_start = min(s * span, nkeys);
-    k_end = min((s + 1u) * span, nkeys);
+    const uint nb = (nkeys + 15u) >> 4;
+    k_start = min(((nb * s) / ns) << 4, nkeys);
+    k_end = min(((nb * (s + 1u)) / ns) << 4, nkeys);
     if (k_start >= k_end) {
       if (tid < 16u) {
         device float* out = dst_buf + ((ulong(r) * a.heads + h0 + tid) * ns + s) * (LAT + 2u);
@@ -189,10 +194,13 @@ inline void glm_mla_flash_16h_impl(const device float* qlat, const device float*
     for (uint i = 0u; i < 8u; ++i) o[hb][i] = simdgroup_matrix<float, 8, 8>(0.0f);
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
+  const uint tb = SPLIT ? mlap_tree_base(a, row.pos) : 0xFFFFFFFFu;
+  const uint anc = (SPLIT && tb != 0xFFFFFFFFu && r < 8u) ? a.tree_anc[r] : 0u;
   uint iter = 0u;
   for (uint k0 = k_start; k0 < k_end; k0 += 16u, ++iter) {
     const uint nk = min(16u, k_end - k0), cur = iter & 1u;
-    const uint my_kid = (lane < nk) ? (direct ? (k0 + lane) : keys[row.list + k0 + lane]) : 0u;
+    const uint k_ord = (lane < nk) ? (direct ? (k0 + lane) : keys[row.list + k0 + lane]) : 0u;
+    const uint my_kid = (lane < nk) ? (SPLIT ? mlap_tree_kid(k_ord, tb, anc) : k_ord) : 0u;
     const uint c8 = lane & 7u, k_off = lane >> 3;
     #pragma clang loop unroll(full)
     for (uint pass = 0u; pass < 4u; ++pass) {

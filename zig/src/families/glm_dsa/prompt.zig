@@ -290,7 +290,7 @@ pub fn windowProfiled(m: *Model, queue: mtl.Queue, s: *const gpu.Scratch, rows: 
                     const m0 = L_.fp8_x[0].?;
                     const m1 = L_.fp8_x[1].?;
                     const m2 = if (L_.fp8_x_n >= 3) L_.fp8_x[2] else null;
-                    const pt: u32 = 8;
+                    const pt: u32 = 4;
                     kn.fast.fp8Gemv3(&K.k.fast_p, e, s_.xhRef(h), L_.k.bytes, .{ .o0 = m0.outs, .o1 = m1.outs, .o2 = if (m2) |x| x.outs else 0, .ins = m0.ins, .rows = r, .x_stride = h, .y_stride = wt.proj_width, .sb_cols = m0.sb_cols, .yc0 = m0.y_col, .yc1 = m1.y_col, .yc2 = if (m2) |x| x.y_col else 0, .g0 = (m0.outs + pt - 1) / pt, .g1 = (m1.outs + pt - 1) / pt, .g2 = if (m2) |x| (x.outs + pt - 1) / pt else 0, .w0 = m0.w, .s0 = m0.s, .w1 = m1.w, .s1 = m1.s, .w2 = if (m2) |x| x.w else 0, .s2 = if (m2) |x| x.s else 0 }, .{ .buf = s_.proj }, null);
                 } else try dg.encodeProject(&K.dg, e, .{ .buf = s_.x }, L_.k.denseFor(L_.groups[ly.Layer.x_g], r), .{ .buf = s_.proj }, r, h, wt.proj_width, true);
             }

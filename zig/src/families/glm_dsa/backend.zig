@@ -188,7 +188,7 @@ pub const Backend = struct {
         b.last_draft_depth[i] = 0;
         b.cal[i] = .{};
         try b.by.put(b.gpa, s, i);
-        try fl.begin(e, i, prompt);
+        try fl.beginWithDraft(e, i, prompt, s.drafts);
         s.cached = 0;
         var at: u32 = 0;
         if (s.reuse.saved) |saved| { // a kept state of this prompt's prefix: the pass starts there

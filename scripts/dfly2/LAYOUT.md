@@ -30,6 +30,14 @@ Local attention has 32 heads and four groups. wo_a remains [4096,4096], wo_b is 
 
 The optional `--split-wh-we` pack replaces each of the five correction input projections (gate_proj, up_proj, attention.q_in, attention.kv_in, attention.block_gate) with two entries suffixed `.weight.wh` and `.weight.we`. They store the first and second 5120 input columns after TP partitioning. This format is for a split-aware Track C loader. The unsplit pack matches the B2 loader. Payload size is identical. To reproduce concatenated projection accuracy, keep partials in high precision until after addition. The algebra and measured rounding error are exercised in test_dfly2_ref.py.
 
+## MXFP4 correction format
+
+`--quant-hc bf16` is the default. `--quant-hc mxfp4` writes full experimental shards named `rank{0,1}-hc-mxfp4.safetensors`. It selects the eight dense correction matrices. Use `--hc-matrices gate_proj up_proj down_proj` to select the MLP or pass individual names for an ablation. See the [measured sensitivity and staging decision](C3-VERIFICATION.md).
+
+For each selected rank-local logical matrix `[N,K]`, `.weight` is U8 `[N,K/2]` and `.scale` is U8 `[N,K/32]`. The even K index occupies the low nibble. The scale byte represents `2**(byte-127)`. For split inputs, append `.wh` or `.we` to **both** keys. TP and split boundaries are multiples of 32 along K, so a block always belongs to one rank and one half. The two extra metadata strings are `quant_correction=mxfp4` and `quant_hc_matrices` (comma-separated short names). The engine needs a loader for these names, dtypes and shapes.
+
+The encoder takes the block maximum's binary exponent minus two, clamps to the minimum UE8M0 exponent and rounds each scaled weight to the nearest E2M1 value with ties to even and finite saturation. An all-zero block uses scale byte zero. Negative zero retains its sign. [OCP MX v1.0, §6.3](https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf)
+
 ## Fixture use
 
 Each manifest maps a tensor name to a raw C-order little-endian file, dtype, shape, byte count and SHA-256. A zero-sized sparse index tensor is a zero-byte file. The MoE fixture uses four real layer-0 rank-0 experts and FP32 kernel accumulation, with a BF16 activation boundary at the down input. The end-to-end AngelSpec reference uses the upstream BF16 layer boundaries, including its router output and SiLU gates. These are separate comparison points.

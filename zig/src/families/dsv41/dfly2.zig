@@ -224,43 +224,6 @@ const glue_ptx: [:0]const u8 =
     \\ bfe.u32 %lsb,%a,16,1; add.u32 %a,%a,32767; add.u32 %a,%a,%lsb;
     \\ shr.u32 %a,%a,16; st.global.u16 [%x],%a; ret;
     \\}
-    \\// The target kit specializes its router for the target expert count.
-    \\// One CTA handles 128 experts; ties go to the lowest expert ID.
-    \\.visible .entry route128(.param .u64 logits, .param .u64 bias, .param .u64 pick,
-    \\                        .param .u64 wts, .param .u32 topk) {
-    \\ .shared .align 4 .b8 scores[512], ranked[512];
-    \\ .reg .b64 %l,%b,%p,%w,%off; .reg .u32 %i,%r,%j,%k,%n,%s,%id,%a,%sa,%ra,%at,%xu,%bit;
-    \\ .reg .f32 %x,%z,%bias,%best,%total; .reg .pred %q;
-    \\ ld.param.u64 %l,[logits]; ld.param.u64 %b,[bias]; ld.param.u64 %p,[pick];
-    \\ ld.param.u64 %w,[wts]; ld.param.u32 %n,[topk]; mov.u32 %r,%ctaid.x; mov.u32 %i,%tid.x;
-    \\ shl.b32 %a,%i,2; mul.wide.u32 %off,%i,4; add.u64 %b,%b,%off;
-    \\ mad.lo.u32 %j,%r,128,%i; mul.wide.u32 %off,%j,4; add.u64 %l,%l,%off;
-    \\ ld.global.f32 %x,[%l]; ld.global.f32 %bias,[%b];
-    \\ // Stable softplus(x) = max(x,0) + log1p(exp(-abs(x))).
-    \\ abs.f32 %z,%x; mul.f32 %z,%z,0fBFB8AA3B; ex2.approx.f32 %z,%z;
-    \\ setp.lt.f32 %q,%z,0f39800000; @%q bra TINY;
-    \\ add.f32 %z,%z,0f3f800000; lg2.approx.f32 %z,%z; mul.f32 %z,%z,0f3F317218;
-    \\ TINY: max.f32 %x,%x,0f00000000; add.f32 %x,%x,%z; sqrt.rn.f32 %x,%x;
-    \\ mov.u32 %sa,scores; mov.u32 %ra,ranked; add.u32 %at,%sa,%a; st.shared.f32 [%at],%x;
-    \\ add.f32 %x,%x,%bias; add.u32 %at,%ra,%a; st.shared.f32 [%at],%x; bar.sync 0;
-    \\ setp.ne.u32 %q,%i,0; @%q ret;
-    \\ add.u32 %s,%n,1; mul.lo.u32 %s,%s,%r; mul.wide.u32 %off,%s,4;
-    \\ add.u64 %p,%p,%off; add.u64 %w,%w,%off; mov.u32 %k,0; mov.f32 %total,0f00000000;
-    \\ SELECT: mov.f32 %best,0fff800000; mov.u32 %id,0; mov.u32 %i,0;
-    \\ SCAN: mad.lo.u32 %at,%i,4,%ra; ld.shared.f32 %x,[%at];
-    \\ setp.gt.f32 %q,%x,%best; selp.f32 %best,%x,%best,%q; selp.u32 %id,%i,%id,%q;
-    \\ add.u32 %i,%i,1; setp.lt.u32 %q,%i,128; @%q bra SCAN;
-    \\ mad.lo.u32 %at,%id,4,%ra; mov.f32 %x,0fff800000; st.shared.f32 [%at],%x;
-    \\ mad.lo.u32 %at,%id,4,%sa; ld.shared.f32 %x,[%at]; add.f32 %total,%total,%x;
-    \\ mul.wide.u32 %off,%k,4; { .reg .b64 %dst; add.u64 %dst,%p,%off; st.global.u32 [%dst],%id;
-    \\ add.u64 %dst,%w,%off; st.global.f32 [%dst],%x; }
-    \\ add.u32 %k,%k,1; setp.lt.u32 %q,%k,%n; @%q bra SELECT;
-    \\ add.f32 %total,%total,0f1e3ce508; mov.u32 %k,0;
-    \\ NORM: ld.global.f32 %x,[%w]; div.rn.f32 %x,%x,%total; mul.f32 %x,%x,0f3fc00000;
-    \\ mov.b32 %xu,%x; bfe.u32 %bit,%xu,16,1; add.u32 %xu,%xu,32767; add.u32 %xu,%xu,%bit;
-    \\ and.b32 %xu,%xu,0xffff0000; st.global.u32 [%w],%xu;
-    \\ add.u64 %w,%w,4; add.u32 %k,%k,1; setp.lt.u32 %q,%k,%n; @%q bra NORM; ret;
-    \\}
 ;
 
 const mx = @import("mxfp4.zig");
@@ -268,7 +231,6 @@ const weights = @import("weights.zig");
 const basic = @import("tri_basic.zig");
 const norm = @import("tri_norm.zig");
 const attn = @import("tri_attn.zig");
-const tri = @import("tri.zig");
 const hc = @import("tri_hc.zig");
 const shard = @import("shard.zig");
 const Engine = prompt.Engine;
@@ -286,28 +248,12 @@ pub const Probe = struct {
     }
 };
 
-/// Force the recorded non-final variant at every batch size. Its partials are
-/// physically [row,head_group,split,16] and [row,head_group,split,16,512].
-fn partial(t: tri.Tri, a: attn.Attn) !void {
-    const p = cuda.aot.ptr;
-    const ci = cuda.aot.ci;
-    try t.run("_sparse_attn_part", .{ @intCast(a.rows), 2, splits }, &.{
-        p("Q", "*bf16", a.q),                             p("WSRC", "*bf16", a.wsrc),         p("WLO", "*i64", a.wlo),
-        p("COMP", "*u8", a.comp.fp4.codes),               p("CSC", "*u8", a.comp.fp4.scales), p("IDX", "*i64", a.idx),
-        p("POS", "*i64", a.pos),                          p("PM", "*fp32", a.parts.pm),       p("PL", "*fp32", a.parts.pl),
-        p("PO", "*fp32", a.parts.po),                     p("SINK", "*fp32", a.sink),         p("OUT", "*bf16", a.out),
-        cuda.aot.float("scale", a.scale),                 p("RBASE", "*i64", a.wbase.?),      p("CBASE", "*i64", a.cbase.?),
-        cuda.aot.int("ring_size", @intCast(a.ring_rows)), cuda.aot.int("n_idx", picks),
-    }, &.{ ci("H", heads), ci("HD", hd), ci("HB", 16), ci("WIN", 128), ci("BN", 32), ci("RING", 1), ci("HAS_COMP", 1), ci("PACKED", 1), ci("SPLITS", splits), ci("NBLK", 20), ci("FINAL", 0), ci("HAS_BASE", 1), t.pdlConst(), ci("WPF", 1) });
-}
-
 pub const Drafter = struct {
     cfg: C,
     w: weights.DFlyWeights,
     k: mx.Kernels,
     glue: cuda.Module,
     gain: cuda.Function,
-    route: cuda.Function,
     ones: u64,
     pack_gu: cuda.Function,
     clip: cuda.Function,
@@ -372,7 +318,6 @@ pub const Drafter = struct {
             .k = k,
             .glue = glue,
             .gain = try glue.function("gain"),
-            .route = try glue.function("route128"),
             .ones = ones,
             .pack_gu = try glue.function("pack_gu"),
             .clip = try glue.function("clip_picks"),
@@ -525,11 +470,11 @@ pub const Drafter = struct {
         const w = dr.w.layers[j];
         const k = dr.cfg.draft_top_k;
         try e.blas.linearBf16ToF32(ch.x, w.router, ch.logits, rows, hidden, 128);
-        try mx.run(dr.route, e.s, rows, 1, 128, 0, .{ ch.logits, w.bias, ch.pick, ch.wts, @as(u32, @intCast(k)) });
+        try mx.run(dr.k.route, e.s, rows, 1, 128, 0, .{ ch.logits, w.bias, ch.pick, ch.wts, @as(u32, @intCast(k)) });
         // Only the first slot can carry an image ID. Mask-token rows use the text gate.
         for (dr.image_anchor[0..slots.len], 0..) |image, i| if (image) {
             const row = i * block;
-            try mx.run(dr.route, e.s, 1, 1, 128, 0, .{ ch.logits + row * 128 * 4, w.bias_vl, ch.pick + row * (k + 1) * 4, ch.wts + row * (k + 1) * 4, @as(u32, @intCast(k)) });
+            try mx.run(dr.k.route, e.s, 1, 1, 128, 0, .{ ch.logits + row * 128 * 4, w.bias_vl, ch.pick + row * (k + 1) * 4, ch.wts + row * (k + 1) * 4, @as(u32, @intCast(k)) });
         };
         try e.blas.linearBf16(ch.x, w.shared_gate, dr.gate, rows, hidden, inter);
         try e.blas.linearBf16(ch.x, w.shared_up, dr.up, rows, hidden, inter);
@@ -555,7 +500,7 @@ pub const Drafter = struct {
             try dr.mixes(e, ch, w.hc_attn, pre, w.attn_norm, ch.pre_a, rows);
             try dr.qk(e, ch, w.attn, ch.x, hidden, dr.coord(.rope), rows);
             comp = try dr.context(e, cs, j, q0, slots);
-            try partial(e.t, dr.attentionArgs(e, ch, rings[C.layers[j]], comp, w.attn.sink, rows));
+            try attn.sparseAttnParts(e.t, dr.attentionArgs(e, ch, rings[C.layers[j]], comp, w.attn.sink, rows));
             try mx.run(dr.k.reduce, e.s, rows, heads, 128, 0, .{ dr.parts.pm, dr.parts.pl, dr.parts.po, ch.q, dr.keys, w.attn.sink, ch.o, @as(i32, splits) });
             try dr.projectOut(e, ch, w.attn, dr.coord(.rope), rows);
             try e.gatherF32(ch.pa, ch.ga, rows * hidden);
@@ -745,6 +690,22 @@ const FixtureProbe = struct {
     }
 };
 
+// Fixture rows end at anchor - 1; a shorter stream has padding on the left.
+fn fixtureRingSlot(anchor: usize, window: usize, row: usize) ?usize {
+    const age = window - row;
+    return if (age <= anchor) (anchor - age) % (128 + prompt.ring_extra) else null;
+}
+
+test "chronological fixture rows skip left padding and wrap at physical ring slot 144" {
+    try std.testing.expectEqual(null, fixtureRingSlot(44, 47, 2));
+    try std.testing.expectEqual(0, fixtureRingSlot(44, 47, 3).?);
+    try std.testing.expectEqual(43, fixtureRingSlot(44, 47, 46).?);
+    try std.testing.expectEqual(18, fixtureRingSlot(146, 128, 0).?);
+    try std.testing.expectEqual(143, fixtureRingSlot(146, 128, 125).?);
+    try std.testing.expectEqual(0, fixtureRingSlot(146, 128, 126).?);
+    try std.testing.expectEqual(1, fixtureRingSlot(146, 128, 127).?);
+}
+
 fn replayFixture(m: *@import("model.zig").Model, f: Fixture, b: usize, length: usize) !bool {
     const e = &m.eng;
     const dr = &m.dfly.?;
@@ -778,9 +739,8 @@ fn replayFixture(m: *@import("model.zig").Model, f: Fixture, b: usize, length: u
             try prompt.fill(e, ix, 0xff, idx_bytes);
             if (kk != 0) try prompt.upload(e, ix, idx[(j * b + s) * kk * 8 ..].ptr, kk * 8);
             for (0..win) |t| {
-                const p = q - @as(i64, @intCast(win)) + @as(i64, @intCast(t));
-                if (p < 0) continue;
-                const at = (s * rs + @as(usize, @intCast(p)) % rs) * hd * 2;
+                const slot = fixtureRingSlot(@intCast(q), win, t) orelse continue;
+                const at = (s * rs + slot) * hd * 2;
                 try prompt.upload(e, m.rings[layer] + at, ring[((j * b + s) * win + t) * hd * 2 ..].ptr, hd * 2);
             }
         }

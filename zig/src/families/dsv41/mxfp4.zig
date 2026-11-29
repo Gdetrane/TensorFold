@@ -18,6 +18,7 @@ pub const Kernels = struct {
     linear_fn: cuda.Function,
     reduce: cuda.Function,
     gated: cuda.Function,
+    route: cuda.Function,
     fuse: cuda.Function,
     top1: cuda.Function,
 
@@ -34,6 +35,7 @@ pub const Kernels = struct {
             .linear_fn = try moe.function("tf_mxfp4_linear_kernel"),
             .reduce = try attn.function("tf_dfly_reduce_with_block_kernel"),
             .gated = try attn.function("tf_dfly_gated_block_attn_kernel"),
+            .route = try attn.function("tf_dfly_route_kernel"),
             .fuse = try attn.function("tf_dfly_mtp_slot0_kernel"),
             .top1 = try attn.function("tf_dfly_argmax_lse_kernel"),
         };

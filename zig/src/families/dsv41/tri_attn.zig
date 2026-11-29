@@ -32,7 +32,7 @@ pub const Comp = union(enum) { none, bf16: u64, fp4: struct { codes: u64, scales
 /// sparse_attn's rot = (cos, sin, rope dim, wo_a's suh concatenated, its rotated rows' buffer, heads a slice).
 pub const Rot = struct { cos: u64, sin: u64, rd: usize, suh: u64, xh: u64, gh: usize };
 
-/// A split call's partials (rows <= decode_rows; Python allocates them): pm, pl fp32 [R * H * 8], po fp32 [R * H * 8 * HD].
+/// FP32 outputs of a split call, laid out as [row, head_group, split, 16], with a trailing HD for po.
 pub const Parts = struct { pm: u64, pl: u64, po: u64 };
 
 /// sparse_attn's arguments, Python's keyword defaults as field defaults.
@@ -65,7 +65,7 @@ pub const Attn = struct {
     /// a pool's ring size (0: none, wsrc's rows)
     ring_rows: usize = 0,
     rot: ?Rot = null,
-    /// unused by prompt chunks (rows > decode_rows): one split writes out directly
+    /// Used by split attention and by sparseAttnParts at every batch size.
     parts: Parts = .{ .pm = 0, .pl = 0, .po = 0 },
     /// a small prompt chunk run as a large one (one split, out directly: the prompt chunks' variant)
     one_split: bool = false,
@@ -73,6 +73,16 @@ pub const Attn = struct {
 
 /// sparse_attn: q -> out (o [R, H, HD]); window keys from wsrc, compressed keys comp[idx[r, j]].
 pub fn sparseAttn(t: Tri, a: Attn) !void {
+    try launchSparseAttn(t, a, false);
+}
+
+/// Leave the eight FP32 splits in a.parts for a caller that merges another source of keys.
+pub fn sparseAttnParts(t: Tri, a: Attn) !void {
+    if (a.parts.pm == 0 or a.parts.pl == 0 or a.parts.po == 0) return error.MissingAttentionParts;
+    try launchSparseAttn(t, a, true);
+}
+
+fn launchSparseAttn(t: Tri, a: Attn, comptime parts_only: bool) !void {
     const hb = 16;
     const bn = 32;
     const has = a.comp != .none and a.n_idx > 0;
@@ -85,7 +95,7 @@ pub fn sparseAttn(t: Tri, a: Attn) !void {
     const csc: u64 = if (pack) a.comp.fp4.scales else a.wsrc;
     const ct: []const u8 = if (pack) "*u8" else "*bf16";
     var n_idx: usize = if (has) a.n_idx else 0;
-    const sp: usize = if (a.rows <= tri.decode_rows and !a.one_split) attn_splits else 1;
+    const sp: usize = if (parts_only or (a.rows <= tri.decode_rows and !a.one_split)) attn_splits else 1;
     const groups = a.h / hb;
     const final = sp == 1;
     var picks: usize = if (has) tri.cdiv(n_idx, bn) else 0;
@@ -115,7 +125,7 @@ pub fn sparseAttn(t: Tri, a: Attn) !void {
         cb("RING", a.ring), cb("HAS_COMP", has),   cb("PACKED", pack), ci("SPLITS", sp),    ci("NBLK", nblk),
         cb("FINAL", final), cb("HAS_BASE", based), t.pdlConst(),       cb("WPF", wpf),
     });
-    if (final) return;
+    if (final or parts_only) return;
     const merged = [_]aot.Arg{ p("PM", "*fp32", pp.pm), p("PL", "*fp32", pp.pl), p("PO", "*fp32", pp.po), p("SINK", "*fp32", a.sink), p("OUT", "*bf16", a.out) };
     if (a.rot) |r| {
         // switch "merge_reg" (on in the served build): the head's row kept in registers when HD is a power of two
@@ -149,6 +159,47 @@ const Case = tri.Case;
 
 fn dtype(c: Case, tensor: []const u8) []const u8 {
     return c.v.get("tensors").?.object.get(tensor).?.array.items[0].string;
+}
+
+test "DFly2 keeps eight FP32 partials for every six-row draft block in a batch" {
+    for (1..17) |streams| {
+        var log: tri.Log = .{ .gpa = std.testing.allocator };
+        defer log.deinit();
+        const rows = streams * 6;
+        try sparseAttnParts(.{ .log = &log }, .{
+            .rows = rows,
+            .h = 32,
+            .hd = 512,
+            .q = 1,
+            .out = 2,
+            .sink = 3,
+            .pos = 4,
+            .wsrc = 5,
+            .wlo = 6,
+            .ring = true,
+            .wsrc_rows = streams * 144,
+            .ring_rows = 144,
+            .window = 128,
+            .wbase = 7,
+            .cbase = 8,
+            .comp = .{ .fp4 = .{ .codes = 9, .scales = 10 } },
+            .idx = 11,
+            .n_idx = 512,
+            .scale = 0.0441941738,
+            .parts = .{ .pm = 12, .pl = 13, .po = 14 },
+        });
+        try std.testing.expectEqual(1, log.items.items.len);
+        const launch = log.items.items[0];
+        try std.testing.expectEqualStrings("_sparse_attn_part", launch.name);
+        try std.testing.expectEqual([3]u32{ u(rows), 2, 8 }, launch.grid);
+        try std.testing.expectEqualDeep([_]aot.Arg{ p("PM", "*fp32", 12), p("PL", "*fp32", 13), p("PO", "*fp32", 14) }, launch.args[7..10].*);
+        for ([_]aot.Const{ ci("SPLITS", 8), ci("FINAL", 0), ci("NBLK", 20) }) |want| {
+            const got = for (launch.consts) |c| {
+                if (std.mem.eql(u8, c.name, want.name)) break c;
+            } else return error.MissingConst;
+            try std.testing.expectEqual(want.int, got.int);
+        }
+    }
 }
 
 test "sparse_attn's split keys and prompt chunks launch as recorded" {

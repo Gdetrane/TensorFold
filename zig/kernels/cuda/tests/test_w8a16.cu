@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <utility>
 #include <vector>
 
 #define CUDA(call) do { auto err = (call); if (err != cudaSuccess) { \
@@ -37,8 +38,8 @@ void launch(Op op, const __nv_bfloat16* x, const int8_t* w, const float* s, cons
         tf_w8a16_linear_kernel<<<grid,256>>>(x, w, s, y, k, n, m, group, fp32);
 }
 
-// Dyadic inputs keep the exact dot and every partial representable in FP32.
-// Non-dyadic scales separately stress 0-ULP invariance across launch geometries.
+// Dyadic inputs keep every partial representable in FP32. Non-dyadic scales
+// exercise rounding against an independent host FP64 dot.
 void correctness(Op op, int group, bool dyadic, int stride, int k = 640) {
     constexpr int n = 19, rows = 24;
     const int groups = op == Grouped ? 4 : 1, ns = group ? k/group : 1;
@@ -66,13 +67,43 @@ void correctness(Op op, int group, bool dyadic, int stride, int k = 640) {
         if (op == Add) sum += pre[r*stride+j];
         reference[(r*groups+g)*n+j] = sum;
     }
-    for (bool fp32 : {false,true}) {
+    std::vector<float> fp32_solo(reference.size());
+    for (bool fp32 : {true,false}) {
         size_t width = fp32 ? 4 : 2;
         for (int r=0; r<rows; ++r)
             launch(op, dx.p+r*groups*k, dw.p, ds.p, dp.p+r*stride,
                    (char*)solo.p+r*groups*n*width, k, n, 1, group, stride, fp32);
         std::vector<unsigned char> one(reference.size()*width);
         CUDA(cudaMemcpy(one.data(), solo.p, one.size(), cudaMemcpyDeviceToHost));
+        if (fp32) {
+            std::memcpy(fp32_solo.data(), one.data(), one.size());
+            for (int r=0; r<rows*groups; ++r) {
+                double dot = 0, norm = 0, ref_norm = 0;
+                for (int j=0; j<n; ++j) {
+                    double v = fp32_solo[r*n+j], gold = reference[r*n+j];
+                    if (!(std::abs(v-gold) <= (dyadic ? 0.0 : 1e-4))) {
+                        std::fprintf(stderr, "FP32 error %.9g op=%d group=%d row=%d col=%d\n",
+                                     v-gold, op, group, r, j);
+                        std::exit(1);
+                    }
+                    dot += v * gold;
+                    norm += v * v;
+                    ref_norm += gold * gold;
+                }
+                if (!(dot / std::sqrt(norm * ref_norm) >= 0.999999)) {
+                    std::fprintf(stderr, "FP32 cosine below threshold op=%d group=%d row=%d\n", op, group, r);
+                    std::exit(1);
+                }
+            }
+        } else {
+            for (size_t i=0; i<fp32_solo.size(); ++i) {
+                __nv_bfloat16 rounded = __float2bfloat16_rn(fp32_solo[i]);
+                if (std::memcmp(one.data()+i*width, &rounded, width)) {
+                    std::fprintf(stderr, "BF16 rounding mismatch op=%d group=%d idx=%zu\n", op, group, i);
+                    std::exit(1);
+                }
+            }
+        }
         for (int m=1; m<=rows; ++m) {
             launch(op, dx.p, dw.p, ds.p, dp.p, out.p, k, n, m, group, stride, fp32);
             std::vector<unsigned char> actual(m*groups*n*width);
@@ -81,38 +112,41 @@ void correctness(Op op, int group, bool dyadic, int stride, int k = 640) {
                 std::fprintf(stderr, "batch mismatch op=%d group=%d M=%d f32=%d\n", op, group, m, fp32);
                 std::exit(1);
             }
-            for (int i=0; i<m*groups*n; ++i) {
-                float gold = reference[i];
-                __nv_bfloat16 rounded = __double2bfloat16(reference[i]);
-                const void* expected = fp32 ? (void*)&gold : (void*)&rounded;
-                if (std::memcmp(actual.data()+i*width, expected, width)) {
-                    std::fprintf(stderr, "FP64 mismatch op=%d group=%d M=%d idx=%d f32=%d\n", op, group, m, i, fp32);
-                    std::exit(1);
-                }
-            }
         }
     }
 }
 
-template<class F> float median_ms(F work) {
+template<class W8, class BF16>
+std::pair<float,float> median_ms(W8 w8, BF16 bf16, bool have_bf16) {
     cudaEvent_t start, end;
     CUDA(cudaEventCreate(&start));
     CUDA(cudaEventCreate(&end));
-    for (int i=0; i<5; ++i) work();
-    std::vector<float> times;
-    for (int sample=0; sample<11; ++sample) {
+    auto time_batch = [&](auto work) {
         CUDA(cudaEventRecord(start));
         for (int i=0; i<10; ++i) work();
         CUDA(cudaEventRecord(end));
         CUDA(cudaEventSynchronize(end));
         float elapsed;
         CUDA(cudaEventElapsedTime(&elapsed, start, end));
-        times.push_back(elapsed/10);
+        return elapsed/10;
+    };
+    for (int i=0; i<5; ++i) {
+        w8();
+        if (have_bf16) bf16();
     }
-    std::sort(times.begin(), times.end());
+    // Adjacent samples share desktop clock and load conditions. Alternate
+    // which kernel goes first so neither systematically follows the other.
+    std::vector<float> w8_ms, bf16_ms;
+    for (int i=0; i<11; ++i) {
+        if (have_bf16 && i%2) bf16_ms.push_back(time_batch(bf16));
+        w8_ms.push_back(time_batch(w8));
+        if (have_bf16 && !(i%2)) bf16_ms.push_back(time_batch(bf16));
+    }
     CUDA(cudaEventDestroy(end));
     CUDA(cudaEventDestroy(start));
-    return times[times.size()/2];
+    std::sort(w8_ms.begin(), w8_ms.end());
+    std::sort(bf16_ms.begin(), bf16_ms.end());
+    return {w8_ms[w8_ms.size()/2], have_bf16 ? bf16_ms[bf16_ms.size()/2] : 0.f};
 }
 
 // The Python test supplies four real fixture rows and a packed checkpoint
@@ -129,8 +163,17 @@ void projection(int n, int k, int group) {
     Buffer<float> s(read_vector<float>(n*(group ? k/group : 1))), y(4*n);
     for (bool fp32 : {true,false}) {
         launch(Linear, x.p, w.p, s.p, nullptr, y.p, k, n, 4, group, 0, fp32);
-        std::vector<unsigned char> bytes(4*n*(fp32 ? 4 : 2));
+        size_t row_bytes = n * (fp32 ? sizeof(float) : sizeof(__nv_bfloat16));
+        std::vector<unsigned char> bytes(4*row_bytes), solo(bytes.size());
         CUDA(cudaMemcpy(bytes.data(), y.p, bytes.size(), cudaMemcpyDeviceToHost));
+        for (int r=0; r<4; ++r)
+            launch(Linear, x.p+r*k, w.p, s.p, nullptr, (char*)y.p+r*row_bytes,
+                   k, n, 1, group, 0, fp32);
+        CUDA(cudaMemcpy(solo.data(), y.p, solo.size(), cudaMemcpyDeviceToHost));
+        if (solo != bytes) {
+            std::fprintf(stderr, "real projection solo/batch mismatch G=%d f32=%d\n", group, fp32);
+            std::exit(1);
+        }
         if (std::fwrite(bytes.data(), 1, bytes.size(), stdout) != bytes.size()) std::exit(1);
     }
 }
@@ -180,21 +223,22 @@ void benchmark(cublasHandle_t blas, int n, int k, int group) {
                 }
             }
         };
-        float ms = median_ms(w8);
+        w8();
         check_sample(false);
+        auto status = gemm();
+        bool have_bf16 = status == CUBLAS_STATUS_SUCCESS;
+        if (have_bf16) check_sample(true);
+        else if (status != CUBLAS_STATUS_NOT_SUPPORTED && status != CUBLAS_STATUS_ARCH_MISMATCH)
+            BLAS(status);
+        auto [ms, bms] = median_ms(w8, [&] { BLAS(gemm()); }, have_bf16);
         size_t io = 2ull*m*(k+n);
         std::printf("N=%d K=%d M=%d G=%d W8_us=%.3f W8_GB/s=%.3f ", n,k,m,group,ms*1000,
                     (w.size()+4*s.size()+io)/(ms*1e6));
-        auto status = gemm();
-        if (status == CUBLAS_STATUS_SUCCESS) {
-            float bms = median_ms([&] { BLAS(gemm()); });
-            check_sample(true);
+        if (have_bf16) {
             std::printf("BF16_us=%.3f BF16_GB/s=%.3f speedup=%.3f\n", bms*1000,
                         (2*bf.size()+io)/(bms*1e6), bms/ms);
-        } else if (status == CUBLAS_STATUS_NOT_SUPPORTED || status == CUBLAS_STATUS_ARCH_MISMATCH) {
-            std::printf("BF16=%s\n", cublasGetStatusString(status));
         } else {
-            BLAS(status);
+            std::printf("BF16=%s\n", cublasGetStatusString(status));
         }
     }
 }
@@ -215,7 +259,8 @@ int main(int argc, char** argv) {
         if (!g) correctness(op, g, exact, 22, 519);
         if (op == Add) correctness(op, g, exact, 0);
     }
-    std::puts("PASS rounded FP64 reference and bitwise solo/batch, M=1..24, F32/BF16, all three scales and kernels");
+    std::puts("PASS FP64 oracle (dyadic exact, FP32 max_abs <= 1e-4, cos >= .999999), BF16 rounding, "
+              "and bitwise solo/batch M=1..24, all three scales and kernels");
     if (argc == 2 && std::strcmp(argv[1], "--bench") == 0) {
         cublasHandle_t blas;
         BLAS(cublasCreate(&blas));

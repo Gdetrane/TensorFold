@@ -556,7 +556,7 @@ pub fn fp8MoeDecode(p: *const Pipelines, e: mtl.ComputeEncoder, route_out: [9]mt
     inline for (.{ groups, members }, 3..) |r, i| bind(e, i, r);
     e.setValue(a, 5);
     bind(e, 6, z);
-    e.dispatchIndirect(dispatch.buf, dispatch.off + 16, .{ .width = 256 });
+    e.dispatchIndirect(dispatch.buf, dispatch.off + 16, .{ .width = if (a.rows <= 8) 128 else 256 });
     e.barrier();
     const pack_bf16 = a.rows <= 16 and pack_info[1] > 1 and (a.hidden % 4 == 0);
     e.setPipeline(if (pack_bf16) p.fp8_moe_combine_pack_bf16 else p.fp8_moe_combine);

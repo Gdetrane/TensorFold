@@ -184,7 +184,12 @@ kernel void df2_rms_norm(device float4* R4 [[buffer(0)]], const device float4* X
   float tot = 0.0f;
   for (uint s = 0u; s < 8u; ++s) tot += part[s];
   const float inv = precise::rsqrt(tot / float(a.width) + a.eps);
-  for (uint i = t; i < n4; i += 256u) out4[off + i] = df2_bf4(df2_u2_f4(W2[i]) * df2_bf4(R4[off + i] * inv));
+  device half4* out_h = reinterpret_cast<device half4*>(out4 + ulong(a.rows) * n4);
+  for (uint i = t; i < n4; i += 256u) {
+    const float4 v = df2_bf4(df2_u2_f4(W2[i]) * df2_bf4(R4[off + i] * inv));
+    out4[off + i] = v;
+    out_h[off + i] = half4(clamp(v * 0.03125f, -65504.0f, 65504.0f));
+  }
 }
 
 struct Df2ConvArgs { uint rows, width, block, groups, side, pad0, pad1, pad2; };
@@ -229,7 +234,12 @@ kernel void df2_conv_add_rms(device float4* R4 [[buffer(0)]], const device float
   float tot = 0.0f;
   for (uint s = 0u; s < 8u; ++s) tot += part[s];
   const float inv = precise::rsqrt(tot / float(a.width) + a.eps);
-  for (uint i = t; i < n4; i += 256u) out4[off + i] = df2_bf4(df2_u2_f4(W2[i]) * df2_bf4(R4[off + i] * inv));
+  device half4* out_h = reinterpret_cast<device half4*>(out4 + ulong(a.rows) * n4);
+  for (uint i = t; i < n4; i += 256u) {
+    const float4 v = df2_bf4(df2_u2_f4(W2[i]) * df2_bf4(R4[off + i] * inv));
+    out4[off + i] = v;
+    out_h[off + i] = half4(clamp(v * 0.03125f, -65504.0f, 65504.0f));
+  }
 }
 
 struct Df2PrepArgs {
@@ -377,16 +387,16 @@ kernel void df2_quant_q8_g64(const device bfloat* W [[buffer(0)]], constant Df2Q
   if (lane == 0u) S[ulong(row) * g_cols + g] = hs;
 }
 
-inline float df2_q8_dot16(uint4 q, half4 x0, half4 x1, half4 x2, half4 x3) {
-  return float(dot(half4(as_type<char4>(q.x)), x0) + dot(half4(as_type<char4>(q.y)), x1) +
-               dot(half4(as_type<char4>(q.z)), x2) + dot(half4(as_type<char4>(q.w)), x3));
+inline float df2_q8_hdot(half4 w0, half4 w1, half4 w2, half4 w3, half4 x0, half4 x1, half4 x2, half4 x3) {
+  return float(dot(w0, x0) + dot(w1, x1) + dot(w2, x2) + dot(w3, x3));
 }
 
-// 513+ GB/s Q8_g64 GEMV for rows=1..8 (in_bf16: 0=f4, 1=bf16 fc_q8, 2=half4 o_w/down_w + uint2 pack).
-kernel void df2_q8_gemv_n(const device uchar* X_raw [[buffer(0)]], const device uint4* W4 [[buffer(1)]], const device half* S [[buffer(2)]], constant Df2GemvArgs& a [[buffer(3)]], device float* Y [[buffer(4)]], device uint2* send_base [[buffer(5)]], uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]) {
+// Hoisted Q8_g64 GEMV for rows=1..8 (in_bf16: 0=f4, 1=bf16 fc_q8, 2=half4; rows&0x100: dynamic meta[0] limit).
+kernel void df2_q8_gemv_n(const device uchar* X_raw [[buffer(0)]], const device uint4* W4 [[buffer(1)]], const device half* S [[buffer(2)]], constant Df2GemvArgs& a [[buffer(3)]], device float* Y [[buffer(4)]], device uint2* send_base [[buffer(5)]], const device uint* meta [[buffer(6)]], uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]) {
   threadgroup half4 xs[8 * 128];
-  const uint rows = min(a.rows, 8u), o0 = tg * 16u + sg * 2u;
+  const uint rows = min(a.rows & 0xFu, 8u), o0 = tg * 16u + sg * 2u;
   if (o0 >= a.N) return;
+  const uint lim = ((a.rows & 0x100u) != 0u) ? min(rows, max(1u, meta[0])) : rows;
   const uint k16 = a.K >> 4, k4 = a.K >> 2, c512 = a.K >> 9, g_cols = a.K >> 6, sub_g = lane >> 2;
   const device uint4* W0 = W4 + ulong(o0) * k16, *W1 = W0 + k16;
   const device half* S0 = S + ulong(o0) * g_cols, *S1 = S0 + g_cols;
@@ -402,7 +412,7 @@ kernel void df2_q8_gemv_n(const device uchar* X_raw [[buffer(0)]], const device 
     #pragma clang loop unroll(full)
     for (uint it = 0u; it < 4u; ++it) {
       const uint idx = it * 256u + tid, r = idx >> 7, col = idx & 127u;
-      if (r < rows) {
+      if (r < lim) {
         const ulong xo = ulong(r) * k4 + x_base + col;
         xs[idx] = (a.in_bf16 == 2u) ? Xh[xo]
                 : half4(clamp(((a.in_bf16 == 1u) ? df2_u2_f4(Xb2[xo]) : Xf4[xo]) * x_sc, -65504.0f, 65504.0f));
@@ -412,19 +422,24 @@ kernel void df2_q8_gemv_n(const device uchar* X_raw [[buffer(0)]], const device 
     const uint gi = c * 8u + sub_g;
     const float sc0 = float(S0[gi]), sc1 = float(S1[gi]);
     const uint4 q0 = W0[c * 32u + lane], q1 = W1[c * 32u + lane];
+    const half4 w0a = half4(as_type<char4>(q0.x)), w0b = half4(as_type<char4>(q0.y));
+    const half4 w0c = half4(as_type<char4>(q0.z)), w0d = half4(as_type<char4>(q0.w));
+    const half4 w1a = half4(as_type<char4>(q1.x)), w1b = half4(as_type<char4>(q1.y));
+    const half4 w1c = half4(as_type<char4>(q1.z)), w1d = half4(as_type<char4>(q1.w));
     #pragma clang loop unroll(full)
-    for (uint r = 0u; r < 8u; ++r) {
+    for (uint r = 0u; r < 8u; ++r) if (r < lim) {
       const uint b = r * 128u + lane * 4u;
       const half4 x0 = xs[b], x1 = xs[b + 1u], x2 = xs[b + 2u], x3 = xs[b + 3u];
-      acc0[r] = fma(df2_q8_dot16(q0, x0, x1, x2, x3), sc0, acc0[r]);
-      acc1[r] = fma(df2_q8_dot16(q1, x0, x1, x2, x3), sc1, acc1[r]);
+      acc0[r] = fma(df2_q8_hdot(w0a, w0b, w0c, w0d, x0, x1, x2, x3), sc0, acc0[r]);
+      acc1[r] = fma(df2_q8_hdot(w1a, w1b, w1c, w1d, x0, x1, x2, x3), sc1, acc1[r]);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
   threadgroup float* y_stg = reinterpret_cast<threadgroup float*>(xs);
   const float scale_out = (a.in_bf16 == 1u) ? 256.0f : 32.0f;
   for (uint r = 0u; r < rows; ++r) {
-    const float v0 = df2_sum32(acc0[r]) * scale_out, v1 = df2_sum32(acc1[r]) * scale_out;
+    const float v0 = (r < lim) ? (df2_sum32(acc0[r]) * scale_out) : 0.0f;
+    const float v1 = (r < lim) ? (df2_sum32(acc1[r]) * scale_out) : 0.0f;
     if (lane == 0u) { Y[ulong(r) * a.out_stride + o0] = v0; Y[ulong(r) * a.out_stride + o0 + 1u] = v1; y_stg[r * 16u + sg * 2u] = v0; y_stg[r * 16u + sg * 2u + 1u] = v1; }
   }
   if (a.pack_tp > 1u) {
@@ -438,11 +453,12 @@ kernel void df2_q8_gemv_n(const device uchar* X_raw [[buffer(0)]], const device 
   }
 }
 
-// Zero-inner-barrier K-split Q=2 256t Q8 GEMV for narrow-N (in_bf16==2: half4, else float4): 4-5x faster!
-kernel void df2_q8_gemv_q1(const device uchar* X_raw [[buffer(0)]], const device uint4* W4 [[buffer(1)]], const device half* S [[buffer(2)]], constant Df2GemvArgs& a [[buffer(3)]], device float* Y [[buffer(4)]], uint g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+// Hoisted zero-inner-barrier K-split Q=2 256t Q8 GEMV for narrow-N (supports rows&0x100 dynamic meta[0] limit).
+kernel void df2_q8_gemv_q1(const device uchar* X_raw [[buffer(0)]], const device uint4* W4 [[buffer(1)]], const device half* S [[buffer(2)]], constant Df2GemvArgs& a [[buffer(3)]], device float* Y [[buffer(4)]], const device uint* meta [[buffer(5)]], uint g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   threadgroup float part[2 * 8 * 8];
-  const uint o0 = g * 2u, rows = min(a.rows, 8u);
+  const uint o0 = g * 2u, rows = min(a.rows & 0xFu, 8u);
   if (o0 >= a.N) return;
+  const uint lim = ((a.rows & 0x100u) != 0u) ? min(rows, max(1u, meta[0])) : rows;
   const uint k16 = a.K >> 4, k4 = a.K >> 2, c512 = a.K >> 9, g_cols = a.K >> 6, sub_g = lane >> 2;
   const device uint4* W0 = W4 + ulong(o0) * k16, *W1 = W0 + k16;
   const device half* S0 = S + ulong(o0) * g_cols, *S1 = S0 + g_cols;
@@ -455,24 +471,28 @@ kernel void df2_q8_gemv_q1(const device uchar* X_raw [[buffer(0)]], const device
     const uint gi = c * 8u + sub_g;
     const float sc0 = float(S0[gi]), sc1 = float(S1[gi]);
     const uint4 q0 = W0[c * 32u + lane], q1 = W1[c * 32u + lane];
+    const half4 w0a = half4(as_type<char4>(q0.x)), w0b = half4(as_type<char4>(q0.y));
+    const half4 w0c = half4(as_type<char4>(q0.z)), w0d = half4(as_type<char4>(q0.w));
+    const half4 w1a = half4(as_type<char4>(q1.x)), w1b = half4(as_type<char4>(q1.y));
+    const half4 w1c = half4(as_type<char4>(q1.z)), w1d = half4(as_type<char4>(q1.w));
     #pragma clang loop unroll(full)
-    for (uint r = 0u; r < 8u; ++r) if (r < rows) {
+    for (uint r = 0u; r < 8u; ++r) if (r < lim) {
       const ulong xo = ulong(r) * k4 + c * 128u + lane * 4u;
       const half4 x0 = (a.in_bf16 == 2u) ? Xh[xo] : half4(clamp(X4[xo] * 0.03125f, -65504.0f, 65504.0f));
       const half4 x1 = (a.in_bf16 == 2u) ? Xh[xo + 1u] : half4(clamp(X4[xo + 1u] * 0.03125f, -65504.0f, 65504.0f));
       const half4 x2 = (a.in_bf16 == 2u) ? Xh[xo + 2u] : half4(clamp(X4[xo + 2u] * 0.03125f, -65504.0f, 65504.0f));
       const half4 x3 = (a.in_bf16 == 2u) ? Xh[xo + 3u] : half4(clamp(X4[xo + 3u] * 0.03125f, -65504.0f, 65504.0f));
-      s0[r] = fma(df2_q8_dot16(q0, x0, x1, x2, x3), sc0, s0[r]);
-      s1[r] = fma(df2_q8_dot16(q1, x0, x1, x2, x3), sc1, s1[r]);
+      s0[r] = fma(df2_q8_hdot(w0a, w0b, w0c, w0d, x0, x1, x2, x3), sc0, s0[r]);
+      s1[r] = fma(df2_q8_hdot(w1a, w1b, w1c, w1d, x0, x1, x2, x3), sc1, s1[r]);
     }
   }
   #pragma clang loop unroll(full)
-  for (uint r = 0u; r < 8u; ++r) if (r < rows) {
+  for (uint r = 0u; r < 8u; ++r) if (r < lim) {
     const float v0 = df2_sum32(s0[r]), v1 = df2_sum32(s1[r]);
     if (lane == 0u) { part[r * 8u + sg] = v0; part[(8u + r) * 8u + sg] = v1; }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (sg == 0u && lane < 16u && (lane & 7u) < rows) {
+  if (sg == 0u && lane < 16u && (lane & 7u) < lim) {
     float tot = part[lane * 8u];
     #pragma clang loop unroll(full)
     for (uint k = 1u; k < 8u; ++k) tot += part[lane * 8u + k];
@@ -480,7 +500,7 @@ kernel void df2_q8_gemv_q1(const device uchar* X_raw [[buffer(0)]], const device
   }
 }
 
-// Zero-inner-barrier Q=2 256t Q8_g64 GEMV reading pre-scaled half4 Xh from L2 + optional peer BF16 uint2 pack!
+// Hoisted zero-inner-barrier Q=2 256t Q8_g64 GEMV reading pre-scaled half4 Xh from L2 + optional peer BF16 uint2 pack!
 kernel void df2_q8_gemv_q2_xh(const device half4* Xh [[buffer(0)]], const device uint4* W4 [[buffer(1)]], const device half* S [[buffer(2)]], constant Df2GemvArgs& a [[buffer(3)]], device float* Y [[buffer(4)]], device uint2* send_base [[buffer(5)]], uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]) {
   threadgroup float y_stg[8 * 16];
   const uint rows = min(a.rows, 8u), o0 = tg * 16u + sg * 2u;
@@ -495,12 +515,16 @@ kernel void df2_q8_gemv_q2_xh(const device half4* Xh [[buffer(0)]], const device
     const uint gi = c * 8u + sub_g, xb = c * 128u + lane * 4u;
     const float sc0 = float(S0[gi]), sc1 = float(S1[gi]);
     const uint4 q0 = W0[c * 32u + lane], q1 = W1[c * 32u + lane];
+    const half4 w0a = half4(as_type<char4>(q0.x)), w0b = half4(as_type<char4>(q0.y));
+    const half4 w0c = half4(as_type<char4>(q0.z)), w0d = half4(as_type<char4>(q0.w));
+    const half4 w1a = half4(as_type<char4>(q1.x)), w1b = half4(as_type<char4>(q1.y));
+    const half4 w1c = half4(as_type<char4>(q1.z)), w1d = half4(as_type<char4>(q1.w));
     #pragma clang loop unroll(full)
     for (uint r = 0u; r < 8u; ++r) if (r < rows) {
       const device half4* xp = Xh + ulong(r) * k4 + xb;
       const half4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
-      acc0[r] = fma(df2_q8_dot16(q0, x0, x1, x2, x3), sc0, acc0[r]);
-      acc1[r] = fma(df2_q8_dot16(q1, x0, x1, x2, x3), sc1, acc1[r]);
+      acc0[r] = fma(df2_q8_hdot(w0a, w0b, w0c, w0d, x0, x1, x2, x3), sc0, acc0[r]);
+      acc1[r] = fma(df2_q8_hdot(w1a, w1b, w1c, w1d, x0, x1, x2, x3), sc1, acc1[r]);
     }
   }
   for (uint r = 0u; r < rows; ++r) {
@@ -521,7 +545,7 @@ kernel void df2_q8_gemv_q2_xh(const device half4* Xh [[buffer(0)]], const device
   }
 }
 
-// Zero-barrier fused Q8_g64 gate + up + SiLU*up for rows=1..8 (256t, 8 outs/TG, direct half4 Xh, 1.62x faster!).
+// Hoisted zero-barrier fused Q8_g64 gate+up+SiLU*up for rows=1..8 (256t, 8 outs/TG, direct half4 Xh, 1.63x faster).
 kernel void df2_q8_gu_silu_n(const device half4* Xh [[buffer(0)]], const device uint4* GW4 [[buffer(1)]], const device half* GS [[buffer(2)]], const device uint4* UW4 [[buffer(3)]], const device half* US [[buffer(4)]], constant Df2GemvArgs& a [[buffer(5)]], device half* act [[buffer(6)]], uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   const uint rows = min(a.rows, 8u), o = tg * 8u + sg;
   if (o >= a.N) return;
@@ -535,12 +559,16 @@ kernel void df2_q8_gu_silu_n(const device half4* Xh [[buffer(0)]], const device 
     const uint gi = c * 8u + sub_g, xb = c * 128u + lane * 4u;
     const float scg = float(GSp[gi]), scu = float(USp[gi]);
     const uint4 qg = GW[c * 32u + lane], qu = UW[c * 32u + lane];
+    const half4 wga = half4(as_type<char4>(qg.x)), wgb = half4(as_type<char4>(qg.y));
+    const half4 wgc = half4(as_type<char4>(qg.z)), wgd = half4(as_type<char4>(qg.w));
+    const half4 wua = half4(as_type<char4>(qu.x)), wub = half4(as_type<char4>(qu.y));
+    const half4 wuc = half4(as_type<char4>(qu.z)), wud = half4(as_type<char4>(qu.w));
     #pragma clang loop unroll(full)
     for (uint r = 0u; r < 8u; ++r) if (r < rows) {
       const device half4* xp = Xh + ulong(r) * k4 + xb;
       const half4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
-      ag[r] = fma(df2_q8_dot16(qg, x0, x1, x2, x3), scg, ag[r]);
-      au[r] = fma(df2_q8_dot16(qu, x0, x1, x2, x3), scu, au[r]);
+      ag[r] = fma(df2_q8_hdot(wga, wgb, wgc, wgd, x0, x1, x2, x3), scg, ag[r]);
+      au[r] = fma(df2_q8_hdot(wua, wub, wuc, wud, x0, x1, x2, x3), scu, au[r]);
     }
   }
   for (uint r = 0u; r < rows; ++r) {

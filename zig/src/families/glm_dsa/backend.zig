@@ -123,11 +123,26 @@ pub const Backend = struct {
         const st = &b.e.slots[slot];
         const is_df2 = if (b.e.dflash2) |d| !d.slots[slot].use_mtp else false;
         const cal = &b.cal[slot];
-        const sc0: f64 = if (cal.was_mtp == !is_df2 and !is_df2) std.math.clamp((cal.hit0 + 8.0) / (cal.pred0 + 8.0), 0.82, 1.02) else 1.0;
-        const scale: f64 = if (cal.was_mtp == !is_df2) std.math.clamp((cal.hit + 4.5) / (cal.pred + 4.5), 0.58, 1.02) else 1.0;
+        const cal_match = cal.was_mtp == !is_df2;
+        const sc0: f64 = if (!cal_match) 1.0 else if (is_df2)
+            std.math.clamp((cal.hit0 + 6.0) / (cal.pred0 + 6.0), 0.70, 1.05)
+        else
+            std.math.clamp((cal.hit0 + 8.0) / (cal.pred0 + 8.0), 0.82, 1.02);
+        const scale: f64 = if (!cal_match) 1.0 else if (is_df2)
+            std.math.clamp((cal.hit + 4.5) / (cal.pred + 4.5), 0.52, 1.05)
+        else
+            std.math.clamp((cal.hit + 4.5) / (cal.pred + 4.5), 0.58, 1.02);
         const long_c = st.len >= 2048;
         if (b.use_tree and st.tree.use_tree and out.len <= st.tree.n) {
-            for (0..out.len) |j| out[j] = if (long_c and j > 0) st.tree.probs[j] * 0.92 else if (!is_df2) st.tree.probs[j] else if (st.tree.parents[j] >= 0) st.tree.probs[j] * scale else st.tree.probs[j];
+            if (!is_df2) {
+                for (0..out.len) |j| out[j] = if (long_c and j > 0) st.tree.probs[j] * 0.92 else st.tree.probs[j];
+            } else {
+                for (0..out.len) |j| {
+                    const par = st.tree.parents[j];
+                    const p_cal = std.math.clamp(st.tree.own[j] * (if (par < 0) sc0 else scale), 0.0, 0.99);
+                    out[j] = if (par < 0) p_cal else out[@intCast(par)] * p_cal;
+                }
+            }
             return true;
         }
         if (!st.held_probs_valid or out.len > st.held_n) return false;
@@ -295,10 +310,15 @@ pub const Backend = struct {
             try b.wins.append(b.gpa, .{ .slot = i, .tokens = b.toks.items[at..] });
         }
         const is_tree = windows.len == 1 and if (windows[0].parents) |ps| !lanes.accept.isChain(ps) else false;
-        const from_tree = windows.len == 1 and e.slots[b.wins.items[0].slot].tree.use_tree;
+        const from_tree = windows.len == 1 and blk: {
+            const st_t = &e.slots[b.wins.items[0].slot].tree;
+            const wt_t = windows[0].tokens;
+            break :blk st_t.use_tree and wt_t.len > 0 and wt_t.len <= st_t.n and std.mem.eql(u32, wt_t, st_t.tokens[0..wt_t.len]);
+        };
         var prev_probs: [eng.max_depth]f32 = @splat(0);
         var prev_top4_ids: [4]u32 = @splat(0);
         var prev_top4_p: [4]f32 = @splat(0);
+        var prev_tree: eng.tr.Plan = .{};
         var had_probs = false;
         var was_mtp = false;
         var p_slot: u32 = 0;
@@ -308,6 +328,7 @@ pub const Backend = struct {
             prev_probs = st0.held_probs;
             prev_top4_ids = st0.held_top4_ids;
             prev_top4_p = st0.held_top4_p;
+            prev_tree = st0.tree;
             had_probs = st0.held_probs_valid;
             was_mtp = if (e.dflash2) |d| d.slots[p_slot].use_mtp else true;
         }
@@ -371,10 +392,10 @@ pub const Backend = struct {
                     const pv: f64 = std.math.clamp(@as(f64, prev_probs[j]), 0.0, 0.999999);
                     const p_base: f64 = if (pv <= 1e-6) 0.0 else if (!was_mtp) pv else if (j == 0) eng.tr.calD0(pv) else eng.tr.calNext(pv, long_cal);
                     const hit = picks[j] == wt[j + 1];
-                    if (j == 0 and was_mtp) {
+                    if (j == 0) {
                         cal.pred0 += p_base;
                         if (hit) cal.hit0 += 1.0;
-                    } else if (j >= 1) {
+                    } else {
                         cal.pred += p_base;
                         if (hit) cal.hit += 1.0;
                     }
@@ -409,7 +430,10 @@ pub const Backend = struct {
                         } else break;
                     }
                 }
+            } else if (!was_mtp and windows[0].parents != null and wt.len >= 2 and prev_tree.n > 0) {
+                cal.observeDf2Tree(windows[0].parents.?, wt, &picks, &prev_tree);
             }
+            cal.decay();
         }
         var row: usize = 0;
         for (windows, out, b.wins.items) |w, o, win| {

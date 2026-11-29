@@ -142,7 +142,7 @@ pub const Drafter = struct {
             .ctx_v = try device.buffer(@as(usize, gpu.prompt_rows) * kv_dim_loc * 4, sh),
             .ids = try device.buffer(block_size * 4, sh),
             .resid = try device.buffer(block_size * c.hidden * 4, sh),
-            .x = try device.buffer(block_size * c.hidden * 4, sh),
+            .x = try device.buffer(block_size * c.hidden * 6, sh),
             .xc = try device.buffer(block_size * c.hidden * 4, sh),
             .dyn = try device.buffer(block_size * 4 * (c.hidden / c.group) * 4, sh),
             .q = try device.buffer(block_size * q_loc * 4, sh),
@@ -265,6 +265,7 @@ pub const Drafter = struct {
             e.setBuffer(q.s, 0, 2);
             e.setValue(args, 3);
             e.setBuffer(out.buf, out.off, 4);
+            e.setBuffer(d.meta, 0, 5);
             e.dispatchGroups(.{ .width = N / 2 }, .{ .width = 256 });
             return;
         }
@@ -288,6 +289,7 @@ pub const Drafter = struct {
         e.setBuffer(out.buf, out.off, 4);
         const pb = pack_base orelse out;
         e.setBuffer(pb.buf, pb.off, 5);
+        e.setBuffer(d.meta, 0, 6);
         e.dispatchGroups(.{ .width = (N + 15) / 16 }, .{ .width = 256 });
     }
 
@@ -349,7 +351,7 @@ pub const Drafter = struct {
             const prepack = d.tp > 1 and rows <= 8;
             const taps_ref: Ref = .{ .buf = d.taps_loc, .off = @as(usize, row_off) * d.k_loc * 2 };
             if (rows <= 8) {
-                d.gemvQ8(enc.*, taps_ref, d.fc_q8, part, rows, d.k_loc, d.c.hidden, 1, pk.info, if (prepack) pk.base else null);
+                d.gemvQ8(enc.*, taps_ref, d.fc_q8, part, rows | (if (fused) @as(u32, 0x100) else 0), d.k_loc, d.c.hidden, 1, pk.info, if (prepack) pk.base else null);
             } else {
                 d.gemv(enc.*, taps_ref, d.fc_w, part, rows, d.k_loc, d.c.hidden, true, pk.info, null);
             }
@@ -359,11 +361,12 @@ pub const Drafter = struct {
         }
         const kv_dim = d.kv_loc * 128;
         const dummy = [4]u32{ 0, 1, 0, 0 };
+        const q8_rows = rows | (if (fused) @as(u32, 0x100) else 0);
         for (0..d.c.layers) |i| {
             const L = &d.layers[i];
             if (rows <= 8) {
-                d.gemvQ8(enc.*, .{ .buf = d.hctx }, L.k_q8, .{ .buf = d.ctx_k }, rows, d.c.hidden, kv_dim, 0, dummy, null);
-                d.gemvQ8(enc.*, .{ .buf = d.hctx }, L.v_q8, .{ .buf = d.ctx_v }, rows, d.c.hidden, kv_dim, 0, dummy, null);
+                d.gemvQ8(enc.*, .{ .buf = d.hctx }, L.k_q8, .{ .buf = d.ctx_k }, q8_rows, d.c.hidden, kv_dim, 0, dummy, null);
+                d.gemvQ8(enc.*, .{ .buf = d.hctx }, L.v_q8, .{ .buf = d.ctx_v }, q8_rows, d.c.hidden, kv_dim, 0, dummy, null);
             } else {
                 d.gemv(enc.*, .{ .buf = d.hctx }, L.k_w, .{ .buf = d.ctx_k }, rows, d.c.hidden, kv_dim, false, dummy, null);
                 d.gemv(enc.*, .{ .buf = d.hctx }, L.v_w, .{ .buf = d.ctx_v }, rows, d.c.hidden, kv_dim, false, dummy, null);
@@ -435,10 +438,11 @@ pub const Drafter = struct {
         const n_splits: u32 = ((hi - lo) + split_sz - 1) / split_sz;
         const gqa: u32 = d.heads_loc / d.kv_loc;
 
+        const xh_ref: Ref = .{ .buf = d.x, .off = @as(usize, n) * h * 4 };
         d.encNorm(e, d.resid, d.yc, d.layers[0].in_norm, d.x, false);
         for (0..c.layers) |i| {
             const L = &d.layers[i];
-            d.gemvQ8(e, .{ .buf = d.x }, L.aconv_proj, .{ .buf = d.dyn }, n, h, dyn_w, 0, dummy, null);
+            d.gemvQ8(e, xh_ref, L.aconv_proj, .{ .buf = d.dyn }, n, h, dyn_w, 2, dummy, null);
             e.barrier();
             d.encConv(e, d.x, L.aconv_base, d.xc, 0);
 
@@ -476,7 +480,7 @@ pub const Drafter = struct {
             }
             d.encConvAddNorm(e, d.resid, d.y, L.aconv_base, L.post_norm, d.x);
 
-            d.gemvQ8(e, .{ .buf = d.x }, L.mconv_proj, .{ .buf = d.dyn }, n, h, dyn_w, 0, dummy, null);
+            d.gemvQ8(e, xh_ref, L.mconv_proj, .{ .buf = d.dyn }, n, h, dyn_w, 2, dummy, null);
             e.barrier();
             d.encConv(e, d.x, L.mconv_base, d.xc, 0);
 

@@ -1,6 +1,69 @@
 //! DeepSeek-V4.1-Flash dimensions from config.json (its text_config), checked against the shapes our kernels serve.
 const std = @import("std");
 
+pub const DraftKind = enum { none, dspark, dfly2 };
+
+/// The sidecar checkpoint has its own config.json. The target still goes through
+/// the EXL3 loader and its original shape and quantization checks.
+pub const DFlyConfig = struct {
+    pub const layers = [3]u16{ 28, 32, 36 };
+    pub const block_size = 6;
+    pub const mask_token_id = 128799;
+    pub const index_topk = 512;
+    pub const draft_experts = 128;
+    pub const correction_width = 5120;
+    pub const max_block_slots = 16;
+
+    draft_top_k: usize,
+    eps: f32,
+    hc_eps: f32,
+    hc_iters: usize,
+
+    pub fn parse(gpa: std.mem.Allocator, text: []const u8) !DFlyConfig {
+        const Correction = struct {
+            source_layer: i32,
+            block_keys: bool,
+            block_mode: []const u8,
+            block_kv_in: []const u8,
+            max_block_slots: usize,
+        };
+        const Doc = struct {
+            text_config: struct { rms_norm_eps: f32, swiglu_limit: f32, hc_mult: usize, hc_sinkhorn_iters: usize, hc_eps: f32 },
+            dfly_config: struct {
+                block_size: usize,
+                mask_token_id: u32,
+                causal_block: bool,
+                index_topk: usize,
+                target_kv_layers: [3]u16,
+                target_index_layers: [3]u16,
+                mtp_fusion: []const u8,
+                hidden_correction: struct { intermediate_size: usize },
+                attentive_correction: Correction,
+                draft_experts: usize = DFlyConfig.draft_experts,
+                draft_top_k: ?usize = null,
+                rope: struct { theta: f64, factor: f64, original_seq_len: usize, beta_fast: f64, beta_slow: f64 },
+            },
+        };
+        var doc = try std.json.parseFromSlice(Doc, gpa, text, .{ .ignore_unknown_fields = true });
+        defer doc.deinit();
+        const d = doc.value.dfly_config;
+        const t = doc.value.text_config;
+        const a = d.attentive_correction;
+        // The release omits draft_top_k. Its text_config top-6 applies to the target.
+        const k = d.draft_top_k orelse 3;
+        if (d.block_size != block_size or d.mask_token_id != mask_token_id or d.causal_block or
+            d.index_topk != index_topk or d.draft_experts != draft_experts or k != 3 or
+            !std.mem.eql(u16, &layers, &d.target_kv_layers) or !std.mem.eql(u16, &layers, &d.target_index_layers) or
+            !std.mem.eql(u8, d.mtp_fusion, "slot0") or d.hidden_correction.intermediate_size != correction_width or
+            a.source_layer != -1 or !a.block_keys or a.max_block_slots != max_block_slots or
+            !std.mem.eql(u8, a.block_mode, "gated") or !std.mem.eql(u8, a.block_kv_in, "hidden_embed") or
+            t.swiglu_limit != 10 or t.rms_norm_eps != 1e-20 or t.hc_mult != 4 or t.hc_sinkhorn_iters != 20 or t.hc_eps != 1e-6 or
+            d.rope.theta != 160000 or d.rope.original_seq_len != 65536 or d.rope.factor != 16 or
+            d.rope.beta_fast != 32 or d.rope.beta_slow != 1) return error.UnsupportedDFlyConfig;
+        return .{ .draft_top_k = k, .eps = t.rms_norm_eps, .hc_eps = t.hc_eps, .hc_iters = t.hc_sinkhorn_iters };
+    }
+};
+
 /// The 40 target layers and the 3 DSpark blocks after them.
 pub const max_layers = 48;
 /// Layer ids a config lists (KV sources, index sources, Engram, DSpark taps).

@@ -128,6 +128,7 @@ pub const Engine = struct {
     c: *const Config,
     w: *const weights.Weights,
     world: usize,
+    draft_kind: @import("config.zig").DraftKind = .dspark,
     plain: Rope,
     compressed: Rope,
     round_rows: usize = 16, // a concurrent round's rows at most (TF_DS_ROUND_ROWS; round.max_rows at most)
@@ -270,6 +271,7 @@ pub const Chunk = struct {
     n_counters: usize = 0,
     ktop: u64 = 0, // int64 [cap, index_topk]: torch's top-k values for _topk_finish
     // the DSpark taps and the head
+    dfly_idx: u64 = 0, // current fill slot; zero when no capture is needed
     taps: u64 = 0, // bf16 [taps, cap, D]: each tap layer's mean of the streams (Model.forward's taps)
     head_x: u64 = 0, // bf16 [1, D]: collapse_norm of the last row
     head_l: u64 = 0, // fp32 [1, this rank's vocabulary columns]: its logits
@@ -484,7 +486,8 @@ pub const Chunk = struct {
             max_gz = @max(max_gz, exl3_linear.zFloats(kv[0..ds.blocks.len], 128));
             try addLinear(e, &ch, a, ds.main_proj, &max_gk, &max_gz);
         }
-        ch.taps = try a.take(@max(c.dspark_taps.slice().len, 1) * cap * d * 2);
+        ch.dfly_idx = 0;
+        ch.taps = if (e.draft_kind == .dfly2) 0 else try a.take(@max(c.dspark_taps.slice().len, 1) * cap * d * 2);
         ch.gxh = try a.take(128 * max_gk * 2);
         ch.gz = try a.take(@max(max_gz, 1) * 4);
         // the scratch as experts.py makes it: zeros, the member lists -1
@@ -990,6 +993,9 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
         try upload(e, ch.vis, &vis_host, n * 8);
         if (lay.idx_wq_b) |wqb| try indexer(e, ch, cs, sh, li, wqb, src, n_comp_end, rope);
         const kk = sh.kk orelse return error.NoIndexerSelection;
+        if (ch.dfly_idx != 0) if (@import("dfly2.zig").layerIndex(li)) |j| {
+            try @import("dfly2.zig").capture(e, ch.cidx + (n - 1) * kk * 8, ch.dfly_idx + j * c.index_topk * 8, kk, 1);
+        };
         comp = .{ .fp4 = .{ .codes = cs.comp_codes[src], .scales = cs.comp_scales[src] } };
         n_idx = kk;
         if (kk % 16 != 0 and (n > tri.decode_rows or one_split)) {

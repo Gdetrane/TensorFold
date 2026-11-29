@@ -1008,3 +1008,173 @@ test "load read-ahead: a chunk past the file's end is read as far as the file go
     try src.read("a|None", out);
     for (out) |x| try std.testing.expectEqual(@as(u8, 7), x);
 }
+
+/// Rank-local DFly2 tensors. All projections have contiguous [out,in] BF16
+/// weights. The expert bytes stay in Track B1's stripe layout on device.
+pub const DFlyAttention = struct {
+    q_in: u64,
+    q_norm: u64,
+    wq_b: u64,
+    kv_in: u64,
+    kv_norm: u64,
+    wo_a: u64,
+    wo_b: u64,
+    sink: u64,
+};
+pub const DFlyLayer = struct {
+    attn: DFlyAttention,
+    attn_norm: u64,
+    ffn_norm: u64,
+    hc_attn: [3]u64,
+    hc_ffn: [3]u64,
+    router: u64,
+    bias: u64,
+    bias_vl: u64,
+    shared_gate: u64,
+    shared_up: u64,
+    shared_down: u64,
+    experts: @import("mxfp4.zig").Packed,
+};
+pub const DFlyWeights = struct {
+    layers: [3]DFlyLayer,
+    final_norm: u64,
+    enorm: u64,
+    hnorm: u64,
+    fusion_proj: u64,
+    fusion_gate: u64,
+    hidden_norm: u64,
+    embed_norm: u64,
+    gate_proj: u64,
+    up_proj: u64,
+    down_proj: u64,
+    attention: DFlyAttention,
+    block_gate: u64,
+    block_gate_bias: u64,
+    block_rel_bias: u64,
+    block_sink: u64,
+};
+
+const st = @import("core").safetensors;
+const DFlyLoader = struct {
+    file: *const st.File,
+    owner: ?*Weights,
+    driver: ?*const cuda.Driver,
+    staging: []u8,
+    prefix: []const u8,
+
+    fn tensor(l: DFlyLoader, suffix: []const u8, dtype: st.DType, shape: []const usize) !u64 {
+        var name_buf: [160]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "{s}{s}", .{ l.prefix, suffix });
+        const t = l.file.get(name) orelse {
+            std.log.err("DFly2 weight missing: {s}", .{name});
+            return error.MissingTensor;
+        };
+        if (!t.is(dtype, shape)) {
+            std.log.err("DFly2 weight {s} expected {s} {any}, found {s} {any}", .{ name, @tagName(dtype), shape, @tagName(t.dtype), t.shape[0..t.rank] });
+            return error.BadDFlyTensor;
+        }
+        const owner = l.owner orelse return 0;
+        var b = try cuda.DeviceBuffer.alloc(l.driver.?, t.bytes.len);
+        errdefer b.free();
+        // GB10 DMA from the shard mapping is slow. Stage bounded chunks as
+        // ordinary host memory and release them before the next rank loads.
+        var offset: usize = 0;
+        while (offset < t.bytes.len) {
+            const piece = l.staging[0..@min(l.staging.len, t.bytes.len - offset)];
+            @memcpy(piece, t.bytes[offset..][0..piece.len]);
+            try b.upload(offset, piece);
+            offset += piece.len;
+        }
+        try owner.buffers.append(owner.gpa, b);
+        owner.bytes += b.len;
+        return b.ptr;
+    }
+
+    fn attention(l: DFlyLoader, corr: bool) !DFlyAttention {
+        const width: usize = if (corr) 10240 else 5120;
+        return .{
+            .q_in = try l.tensor(if (corr) "q_in.weight" else "wq_a.weight", .bf16, &.{ 1280, width }),
+            .q_norm = try l.tensor("q_norm.weight", .bf16, &.{1280}),
+            .wq_b = try l.tensor("wq_b.weight", .bf16, &.{ 16384, 1280 }),
+            .kv_in = try l.tensor(if (corr) "kv_in.weight" else "wkv.weight", .bf16, &.{ 512, width }),
+            .kv_norm = try l.tensor("kv_norm.weight", .bf16, &.{512}),
+            .wo_a = try l.tensor("wo_a.weight", .bf16, &.{ 4096, 4096 }),
+            .wo_b = try l.tensor("wo_b.weight", .bf16, &.{ 5120, 4096 }),
+            .sink = try l.tensor("attn_sink", .f32, &.{32}),
+        };
+    }
+
+    fn mix(l: DFlyLoader, comptime prefix: []const u8) ![3]u64 {
+        return .{ try l.tensor(prefix ++ "_fn", .f32, &.{ 24, 20480 }), try l.tensor(prefix ++ "_scale", .f32, &.{3}), try l.tensor(prefix ++ "_base", .f32, &.{24}) };
+    }
+};
+
+pub fn loadDFly(owner: *Weights, d: *const cuda.Driver, io: std.Io, path: []const u8, rank: u32) !DFlyWeights {
+    return readDFly(owner.gpa, io, path, rank, owner, d);
+}
+
+pub fn checkDFly(gpa: std.mem.Allocator, io: std.Io, path: []const u8, rank: u32) !void {
+    _ = try readDFly(gpa, io, path, rank, null, null);
+}
+
+fn readDFly(gpa: std.mem.Allocator, io: std.Io, path: []const u8, rank: u32, owner: ?*Weights, d: ?*const cuda.Driver) !DFlyWeights {
+    var file = try st.File.open(gpa, io, path);
+    defer file.close(io);
+    const Header = struct { __metadata__: struct { model: []const u8, tp_rank: []const u8, tp_size: []const u8, split_wh_we: []const u8 } };
+    var header = try std.json.parseFromSlice(Header, gpa, file.map.memory[8..file.data], .{ .ignore_unknown_fields = true });
+    defer header.deinit();
+    const meta = header.value.__metadata__;
+    if (rank >= 2 or !std.mem.eql(u8, meta.tp_rank, if (rank == 0) "0" else "1") or
+        !std.mem.eql(u8, meta.tp_size, "2") or !std.mem.eql(u8, meta.model, "DFly2-B6") or
+        !std.mem.eql(u8, meta.split_wh_we, "false")) return error.BadDFlyShard;
+    const staging = try std.heap.page_allocator.alloc(u8, if (owner != null) 8 << 20 else 0);
+    defer std.heap.page_allocator.free(staging);
+    const l: DFlyLoader = .{ .staging = staging, .file = &file, .owner = owner, .driver = d, .prefix = "model." };
+    var w: DFlyWeights = undefined;
+    for (&w.layers, 0..) |*layer, j| {
+        var buf: [64]u8 = undefined;
+        var p = l;
+        p.prefix = try std.fmt.bufPrint(&buf, "model.layers.{d}.", .{j});
+        var abuf: [64]u8 = undefined;
+        var a = p;
+        a.prefix = try std.fmt.bufPrint(&abuf, "{s}attn.", .{p.prefix});
+        layer.* = .{
+            .attn = try a.attention(false),
+            .attn_norm = try p.tensor("attn_norm.weight", .bf16, &.{5120}),
+            .ffn_norm = try p.tensor("ffn_norm.weight", .bf16, &.{5120}),
+            .hc_attn = try p.mix("hc_attn"),
+            .hc_ffn = try p.mix("hc_ffn"),
+            .router = try p.tensor("ffn.gate.weight", .bf16, &.{ 128, 5120 }),
+            .bias = try p.tensor("ffn.gate.bias", .f32, &.{128}),
+            .bias_vl = try p.tensor("ffn.gate.bias_vl", .f32, &.{128}),
+            .shared_gate = try p.tensor("ffn.shared_experts.w1.weight", .bf16, &.{ 1152, 5120 }),
+            .shared_up = try p.tensor("ffn.shared_experts.w3.weight", .bf16, &.{ 1152, 5120 }),
+            .shared_down = try p.tensor("ffn.shared_experts.w2.weight", .bf16, &.{ 5120, 1152 }),
+            .experts = .{
+                .gu_codes = try p.tensor("ffn.experts.gate_up.weight", .u8, &.{ 128, 1152, 20, 256 }),
+                .gu_scales = try p.tensor("ffn.experts.gate_up.scale", .u8, &.{ 128, 1152, 20, 16 }),
+                .down_codes = try p.tensor("ffn.experts.down.weight", .u8, &.{ 128, 5120, 576 }),
+                .down_scales = try p.tensor("ffn.experts.down.scale", .u8, &.{ 128, 5120, 36 }),
+            },
+        };
+    }
+    w.final_norm = try l.tensor("final_norm.weight", .bf16, &.{5120});
+    w.enorm = try l.tensor("mtp_fusion.enorm.weight", .bf16, &.{5120});
+    w.hnorm = try l.tensor("mtp_fusion.hnorm.weight", .bf16, &.{5120});
+    w.fusion_gate = try l.tensor("mtp_fusion.gate", .bf16, &.{5120});
+    w.fusion_proj = try l.tensor("mtp_fusion.eh_proj.weight", .bf16, &.{ 5120, 10240 });
+    var p = l;
+    p.prefix = "model.hidden_correction.";
+    w.hidden_norm = try p.tensor("hidden_norm.weight", .bf16, &.{5120});
+    w.embed_norm = try p.tensor("embed_norm.weight", .bf16, &.{5120});
+    w.gate_proj = try p.tensor("gate_proj.weight", .bf16, &.{ 2560, 10240 });
+    w.up_proj = try p.tensor("up_proj.weight", .bf16, &.{ 2560, 10240 });
+    w.down_proj = try p.tensor("down_proj.weight", .bf16, &.{ 5120, 2560 });
+    p.prefix = "model.hidden_correction.attention.";
+    w.attention = try p.attention(true);
+    w.block_gate = try p.tensor("block_gate.weight", .bf16, &.{ 32, 10240 });
+    w.block_gate_bias = try p.tensor("block_gate_bias", .f32, &.{ 32, 16 });
+    w.block_rel_bias = try p.tensor("block_rel_bias", .f32, &.{ 32, 16 });
+    w.block_sink = try p.tensor("block_sink", .f32, &.{32});
+    return w;
+}

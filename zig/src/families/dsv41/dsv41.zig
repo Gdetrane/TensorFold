@@ -1,5 +1,6 @@
 //! DeepSeek-V4.1-Flash on CUDA in Zig, tensor parallel over two GB10s: the served Python family's kernels, host first.
 
+pub const DraftKind = @import("config.zig").DraftKind;
 pub const Config = @import("config.zig").Config;
 pub const native = @import("native.zig");
 pub const rank_cache = @import("rank_cache.zig");
@@ -46,6 +47,9 @@ pub const round = @import("round.zig");
 pub const round2d = @import("round2d.zig");
 pub const draft2d = @import("draft2d.zig");
 pub const markov_tokens = @import("markov_tokens.zig");
+pub const mxfp4 = @import("mxfp4.zig");
+pub const dfly2 = @import("dfly2.zig");
+pub const main = dfly2.fixtureMain;
 pub const draft = @import("draft.zig");
 pub const sampling = @import("sampling.zig");
 pub const model = @import("model.zig");
@@ -108,6 +112,8 @@ test {
     refAll(round2d);
     refAll(draft2d);
     refAll(markov_tokens);
+    refAll(dfly2);
+    refAll(mxfp4.Kernels);
     refAll(draft);
     refAll(sampling);
     refAll(model);

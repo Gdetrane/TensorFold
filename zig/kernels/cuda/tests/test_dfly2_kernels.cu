@@ -1,6 +1,7 @@
 // nvcc -O3 -std=c++17 -arch=sm_75 test_dfly2_kernels.cu -o /tmp/test_dfly2
 // /tmp/test_dfly2                        # deterministic FP64 oracles, graph replay
 // /tmp/test_dfly2 --fixtures DIR          # Track A dump_fixtures.py output root
+// /tmp/test_dfly2 --bench-grouped       # paired CUDA graph medians at R=6,24; uniform and Zipf(1)
 // Build with -arch=sm_121a for GB10. --bench [N] times all eight kernels on device
 // at production TP2 shapes, default N=1; N=1..16. Run on a drained candidate.
 #include "../dsv41_mxfp4_moe.cu"
@@ -262,6 +263,73 @@ static void test_route() {
     compare("router unbiased weights", w.read(), w_ref, 1e-4);
 }
 
+// One ordered graph for all four stages; both grids and allocations depend only on shape.
+struct GroupBuffers {
+    Device<int32_t> work;
+    Device<float> partial;
+    GroupBuffers(int pairs, int d)
+        : work(mxfp4::group_workspace_bytes(pairs) / sizeof(int32_t)), partial(pairs * d) {}
+    void run(const B *x, const uint8_t *gu, const uint8_t *gs, const uint8_t *down, const uint8_t *ds,
+             const int32_t *ids, const float *weights, const void *shared, int shared_f32, B *act, float *out,
+             int rows, int d, int inter, int topk, int stride) {
+        int pairs = rows * topk;
+        tf_mxfp4_group_pairs_kernel<<<1, 256, 0, stream>>>(ids, work.p, rows, topk, stride);
+        tf_mxfp4_moe_grouped_gate_up_kernel<<<dim3((inter + 31) / 32, pairs), 512, 4 * 68 * (d / 32), stream>>>(
+            x, gu, gs, work.p, act, d, inter, topk);
+        tf_mxfp4_moe_grouped_down_kernel<<<dim3((d + 31) / 32, pairs), 256, 4 * 68 * (inter / 32), stream>>>(
+            act, down, ds, work.p, partial.p, d, inter);
+        tf_mxfp4_moe_reduce_kernel<<<dim3((d + 255) / 256, rows), 256, 0, stream>>>(
+            partial.p, weights, shared, out, d, topk, stride, shared_f32);
+    }
+};
+
+template <class T> static void bits(const std::string &label, const Vec<T> &a, const Vec<T> &b) {
+    if (a.size() != b.size())
+        std::abort();
+    size_t mismatches = 0;
+    for (size_t i = 0; i < a.size(); ++i)
+        mismatches += std::memcmp(&a[i], &b[i], sizeof(T)) != 0;
+    std::printf("%s: %zu/%zu bitwise mismatches\n", label.c_str(), mismatches, a.size());
+    require(mismatches == 0, label);
+}
+
+static void test_buckets() {
+    constexpr int r = 96, k = 6, pairs = r * k, stride = k + 1;
+    Device<int32_t> pick(r * stride), work(2 * pairs);
+    for (int routing = 0; routing < 3; ++routing) {
+        Vec<int32_t> ids(r * stride, 128);
+        for (int p = 0; p < pairs; ++p)
+            ids[(p / k) * stride + p % k] = routing == 0 ? 127 : routing == 1 ? p % 128 : (31 * p + 7) % 37;
+        pick.write(ids);
+        replay([&] { tf_mxfp4_group_pairs_kernel<<<1, 256, 0, stream>>>(pick.p, work.p, r, k, stride); });
+        auto packed = work.read();
+        Vec<int> seen(pairs);
+        bool empty = false, valid = true;
+        for (int tile = 0; tile < pairs; ++tile) {
+            int desc = packed[tile], len = (desc >> 8) & 7, start = desc >> 11;
+            if (!desc) {
+                empty = true;
+                continue;
+            }
+            if (empty || len < 1 || len > 4 || start < 0 || start + len > pairs) {
+                valid = false;
+                break;
+            }
+            for (int i = start; i < start + len; ++i) {
+                int p = packed[pairs + i];
+                if (p < 0 || p >= pairs) {
+                    valid = false;
+                    break;
+                }
+                ++seen[p];
+                valid &= ids[(p / k) * stride + p % k] == (desc & 127);
+            }
+        }
+        require(valid && std::all_of(seen.begin(), seen.end(), [](int n) { return n == 1; }),
+                "complete expert buckets");
+    }
+}
+
 static void test_moe(int rows, int topk) {
     constexpr int d = 512, inter = 96, experts = 7;
     const int stride = topk + 1;
@@ -314,12 +382,21 @@ static void test_moe(int rows, int topk) {
     });
     std::string suffix = " R" + std::to_string(rows) + " k" + std::to_string(topk);
     compare("MoE gate/up" + suffix, act.read(), act_ref, 1e-2);
+    GroupBuffers buffers(rows * topk, d);
+    Device<B> grouped_act(act.n);
+    Device<float> grouped_out(out.n);
     for (int mode = 0; mode < 3; ++mode) {
-        const void* add = mode == 0 ? nullptr : mode == 1 ? (void*)ds.p : (void*)ds32.p;
+        const void *add = mode == 0 ? nullptr : mode == 1 ? (void *)ds.p : (void *)ds32.p;
         replay([&] {
             tf_mxfp4_moe_down_kernel<<<dim3((d + 7) / 8, rows), 256, 68 * inter / 32, stream>>>(
                 act.p, down_c.p, down_s.p, ids.p, routes.p, add, out.p, d, inter, topk, stride, mode == 2);
         });
+        replay([&] {
+            buffers.run(dx.p, gu_c.p, gu_s.p, down_c.p, down_s.p, ids.p, routes.p, add, mode == 2,
+                        grouped_act.p, grouped_out.p, rows, d, inter, topk, stride);
+        });
+        bits("grouped gate/up" + suffix, grouped_act.read(), act.read());
+        bits("grouped down " + std::to_string(mode) + suffix, grouped_out.read(), out.read());
         auto ref = out_ref;
         for (size_t i = 0; i < ref.size(); ++i)
             ref[i] += mode == 0 ? 0.f : mode == 1 ? float(shared[i]) : shared32[i];
@@ -591,6 +668,31 @@ static void test_fixtures(const std::string& root) {
                          std::memcmp(batched_down.data(), out.read().data(), out.n * sizeof(float)) == 0;
         std::printf("MoE batched vs solo R%d: %s\n", r, identical ? "bit identical" : "different");
         require(identical, "MoE batch invariance");
+        GroupBuffers buffers(r * k, d);
+        Device<B> grouped_act(act.n);
+        Device<float> grouped_down(out.n);
+        for (int batch : (r == 6 ? Vec<int>{6} : Vec<int>{r, 6})) {
+            replay([&] {
+                for (int row = 0; row < r; row += batch)
+                    buffers.run(x.p + row * d, gu.p, gs.p, down.p, ds.p, ids.p + row * k, route.p + row * k,
+                                nullptr, 0, grouped_act.p + row * k * inter, grouped_down.p + row * d, batch, d,
+                                inter, k, k);
+            });
+            bits("fixture grouped gate/up R" + std::to_string(r) + " batch=" + std::to_string(batch),
+                 grouped_act.read(), batched_act);
+            bits("fixture grouped down R" + std::to_string(r) + " batch=" + std::to_string(batch),
+                 grouped_down.read(), batched_down);
+        }
+        // Row-wise channel argmax is a local projection diagnostic.
+        int top1_matches = 0;
+        const auto projected = grouped_down.read();
+        for (int row = 0; row < r; ++row) {
+            auto a = projected.begin() + row * d;
+            auto b = published_down.begin() + row * d;
+            top1_matches += std::max_element(a, a + d) - a == std::max_element(b, b + d) - b;
+        }
+        std::printf("PyTorch down channel top1 R%d: %d/%d\n", r, top1_matches, r);
+        require(top1_matches == r, "fixture down top1");
         auto input = as_double(x.read());
         auto picks = ids.read();
         auto prob = route.read();
@@ -707,6 +809,115 @@ static void bench_bytes(Device<uint8_t>& bank, uint8_t low, uint8_t mask) {
     for (size_t pos = 0; pos < bank.n; pos += slab.size())
         CU(cudaMemcpy(bank.p + pos, slab.data(), std::min(slab.size(), bank.n - pos), cudaMemcpyHostToDevice));
 }
+template <class Launch> struct TimedGraph {
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    TimedGraph(Launch launch) {
+        CU(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+        launch();
+        CU(cudaGetLastError());
+        CU(cudaStreamEndCapture(stream, &graph));
+        CU(cudaGraphInstantiate(&exec, graph, 0));
+    }
+    float time_us(cudaEvent_t begin, cudaEvent_t end) {
+        CU(cudaEventRecord(begin, stream));
+        CU(cudaGraphLaunch(exec, stream));
+        CU(cudaEventRecord(end, stream));
+        CU(cudaEventSynchronize(end));
+        float ms;
+        CU(cudaEventElapsedTime(&ms, begin, end));
+        return 1000 * ms;
+    }
+    ~TimedGraph() {
+        CU(cudaGraphExecDestroy(exec));
+        CU(cudaGraphDestroy(graph));
+    }
+};
+
+static void bench_grouped() {
+    constexpr int d = 5120, inter = 1152, k = 3, stride = 4, experts = 128;
+    size_t matrix = size_t(experts) * d * inter;
+    Device<uint8_t> gu(matrix), gs(matrix / 16), down(matrix / 2), ds(matrix / 32);
+    bench_bytes(gu, 0, 255);
+    bench_bytes(gs, 117, 7);
+    bench_bytes(down, 0, 255);
+    bench_bytes(ds, 117, 7);
+    cudaEvent_t begin, end;
+    CU(cudaEventCreate(&begin));
+    CU(cudaEventCreate(&end));
+    for (int rows : {6, 24})
+        for (bool zipf : {false, true}) {
+            Vec<int32_t> ids(rows * stride, 128);
+            Vec<double> masses(experts);
+            Vec<int> histogram(experts);
+            for (int e = 0; e < experts; ++e)
+                masses[e] = zipf ? 1. / (e + 1) : 1.;
+            std::discrete_distribution<int> draw(masses.begin(), masses.end());
+            std::mt19937 generator(513);
+            for (int r = 0; r < rows; ++r)
+                for (int j = 0; j < k; ++j) {
+                    auto first = ids.begin() + r * stride, slot = first + j;
+                    do {
+                        *slot = draw(generator);
+                    } while (std::find(first, slot, *slot) != slot);
+                    ++histogram[*slot];
+                }
+            Device<int32_t> pick(ids);
+            Device<float> route(Vec<float>(rows * stride, 1.f / k)), out(rows * d), grouped_out(rows * d);
+            Device<B> x(bf_random(rows * d, 1)), act(rows * k * inter), grouped_act(act.n);
+            GroupBuffers buffers(rows * k, d);
+            TimedGraph old([&] {
+                tf_mxfp4_moe_gate_up_kernel<<<dim3(inter / 8, rows * k), 256, 68 * (d / 32), stream>>>(
+                    x.p, gu.p, gs.p, pick.p, act.p, d, inter, k, stride);
+                tf_mxfp4_moe_down_kernel<<<dim3(d / 8, rows), 256, 68 * (inter / 32), stream>>>(
+                    act.p, down.p, ds.p, pick.p, route.p, nullptr, out.p, d, inter, k, stride, 0);
+            });
+            TimedGraph grouped([&] {
+                buffers.run(x.p, gu.p, gs.p, down.p, ds.p, pick.p, route.p, nullptr, 0, grouped_act.p,
+                            grouped_out.p, rows, d, inter, k, stride);
+            });
+            constexpr int repeats = 128;
+            TimedGraph bucket([&] {
+                for (int i = 0; i < repeats; ++i)
+                    tf_mxfp4_group_pairs_kernel<<<1, 256, 0, stream>>>(pick.p, buffers.work.p, rows, k, stride);
+            });
+            // Let a desktop GPU leave the idle clock state before collecting paired medians.
+            for (float elapsed = 0; elapsed < 350000.f;)
+                elapsed += old.time_us(begin, end) + grouped.time_us(begin, end);
+            Vec<float> single, tiled, bucketing;
+            for (int i = -4; i < 31; ++i) {
+                float a, b;
+                if (i % 2) {
+                    a = old.time_us(begin, end);
+                    b = grouped.time_us(begin, end);
+                } else {
+                    b = grouped.time_us(begin, end);
+                    a = old.time_us(begin, end);
+                }
+                float c = bucket.time_us(begin, end) / repeats;
+                if (i >= 0) {
+                    single.push_back(a);
+                    tiled.push_back(b);
+                    bucketing.push_back(c);
+                }
+            }
+            auto median = [](Vec<float> &v) {
+                std::sort(v.begin(), v.end());
+                return v[v.size() / 2];
+            };
+            float a = median(single), b = median(tiled);
+            int tiles = 0;
+            for (int count : histogram)
+                tiles += (count + 3) / 4;
+            std::printf("R%d %s tiles=%d/%d ungrouped_us=%.3f grouped_us=%.3f speedup=%.4fx bucket_us=%.3f\n",
+                        rows, zipf ? "Zipf(1)" : "uniform", tiles, rows * k, a, b, a / b, median(bucketing));
+            bits("bench gate/up", grouped_act.read(), act.read());
+            bits("bench down", grouped_out.read(), out.read());
+        }
+    CU(cudaEventDestroy(begin));
+    CU(cudaEventDestroy(end));
+}
+
 static void bench(int n) {
     constexpr int d = 5120, inter = 1152, topk = 3, experts = 128, vocab = 64640, splits = 8;
     int r = n * 6;
@@ -781,15 +992,18 @@ int main(int argc, char** argv) {
             return 2;
         std::printf("microbench streams=%d rows=%d topk=3 experts=128\n", n, 6 * n);
         bench(n);
+    } else if (argc == 2 && std::string(argv[1]) == "--bench-grouped") {
+        bench_grouped();
     } else if (argc == 3 && std::string(argv[1]) == "--fixtures") {
         test_fixtures(argv[2]);
         std::printf("%d fixture checks passed, %d failed\n", passed, failed);
     } else if (argc == 1) {
         test_linear();
         test_route();
+        test_buckets();
         test_moe(6, 3);
         test_moe(24, 6);
-        test_moe(96, 3);
+        test_moe(96, 6);
         test_reduce();
         test_gated();
         test_mtp();

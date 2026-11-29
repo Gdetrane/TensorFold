@@ -240,6 +240,7 @@ pub const Model = struct {
         var early_exit: dfly2.EarlyExit = .{};
         var dfly_side = false;
         var step_overlap = false;
+        var max_steps_x4: usize = dfly2.steps_max;
         var grouped_moe: dfly2.GroupedMoe = .auto;
         var dfly_dir: []const u8 = "";
         m.dfly_digest = 0;
@@ -261,7 +262,11 @@ pub const Model = struct {
             grouped_moe = try dfly2.GroupedMoe.parse(envOf("TF_DS_DFLY2_GROUPED_MOE"));
             dfly_side = o.side and grouped_moe.enabled(o.streams * dfly2.block) and try envSwitch("TF_DS_DFLY2_SIDE", true);
             step_overlap = dfly_side and try envSwitch("TF_DS_DFLY2_STEP_OVERLAP", true);
-            m.dfly_digest = std.hash.Wyhash.hash(m.dfly_digest, &.{ @intFromBool(dfly_graphs), @intFromBool(dfly_prebatch), @intFromBool(dfly_side), @intFromBool(step_overlap), @backingInt(grouped_moe) });
+            if (envOf("TF_DS_DFLY2_MAX_STEPS_X4")) |v| {
+                max_steps_x4 = std.fmt.parseInt(usize, v, 10) catch return error.BadDFlySetting;
+                if (max_steps_x4 == 0 or max_steps_x4 > dfly2.steps_max) return error.BadDFlySetting;
+            }
+            m.dfly_digest = std.hash.Wyhash.hash(m.dfly_digest, &.{ @intFromBool(dfly_graphs), @intFromBool(dfly_prebatch), @intFromBool(dfly_side), @intFromBool(step_overlap), @backingInt(grouped_moe), @as(u8, @intCast(max_steps_x4)) });
             // Collective counts depend on the same stop rule on both ranks.
             m.dfly_digest = early_exit.digest(m.dfly_digest);
             const legacy = o.draft_ms orelse if (envOf("TF_DS_DFLY2_DRAFT_MS")) |v| try std.fmt.parseFloat(f64, v) else null;
@@ -537,6 +542,7 @@ pub const Model = struct {
             fast_head = null;
             m.dfly.?.use_graphs = dfly_graphs;
             m.dfly.?.step_overlap = step_overlap;
+            m.dfly.?.max_steps_x4 = max_steps_x4;
             m.dfly.?.grouped_moe = grouped_moe;
             if (o.rank == 0 and try envSwitch("TF_DS_DFLY2_PROFILE", false)) try m.dfly.?.enableProfile(d);
             if (dfly_side) try m.dfly.?.enableSide(&m.eng, &m.arena);

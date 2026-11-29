@@ -499,6 +499,7 @@ pub const Drafter = struct {
     clip: cuda.Function,
     choose: cuda.Function,
     step_overlap: bool = true,
+    max_steps_x4: usize = steps_max,
     qkv_prebatch: ?QkvPrebatch,
     target: Target,
     // Scratch independent of prompt/verify results. Large temporary linears and

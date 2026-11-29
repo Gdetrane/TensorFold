@@ -1204,6 +1204,10 @@ pub const Lanes = struct {
             n += 1;
         }
         if (n == 0) return;
+        if (m.dfly) |*dr| if (n >= 3 and requests[0].rows != null and steps > dr.max_steps_x4) {
+            steps = dr.max_steps_x4;
+            for (depths[0..n]) |*d| d.* = @min(d.*, steps);
+        };
         // The initial prefill path publishes the requested depth unconditionally.
         // Later rounds consult heldCount, so only those may publish a shorter prefix.
         const dynamic = m.dfly != null and m.dfly.?.early_exit.enabled();

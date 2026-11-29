@@ -109,7 +109,7 @@ pub fn metalTargets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
     engines.addImport("living", mods.living);
     engines.addImport("kernel_sources", mods.sources);
     engines.addImport("automatic_lanes", mods.engine.import_table.get("automatic_lanes").?);
-    inline for ([_][]const u8{ "inkling2_metal", "inkling2_metal_ref", "inkling2_glue_plan", "inkling2_loop_plan", "inkling2_tree_plan", "inkling2_small_ops_plan" }) |name|        engines.addImport(name, mods.engine.import_table.get(name).?);
+    inline for ([_][]const u8{ "inkling2_metal", "inkling2_metal_ref", "inkling2_glue_plan", "inkling2_loop_plan", "inkling2_tree_plan", "inkling2_small_ops_plan" }) |name| engines.addImport(name, mods.engine.import_table.get(name).?);
     const drama3_lib = drama3_build.metallib(b, metal_std);
     b.getInstallStep().dependOn(&b.addInstallFile(drama3_lib, "lib/drama3.metallib").step);
     const drama3_embed = if (shaders) drama3_lib else no_shaders;
@@ -489,7 +489,7 @@ pub fn distMetalServer(b: *std.Build, target: std.Build.ResolvedTarget, draft_id
     engines.addImport("living", m.living);
     engines.addImport("kernel_sources", m.sources);
     engines.addImport("automatic_lanes", m.engine.import_table.get("automatic_lanes").?);
-    inline for ([_][]const u8{ "inkling2_metal", "inkling2_metal_ref", "inkling2_glue_plan", "inkling2_loop_plan", "inkling2_tree_plan", "inkling2_small_ops_plan" }) |name|        engines.addImport(name, m.engine.import_table.get(name).?);
+    inline for ([_][]const u8{ "inkling2_metal", "inkling2_metal_ref", "inkling2_glue_plan", "inkling2_loop_plan", "inkling2_tree_plan", "inkling2_small_ops_plan" }) |name| engines.addImport(name, m.engine.import_table.get(name).?);
     drama3_build.addNative(b, target, .fast, m.metal, engines, drama3_build.metallib(b, mlxMetalStd(b)));
     engines.addImport("kimi_k3", kimiModule(b, target, .fast, m.metal, m.engine, m.lanes));
     engines.addImport("kimi_metallib", embedded(b, kimiMetallib(b, &flags), "kimi.metallib"));

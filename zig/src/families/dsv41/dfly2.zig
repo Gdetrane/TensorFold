@@ -1280,7 +1280,7 @@ const Component = struct {
         try c.stream.synchronize();
         try c.pool.d.check(c.pool.d.api.cuMemcpyDtoH_v2(got.ptr, ptr, got.len), "cuMemcpyDtoH");
         const result = if (std.mem.eql(u8, dtype, "bfloat16")) try compareBf16(want, got) else try compareFloats(f32, want, got);
-        std.debug.print("{s} max_abs={d:.10} cosine={d:.12}\n", .{ name, result.max_abs, result.cosine });
+        std.debug.print("{s} max_abs={d} cosine={d:.17}\n", .{ name, result.max_abs, result.cosine });
         c.failed = c.failed or !result.pass();
     }
 };
@@ -1460,13 +1460,159 @@ fn checkKernels(init: std.process.Init, root: []const u8, moe_path: []const u8, 
     return !c.failed;
 }
 
+// Load only the probed matrices on a single GPU. The engine and this check use
+// the same shard transforms, output types, stream bindings and graph cache.
+const W8Probe = struct {
+    dr: *Drafter,
+    blas: *const Blas,
+    s: cuda.Stream,
+    side: @import("tfq3.zig").Side,
+    gate: weights.DenseWeight,
+    split_gate: weights.DenseWeight,
+    shared_expert: ?weights.DFlySharedExpert,
+    wo: weights.DenseWeight,
+    x: u64,
+    h: u64,
+    e: u64,
+    wo_x: u64,
+    pre: u64,
+    out: u64,
+
+    const n = 2560;
+    const split_offset = 4 * n * 4;
+    const wo_offset = split_offset + 4 * n * 2;
+    const shared_offset = wo_offset + 4 * 4096 * 2;
+
+    fn emit(t: W8Probe, first: usize, rows: usize, slot: ?usize) !void {
+        const pre = t.pre + first * n * 4;
+        if (slot == null or slot.? == 0) {
+            try t.side.fork.record(t.s);
+            try t.side.s.wait(t.side.fork);
+            try t.dr.woAStrided(t.side.s, t.blas, t.wo_x + first * 4 * 4096 * 2, t.wo, t.out + wo_offset + first * 4096 * 2, rows);
+            if (t.shared_expert) |w| try t.dr.sharedExpert(t.side.s, t.blas, t.h + first * h_bytes, t.out + shared_offset + first * hidden * 4, w, rows);
+            try t.side.join.record(t.side.s);
+            try t.dr.linearDense(t.s, t.blas, t.x + first * 2 * h_bytes, t.gate, t.out + first * n * 4, rows, 2 * hidden, n, true);
+            try t.dr.linearDense(t.s, t.blas, t.h + first * h_bytes, t.split_gate, pre, rows, hidden, n, true);
+            try t.s.wait(t.side.join);
+        }
+        if (slot == null or slot.? == 1) {
+            const residual = try t.dr.linearDenseAdd(t.s, t.blas, t.e + first * h_bytes, t.split_gate.embeddingHalf(n, hidden), pre, t.out + split_offset + first * n * 2, rows, hidden, n);
+            if (residual != 0) return error.ExpectedW8A16;
+        }
+    }
+};
+
+fn checkW8A16(init: std.process.Init, shard_path: []const u8, fixtures: []const u8, image: []const u8, oracle: ?[]const u8) !bool {
+    const a = init.arena.allocator();
+    var shard_file = try weights.DFlyShard.open(a, init.io, shard_path, 0);
+    defer shard_file.file.close(init.io);
+    if (shard_file.quant_w8a16 == .none) return error.ExpectedW8A16;
+    var d = try cuda.Driver.open();
+    defer d.close();
+    var ctx = try cuda.Context.init(&d, 0);
+    defer ctx.deinit();
+    var s = try cuda.Stream.init(&d, true);
+    defer s.deinit();
+    var pool = try prompt.Arena.init(&d, 64 << 20);
+    defer pool.deinit();
+    var blas = try Blas.open(s, try pool.take(Blas.workspace_bytes));
+    defer blas.close();
+    var side = try @import("tfq3.zig").Side.init(&d);
+    defer side.deinit();
+    var dr: Drafter = undefined;
+    dr.k.w8a16 = try mx.W8A16Kernels.load(&d, try std.Io.Dir.cwd().readFileAllocOptions(init.io, image, a, .limited(1 << 26), .@"16", null));
+    defer dr.k.w8a16.?.module.unload();
+    const kernels = dr.k.w8a16.?;
+    std.debug.print("W8A16 resident blocks/SM linear={d} add={d} wo_a={d}\n", .{ try kernels.linear.occupancy(256, 0), try kernels.linear_add.occupancy(256, 0), try kernels.wo_a.occupancy(256, 0) });
+
+    var owner: weights.Weights = .{ .gpa = a };
+    defer owner.deinit();
+    var loader = weights.DFlyLoader.init(&shard_file, &owner, &d, try a.alloc(u8, 8 << 20), false);
+    loader.prefix = "model.hidden_correction.";
+    const gate = try loader.projection("gate_proj", W8Probe.n);
+    loader.prebatch = true;
+    const split_gate = try loader.projection("gate_proj", W8Probe.n);
+    var c: Component = .{ .f = try Fixture.open(a, init.io, try std.fs.path.join(a, &.{ fixtures, "hc_linear_fixture" })), .pool = &pool, .stream = s };
+    const x = try c.device("x", "bfloat16", &.{ 4, 2 * hidden });
+    c.f = try Fixture.open(a, init.io, try std.fs.path.join(a, &.{ fixtures, "dfly2_e2e_fixture", "B4_L47" }));
+    const final_norm = try c.device("final_norm", "bfloat16", &.{ 4, block, hidden });
+    var shared_module: ?cuda.Module = null;
+    defer if (shared_module) |*m| m.unload();
+    const shared_expert: ?weights.DFlySharedExpert = if (loader.quant.backbone() != .none) blk: {
+        const path = try std.fs.path.join(a, &.{ std.fs.path.dirname(image) orelse ".", "dsv41_dfly2.fatbin" });
+        shared_module = try cuda.Module.load(&d, try std.Io.Dir.cwd().readFileAllocOptions(init.io, path, a, .limited(1 << 26), .@"16", null));
+        dr.k.silu_mul_add = try shared_module.?.function("tf_dfly_silu_mul_add_kernel");
+        dr.gate = try pool.take(4 * inter * 2);
+        dr.up = try pool.take(4 * inter * 2);
+        dr.shared_act = try pool.take(4 * inter * 2);
+        var layer = loader;
+        layer.prefix = "model.layers.0.";
+        break :blk try layer.sharedExpert();
+    } else null;
+    const bytes = W8Probe.shared_offset + @as(usize, if (shared_expert != null) 4 * hidden * 4 else 0);
+    const t: W8Probe = .{
+        .shared_expert = shared_expert,
+        .dr = &dr,
+        .blas = &blas,
+        .side = side,
+        .s = s,
+        .gate = gate,
+        .split_gate = split_gate,
+        .wo = try loader.dense("attention.wo_a", 4096, 4096),
+        .x = x,
+        .wo_x = try pool.take(4 * 4 * 4096 * 2),
+        .h = try pool.take(4 * h_bytes),
+        .e = try pool.take(4 * h_bytes),
+        .pre = try pool.take(4 * W8Probe.n * 4),
+        .out = try pool.take(bytes),
+    };
+    for (0..4) |i| {
+        // Use the first four 4096-wide groups from each stream's frozen backbone output.
+        const wo_bytes = 4 * 4096 * 2;
+        try d.check(d.api.cuMemcpyDtoDAsync_v2(t.wo_x + i * wo_bytes, final_norm + i * block * h_bytes, wo_bytes, s.handle), "copy wo_a input");
+        try d.check(d.api.cuMemcpyDtoDAsync_v2(t.h + i * h_bytes, t.x + i * 2 * h_bytes, h_bytes, s.handle), "copy W_h input");
+        try d.check(d.api.cuMemcpyDtoDAsync_v2(t.e + i * h_bytes, t.x + (i * 2 + 1) * h_bytes, h_bytes, s.handle), "copy W_e input");
+    }
+    var graphs: DFlyPassGraphs = .{ .gpa = a };
+    defer graphs.deinit();
+    const solo = try a.alloc(u8, bytes);
+    const batch = try a.alloc(u8, bytes);
+    for (0..6) |trial| {
+        try d.check(d.api.cuMemsetD8Async(t.out, @intCast(0xa0 + trial), bytes, s.handle), "clear outputs");
+        try d.check(d.api.cuMemsetD8Async(t.pre, 0xff, 4 * W8Probe.n * 4, s.handle), "clear hidden partial");
+        const expected: DFlyPassGraphs.Use = if (trial % 2 == 0) .miss else .hit;
+        switch (trial) {
+            0 => for (0..4) |i| try t.emit(i, 1, null),
+            1 => try t.emit(0, 4, null),
+            2, 3 => if (try graphs.run(s, .forPass(4, 1, null, 0, true), W8Probe.emit, .{ t, 0, 4, null }) != expected) return error.W8A16GraphCacheMismatch,
+            else => for (0..2) |slot| {
+                if (try graphs.run(s, .forPass(4, 1, slot, 0, true), W8Probe.emit, .{ t, 0, 4, slot }) != expected) return error.W8A16GraphCacheMismatch;
+            },
+        }
+        try s.synchronize();
+        try d.check(d.api.cuMemcpyDtoH_v2(if (trial == 0) solo.ptr else batch.ptr, t.out, bytes), "read W8A16 outputs");
+        if (trial != 0 and !std.mem.eql(u8, solo, batch)) return error.W8A16ReplayMismatch;
+    }
+    if (oracle) |dir| {
+        c.f = try Fixture.open(a, init.io, dir);
+        try c.check("gate_f32", "float32", &.{ 4, W8Probe.n }, t.out);
+        try c.check("gate_split_bf16", "bfloat16", &.{ 4, W8Probe.n }, t.out + W8Probe.split_offset);
+        try c.check("wo_bf16", "bfloat16", &.{ 4, 4096 }, t.out + W8Probe.wo_offset);
+        if (shared_expert != null) try c.check("shared_f32", "float32", &.{ 4, hidden }, t.out + W8Probe.shared_offset);
+    }
+    std.debug.print("W8A16 {s} M=1/4 eager, whole and segmented graph capture/replay bitwise equal ({d} bytes)\n", .{ @tagName(shard_file.quant_w8a16), bytes });
+    return !c.failed;
+}
+
 pub fn fixtureMain(init: std.process.Init) !u8 {
     // Track A exercises empty, padded and full sparse lists.
     const cases = [_][2]usize{ .{ 1, 47 }, .{ 4, 47 }, .{ 2, 300 }, .{ 1, 2113 }, .{ 4, 2113 } };
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
     if (args.len == 5 and std.mem.eql(u8, args[1], "kernels")) return if (try checkKernels(init, args[2], args[3], args[4])) 0 else 1;
-    const usage = "tf-dsv41-dfly2-check kernels FIXTURES MXFP4_IMAGE DFLY2_IMAGE\n" ++
+    if ((args.len == 5 or args.len == 6) and std.mem.eql(u8, args[1], "w8a16")) return if (try checkW8A16(init, args[2], args[3], args[4], if (args.len == 6) args[5] else null)) 0 else 1;
+    const usage = "tf-dsv41-dfly2-check w8a16 RANK0_SHARD FIXTURES W8A16_IMAGE [PROJECTION_ORACLE]\n" ++
+        "tf-dsv41-dfly2-check kernels FIXTURES MXFP4_IMAGE DFLY2_IMAGE\n" ++
         "tf-dsv41-dfly2-check check CONFIG TP2_DIR FIXTURES\n" ++
         "tf-dsv41-dfly2-check replay FIXTURES TARGET_DIR TARGET_RANK_CACHE KIT_DIR RANK MASTER_IP PORT\n" ++
         "replay uses TF_DS_ENGRAM and TF_DS_TOKEN_MAP from the target recipe, with TF_DS_WINDOW=4096\n";
@@ -1528,6 +1674,42 @@ pub fn fixtureMain(init: std.process.Init) !u8 {
         if (!try replayFixture(m, f, b, length)) passed = false;
     }
     return if (passed) 0 else 1;
+}
+
+test "dense projection dispatch preserves the BLAS output type and CUDA stream" {
+    const blas_api = @import("cublas.zig");
+    const Mock = struct {
+        var gemm_type: c_int = 0;
+        var launched: bool = false;
+
+        fn gemm(_: blas_api.Handle, _: blas_api.Op, _: blas_api.Op, _: c_int, _: c_int, _: c_int, _: *const anyopaque, _: u64, _: c_int, _: c_int, _: u64, _: c_int, _: c_int, _: *const anyopaque, _: u64, dtype: c_int, _: c_int, _: c_int, _: c_int) callconv(.c) c_int {
+            gemm_type = dtype;
+            return 0;
+        }
+
+        fn launch(_: cuda.abi.Function, gx: c_uint, gy: c_uint, gz: c_uint, bx: c_uint, _: c_uint, _: c_uint, shared: c_uint, stream: cuda.abi.Stream, params: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) c_int {
+            const group: *const i32 = @ptrCast(@alignCast(params.?[7].?));
+            const fp32: *const i32 = @ptrCast(@alignCast(params.?[8].?));
+            launched = gx == 2 and gy == 2 and gz == 1 and bx == 256 and shared == 0 and @intFromPtr(stream) == 42 and group.* == 128 and fp32.* == 1;
+            return 0;
+        }
+    };
+    var driver: cuda.Driver = undefined;
+    driver.api.cuLaunchKernel = Mock.launch;
+    const s: cuda.Stream = .{ .d = &driver, .handle = @ptrFromInt(42) };
+    var blas: Blas = undefined;
+    blas.handle = null;
+    blas.api.cublasGemmEx = Mock.gemm;
+    var dr: Drafter = undefined;
+    dr.k.w8a16 = null;
+    for ([_]bool{ false, true }, [_]c_int{ 14, 0 }) |fp32, dtype| {
+        try dr.linearDense(s, &blas, 1, .{ .bf16 = 2 }, 3, 5, 128, 17, fp32);
+        try std.testing.expectEqual(dtype, Mock.gemm_type);
+    }
+    dr.k.w8a16 = @as(mx.W8A16Kernels, undefined);
+    dr.k.w8a16.?.linear = .{ .d = &driver, .handle = null };
+    try dr.linearDense(s, &blas, 1, .{ .w8a16 = .{ .qweight = 2, .scale = 3, .group_size = 128 } }, 4, 5, 128, 17, true);
+    try std.testing.expect(Mock.launched);
 }
 
 test "fixture cosine rejects a changed direction and nonfinite inputs" {

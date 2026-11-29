@@ -144,7 +144,7 @@ pub const Model = struct {
     vocab: usize,
     logits: []f32, // round.max_rows rows of logits on the host
     amax: u64, // u32 [round.max_rows]: a round's greedy tokens on the device (roundArgmax)
-    amax_host: [round.max_rows]u32 = undefined,
+    amax_host: cuda.HostBuffer, // pinned destination for the greedy tokens
     // the stream a fill is running: its slot and its view of the caches (its extent from base)
     fill_slot: usize = 0,
     // the prompt a fill's chunks come from (the caller's, set for the fill) and the thread reading the next chunk's
@@ -169,6 +169,7 @@ pub const Model = struct {
     clk_rounds: u64 = 0,
     t_forward: u64 = 0,
     t_absorb: u64 = 0,
+    t_readback: u64 = 0,
     // world 4: the 2D split's exchanges (prompt2d.zig, TP4's), with the RDMA rings when asked
     two: ?prompt2d.Two = null,
     rdma_rings: ?ring2d.Rings = null,
@@ -223,6 +224,7 @@ pub const Model = struct {
         m.t_enqueue = 0;
         m.t_forward = 0;
         m.t_absorb = 0;
+        m.t_readback = 0;
         m.dpool = null;
         m.dr = null;
         m.dfly = null;
@@ -510,7 +512,9 @@ pub const Model = struct {
         }
         m.rd = try round.Round.init(&m.eng, &m.arena, a, m.request_cap);
         if (m.kvs != null) try m.rd.useShard(&m.eng, &m.arena, a);
-        m.amax = try m.arena.take(round.max_rows * 4);
+        m.amax = try m.arena.take(round.max_rows * @sizeOf(u32));
+        m.amax_host = try cuda.HostBuffer.alloc(d, round.max_rows * @sizeOf(u32));
+        errdefer m.amax_host.free();
         if (o.graphs) m.graphs = round.Graphs.init(gpa, o.graph_cap);
         if (o.side) try m.rd.useSide(&m.eng);
         if (o.prefetch) try m.rd.usePrefetch(&m.eng);
@@ -749,6 +753,7 @@ pub const Model = struct {
         if (m.rdma_rings) |*r| r.close(m.gpa);
         m.blas.close();
         if (m.kvs) |*x| x.k.unload();
+        m.amax_host.free();
         m.arena.deinit();
         if (m.tq_bufs) |*bs| for (bs) |*b| b.free();
         if (m.tq_dw_bufs) |*bs| for (bs) |*b| b.free();
@@ -1518,6 +1523,12 @@ pub const Model = struct {
     /// eager absorb: rows past the ones the round keeps sit where the drafter never reads, and the next window
     /// overwrites them). absorb[i]: window i's stream drafts.
     pub fn verify(m: *Model, rows: round.Rows, absorb: []const bool) !void {
+        return m.verifyReadback(rows, absorb, .none);
+    }
+
+    pub const Readback = enum { none, tokens, logits };
+
+    pub fn verifyReadback(m: *Model, rows: round.Rows, absorb: []const bool, result: Readback) !void {
         m.joinAhead(); // a prompt chunk's Engram read-ahead shares the host buffers a round's Engram reads use
         const e = &m.eng;
         if (m.prof) try m.stream.synchronize(); // (the GPU idle, so the issue time shows whether the host keeps it fed)
@@ -1555,8 +1566,26 @@ pub const Model = struct {
             }
             if (n > 0) try dr.absorbMany(e, &m.ch, &m.dpool.?, items[0..n]);
         }
-        try m.stream.synchronize();
-        if (m.prof) m.t_absorb = m.now() - t1;
+        if (m.prof) {
+            try m.stream.synchronize();
+            m.t_absorb = m.now() - t1;
+            if (result == .none) return;
+        }
+        const start = if (m.prof) m.now() else 0;
+        // A failed launch or copy can leave the round in flight over the caller's buffers.
+        errdefer m.stream.synchronize() catch {};
+        try m.finishVerify(result, rows.ids.len);
+        if (m.prof) m.t_readback = m.now() - start;
+    }
+
+    // Forward and absorb use this stream. Queue the greedy reduction and its
+    // pinned transfer behind them. Every result is host-visible on return.
+    fn finishVerify(m: *Model, result: Readback, rows: usize) !void {
+        switch (result) {
+            .none => try m.stream.synchronize(),
+            .tokens => _ = try m.roundArgmax(rows),
+            .logits => _ = try m.roundLogits(rows),
+        }
     }
 
     /// The rounds' GPU clocks (a profile): the forward's start and each stretch's ends, for its gaps.
@@ -1587,14 +1616,14 @@ pub const Model = struct {
         return @intCast(std.Io.Timestamp.now(m.io, .awake).nanoseconds);
     }
 
-    /// The round's logits, R rows of the vocabulary, on the host (after verify).
     /// The round's greedy tokens, R rows (the device's argmax of the round's logits, as sampling.argmax), on the host.
     pub fn roundArgmax(m: *Model, R: usize) ![]const u32 {
         const d = m.ctx.d;
         try m.ops.argmaxRows(m.stream, m.rd.logits, m.vocab, m.vocab, R, m.amax);
+        const tokens = m.amax_host.slice(u32)[0..R];
+        try d.check(d.api.cuMemcpyDtoHAsync_v2(tokens.ptr, m.amax, tokens.len * @sizeOf(u32), m.stream.handle), "cuMemcpyDtoHAsync");
         try m.stream.synchronize();
-        try d.check(d.api.cuMemcpyDtoH_v2(&m.amax_host, m.amax, R * 4), "cuMemcpyDtoH");
-        return m.amax_host[0..R];
+        return tokens;
     }
 
     pub fn roundLogits(m: *Model, R: usize) ![]const f32 {
@@ -1688,4 +1717,65 @@ test "explicit verify times precede the selected recipe curve" {
     try std.testing.expectApproxEqAbs(@as(f64, 39.2), custom[3], 1e-12);
     for ([_][]const u8{ "", "3,", "2,-1", "nan" }) |bad|
         try std.testing.expectError(error.BadRoundMs, Model.verifyCurve(a, null, bad, true));
+}
+
+test "verify finishes greedy, sampled and follower work on the model stream" {
+    const Trace = struct {
+        var events: [8]u8 = undefined;
+        var n: usize = 0;
+
+        fn record(event: u8) void {
+            events[n] = event;
+            n += 1;
+        }
+
+        fn argmax(_: cuda.abi.Function, rows: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, stream: cuda.abi.Stream, _: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) c_int {
+            std.debug.assert(rows == 2 and @intFromPtr(stream) == 42);
+            record('A');
+            return 0;
+        }
+
+        fn asyncCopy(dst: ?*anyopaque, src: u64, len: usize, stream: cuda.abi.Stream) callconv(.c) c_int {
+            std.debug.assert(src == 10 and len == 8 and @intFromPtr(stream) == 42);
+            const tokens: *[2]u32 = @ptrCast(@alignCast(dst.?));
+            tokens.* = .{ 2, 1 };
+            record('C');
+            return 0;
+        }
+
+        fn sync(stream: cuda.abi.Stream) callconv(.c) c_int {
+            std.debug.assert(@intFromPtr(stream) == 42);
+            record('S');
+            return 0;
+        }
+
+        fn logits(_: ?*anyopaque, src: u64, len: usize) callconv(.c) c_int {
+            std.debug.assert(src == 20 and len == 2 * 3 * @sizeOf(f32));
+            record('L');
+            return 0;
+        }
+    };
+    var d: cuda.Driver = undefined;
+    d.api.cuLaunchKernel = Trace.argmax;
+    d.api.cuMemcpyDtoHAsync_v2 = Trace.asyncCopy;
+    d.api.cuStreamSynchronize = Trace.sync;
+    d.api.cuMemcpyDtoH_v2 = Trace.logits;
+    const ctx: cuda.Context = .{ .d = &d, .device = 0, .handle = null };
+    var host: [8]u8 align(16) = undefined;
+    var logits: [6]f32 = undefined;
+    var m: Model = undefined;
+    m.ctx = &ctx;
+    m.stream = .{ .d = &d, .handle = @ptrFromInt(42) };
+    m.ops.argmax_rows = .{ .d = &d, .handle = null };
+    m.amax_host = .{ .d = &d, .bytes = &host };
+    m.amax = 10;
+    m.rd.logits = 20;
+    m.logits = &logits;
+    m.vocab = 3;
+    for ([_]Model.Readback{ .tokens, .logits, .none }, [_][]const u8{ "ACS", "SL", "S" }) |mode, expected| {
+        Trace.n = 0;
+        try m.finishVerify(mode, 2);
+        try std.testing.expectEqualStrings(expected, Trace.events[0..Trace.n]);
+    }
+    try std.testing.expectEqualSlices(u32, &.{ 2, 1 }, m.amax_host.slice(u32));
 }

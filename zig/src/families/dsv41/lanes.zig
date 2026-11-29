@@ -1096,8 +1096,6 @@ pub const Lanes = struct {
         const t1 = m.now();
         if (self.spill) |t| for (wins[0..windows.len]) |w| t.bump(w.base + w.start, w.base + w.start + w.ids.len);
         const rows = try self.built.build(gpa, &self.seqs, wins[0..windows.len]);
-        try m.verify(rows, self.built.absorb[0..windows.len]);
-        const t2 = m.now();
         // every row greedy: the device's argmax (R tokens back); else the logits for the host's draws
         var greedy = true;
         for (windows) |w| {
@@ -1105,8 +1103,9 @@ pub const Lanes = struct {
                 greedy = false;
             };
         }
-        const tokens: []const u32 = if (greedy) try m.roundArgmax(rows.ids.len) else &.{};
-        const logits: []const f32 = if (greedy) &.{} else try m.roundLogits(rows.ids.len);
+        try m.verifyReadback(rows, self.built.absorb[0..windows.len], if (greedy) .tokens else .logits);
+        const tokens = m.amax_host.slice(u32)[0..rows.ids.len];
+        const logits = m.logits;
         if (m.ringFailed()) return error.RingFailed; // (robustness: a graph's collect gave up on a dead peer's flags)
         const t3 = m.now();
         defer if (self.prof) |*p| {
@@ -1114,7 +1113,7 @@ pub const Lanes = struct {
             p.enqueue += m.t_enqueue;
             p.forward += m.t_forward;
             p.absorb += m.t_absorb;
-            p.logits += t3 - t2;
+            p.logits += m.t_readback;
             p.sample += m.now() - t3;
             p.rounds += 1;
             p.rows += rows.ids.len;

@@ -482,7 +482,7 @@ pub const Lanes = struct {
         var ln: Lanes = .{ .gpa = gpa, .m = m, .peer = if (m.world > 1) m.peer() else null };
         // the round costs by rows: ROUND_MS[min(rows, len) - 1] (the served table, or TF_DS_ROUND_MS)
         const t = m.round_ms;
-        for (&ln.wc, 0..) |*c, i| c.* = .{ .width = @intCast(i + 1), .ms = t[@min(i, t.len - 1)] };
+        for (&ln.wc, 0..) |*c, i| c.* = .{ .width = @intCast(i + 1), .ms = lanes.depth.windowBase(t[@min(i, t.len - 1)], i, m.draft_fixed_ms) };
         for (&ln.sc, 0..) |*c, i| c.* = .{ .width = @intCast(i + 1), .ms = t[@min(i, t.len - 1)] };
         return ln;
     }
@@ -531,7 +531,7 @@ pub const Lanes = struct {
             .drafts = if (self.m.dfly != null) dfly2.steps_max else if (self.m.dr) |dr| @intCast(dr.n) else 1,
             .window_costs = self.wc[0..],
             .mtp_step_ms = self.m.draft_ms,
-            .solo_head_overhead_ms = if (drafting and self.solo_overhead) self.m.draft_ms else null, // opt-in: the Python engine's fixed draft allowance
+            .solo_head_overhead_ms = if (drafting and self.solo_overhead) (if (self.m.dfly != null) self.m.draft_fixed_ms + dfly2.steps_max * self.m.draft_ms else self.m.draft_ms) else null, // opt-in: the Python engine's fixed draft allowance
             .draft_cal = self.draft_cal,
             .cal_log = self.cal_log,
             .copy_proposals = !(drafting and self.no_copies), // opt-in: the draft head proposes; the Python engine makes no copies either
@@ -540,7 +540,7 @@ pub const Lanes = struct {
             .batch_rows = @intCast(self.m.eng.round_rows),
             .max_streams = @intCast(self.m.streams),
             .shared_costs = self.sc[0..self.m.eng.round_rows],
-            .draft_probabilities = self.m.dr != null,
+            .draft_probabilities = self.m.dr != null or (self.m.dfly != null and self.m.dfly.?.confidence),
             .draft_streams = drafting,
         };
     }
@@ -1195,7 +1195,7 @@ pub const Lanes = struct {
         for (asked[0..n], depths[0..n], 0..) |l, k, i| {
             for (0..k) |j| {
                 l.held[j] = @intCast(if (m.dfly) |*d| d.drafts[i][j] else m.dr.?.drafts[i][j]);
-                if (m.dr) |*d| l.confs[j] = d.confs[i][j];
+                l.confs[j] = if (m.dfly) |*d| d.confs[i][j] else m.dr.?.confs[i][j];
             }
             l.nheld = k;
         }
@@ -1206,14 +1206,20 @@ pub const Lanes = struct {
     /// the earlier drafts survived, and the prefix survivals' sum is the expected kept drafts; draft.chooseK).
     fn probabilitiesFn(ptr: *anyopaque, s: *lanes.Stream, out: []f64) anyerror!bool {
         const self = of(ptr);
-        if (self.m.dfly != null) return false;
+        if (self.m.dfly) |*d| if (!d.confidence) return false;
         const l = self.streams.getPtr(s) orelse return false;
         if (out.len > l.nheld) return false;
         if (self.fix_k) |k| {
             for (out, 0..) |*o, j| o.* = if (j < k) 1.0 else 0.0;
             return true;
         }
-        survivals(l.confs[0..out.len], out);
+        if (self.m.dfly != null) {
+            var survival: f64 = 1;
+            for (l.confs[0..out.len], out) |p, *o| {
+                survival *= p;
+                o.* = survival;
+            }
+        } else survivals(l.confs[0..out.len], out);
         return true;
     }
 

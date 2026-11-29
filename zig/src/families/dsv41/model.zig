@@ -130,7 +130,8 @@ pub const Model = struct {
     dr: ?draft.Drafter = null,
     dfly: ?dfly2.Drafter = null,
     draft_kind: DraftKind,
-    draft_ms: f64,
+    draft_ms: f64, // incremental cost per draft token
+    draft_fixed_ms: f64,
     dfly_digest: u64,
     tables: ?engram_io.Tables = null,
     epool: ?*engram_io.Pool = null,
@@ -230,6 +231,7 @@ pub const Model = struct {
         m.draft_kind = if (!o.drafts) .none else o.draft_kind orelse
             (std.meta.stringToEnum(DraftKind, envOf("TF_DS_DRAFT_KIND") orelse "dspark") orelse return error.BadDraftKind);
         m.draft_ms = draft.draft_ms;
+        m.draft_fixed_ms = 0;
         var sidecar: ?DFlyConfig = null;
         var dfly_dir: []const u8 = "";
         m.dfly_digest = 0;
@@ -241,8 +243,10 @@ pub const Model = struct {
             defer gpa.free(json);
             sidecar = try DFlyConfig.parse(gpa, json);
             m.dfly_digest = std.hash.Wyhash.hash(@backingInt(DraftKind.dfly2), json);
-            m.draft_ms = o.draft_ms orelse if (envOf("TF_DS_DFLY2_DRAFT_MS")) |ms| try std.fmt.parseFloat(f64, ms) else 12.0;
-            if (!std.math.isFinite(m.draft_ms) or m.draft_ms <= 0) return error.BadDraftCost;
+            const legacy = o.draft_ms orelse if (envOf("TF_DS_DFLY2_DRAFT_MS")) |v| try std.fmt.parseFloat(f64, v) else null;
+            m.draft_ms = try envFloat("TF_DS_DFLY2_STEP_MS", legacy orelse 2.25);
+            m.draft_fixed_ms = try envFloat("TF_DS_DFLY2_FIXED_MS", if (legacy != null) 0 else 5);
+            if (m.draft_ms <= 0 or m.draft_fixed_ms < 0) return error.BadDraftCost;
         }
         m.tables = null;
         m.epool = null;
@@ -495,7 +499,10 @@ pub const Model = struct {
             const path = try std.fs.path.join(a, &.{ dfly_dir, try std.fmt.allocPrint(a, "rank{d}.safetensors", .{o.rank}) });
             const w = try weights.loadDFly(&m.w, d, io, path, o.rank);
             m.dfly = try dfly2.Drafter.init(&m.eng, &m.arena, cfg, w, o.streams, try readDFlyFatbin(a, io, dfly_dir, o.kit_dir, "dsv41_mxfp4_moe.fatbin"), try readDFlyFatbin(a, io, dfly_dir, o.kit_dir, "dsv41_dfly2.fatbin"));
-            std.log.info("dfly2: rank {d} loaded from {s} (block_size={d}, top_k={d}, draft_ms={d:.2}, digest={x:0>16})", .{ o.rank, dfly_dir, DFlyConfig.block_size, cfg.draft_top_k, m.draft_ms, m.dfly_digest });
+            m.dfly.?.confidence = try envSwitch("TF_DS_DFLY2_CONF", true);
+            m.dfly.?.conf_a = try envFloat("TF_DS_DFLY2_CONF_A", 1);
+            m.dfly.?.conf_b = try envFloat("TF_DS_DFLY2_CONF_B", 0);
+            std.log.info("dfly2: rank {d} loaded from {s} (block_size={d}, top_k={d}, fixed_ms={d:.2}, step_ms={d:.2}, digest={x:0>16})", .{ o.rank, dfly_dir, DFlyConfig.block_size, cfg.draft_top_k, m.draft_fixed_ms, m.draft_ms, m.dfly_digest });
         }
         if (m.draft_kind == .dspark) {
             m.dpool = try draft.Pool.init(&m.eng, &m.arena, m.streams);
@@ -559,6 +566,19 @@ pub const Model = struct {
         m.logits = try a.alloc(f32, round.max_rows * m.vocab);
         if (mode != .off or window != pool) m.notePlan(mode, pl);
         return m;
+    }
+
+    fn envFloat(name: [:0]const u8, fallback: f64) !f64 {
+        const value = if (envOf(name)) |v| try std.fmt.parseFloat(f64, v) else fallback;
+        if (!std.math.isFinite(value)) return error.BadDFlySetting;
+        return value;
+    }
+
+    fn envSwitch(name: [:0]const u8, fallback: bool) !bool {
+        const v = envOf(name) orelse return fallback;
+        if (std.mem.eql(u8, v, "1")) return true;
+        if (std.mem.eql(u8, v, "0")) return false;
+        return error.BadDFlySetting;
     }
 
     /// The environment variable `name` (null when unset).

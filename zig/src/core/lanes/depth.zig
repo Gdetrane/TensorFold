@@ -45,6 +45,12 @@ pub const Probe = struct {
 
 pub const Overhead = struct { streams: u32, ms: f64 };
 
+/// Base of a cold solo round before incremental draft steps. Shared verify
+/// prices still describe only the target rows, including copy-only windows.
+pub fn windowBase(forward: f64, drafts: usize, fixed_ms: f64) f64 {
+    return if (drafts == 0) forward else forward + fixed_ms;
+}
+
 pub const Rule = struct {
     gpa: Allocator,
     k: Constants = .{},
@@ -107,8 +113,8 @@ pub const Rule = struct {
     pub fn roundCost(r: *Rule, drafts: i64, who: ?Who) !?f64 {
         const table = try r.costs(who);
         if (table.get(drafts)) |v| return v;
-        const forward = r.family_costs.get(drafts + 1) orelse return null;
-        var modeled = forward + r.mtp_step_ms * @as(f64, @floatFromInt(drafts));
+        const base = r.family_costs.get(drafts + 1) orelse return null;
+        var modeled = base + r.mtp_step_ms * @as(f64, @floatFromInt(drafts));
         if (r.plain_guard) {
             // untimed: its model plus the least time a row of a timed round took beyond its model
             var least: ?f64 = null;
@@ -302,4 +308,16 @@ test "the first drafts after a prompt take the head's depth with node probabilit
             try std.testing.expectEqual(@as(i64, 5), warm);
         }
     }
+}
+
+test "a cold round charges the backbone once at every drafted depth" {
+    const a = std.testing.allocator;
+    var costs: Table = .{};
+    defer costs.deinit(a);
+    for (0..6) |d| try costs.put(a, @intCast(d + 1), windowBase(30, d, 5));
+    var rule: Rule = .{ .gpa = a, .prior = &.{1}, .most_drafts = 5, .family_costs = &costs, .shared_costs = &costs, .mtp_step_ms = 2.25, .plain_guard = false, .node_probabilities = false, .batch_rows = 16 };
+    defer rule.deinit();
+    try std.testing.expectEqual(30.0, (try rule.roundCost(0, null)).?);
+    try std.testing.expectEqual(37.25, (try rule.roundCost(1, null)).?);
+    try std.testing.expectEqual(46.25, (try rule.roundCost(5, null)).?);
 }

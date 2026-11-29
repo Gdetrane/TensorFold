@@ -204,14 +204,24 @@ const glue_ptx: [:0]const u8 =
     \\ add.u64 %s,%s,%off; add.u64 %d,%d,%off; ld.global.s64 %v,[%s]; setp.ge.s64 %p,%v,%limit;
     \\ @%p mov.s64 %v,-1; st.global.s64 [%d],%v; ret;
     \\}
-    \\.visible .entry choose_token(.param .u64 best, .param .u64 tokens, .param .u32 streams) {
+    \\.visible .entry choose_token(.param .u64 best, .param .u64 tokens, .param .u64 ids, .param .u64 probs, .param .u32 steps, .param .u32 streams) {
     \\ .reg .b64 %a,%b,%out,%off,%v; .reg .b32 %i,%n,%ia,%ib; .reg .f32 %x,%y; .reg .pred %p;
     \\ ld.param.u64 %a,[best]; ld.param.u64 %out,[tokens]; ld.param.u32 %n,[streams];
     \\ mov.u32 %i,%tid.x; setp.ge.u32 %p,%i,%n; @%p ret;
     \\ mul.wide.u32 %off,%i,16; add.u64 %a,%a,%off; mul.wide.u32 %off,%n,16; add.u64 %b,%a,%off;
     \\ ld.global.f32 %x,[%a]; ld.global.f32 %y,[%b]; ld.global.s32 %ia,[%a+4]; ld.global.s32 %ib,[%b+4];
     \\ setp.gt.f32 %p,%y,%x; selp.b32 %ia,%ib,%ia,%p; cvt.s64.s32 %v,%ia;
-    \\ mul.wide.u32 %off,%i,8; add.u64 %out,%out,%off; st.global.s64 [%out],%v; ret;
+    \\ mul.wide.u32 %off,%i,8; add.u64 %out,%out,%off; st.global.s64 [%out],%v;
+    \\ .reg .b64 %ids,%probs; .reg .u32 %stride,%at; .reg .f32 %l0,%l1,%delta,%den,%num;
+    \\ ld.param.u64 %ids,[ids]; ld.param.u64 %probs,[probs]; ld.param.u32 %stride,[steps];
+    \\ mul.lo.u32 %at,%i,%stride; mul.wide.u32 %off,%at,8; add.u64 %ids,%ids,%off; st.global.s64 [%ids],%v;
+    \\ // exp(max - max(l0,l1)) / (1 + exp(-abs(l0-l1))) avoids rounding a large global LSE.
+    \\ ld.global.f32 %l0,[%a+8]; ld.global.f32 %l1,[%b+8]; max.f32 %x,%x,%y;
+    \\ max.f32 %y,%l0,%l1; sub.rn.f32 %num,%x,%y; mul.rn.f32 %num,%num,0f3FB8AA3B;
+    \\ ex2.approx.f32 %num,%num; sub.rn.f32 %delta,%l0,%l1; abs.f32 %delta,%delta;
+    \\ mul.rn.f32 %delta,%delta,0fBFB8AA3B; ex2.approx.f32 %den,%delta; add.rn.f32 %den,%den,0f3F800000;
+    \\ div.rn.f32 %num,%num,%den; max.f32 %num,%num,0f358637BD; min.f32 %num,%num,0f3F7FFFEF;
+    \\ mul.wide.u32 %off,%at,4; add.u64 %probs,%probs,%off; st.global.f32 [%probs],%num; ret;
     \\}
     \\.visible .entry gain(.param .u64 data, .param .u64 weight, .param .u32 stride) {
     \\ .reg .b64 %x,%w,%off; .reg .u32 %c,%r,%s,%i,%a,%b,%lsb; .reg .f32 %v,%g;
@@ -292,6 +302,10 @@ pub const Drafter = struct {
     image_anchor: [draft.max_streams]bool = @splat(false),
     slots: usize,
     drafts: [draft.max_streams][steps_max]i64 = undefined,
+    confs: [draft.max_streams][steps_max]f32 = undefined,
+    confidence: bool = true,
+    conf_a: f64 = 1,
+    conf_b: f64 = 0,
     probe: ?Probe = null,
 
     pub fn init(e: *const Engine, a: *prompt.Arena, cfg: C, w: weights.DFlyWeights, slots: usize, moe_image: []const u8, attn_image: []const u8) !Drafter {
@@ -342,7 +356,7 @@ pub const Drafter = struct {
             .logits = try a.take(slots * e.w.head.n * 4),
             .best = try a.take(slots * 16),
             .gathered = try a.take(slots * 2 * 16),
-            .result = try a.take(slots * steps_max * 8),
+            .result = try a.take(slots * steps_max * 12),
             .positions = try a.take(8 * r * 8),
             .prev = try a.take(slots * 8),
             .ids = try a.take(r * 8),
@@ -563,8 +577,9 @@ pub const Drafter = struct {
             try prompt.grouped(e, ch, n, &.{e.w.head}, &.{ch.x}, &.{hidden}, &.{dr.logits}, &.{vocab}, &.{.f32});
             try mx.run(dr.k.top1, e.s, n, 1, 256, 0, .{ dr.logits, dr.best, @as(i32, @intCast(vocab)), @as(i32, @intCast(e.comm.rank)) });
             try e.gatherF32(dr.best, dr.gathered, n * 4);
-            try mx.run(dr.choose, e.s, 1, 1, 32, 0, .{ dr.gathered, dr.prev, @as(u32, @intCast(n)) });
-            try e.ops.copyRows(e.s, dr.prev, 8, dr.result + (slot - 1) * 8, steps * 8, 8, n);
+            const ids = dr.result + (slot - 1) * 8;
+            const probs = dr.result + n * steps * 8 + (slot - 1) * 4;
+            try mx.run(dr.choose, e.s, 1, 1, 32, 0, .{ dr.gathered, dr.prev, ids, probs, @as(u32, @intCast(steps)), @as(u32, @intCast(n)) });
         }
         try Probe.check(dr.probe, .tokens, 0, dr.result, n * steps * 8);
     }
@@ -581,10 +596,19 @@ pub const Drafter = struct {
         try dr.fusion(e, ch, slots);
         const comp = try dr.backbone(e, ch, cs, rings, q0, slots);
         try dr.correction(e, ch, rings[36], comp, n, steps);
-        var host: [draft.max_streams * steps_max]i64 = undefined;
+        var host: [draft.max_streams * steps_max * 12]u8 align(8) = undefined;
         try e.s.synchronize();
-        try e.d.check(e.d.api.cuMemcpyDtoH_v2(&host, dr.result, n * steps * 8), "cuMemcpyDtoH");
-        for (0..n) |i| @memcpy(dr.drafts[i][0..steps], host[i * steps ..][0..steps]);
+        try e.d.check(e.d.api.cuMemcpyDtoH_v2(&host, dr.result, n * steps * 12), "cuMemcpyDtoH");
+        const count = n * steps;
+        const ids = std.mem.bytesAsSlice(i64, host[0 .. count * 8]);
+        const probs = std.mem.bytesAsSlice(f32, host[count * 8 ..][0 .. count * 4]);
+        for (0..n) |i| {
+            @memcpy(dr.drafts[i][0..steps], ids[i * steps ..][0..steps]);
+            for (0..steps) |k| {
+                const p: f64 = probs[i * steps + k];
+                dr.confs[i][k] = @floatCast(if (dr.conf_a == 1 and dr.conf_b == 0) p else 1 / (1 + @exp(-(dr.conf_a * @log(p / (1 - p)) + dr.conf_b))));
+            }
+        }
     }
 };
 

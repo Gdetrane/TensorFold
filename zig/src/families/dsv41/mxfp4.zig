@@ -83,8 +83,9 @@ pub const Kernels = struct {
         const pairs: usize = rows * topk;
         if (topk == 0 or topk > stride or pairs == 0 or pairs > 96 * 6) return error.BadMXFP4Shape;
         try run(k.group_pairs, s, 1, 1, 256, 0, .{ pick, work, @as(i32, @intCast(rows)), @as(i32, @intCast(topk)), @as(i32, @intCast(stride)) });
-        try run(k.grouped_gu, s, (inter + 31) / 32, pairs, 512, 4 * 68 * (d / 32), .{ x, w.gu_codes, w.gu_scales, work, act, @as(i32, d), @as(i32, inter), @as(i32, @intCast(topk)) });
-        try run(k.grouped_down, s, (d + 31) / 32, pairs, 256, 4 * 68 * (inter / 32), .{ act, w.down_codes, w.down_scales, work, partial, @as(i32, d), @as(i32, inter) });
+        const gu_smem: usize = 8192; // 4 * 64 * min(d/32, 32)
+        try run(k.grouped_gu, s, (inter + 31) / 32, pairs, 256, gu_smem, .{ x, w.gu_codes, w.gu_scales, work, act, @as(i32, d), @as(i32, inter), @as(i32, @intCast(topk)) });
+        try run(k.grouped_down, s, (d + 31) / 32, pairs, 256, 4 * 64 * (inter / 32), .{ act, w.down_codes, w.down_scales, work, partial, @as(i32, d), @as(i32, inter) });
         if (shared_ready) |event| try s.wait(event);
         try run(k.moe_reduce, s, (d + 255) / 256, rows, 256, 0, .{ partial, route, shared, out, @as(i32, d), @as(i32, @intCast(topk)), @as(i32, @intCast(stride)), @as(i32, 1) });
     }

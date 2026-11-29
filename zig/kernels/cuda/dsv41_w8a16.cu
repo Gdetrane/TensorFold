@@ -1,4 +1,5 @@
-// DFly2 W8A16. Launch 256 threads, grid (ceil(n/16), ceil(rows/4), groups).
+// DFly2 W8A16. Launch 256 threads, grid (ceil(n/16), ceil(rows/M), groups).
+// M=4 for the original entries, M=12 for the wide entries (six-row tail).
 // n and k are per group; wo_a uses 4 groups, the other entries use 1.
 // x [rows,groups,k], w [groups,n,k], out [rows,groups,n]. Block scales
 // require k divisible by group_size. pre_stride is in floats (0 broadcasts).
@@ -9,6 +10,13 @@
 namespace w8a16 {
 constexpr int warps = 8;
 constexpr int tile = 512;
+// Back the few wide-tile accumulators that exceed 64 registers with shared
+// memory. Turing fits four CTAs per SM with a 16 KiB tile.
+#if __CUDA_ARCH__ >= 1200
+constexpr int shared_sums = 12;
+#else
+constexpr int shared_sums = 4;
+#endif
 
 __device__ __forceinline__ uint32_t tail_word(const int8_t* row, int col, int k) {
     uint32_t word = 0;
@@ -18,9 +26,13 @@ __device__ __forceinline__ uint32_t tail_word(const int8_t* row, int col, int k)
     return word;
 }
 
+template<bool Cache>
 __device__ __forceinline__ uint4 load_packet(const int8_t* row, int col, int k) {
-    if ((uintptr_t(row) & 15) == 0 && col + 16 <= k)
-        return __ldcs(reinterpret_cast<const uint4*>(row + col));
+    if ((uintptr_t(row) & 15) == 0 && col + 16 <= k) {
+        const auto* ptr = reinterpret_cast<const uint4*>(row + col);
+        if constexpr (Cache) return __ldg(ptr);
+        else return __ldcs(ptr);
+    }
     return make_uint4(tail_word(row, col, k), tail_word(row, col+4, k),
                       tail_word(row, col+8, k), tail_word(row, col+12, k));
 }
@@ -28,7 +40,7 @@ __device__ __forceinline__ uint4 load_packet(const int8_t* row, int col, int k) 
 // One lane loads eight adjacent BF16 values. The two halves of each packet
 // write to opposite banks (XOR 16), so a warp's 32 word stores are distinct.
 // In the dot product all lanes read the same pair plane, also a permutation
-// of the 32 banks. Four streams occupy exactly 4 * 256 words.
+// of the 32 banks. Each stream occupies 256 words.
 __host__ __device__ constexpr int activation_word(int stream, int pair, int packet) {
     return stream * (tile / 2) + pair * 32 + (packet ^ ((pair / 4) * 16));
 }
@@ -44,34 +56,47 @@ __device__ __forceinline__ uint4 activation_half(const __nv_bfloat16* x, int lef
     return make_uint4(pair(0), pair(2), pair(4), pair(6));
 }
 
+template<int Groups>
+__device__ __forceinline__ void stage_row(const __nv_bfloat16* x, int first, int group,
+        int k, int rows, int base, uint32_t* act, int m_stage) {
+    const int half = threadIdx.x % 2, packet = (threadIdx.x % 64) / 2;
+    const int col = base + packet * 16 + half * 8;
+    uint4 v = {};
+    if (first + m_stage < rows && col < k)
+        v = activation_half(x + ((first + m_stage) * Groups + group) * k + col, k - col);
+    uint32_t* dst = act + activation_word(m_stage, half * 4, packet);
+    dst[0] = v.x;
+    dst[32] = v.y;
+    dst[64] = v.z;
+    dst[96] = v.w;
+}
+
 // Each warp computes two output channels. Stage one activation tile per CTA
 // and reuse each weight for every stream in the tile. Keep each stream's
 // FMA order and warp reduction identical for all M specializations.
 template<int M, bool Add, int Groups>
 __device__ __forceinline__ void project(const __nv_bfloat16* x, const int8_t* w,
         const float* scale, const float* pre_h, void* out, int k, int n, int rows,
-        int group_size, int pre_stride, int out_f32, uint32_t* act) {
+        int group_size, int pre_stride, int out_f32, uint32_t* act,
+        volatile float* shared_total = nullptr) {
     const int lane = threadIdx.x % 32, channel = blockIdx.x * (2 * warps) + threadIdx.x / 32;
-    const int first = blockIdx.y * 4, group = blockIdx.z;
+    const int first = blockIdx.y * (M <= 4 ? 4 : 12), group = blockIdx.z;
     const int weight_row = group * n + channel;
     const int shift = group_size == 32 ? 5 : 7;
     const int scales_per_row = group_size ? (k >> shift) : 1;
     float total[2][M] = {};
 
+    // Each lane owns its sums. A warp accesses 32 consecutive banks.
+    constexpr int shared_rows = M == 12 ? shared_sums : 0;
+#pragma unroll
+    for (int m = 0; m < shared_rows; ++m) shared_total[m * 256 + threadIdx.x] = 0.f;
+
     for (int base = 0; base < k; base += tile) {
         const int m_stage = threadIdx.x / 64;
-        if (m_stage < M) {
-            const int half = threadIdx.x % 2, packet = (threadIdx.x % 64) / 2;
-            const int col = base + packet * 16 + half * 8;
-            uint4 v = {};
-            if (first + m_stage < rows && col < k)
-                v = activation_half(x + ((first + m_stage) * Groups + group) * k + col, k - col);
-            uint32_t* dst = act + activation_word(m_stage, half * 4, packet);
-            dst[0] = v.x;
-            dst[32] = v.y;
-            dst[64] = v.z;
-            dst[96] = v.w;
-        }
+        if (m_stage < M) stage_row<Groups>(x, first, group, k, rows, base, act, m_stage);
+#pragma unroll
+        for (int offset = 4; offset < M; offset += 4)
+            if (offset + m_stage < M) stage_row<Groups>(x, first, group, k, rows, base, act, offset + m_stage);
         __syncthreads();
         const int col = base + lane * 16;
         if (channel < n && col < k) {
@@ -81,7 +106,7 @@ __device__ __forceinline__ void project(const __nv_bfloat16* x, const int8_t* w,
                 int idx = weight_row + h * warps;
                 packed[h] = make_uint4(0, 0, 0, 0);
                 if (channel + h * warps < n) {
-                    packed[h] = load_packet(w + (size_t)idx * k, col, k);
+                    packed[h] = load_packet<(M > 4)>(w + (size_t)idx * k, col, k);
                 }
             }
             float subtotal[2][M] = {};
@@ -112,8 +137,12 @@ __device__ __forceinline__ void project(const __nv_bfloat16* x, const int8_t* w,
                     int idx = weight_row + h * warps;
                     float sf = scale[idx * scales_per_row + (group_size ? col >> shift : 0)];
 #pragma unroll
-                    for (int m = 0; m < M; ++m)
-                        total[h][m] = fmaf(subtotal[h][m], sf, total[h][m]);
+                    for (int m = 0; m < M; ++m) {
+                        if (h == 1 && m < shared_rows) {
+                            volatile float& sum = shared_total[m * 256 + threadIdx.x];
+                            sum = fmaf(subtotal[h][m], sf, sum);
+                        } else total[h][m] = fmaf(subtotal[h][m], sf, total[h][m]);
+                    }
                 }
             }
         }
@@ -125,7 +154,7 @@ __device__ __forceinline__ void project(const __nv_bfloat16* x, const int8_t* w,
         if (c >= n) return;
 #pragma unroll
         for (int m = 0; m < M; ++m) {
-            float v = total[h][m];
+            float v = h == 1 && m < shared_rows ? float(shared_total[m * 256 + threadIdx.x]) : total[h][m];
 #pragma unroll
             for (int d = 16; d; d >>= 1) v += __shfl_down_sync(0xffffffff, v, d);
             if (lane == 0 && first + m < rows) {
@@ -150,6 +179,18 @@ __device__ __forceinline__ void linear(const __nv_bfloat16* x, const int8_t* w,
     else
         project<4, Add, Groups>(x, w, scale, pre_h, out, k, n, rows, group_size, pre_stride, out_f32, act);
 }
+
+template<bool Add, int Groups>
+__device__ __forceinline__ void wide(const __nv_bfloat16* x, const int8_t* w,
+        const float* scale, const float* pre_h, void* out, int k, int n, int rows,
+        int group_size, int pre_stride, int out_f32) {
+    __shared__ __align__(16) uint32_t act[12 * tile / 2];
+    __shared__ float shared_total[shared_sums * 256];
+    if (rows - 12 * int(blockIdx.y) <= 6)
+        project<6, Add, Groups>(x, w, scale, pre_h, out, k, n, rows, group_size, pre_stride, out_f32, act);
+    else
+        project<12, Add, Groups>(x, w, scale, pre_h, out, k, n, rows, group_size, pre_stride, out_f32, act, shared_total);
+}
 } // namespace w8a16
 
 extern "C" __global__ void __launch_bounds__(256, 4) __local_maxnreg__(48)
@@ -169,4 +210,23 @@ extern "C" __global__ void __launch_bounds__(256, 4) __local_maxnreg__(48)
 tf_w8a16_wo_a_strided_kernel(const __nv_bfloat16* x, const int8_t* w, const float* scale,
         void* out, int32_t k, int32_t n, int32_t rows, int32_t group_size, int32_t out_f32) {
     w8a16::linear<false, 4>(x, w, scale, nullptr, out, k, n, rows, group_size, 0, out_f32);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4) __local_maxnreg__(64)
+tf_w8a16_linear_wide_kernel(const __nv_bfloat16* x, const int8_t* w, const float* scale,
+        void* out, int32_t k, int32_t n, int32_t rows, int32_t group_size, int32_t out_f32) {
+    w8a16::wide<false, 1>(x, w, scale, nullptr, out, k, n, rows, group_size, 0, out_f32);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4) __local_maxnreg__(64)
+tf_w8a16_linear_add_wide_kernel(const __nv_bfloat16* x, const int8_t* w, const float* scale,
+        const float* pre_h, void* out, int32_t k, int32_t n, int32_t rows, int32_t group_size,
+        int32_t pre_stride, int32_t out_f32) {
+    w8a16::wide<true, 1>(x, w, scale, pre_h, out, k, n, rows, group_size, pre_stride, out_f32);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4) __local_maxnreg__(64)
+tf_w8a16_wo_a_strided_wide_kernel(const __nv_bfloat16* x, const int8_t* w, const float* scale,
+        void* out, int32_t k, int32_t n, int32_t rows, int32_t group_size, int32_t out_f32) {
+    w8a16::wide<false, 4>(x, w, scale, nullptr, out, k, n, rows, group_size, 0, out_f32);
 }

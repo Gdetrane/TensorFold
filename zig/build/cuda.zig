@@ -100,7 +100,7 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     // Sidecar modules are loaded at run time only when the selected drafter is DFly2.
     const sidecar_src = b.option([]const u8, "dfly2-kernel-dir", "Directory containing the DFly2 CUDA sources (default zig/kernels/cuda)");
     const sidecars = b.step("dfly2-fatbins", "Build the DFly2 TP2 kernel images into cubins/");
-    for ([_][]const u8{ "dsv41_mxfp4_moe", "dsv41_dfly2", "dsv41_w8a16" }) |name| {
+    for ([_][]const u8{ "dsv41_mxfp4_moe", "dsv41_dfly2", "dsv41_w8a16", "dsv41_twostage_head" }) |name| {
         const src: ?std.Build.LazyPath = if (sidecar_src) |dir| b.graph.cwdRelativePath(b.pathJoin(&.{ dir, b.fmt("{s}.cu", .{name}) })) else null;
         const kernel: Kernel = .{
             .name = name,

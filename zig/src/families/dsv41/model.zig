@@ -316,6 +316,14 @@ pub const Model = struct {
         var tq_got: tfq3.Loaded = .{};
         m.w = try weights.loadWith(gpa, d, .{ .cache = .{ .file = m.cache_file, .index = &m.ix, .io = io } }, c.*, sp, m.draft_kind == .dspark, tq_cfg, &tq_got);
         errdefer m.w.deinit();
+        const FastHead = @import("dfly2_head.zig").Head;
+        var fast_head: ?FastHead = null;
+        errdefer if (fast_head) |*h| h.module.unload();
+        if (sidecar != null and try envSwitch("TF_DS_DFLY2_FAST_HEAD", false)) {
+            const image = try readDFlyFatbin(a, io, dfly_dir, o.kit_dir, "dsv41_twostage_head.fatbin");
+            fast_head = try FastHead.load(&m.w, d, io, dfly_dir, o.rank, image);
+            m.dfly_digest = std.hash.Wyhash.hash(m.dfly_digest, std.mem.asBytes(&fast_head.?.digest));
+        }
         errdefer if (m.tq_tables) |*b| b.free();
         errdefer if (m.tq_k) |*k| k.unload();
         if (tq_cfg) |tc| {
@@ -518,6 +526,8 @@ pub const Model = struct {
             const w = try weights.loadDFly(&dfly_shard.?, &m.w, d, dfly_prebatch);
             const w8_image = if (dfly_shard.?.quant_w8a16 != .none) try readDFlyFatbin(a, io, dfly_dir, o.kit_dir, "dsv41_w8a16.fatbin") else null;
             m.dfly = try dfly2.Drafter.init(gpa, &m.eng, &m.arena, cfg, w, o.streams, early_exit_p, try readDFlyFatbin(a, io, dfly_dir, o.kit_dir, "dsv41_mxfp4_moe.fatbin"), try readDFlyFatbin(a, io, dfly_dir, o.kit_dir, "dsv41_dfly2.fatbin"), w8_image);
+            m.dfly.?.fast_head = fast_head;
+            fast_head = null;
             m.dfly.?.use_graphs = dfly_graphs;
             m.dfly.?.grouped_moe = grouped_moe;
             if (o.rank == 0 and try envSwitch("TF_DS_DFLY2_PROFILE", false)) try m.dfly.?.enableProfile(d);

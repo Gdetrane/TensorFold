@@ -377,13 +377,7 @@ pub const Profile = struct {
 };
 
 /// A round-cost table "30.0,35.2,..." (TF_DS_ROUND_MS's form): ms by rows from 1.
-pub fn parseMs(a: std.mem.Allocator, text: []const u8) ![]const f64 {
-    var out: std.ArrayList(f64) = .empty;
-    var it = std.mem.splitScalar(u8, text, ',');
-    while (it.next()) |x| try out.append(a, try std.fmt.parseFloat(f64, std.mem.trim(u8, x, " ")));
-    if (out.items.len == 0) return error.BadRoundMs;
-    return out.items;
-}
+pub const parseMs = draft.parseRoundMs;
 
 /// A calibration weight ("0.5"): finite, from 0 (off) to 1 (TF_DS_T25_DRAFT_CAL).
 pub fn parseCalWeight(text: []const u8) !f64 {
@@ -2853,4 +2847,25 @@ test "spill + shard: an owner-sharded reserve lands only on the follower planner
     other = want;
     other.generation = 0;
     try std.testing.expectError(error.SpillNotAgreed, pf.reserve(h, other));
+}
+
+test "r23b verify costs reach depth and price rejected tails in the shared allocator" {
+    const a = std.testing.allocator;
+    var m: Model = undefined;
+    m.world = 1;
+    m.draft_fixed_ms = 3.8;
+    for ([_][]const f64{ &draft.round_ms, &draft.r23_round_ms }, [_]u32{ 2, 1 }) |curve, expected| {
+        m.round_ms = curve;
+        const ln = Lanes.init(a, &m);
+        try std.testing.expectEqual(curve[0], ln.wc[0].ms);
+        try std.testing.expectEqual(curve[1] + 3.8, ln.wc[1].ms);
+        var costs = try lanes.allocate.extendCosts(a, &ln.sc, 16);
+        defer costs.deinit(a);
+        const counts = try lanes.allocate.allocate(a, &.{1}, &.{&.{ 0.7, 0.19 }}, &costs, 13, 16);
+        defer a.free(counts);
+        try std.testing.expectEqual(expected, counts[0]);
+    }
+    try std.testing.expectEqual(@as(f64, 21.5), draft.r23_round_ms[0]);
+    try std.testing.expectEqual(@as(f64, 39.3), draft.r23_round_ms[3]);
+    for (1..max_rows) |i| try std.testing.expect(draft.r23_round_ms[i] > draft.r23_round_ms[i - 1]);
 }

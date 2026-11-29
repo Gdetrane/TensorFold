@@ -657,6 +657,28 @@ pub fn passSteps(n_streams: usize, slots: usize, drafts: usize, round_rows: usiz
 
 /// The served ROUND_MS table (TF_DS_ROUND_MS unset): a round's forward ms by its rows, and DRAFT_MS.
 pub const round_ms = [_]f64{ 30.0, 35.2, 39.9, 44.9, 48.6, 52.1, 55.6, 59.1, 62.7, 66.3, 69.6, 72.9, 75.5, 78.2, 81.3, 84.4, 87.5, 90.6, 93.7, 96.8, 99.9, 103.0, 106.1, 109.2 };
+// GB10 r23b TFQ3 verify-only times by total target rows. Beyond the supplied
+// six-row curve, extend its last marginal cost until wider timings are available.
+pub const r23_round_ms = extendRoundMs(&.{ 21.5, 27.4, 33.3, 39.3, 44.5, 49.5 });
+
+pub fn extendRoundMs(measured: []const f64) [@import("round.zig").max_rows]f64 {
+    std.debug.assert(measured.len > 0);
+    var ms: [@import("round.zig").max_rows]f64 = undefined;
+    const n = @min(measured.len, ms.len);
+    @memcpy(ms[0..n], measured[0..n]);
+    const slope = if (n > 1) @max(0, ms[n - 1] - ms[n - 2]) else 0;
+    for (n..ms.len) |i| ms[i] = ms[i - 1] + slope;
+    return ms;
+}
+
+pub fn parseRoundMs(a: std.mem.Allocator, text: []const u8) ![]const f64 {
+    var out: std.ArrayList(f64) = .empty;
+    defer out.deinit(a);
+    var it = std.mem.splitScalar(u8, text, ',');
+    while (it.next()) |x| try out.append(a, try std.fmt.parseFloat(f64, std.mem.trim(u8, x, " ")));
+    return try out.toOwnedSlice(a);
+}
+
 pub const draft_ms: f64 = 3.5;
 
 extern "c" fn exp(x: f64) f64;

@@ -99,7 +99,7 @@ pub const Model = struct {
     streams: usize, // the pool's streams (Options.streams)
     window_rows: usize, // Options.window_rows
     gemm_rows: usize, // Options.gemm_rows
-    round_ms: []const f64, // the lane core's round costs by rows (Options.round_ms, else draft.round_ms)
+    round_ms: []const f64, // selected verify-only cost by total target rows
     pool_cap: usize,
     cache_dir: std.Io.Dir,
     cache_file: std.Io.File,
@@ -215,8 +215,6 @@ pub const Model = struct {
         if (!prompt_rows.validGemm(o.gemm_rows)) return error.BadPromptGemmRows;
         m.window_rows = o.window_rows;
         m.gemm_rows = o.gemm_rows;
-        m.round_ms = o.round_ms orelse &draft.round_ms;
-        if (m.round_ms.len == 0) return error.BadRoundMs;
         m.pool_cap = o.pool; // (agree, below, compares it with the other rank's)
         m.fill_slot = 0;
         m.prof = false;
@@ -263,8 +261,8 @@ pub const Model = struct {
             // Collective counts depend on this exact threshold. Check it in the startup rank agreement.
             m.dfly_digest = std.hash.Wyhash.hash(m.dfly_digest, std.mem.asBytes(&early_exit_p));
             const legacy = o.draft_ms orelse if (envOf("TF_DS_DFLY2_DRAFT_MS")) |v| try std.fmt.parseFloat(f64, v) else null;
-            m.draft_ms = try envFloat("TF_DS_DFLY2_STEP_MS", legacy orelse 2.25);
-            m.draft_fixed_ms = try envFloat("TF_DS_DFLY2_FIXED_MS", if (legacy != null) 0 else 5);
+            m.draft_ms = try envFloat("TF_DS_DFLY2_STEP_MS", legacy orelse 1.8);
+            m.draft_fixed_ms = try envFloat("TF_DS_DFLY2_FIXED_MS", if (legacy != null) 0 else 3.8);
             if (m.draft_ms <= 0 or m.draft_fixed_ms < 0) return error.BadDraftCost;
         }
         m.tables = null;
@@ -312,6 +310,9 @@ pub const Model = struct {
         const sp = try prompt2d.split(o.rank, o.world);
         // arm T: TF_DS_TFQ3_DIR (every rank alike; agree compares what each loaded); unset, production's load
         const tq_cfg = try tfq3.fromEnv(c.layers);
+        const dfly = m.draft_kind == .dfly2;
+        const r23_curve = dfly and tq_cfg != null and try envSwitch("TF_DS_DFLY2_R23_CURVE", true);
+        m.round_ms = try verifyCurve(a, o.round_ms, if (dfly) envOf("TF_DS_DFLY2_ROUND_MS") else null, r23_curve);
         if (tq_cfg != null and (o.world != 2 or sp.pair != null)) return error.Tfq3NeedsTp2;
         var tq_got: tfq3.Loaded = .{};
         m.w = try weights.loadWith(gpa, d, .{ .cache = .{ .file = m.cache_file, .index = &m.ix, .io = io } }, c.*, sp, m.draft_kind == .dspark, tq_cfg, &tq_got);
@@ -592,6 +593,25 @@ pub const Model = struct {
         m.logits = try a.alloc(f32, round.max_rows * m.vocab);
         if (mode != .off or window != pool) m.notePlan(mode, pl);
         return m;
+    }
+
+    // A DFly-specific override wins over TF_DS_ROUND_MS or the lane CLI's table.
+    // An explicit table also takes precedence over either recipe default.
+    fn verifyCurve(a: std.mem.Allocator, configured: ?[]const f64, override: ?[]const u8, r23: bool) ![]const f64 {
+        if (override) |v| {
+            const measured = draft.parseRoundMs(a, v) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.BadRoundMs,
+            };
+            defer a.free(measured);
+            for (measured) |ms| if (!std.math.isFinite(ms) or ms <= 0) return error.BadRoundMs;
+            const expanded = try a.create([round.max_rows]f64);
+            expanded.* = draft.extendRoundMs(measured);
+            return expanded;
+        }
+        const ms = configured orelse if (r23) &draft.r23_round_ms else &draft.round_ms;
+        if (ms.len == 0) return error.BadRoundMs;
+        return ms;
     }
 
     fn envFloat(name: [:0]const u8, fallback: f64) !f64 {
@@ -1655,4 +1675,17 @@ test "pickWindow: --context wins and must match TF_DS_WINDOW; a follower takes T
     try std.testing.expectEqual(@as(?usize, 65536), try Model.pickWindow(null, 2101248, "65536"));
     try std.testing.expectEqual(@as(?usize, 2101248), try Model.pickWindow(null, 2101248, "9999999")); // never past the pool
     try std.testing.expectEqual(@as(?usize, null), try Model.pickWindow(null, 2101248, null));
+}
+
+test "explicit verify times precede the selected recipe curve" {
+    const a = std.testing.allocator;
+    try std.testing.expectEqualSlices(f64, &draft.round_ms, try Model.verifyCurve(a, null, null, false));
+    try std.testing.expectEqualSlices(f64, &draft.r23_round_ms, try Model.verifyCurve(a, null, null, true));
+    try std.testing.expectEqualSlices(f64, &.{42}, try Model.verifyCurve(a, &.{42}, null, true));
+    const custom = try Model.verifyCurve(a, &.{42}, "21.5, 27.4", true);
+    defer a.free(custom);
+    try std.testing.expectEqualSlices(f64, &.{ 21.5, 27.4 }, custom[0..2]);
+    try std.testing.expectApproxEqAbs(@as(f64, 39.2), custom[3], 1e-12);
+    for ([_][]const u8{ "", "3,", "2,-1", "nan" }) |bad|
+        try std.testing.expectError(error.BadRoundMs, Model.verifyCurve(a, null, bad, true));
 }

@@ -34,9 +34,10 @@
 // Grouped driver ABI (prototypes below). P=R*topk, R<=96, topk<=6, 128 experts.
 // On one stream, allocate int32 work[2*P] and FP32 partial[P,d], then launch:
 // group_pairs      <<<1,256>>>                                    pick -> work
-// grouped_gate_up  <<<(ceil(inter/32),P),512,4*68*(d/32)>>>       x -> act[P,inter]
+// grouped_gate_up  <<<(ceil(inter/32),P),256,4*64*min(32,d/32)>>>       x -> act[P,inter]
 // grouped_down     <<<(ceil(d/32),P),256,4*68*(inter/32)>>>       act -> partial (unweighted)
 // moe_reduce       <<<(ceil(d/256),R),256>>>                      partial -> out[R,d]
+// grouped_gate_up also accepts 512 threads and the original larger shared allocation.
 // Tiles carry up to four routes. Empty descriptors exit before touching activations.
 // All grids are shape-only. The only atomics assign integer positions in an expert bucket.
 #include <cuda_bf16.h>
@@ -156,6 +157,41 @@ template <class T> __device__ __forceinline__ T sum_warp(T x) {
     return x;
 }
 
+// Accumulate FP32 word subtotals with their addition residuals before the
+// final FP32 projection. The BF16 SwiGLU cast is sensitive to midpoints.
+struct GateSum {
+    float hi, lo;
+    __device__ __forceinline__ void add(float value) {
+        float total = __fadd_rn(hi, value);
+        float delta = __fsub_rn(total, hi);
+        lo += __fsub_rn(hi, __fsub_rn(total, delta)) + __fsub_rn(value, delta);
+        hi = total;
+    }
+    __device__ __forceinline__ float reduce() {
+#pragma unroll
+        for (int delta = 16; delta; delta >>= 1) {
+            float a = __shfl_down_sync(0xffffffff, hi, delta);
+            lo += __shfl_down_sync(0xffffffff, lo, delta);
+            add(a);
+        }
+        return isfinite(hi) ? hi + lo : hi;
+    }
+};
+
+__device__ __forceinline__ void gate_group(uint4 w, uint8_t scale, const uint32_t* x, GateSum& sum) {
+    sum.add(apply_scale(dot_word<float>(w.x, x), scale));
+    sum.add(apply_scale(dot_word<float>(w.y, x + 4), scale));
+    sum.add(apply_scale(dot_word<float>(w.z, x + 8), scale));
+    sum.add(apply_scale(dot_word<float>(w.w, x + 12), scale));
+}
+
+__device__ __forceinline__ __nv_bfloat16 gate_activation(float gate, float up) {
+    if (gate > 10.f) gate = 10.f;
+    if (up > 10.f) up = 10.f;
+    if (up < -10.f) up = -10.f;
+    return __float2bfloat16_rn((gate / (1.f + expf(-gate))) * up);
+}
+
 __device__ __forceinline__ float dot(const uint8_t* codes, const uint8_t* scales, const uint32_t* tile,
                                      int groups) {
     float accum = 0.f;
@@ -178,28 +214,18 @@ extern "C" __global__ void __launch_bounds__(256, 4)
         return;
     int expert = pick[row * route_stride + pair % topk];
     size_t base = (size_t(expert) * inter + o) * (2 * groups);
-    // A BF16 rounding boundary in this activation feeds every down channel. Keep
-    // the register-local 8-term FMAs in FP32; widen the sum of those subtotals
-    // until each complete projection is rounded to FP32 for the SwiGLU.
-    double gate_sum = 0., up_sum = 0.;
+    mxfp4::GateSum gate_sum{}, up_sum{};
+    const uint4* weights = reinterpret_cast<const uint4*>(codes);
     for (int g = threadIdx.x % 32; g < groups; g += 32) {
         size_t i = base + (g / 8) * 16 + g % 8;
-        gate_sum += mxfp4::apply_scale(mxfp4::dot_group<double>(codes + 16 * i, tile + 17 * g), scales[i]);
-        up_sum +=
-            mxfp4::apply_scale(mxfp4::dot_group<double>(codes + 16 * (i + 8), tile + 17 * g), scales[i + 8]);
+        const uint32_t* xg = tile + 17 * g;
+        mxfp4::gate_group(__ldcs(weights + i), __ldcs(scales + i), xg, gate_sum);
+        mxfp4::gate_group(__ldcs(weights + i + 8), __ldcs(scales + i + 8), xg, up_sum);
     }
-    float gate = float(mxfp4::sum_warp(gate_sum));
-    float up = float(mxfp4::sum_warp(up_sum));
-    if (threadIdx.x % 32 == 0) {
-        if (gate > 10.f)
-            gate = 10.f;
-        if (up > 10.f)
-            up = 10.f;
-        if (up < -10.f)
-            up = -10.f;
-        float silu = gate / (1.f + expf(-gate));
-        act[pair * inter + o] = __float2bfloat16_rn(silu * up);
-    }
+    float gate = gate_sum.reduce();
+    float up = up_sum.reduce();
+    if (threadIdx.x % 32 == 0)
+        act[pair * inter + o] = mxfp4::gate_activation(gate, up);
 }
 
 extern "C" __global__ void __launch_bounds__(256, 4)
@@ -246,14 +272,20 @@ __device__ __forceinline__ uint32_t fp4_half_bytes(uint32_t nibbles) {
 }
 
 // The packed weight and scale are shared across all M products. Keep the same
-// eight-term FP32 subtotals and pairwise group sum as the single-row ABI.
-template <int M, class T,bool Bounds=false>
-__device__ __forceinline__ void tile_dot(uint4 w, uint8_t scale, const uint32_t *x, int pitch, T (&acc)[M], float* bound=nullptr) {
-    T left[M], right[M];
+// eight-term FP32 subtotals and projection-specific sum as the single-row ABI.
+template <int M, bool Bounds = false, bool Grouped = false, class Sum = float>
+__device__ __forceinline__ void tile_dot(uint4 w, uint8_t scale, const uint32_t *x, int pitch, Sum (&acc)[M], float* bound=nullptr) {
+    float left[M], right[M];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         uint32_t word = j == 0 ? w.x : j == 1 ? w.y : j == 2 ? w.z : w.w;
         float subtotal[M] = {};
+        uint4 activation[M];
+        if constexpr (Grouped) {
+#pragma unroll
+            for (int m = 0; m < M; ++m)
+                activation[m] = reinterpret_cast<const uint4*>(x + m * pitch)[j * (pitch / 16)];
+        }
 #if __CUDA_ARCH__ < 1200 || (!defined(__CUDA_ARCH_SPECIFIC__) && !defined(__CUDA_ARCH_FAMILY_SPECIFIC__))
         uint32_t h0 = fp4_half_bytes(word), h1 = fp4_half_bytes(word >> 16);
 #endif
@@ -266,30 +298,41 @@ __device__ __forceinline__ void tile_dot(uint4 w, uint8_t scale, const uint32_t 
 #endif
 #pragma unroll
             for (int m = 0; m < M; ++m) {
-                uint32_t a = x[m * pitch + 4 * j + b];
+                uint32_t a;
+                if constexpr (Grouped) {
+                    uint4 v = activation[m];
+                    a = b == 0 ? v.x : b == 1 ? v.y : b == 2 ? v.z : v.w;
+                } else {
+                    a = x[m * pitch + 4 * j + b];
+                }
                 subtotal[m] = fmaf(__uint_as_float(a << 16), wt.x, subtotal[m]);
                 subtotal[m] = fmaf(__uint_as_float(a & 0xffff0000u), wt.y, subtotal[m]);
             }
         }
 #pragma unroll
         for (int m = 0; m < M; ++m) {
-            if (j == 0)
-                left[m] = subtotal[m];
-            if (j == 1)
-                left[m] += subtotal[m];
-            if (j == 2)
-                right[m] = subtotal[m];
-            if (j == 3) {
-                T term=apply_scale(left[m]+(right[m]+subtotal[m]),scale);
-                acc[m]+=term;
-                if constexpr (Bounds) {
-                    uint32_t info=x[m*pitch+16];
-                    float magnitude=fabsf(term);
-                    // Exact group sums only incur rounding in the outer reduction.
-                    // Use the original absolute product bound for wide exponent ranges.
-                    if (!(info&1) || !(magnitude>=0x1p-126f))
-                        magnitude=apply_scale(__uint_as_float(info&0xffff0000u)*(32.f*6.f/256.f),scale);
-                    bound[m]+=magnitude;
+            if constexpr (std::is_same_v<Sum, GateSum>) {
+                acc[m].add(apply_scale(subtotal[m], scale));
+            } else {
+                if (j == 0)
+                    left[m] = subtotal[m];
+                if (j == 1)
+                    left[m] += subtotal[m];
+                if (j == 2)
+                    right[m] = subtotal[m];
+                if (j == 3) {
+                    float group = left[m] + (right[m] + subtotal[m]);
+                    float term = apply_scale(group, scale);
+                    acc[m]+=term;
+                    if constexpr (Bounds) {
+                        uint32_t info=x[m*pitch+16];
+                        float magnitude=fabsf(term);
+                        // Exact group sums only incur rounding in the outer reduction.
+                        // Use the original absolute product bound for wide exponent ranges.
+                        if (!(info&1) || !(magnitude>=0x1p-126f))
+                            magnitude=apply_scale(__uint_as_float(info&0xffff0000u)*(32.f*6.f/256.f),scale);
+                        bound[m]+=magnitude;
+                    }
                 }
             }
         }
@@ -309,7 +352,7 @@ __device__ __forceinline__ void linear(const __nv_bfloat16* x,const uint8_t* cod
     float sum[M]={}, bound[M]={};
     for (int g=lane; g<groups; g+=32) {
         uint8_t s=scales[base+g];
-        tile_dot<M,float,!F32>(reinterpret_cast<const uint4*>(codes)[base+g],s,tile+17*g,pitch,sum,bound);
+        tile_dot<M,!F32>(reinterpret_cast<const uint4*>(codes)[base+g],s,tile+17*g,pitch,sum,bound);
     }
 #pragma unroll
     for (int m=0; m<M; ++m) {
@@ -349,70 +392,101 @@ __device__ __forceinline__ void linear_output(const __nv_bfloat16* x,const uint8
     else linear<M,false>(x,codes,scales,pre_h,out,row,k,n,pre_stride);
 }
 
-template <bool Gate, int M>
-__device__ void grouped(const __nv_bfloat16 *x, const uint8_t *codes, const uint8_t *scales,
-                        const int32_t *order, int expert, void *out, int k, int n, int topk, uint32_t *tile,
-                        float gates[8][4]) {
-    const int groups = k / 32;
-    int pair[M];
-#pragma unroll
-    for (int m = 0; m < M; ++m)
-        pair[m] = order[m];
-    const int pitch = groups * 17;
+constexpr int gate_stripe_groups = 32;
+// SM75 has at most two resident 512-thread blocks. GB10 supports three.
+#if __CUDA_ARCH__ >= 1200
+constexpr int gate_min_blocks = 3;
+#else
+constexpr int gate_min_blocks = 2;
+#endif
+constexpr int gate_shared_bytes(int k) {
+    return tile_rows * 64 * (k / 32 < gate_stripe_groups ? k / 32 : gate_stripe_groups);
+}
+
+// Transpose vectors so adjacent lanes read adjacent uint4s while projecting.
+// A BF16-pair-aligned subview can start between two vector boundaries.
+template <int M, bool Gate>
+__device__ __forceinline__ void stage_rows(const __nv_bfloat16* x, const int32_t* order,
+                                           int k, int topk, int first, int count, uint32_t* tile) {
 #pragma unroll
     for (int m = 0; m < M; ++m) {
-        int row = Gate ? pair[m] / topk : pair[m];
-        for (int i = threadIdx.x; i < 16 * groups; i += blockDim.x)
-            tile[m * pitch + i + i / 16] = reinterpret_cast<const uint32_t *>(x + row * k)[i];
+        int row = Gate ? order[m] / topk : order[m];
+        auto* src = reinterpret_cast<const uint32_t*>(x + row * k + first * 32);
+        auto* dst = reinterpret_cast<uint4*>(tile) + m * (4 * count);
+        for (int i = threadIdx.x; i < 4 * count; i += blockDim.x) {
+            uint4 v = reinterpret_cast<uintptr_t>(src) % alignof(uint4) == 0
+                ? reinterpret_cast<const uint4*>(src)[i]
+                : make_uint4(src[4*i], src[4*i+1], src[4*i+2], src[4*i+3]);
+            dst[(i % 4) * count + i / 4] = v;
+        }
     }
     __syncthreads();
-    using Sum = typename std::conditional<Gate, double, float>::type;
-    constexpr int channels = 8;
-    int warp = threadIdx.x / 32;
-#pragma unroll 1
-    for (int wave = 0; wave < 4; ++wave) {
-        int o = (blockIdx.x * 4 + wave) * channels + warp % channels;
-        Sum accum[M] = {};
-        size_t base = (size_t(expert) * n + o) * groups * (Gate ? 2 : 1);
-        // Gate and up warps share one activation tile and exchange only their final projection.
-        if (o < n)
-            for (int g = threadIdx.x % 32; g < groups; g += 32) {
-                size_t i = base + (Gate ? (g / 8) * 16 + g % 8 + (warp / 8) * 8 : g);
-                tile_dot(reinterpret_cast<const uint4 *>(codes)[i], scales[i], tile + 17 * g, pitch, accum);
-            }
-        float value[M];
-#pragma unroll
-        for (int m = 0; m < M; ++m) {
-            value[m] = float(sum_warp(accum[m]));
-            if constexpr (Gate) {
-                if (warp < 8 && threadIdx.x % 32 == 0)
-                    gates[warp][m] = value[m];
-            }
-        }
-        if constexpr (Gate)
-            __syncthreads();
-#pragma unroll
-        for (int m = 0; m < M; ++m) {
-            if (o < n && threadIdx.x % 32 == 0) {
-                int off = pair[m] * n + o;
-                if constexpr (Gate) {
-                    if (warp >= 8) {
-                        float g = gates[warp - 8][m], u = value[m];
-                        if (g > 10.f)
-                            g = 10.f;
-                        if (u > 10.f)
-                            u = 10.f;
-                        if (u < -10.f)
-                            u = -10.f;
-                        static_cast<__nv_bfloat16 *>(out)[off] =
-                            __float2bfloat16_rn((g / (1.f + expf(-g))) * u);
+}
+
+template <bool Gate, int M>
+__device__ void grouped(const __nv_bfloat16 *x, const uint8_t *codes, const uint8_t *scales,
+                        const int32_t *order, int expert, void *out, int k, int n, int topk, uint32_t *tile) {
+    const int groups = k / 32;
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const uint4* weights = reinterpret_cast<const uint4*>(codes);
+    if constexpr (Gate) {
+        // Two adjacent warps compute gate and up for the same output. Both
+        // 256- and 512-thread launches cover the same 32 output channels.
+        int outputs = blockDim.x / 64;
+        auto* gates = reinterpret_cast<float*>(tile);
+        for (int wave = 0; wave < 32; wave += outputs) {
+            int o = blockIdx.x * 32 + wave + warp / 2;
+            size_t base = (size_t(expert) * n + o) * (2 * groups) + 8 * (warp % 2);
+            GateSum accum[M] = {};
+            for (int first = 0; first < groups; first += gate_stripe_groups) {
+                int count = min(gate_stripe_groups, groups - first);
+                stage_rows<M, true>(x, order, k, topk, first, count, tile);
+                if (o < n) {
+                    for (int g = lane; g < count; g += 32) {
+                        int kg = first + g;
+                        size_t i = base + (kg / 8) * 16 + kg % 8;
+                        tile_dot<M, false, true>(__ldcs(weights + i), __ldcs(scales + i),
+                                                 tile + 4 * g, count * 16, accum);
                     }
-                } else
-                    static_cast<float *>(out)[off] = value[m];
+                }
+                __syncthreads();
+            }
+            // The final stripe is consumed. Reuse its storage for the gate
+            // values and let the paired up warps write the BF16 activation.
+            float projected[M];
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                projected[m] = accum[m].reduce();
+                if (lane == 0 && warp % 2 == 0) gates[m * outputs + warp / 2] = projected[m];
+            }
+            __syncthreads();
+            if (lane == 0 && warp % 2 && o < n) {
+#pragma unroll
+                for (int m = 0; m < M; ++m)
+                    static_cast<__nv_bfloat16*>(out)[order[m] * n + o] =
+                        gate_activation(gates[m * outputs + warp / 2], projected[m]);
+            }
+            __syncthreads();
+        }
+    } else {
+        stage_rows<M, false>(x, order, k, topk, 0, groups, tile);
+#pragma unroll 1
+        for (int wave = 0; wave < 32; wave += 8) {
+            int o = blockIdx.x * 32 + wave + warp;
+            if (o >= n) continue;
+            size_t base = (size_t(expert) * n + o) * groups;
+            float accum[M] = {};
+            for (int g = lane; g < groups; g += 32) {
+                size_t i = base + g;
+                tile_dot<M, false, true>(__ldcs(weights + i), __ldcs(scales + i),
+                                         tile + 4 * g, groups * 16, accum);
+            }
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                float u = sum_warp(accum[m]);
+                if (lane == 0) static_cast<float*>(out)[order[m] * n + o] = u;
             }
         }
-        if constexpr (Gate)
-            __syncthreads();
     }
 }
 
@@ -425,16 +499,16 @@ __device__ __forceinline__ void grouped_tile(const __nv_bfloat16 *x, const uint8
         return;
     int len = (descriptor >> 8) & 7, expert = descriptor & 127;
     const int32_t *order = work + gridDim.y + (descriptor >> 11);
-    extern __shared__ uint32_t tile[];
-    __shared__ float gates[8][4];
+    extern __shared__ uint4 staged_vectors[];
+    auto* tile = reinterpret_cast<uint32_t*>(staged_vectors);
     if (len == 1)
-        grouped<Gate, 1>(x, codes, scales, order, expert, out, k, n, topk, tile, gates);
+        grouped<Gate, 1>(x, codes, scales, order, expert, out, k, n, topk, tile);
     else if (len == 2)
-        grouped<Gate, 2>(x, codes, scales, order, expert, out, k, n, topk, tile, gates);
+        grouped<Gate, 2>(x, codes, scales, order, expert, out, k, n, topk, tile);
     else if (len == 3)
-        grouped<Gate, 3>(x, codes, scales, order, expert, out, k, n, topk, tile, gates);
+        grouped<Gate, 3>(x, codes, scales, order, expert, out, k, n, topk, tile);
     else
-        grouped<Gate, 4>(x, codes, scales, order, expert, out, k, n, topk, tile, gates);
+        grouped<Gate, 4>(x, codes, scales, order, expert, out, k, n, topk, tile);
 }
 } // namespace mxfp4
 
@@ -492,14 +566,14 @@ extern "C" __global__ void __launch_bounds__(256)
     }
 }
 
-extern "C" __global__ void __launch_bounds__(512, 1)
+extern "C" __global__ void __launch_bounds__(512, mxfp4::gate_min_blocks)
     tf_mxfp4_moe_grouped_gate_up_kernel(const __nv_bfloat16 *x, const uint8_t *codes, const uint8_t *scales,
                                         const int32_t *work, __nv_bfloat16 *act, int32_t d, int32_t inter,
                                         int32_t topk) {
     mxfp4::grouped_tile<true>(x, codes, scales, work, act, d, inter, topk);
 }
 
-extern "C" __global__ void __launch_bounds__(256, 2)
+extern "C" __global__ void __launch_bounds__(256, 4)
     tf_mxfp4_moe_grouped_down_kernel(const __nv_bfloat16 *act, const uint8_t *codes, const uint8_t *scales,
                                      const int32_t *work, float *partial, int32_t d, int32_t inter) {
     mxfp4::grouped_tile<false>(act, codes, scales, work, partial, inter, d, 1);
@@ -527,7 +601,7 @@ tf_mxfp4_linear_kernel(const __nv_bfloat16* x,const uint8_t* codes,const uint8_t
     mxfp4::linear_output<1>(x,codes,scales,nullptr,out,blockIdx.y,k,n,0,out_f32);
 }
 
-extern "C" __global__ void __launch_bounds__(256,2)
+extern "C" __global__ void __launch_bounds__(256,4)
 tf_mxfp4_linear_add_kernel(const __nv_bfloat16* x,const uint8_t* codes,const uint8_t* scales,
         const float* pre_h,void* out,int32_t k,int32_t n,int32_t rows,int32_t pre_stride,int32_t out_f32) {
     int row=2*blockIdx.y;

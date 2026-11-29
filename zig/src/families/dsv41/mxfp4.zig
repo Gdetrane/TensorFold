@@ -25,6 +25,8 @@ pub const Kernels = struct {
     route: cuda.Function,
     fuse: cuda.Function,
     top1: cuda.Function,
+    silu_mul_add: cuda.Function,
+    dflash_norm: cuda.Function,
 
     pub fn load(driver: *const cuda.Driver, moe_image: []const u8, attention_image: []const u8) !Kernels {
         var moe = try cuda.Module.load(driver, moe_image);
@@ -46,12 +48,25 @@ pub const Kernels = struct {
             .route = try attn.function("tf_dfly_route_kernel"),
             .fuse = try attn.function("tf_dfly_mtp_slot0_kernel"),
             .top1 = try attn.function("tf_dfly_argmax_lse_kernel"),
+            .silu_mul_add = try attn.function("tf_dfly_silu_mul_add_kernel"),
+            .dflash_norm = try attn.function("tf_dfly_dflash_rmsnorm_kernel"),
         };
     }
 
     pub fn unload(k: *Kernels) void {
         k.attention.unload();
         k.moe.unload();
+    }
+
+    /// DFlash rounds the unit vector to BF16 before applying the stored gain.
+    pub fn dflashNorm(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, out: u64, rows: usize, width: usize, ldx: usize, ldo: usize, eps: f32) !void {
+        const lanes = @import("exact.zig").rmsLanes(width, rows);
+        try run(k.dflash_norm, s, rows, 1, @intCast(lanes), 0, .{ x, w, out, @as(i32, @intCast(width)), @as(i32, @intCast(ldx)), @as(i32, @intCast(ldo)), eps, @as(i32, 0) });
+    }
+
+    /// Split GEMMs supply FP32 partials. Ordinary projections supply already-rounded BF16 rows.
+    pub fn siluMul(k: *const Kernels, s: cuda.Stream, gate: u64, up: u64, gate_h: u64, up_h: u64, out: u64, rows: usize, width: usize, bounded: bool) !void {
+        try run(k.silu_mul_add, s, (width + 255) / 256, rows, 256, 0, .{ gate, up, gate_h, up_h, out, @as(i32, @intCast(width)), @as(i32, @intFromBool(gate_h != 0)), @as(i32, @intFromBool(bounded)), @as(i32, 0) });
     }
 
     pub fn experts(k: *const Kernels, s: cuda.Stream, w: Packed, rows: usize, x: u64, pick: u64, route: u64, topk: u32, stride: u32, act: u64, shared: u64, out: u64) !void {
@@ -62,7 +77,7 @@ pub const Kernels = struct {
         try run(k.down, s, d / 8, rows, 256, 68 * (inter / 32), .{ act, w.down_codes, w.down_scales, pick, route, shared, out, d, inter, topk, stride, @as(i32, 1) });
     }
 
-    pub fn expertsGrouped(k: *const Kernels, s: cuda.Stream, w: Packed, rows: usize, x: u64, pick: u64, route: u64, topk: u32, stride: u32, act: u64, work: u64, partial: u64, shared: u64, out: u64) !void {
+    pub fn expertsGrouped(k: *const Kernels, s: cuda.Stream, w: Packed, rows: usize, x: u64, pick: u64, route: u64, topk: u32, stride: u32, act: u64, work: u64, partial: u64, shared: u64, out: u64, shared_ready: ?cuda.Event) !void {
         const d: u32 = 5120;
         const inter: u32 = 1152;
         const pairs: usize = rows * topk;
@@ -70,6 +85,7 @@ pub const Kernels = struct {
         try run(k.group_pairs, s, 1, 1, 256, 0, .{ pick, work, @as(i32, @intCast(rows)), @as(i32, @intCast(topk)), @as(i32, @intCast(stride)) });
         try run(k.grouped_gu, s, (inter + 31) / 32, pairs, 512, 4 * 68 * (d / 32), .{ x, w.gu_codes, w.gu_scales, work, act, @as(i32, d), @as(i32, inter), @as(i32, @intCast(topk)) });
         try run(k.grouped_down, s, (d + 31) / 32, pairs, 256, 4 * 68 * (inter / 32), .{ act, w.down_codes, w.down_scales, work, partial, @as(i32, d), @as(i32, inter) });
+        if (shared_ready) |event| try s.wait(event);
         try run(k.moe_reduce, s, (d + 255) / 256, rows, 256, 0, .{ partial, route, shared, out, @as(i32, d), @as(i32, @intCast(topk)), @as(i32, @intCast(stride)), @as(i32, 1) });
     }
 
@@ -78,3 +94,37 @@ pub const Kernels = struct {
         try run(k.linear_fn, s, (n + 7) / 8, rows, 256, 68 * (width / 32), .{ x, codes, scales, out, width, n, @as(i32, @intFromBool(fp32)) });
     }
 };
+
+test "fused epilogue bindings preserve strides, BF16 rounding modes and launch geometry" {
+    const Host = struct {
+        const Params = ?[*]?*anyopaque;
+        var calls: usize = 0;
+        fn arg(comptime T: type, params: Params, at: usize) T {
+            return @as(*const T, @ptrCast(@alignCast(params.?[at].?))).*;
+        }
+        fn launch(f: cuda.abi.Function, gx: u32, gy: u32, _: u32, tx: u32, _: u32, _: u32, smem: u32, _: cuda.abi.Stream, args: Params, _: Params) callconv(.c) c_int {
+            calls += 1;
+            const norm = @intFromPtr(f) == 1;
+            std.debug.assert(smem == 0 and gx == (if (norm) @as(u32, 4) else 10) and gy == (if (norm) @as(u32, 1) else 4));
+            if (norm) {
+                std.debug.assert(tx == 128 and arg(i32, args, 3) == 5120 and arg(i32, args, 4) == 30720 and arg(i32, args, 5) == 10240);
+                std.debug.assert(arg(f32, args, 6) == 1e-20 and arg(i32, args, 7) == 0);
+            } else {
+                std.debug.assert(tx == 256 and arg(i32, args, 5) == 2560 and arg(i32, args, 6) == 1);
+                std.debug.assert(arg(i32, args, 7) == 0 and arg(i32, args, 8) == 0);
+            }
+            for (0..@as(usize, if (norm) 3 else 5)) |i| std.debug.assert(arg(u64, args, i) == i + 10);
+            return cuda.abi.success;
+        }
+    };
+    var driver: cuda.Driver = undefined;
+    driver.api.cuLaunchKernel = Host.launch;
+    var k: Kernels = undefined;
+    k.dflash_norm = .{ .d = &driver, .handle = @ptrFromInt(1) };
+    k.silu_mul_add = .{ .d = &driver, .handle = @ptrFromInt(2) };
+    const s: cuda.Stream = .{ .d = &driver, .handle = null };
+    Host.calls = 0;
+    try k.dflashNorm(s, 10, 11, 12, 4, 5120, 30720, 10240, 1e-20);
+    try k.siluMul(s, 10, 11, 12, 13, 14, 4, 2560, false);
+    try std.testing.expectEqual(2, Host.calls);
+}

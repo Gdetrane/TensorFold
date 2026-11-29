@@ -1133,11 +1133,15 @@ const DFlyLoader = struct {
     }
 
     fn attention(l: DFlyLoader, corr: bool) !DFlyAttention {
+        // Q and K feed a second normalization. Reassemble their split-file rows
+        // so the 10240-term dot keeps the same accumulator as the trained projection.
+        var joined = l;
+        joined.prebatch = false;
         return .{
-            .q_in = if (corr) try l.projection("q_in.weight", 1280) else try l.tensor("wq_a.weight", .bf16, &.{ 1280, 5120 }),
+            .q_in = if (corr) try joined.projection("q_in.weight", 1280) else try l.tensor("wq_a.weight", .bf16, &.{ 1280, 5120 }),
             .q_norm = try l.tensor("q_norm.weight", .bf16, &.{1280}),
             .wq_b = try l.tensor("wq_b.weight", .bf16, &.{ 16384, 1280 }),
-            .kv_in = if (corr) try l.projection("kv_in.weight", 512) else try l.tensor("wkv.weight", .bf16, &.{ 512, 5120 }),
+            .kv_in = if (corr) try joined.projection("kv_in.weight", 512) else try l.tensor("wkv.weight", .bf16, &.{ 512, 5120 }),
             .kv_norm = try l.tensor("kv_norm.weight", .bf16, &.{512}),
             .wo_a = try l.tensor("wo_a.weight", .bf16, &.{ 4096, 4096 }),
             .wo_b = try l.tensor("wo_b.weight", .bf16, &.{ 5120, 4096 }),

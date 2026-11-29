@@ -235,6 +235,8 @@ pub const Model = struct {
         var sidecar: ?DFlyConfig = null;
         var dfly_graphs = false;
         var dfly_prebatch = false;
+        var dfly_side = false;
+        var grouped_moe = true;
         var dfly_dir: []const u8 = "";
         m.dfly_digest = 0;
         if (m.draft_kind == .dfly2) {
@@ -248,7 +250,9 @@ pub const Model = struct {
             dfly_graphs = try envSwitch("TF_DS_DFLY2_GRAPHS", true);
             // Split GEMMs can change BF16 rounding and the greedy draft. Opt in to compare.
             dfly_prebatch = try envSwitch("TF_DS_DFLY2_PREBATCH", false);
-            m.dfly_digest = std.hash.Wyhash.hash(m.dfly_digest, &.{ @intFromBool(dfly_graphs), @intFromBool(dfly_prebatch) });
+            grouped_moe = try envSwitch("TF_DS_DFLY2_GROUPED_MOE", true);
+            dfly_side = o.side and grouped_moe and try envSwitch("TF_DS_DFLY2_SIDE", true);
+            m.dfly_digest = std.hash.Wyhash.hash(m.dfly_digest, &.{ @intFromBool(dfly_graphs), @intFromBool(dfly_prebatch), @intFromBool(dfly_side), @intFromBool(grouped_moe) });
             const legacy = o.draft_ms orelse if (envOf("TF_DS_DFLY2_DRAFT_MS")) |v| try std.fmt.parseFloat(f64, v) else null;
             m.draft_ms = try envFloat("TF_DS_DFLY2_STEP_MS", legacy orelse 2.25);
             m.draft_fixed_ms = try envFloat("TF_DS_DFLY2_FIXED_MS", if (legacy != null) 0 else 5);
@@ -506,11 +510,12 @@ pub const Model = struct {
             const w = try weights.loadDFly(&m.w, d, io, path, o.rank, dfly_prebatch);
             m.dfly = try dfly2.Drafter.init(gpa, &m.eng, &m.arena, cfg, w, o.streams, try readDFlyFatbin(a, io, dfly_dir, o.kit_dir, "dsv41_mxfp4_moe.fatbin"), try readDFlyFatbin(a, io, dfly_dir, o.kit_dir, "dsv41_dfly2.fatbin"));
             m.dfly.?.use_graphs = dfly_graphs;
-            m.dfly.?.grouped_moe = try envSwitch("TF_DS_DFLY2_GROUPED_MOE", true);
+            m.dfly.?.grouped_moe = grouped_moe;
+            if (dfly_side) try m.dfly.?.enableSide(&m.eng, &m.arena);
             m.dfly.?.confidence = try envSwitch("TF_DS_DFLY2_CONF", true);
             m.dfly.?.conf_a = try envFloat("TF_DS_DFLY2_CONF_A", 1);
             m.dfly.?.conf_b = try envFloat("TF_DS_DFLY2_CONF_B", 0);
-            std.log.info("dfly2: rank {d} loaded from {s} (block_size={d}, top_k={d}, fixed_ms={d:.2}, step_ms={d:.2}, confidence={}, graphs={}, grouped_moe={}, prebatch={}, digest={x:0>16})", .{ o.rank, dfly_dir, DFlyConfig.block_size, cfg.draft_top_k, m.draft_fixed_ms, m.draft_ms, m.dfly.?.confidence, dfly_graphs, m.dfly.?.grouped_moe, dfly_prebatch, m.dfly_digest });
+            std.log.info("dfly2: rank {d} loaded from {s} (block_size={d}, top_k={d}, fixed_ms={d:.2}, step_ms={d:.2}, confidence={}, graphs={}, grouped_moe={}, prebatch={}, side={}, digest={x:0>16})", .{ o.rank, dfly_dir, DFlyConfig.block_size, cfg.draft_top_k, m.draft_fixed_ms, m.draft_ms, m.dfly.?.confidence, dfly_graphs, m.dfly.?.grouped_moe, dfly_prebatch, dfly_side, m.dfly_digest });
         }
         if (m.draft_kind == .dspark) {
             m.dpool = try draft.Pool.init(&m.eng, &m.arena, m.streams);

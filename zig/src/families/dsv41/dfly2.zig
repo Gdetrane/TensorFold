@@ -183,20 +183,6 @@ const glue_ptx: [:0]const u8 =
     \\.version 7.0
     \\.target sm_75
     \\.address_size 64
-    \\.visible .entry pack_gu(.param .u64 gate, .param .u64 up, .param .u64 gu, .param .u32 width, .param .u32 bounded) {
-    \\ .reg .b64 %g,%u,%dst,%off; .reg .b32 %r,%c,%i,%w,%b; .reg .b16 %gv,%uv; .reg .pred %p;
-    \\ ld.param.u64 %g,[gate]; ld.param.u64 %u,[up]; ld.param.u64 %dst,[gu];
-    \\ ld.param.u32 %w,[width]; ld.param.u32 %b,[bounded]; mov.u32 %r,%ctaid.y;
-    \\ mov.u32 %c,%ctaid.x; mov.u32 %i,%tid.x; mad.lo.u32 %c,%c,256,%i; setp.ge.u32 %p,%c,%w; @%p ret;
-    \\ mad.lo.u32 %i,%r,%w,%c; mul.wide.u32 %off,%i,2;
-    \\ add.u64 %g,%g,%off; add.u64 %u,%u,%off; ld.global.b16 %gv,[%g]; ld.global.b16 %uv,[%u];
-    \\ setp.eq.u32 %p,%b,0; @%p bra STORE;
-    \\ // Monotone BF16 magnitude bits. 0x4120 is +10 and 0xc120 is -10.
-    \\ min.s16 %gv,%gv,0x4120;
-    \\ min.s16 %uv,%uv,0x4120; setp.lt.s16 %p,%uv,0; @%p min.u16 %uv,%uv,0xc120;
-    \\ STORE: mad.lo.u32 %i,%r,%w,%i; mul.wide.u32 %off,%i,2; add.u64 %dst,%dst,%off;
-    \\ st.global.b16 [%dst],%gv; mul.wide.u32 %off,%w,2; add.u64 %dst,%dst,%off; st.global.b16 [%dst],%uv; ret;
-    \\}
     \\.visible .entry clip_picks(.param .u64 src, .param .u64 dst, .param .u64 positions) {
     \\ .reg .b64 %s,%d,%off,%v,%limit; .reg .b32 %i,%thread,%row,%j; .reg .pred %p;
     \\ ld.param.u64 %s,[src]; ld.param.u64 %d,[dst]; ld.param.u64 %limit,[positions];
@@ -310,15 +296,11 @@ const DFlyPassGraphs = struct {
 const Projection = enum(usize) {
     gate,
     up,
-    query,
-    key,
     block_gate,
 
     fn width(p: Projection) usize {
         return switch (p) {
             .gate, .up => 2560,
-            .query => 1280,
-            .key => hd,
             .block_gate => heads,
         };
     }
@@ -327,17 +309,16 @@ const Projection = enum(usize) {
         return switch (p) {
             .gate => w.gate_proj,
             .up => w.up_proj,
-            .query => w.attention.q_in,
-            .key => w.attention.kv_in,
             .block_gate => w.block_gate,
         };
     }
-
-    fn firstSlot(p: Projection) usize {
-        return @intFromBool(p != .key);
-    }
 };
-const projections = std.enums.values(Projection);
+const split_projections = std.enums.values(Projection);
+const Blas = @import("cublas.zig").Blas;
+const Side = struct {
+    sync: @import("tfq3.zig").Side,
+    blas: Blas,
+};
 
 pub const Drafter = struct {
     cfg: C,
@@ -346,10 +327,9 @@ pub const Drafter = struct {
     glue: cuda.Module,
     gain: cuda.Function,
     ones: u64,
-    pack_gu: cuda.Function,
+    side: ?Side = null,
     clip: cuda.Function,
     choose: cuda.Function,
-    silu: cuda.Function,
     add: cuda.Function,
     target: Target,
     // Scratch independent of prompt/verify results. Large temporary linears and
@@ -362,8 +342,9 @@ pub const Drafter = struct {
     moe_partial: u64,
     gate: u64,
     up: u64,
-    gu: u64,
-    pre_h: [projections.len]u64,
+    shared_act: u64,
+    normalized_h: u64,
+    pre_h: [split_projections.len]u64,
     keys: u64,
     cache: u64,
     gate_logits: u64,
@@ -415,10 +396,10 @@ pub const Drafter = struct {
         const ones = try a.take(h_bytes);
         const unit: [hidden]u16 = @splat(0x3f80);
         try prompt.upload(e, ones, &unit, h_bytes);
-        const width = @max(inter * r, 2560 * slots);
-        var pre_h: [projections.len]u64 = @splat(0);
+        const gate_bytes = @max(inter * r * 2, 2560 * slots * @as(usize, if (w.prebatch) 4 else 2));
+        var pre_h: [split_projections.len]u64 = @splat(0);
         if (w.prebatch) {
-            for (projections) |p| pre_h[@backingInt(p)] = try a.take((block - p.firstSlot()) * slots * p.width() * 4);
+            for (split_projections) |p| pre_h[@backingInt(p)] = try a.take(steps_max * slots * p.width() * 4);
         }
         var host_inputs = try cuda.HostBuffer.alloc(e.d, @typeInfo(Coord).@"enum".field_names.len * r * 8);
         errdefer host_inputs.free();
@@ -432,20 +413,19 @@ pub const Drafter = struct {
             .glue = glue,
             .gain = try glue.function("gain"),
             .ones = ones,
-            .pack_gu = try glue.function("pack_gu"),
             .clip = try glue.function("clip_picks"),
             .choose = try glue.function("choose_token"),
-            .silu = try e.ops.family.function("tf_ds_vsilu_mul_kernel"),
             .add = try e.ops.family.function("tf_ds_add_bf16_kernel"),
             .target = try Target.init(e, a, slots),
             .slots = slots,
             .embedding = try a.take(r * h_bytes),
             .inputs = try a.take(slots * 2 * h_bytes),
             .pred = try a.take(r * h_bytes),
-            .gate = try a.take(width * 2),
-            .up = try a.take(width * 2),
-            .gu = try a.take(width * 4),
-            .act = try a.take(@max(r * cfg.draft_top_k * inter, width) * 2),
+            .gate = try a.take(gate_bytes),
+            .up = try a.take(gate_bytes),
+            .shared_act = try a.take(r * inter * 2),
+            .normalized_h = if (w.prebatch) try a.take(r * h_bytes) else 0,
+            .act = try a.take(@max(r * cfg.draft_top_k * inter, 2560 * slots) * 2),
             .moe_work = try a.take(r * cfg.draft_top_k * 8),
             .moe_partial = try a.take(r * cfg.draft_top_k * hidden * 4),
             .pre_h = pre_h,
@@ -476,8 +456,18 @@ pub const Drafter = struct {
         };
     }
 
+    pub fn enableSide(dr: *Drafter, e: *const Engine, arena: *prompt.Arena) !void {
+        var sync = try @import("tfq3.zig").Side.init(e.d);
+        errdefer sync.deinit();
+        dr.side = .{ .sync = sync, .blas = try Blas.open(sync.s, try arena.take(Blas.workspace_bytes)) };
+    }
+
     pub fn deinit(dr: *Drafter) void {
         dr.graphs.deinit();
+        if (dr.side) |*side| {
+            side.blas.close();
+            side.sync.deinit();
+        }
         dr.host_result.free();
         dr.host_inputs.free();
         dr.glue.unload();
@@ -521,8 +511,7 @@ pub const Drafter = struct {
     }
 
     fn dflashNorm(dr: *const Drafter, e: *const Engine, x: u64, stride: usize, w: u64, out: u64, ldo: usize, rows: usize) !void {
-        try e.exact.rmsNorm(e.s, x, stride, dr.ones, out, ldo, rows, hidden, dr.cfg.eps);
-        try mx.run(dr.gain, e.s, hidden / 256, rows, 256, 0, .{ out, w, @as(u32, @intCast(ldo)) });
+        try dr.k.dflashNorm(e.s, x, w, out, rows, hidden, stride, ldo, dr.cfg.eps);
     }
 
     fn fusion(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, n: usize) !void {
@@ -571,15 +560,24 @@ pub const Drafter = struct {
         try e.blas.linearBf16ToF32(ch.u, w.wo_b, ch.pa, rows, 4096, hidden);
     }
 
-    fn activate(dr: *Drafter, e: *const Engine, rows: usize, width: usize, bounded: bool) !void {
-        try mx.run(dr.pack_gu, e.s, (width + 255) / 256, rows, 256, 0, .{ dr.gate, dr.up, dr.gu, @as(u32, @intCast(width)), @as(u32, @intFromBool(bounded)) });
-        try mx.run(dr.silu, e.s, (rows * width + 255) / 256, 1, 256, 0, .{ dr.gu, dr.act, @as(i32, @intCast(rows)), @as(i32, @intCast(width)) });
+    fn sharedExpert(dr: *Drafter, s: cuda.Stream, blas: *const Blas, ch: *const prompt.Chunk, w: weights.DFlyLayer, rows: usize) !void {
+        try blas.linearBf16(ch.x, w.shared_gate, dr.gate, rows, hidden, inter);
+        try blas.linearBf16(ch.x, w.shared_up, dr.up, rows, hidden, inter);
+        try dr.k.siluMul(s, dr.gate, dr.up, 0, 0, dr.shared_act, rows, inter, true);
+        try blas.linearBf16ToF32(dr.shared_act, w.shared_down, ch.pa, rows, inter, hidden);
     }
 
     fn moe(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, j: usize, n: usize) !void {
         const rows = n * block;
         const w = dr.w.layers[j];
         const k = dr.cfg.draft_top_k;
+        const side = if (dr.grouped_moe) dr.side else null;
+        if (side) |sd| {
+            try sd.sync.fork.record(e.s);
+            try sd.sync.s.wait(sd.sync.fork);
+            try dr.sharedExpert(sd.sync.s, &sd.blas, ch, w, rows);
+            try sd.sync.join.record(sd.sync.s);
+        }
         try e.blas.linearBf16ToF32(ch.x, w.router, ch.logits, rows, hidden, 128);
         try mx.run(dr.k.route, e.s, rows, 1, 128, 0, .{ ch.logits, w.bias, ch.pick, ch.wts, @as(u32, @intCast(k)) });
         // Only the first slot can carry an image ID. Mask-token rows use the text gate.
@@ -588,12 +586,9 @@ pub const Drafter = struct {
             try mx.run(dr.k.route, e.s, n, 1, 128, 0, .{ dr.vl_logits, w.bias_vl, dr.vl_ids, dr.vl_weights, @as(u32, @intCast(k)) });
             try mx.run(dr.image_routes, e.s, n, 1, 32, 0, .{ dr.coord(.images), dr.vl_ids, dr.vl_weights, ch.pick, ch.wts, @as(u32, @intCast(k + 1)) });
         }
-        try e.blas.linearBf16(ch.x, w.shared_gate, dr.gate, rows, hidden, inter);
-        try e.blas.linearBf16(ch.x, w.shared_up, dr.up, rows, hidden, inter);
-        try dr.activate(e, rows, inter, true);
-        try e.blas.linearBf16ToF32(dr.act, w.shared_down, ch.pa, rows, inter, hidden);
+        if (side == null) try dr.sharedExpert(e.s, e.blas, ch, w, rows);
         if (dr.grouped_moe) {
-            try dr.k.expertsGrouped(e.s, w.experts, rows, ch.x, ch.pick, ch.wts, @intCast(k), @intCast(k + 1), dr.act, dr.moe_work, dr.moe_partial, ch.pa, ch.pm);
+            try dr.k.expertsGrouped(e.s, w.experts, rows, ch.x, ch.pick, ch.wts, @intCast(k), @intCast(k + 1), dr.act, dr.moe_work, dr.moe_partial, ch.pa, ch.pm, if (side) |sd| sd.sync.join else null);
         } else {
             try dr.k.experts(e.s, w.experts, rows, ch.x, ch.pick, ch.wts, @intCast(k), @intCast(k + 1), dr.act, ch.pa, ch.pm);
         }
@@ -608,9 +603,8 @@ pub const Drafter = struct {
         return .{ .q = ch.q, .out = ch.o, .rows = rows, .h = heads, .hd = hd, .sink = sink, .wsrc = ring, .wsrc_rows = dr.slots * (128 + prompt.ring_extra), .wlo = ch.wlo, .ring = true, .comp = comp, .idx = dr.indices, .n_idx = picks, .pos = dr.coord(.last), .scale = prompt.scale(hd), .window = 128, .wbase = dr.coord(.ring), .cbase = dr.coord(if (e.kv != null) .fetch_base else .comp), .ring_rows = 128 + prompt.ring_extra, .parts = dr.parts };
     }
 
-    fn backbone(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, cs: *const prompt.Caches, rings: []const u64, n: usize) !attn.Comp {
+    fn backbone(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, cs: *const prompt.Caches, rings: []const u64, n: usize) !void {
         const rows = n * block;
-        var comp: attn.Comp = .none;
         var pre = ch.pre;
         for (dr.w.layers, 0..) |w, j| {
             try dr.mixes(e, ch, w.hc_attn, pre, w.attn_norm, ch.pre_a, rows);
@@ -618,7 +612,7 @@ pub const Drafter = struct {
             try dr.finishQuery(e, ch, w.attn, dr.coord(.rope), rows);
             try e.blas.linearBf16(ch.x, w.attn.kv_in, ch.y, rows, hidden, hd);
             try dr.finishKey(e, ch, w.attn, dr.coord(.rope), rows);
-            comp = try dr.context(e, cs, j, n);
+            const comp = try dr.context(e, cs, j, n);
             try attn.sparseAttnParts(e.t, dr.attentionArgs(e, ch, rings[C.layers[j]], comp, w.attn.sink, rows));
             try mx.run(dr.k.reduce, e.s, rows, heads, 128, 0, .{ dr.parts.pm, dr.parts.pl, dr.parts.po, ch.q, dr.keys, w.attn.sink, ch.o, @as(i32, splits) });
             try projectOut(e, ch, w.attn, dr.coord(.rope), rows);
@@ -636,7 +630,6 @@ pub const Drafter = struct {
         }
         try dr.dflashNorm(e, ch.x, hidden, dr.w.final_norm, dr.pred, hidden, rows);
         try Probe.check(dr.probe, .final_norm, 0, dr.pred, rows * h_bytes);
-        return comp;
     }
 
     /// Transpose only the requested slots to [slot,stream,hidden]. Each serial
@@ -645,82 +638,91 @@ pub const Drafter = struct {
         // RMS reduction geometry depends on the row count. Preserve the serial
         // geometry while writing the normalized hidden rows in step-major order.
         for (0..steps + 1) |slot| {
-            try dr.dflashNorm(e, dr.pred + slot * h_bytes, block * hidden, dr.w.hidden_norm, dr.embedding + slot * n * h_bytes, hidden, n);
+            try dr.dflashNorm(e, dr.pred + slot * h_bytes, block * hidden, dr.w.hidden_norm, dr.normalized_h + slot * n * h_bytes, hidden, n);
         }
-        for (projections) |p| {
-            const first = p.firstSlot();
-            const rows = n * (steps + 1 - first);
-            try e.blas.linearBf16ToF32(dr.embedding + first * n * h_bytes, p.matrix(&dr.w), dr.pre_h[@backingInt(p)], rows, hidden, p.width());
+        for (split_projections) |p| {
+            try e.blas.linearBf16ToF32(dr.normalized_h + n * h_bytes, p.matrix(&dr.w), dr.pre_h[@backingInt(p)], n * steps, hidden, p.width());
         }
     }
 
-    fn correctionLinear(dr: *Drafter, e: *const Engine, p: Projection, out: u64, n: usize, slot: usize) !void {
-        const cols = p.width();
-        const w = p.matrix(&dr.w);
-        if (!dr.w.prebatch) return e.blas.linearBf16(dr.inputs, w, out, n, 2 * hidden, cols);
-        const partial = dr.pre_h[@backingInt(p)] + (slot - p.firstSlot()) * n * cols * 4;
-        try e.blas.linearBf16AccF32(dr.inputs, w + cols * h_bytes, partial, n, hidden, cols, 1);
-        try e.ops.toBf16(e.s, partial, out, n * cols);
+    fn partial(dr: *const Drafter, p: Projection, slot: usize, n: usize) u64 {
+        return dr.pre_h[@backingInt(p)] + (slot - 1) * n * p.width() * 4;
     }
 
-    fn correction(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, ring: u64, comp: attn.Comp, n: usize, steps: usize) !void {
-        const w = dr.w;
-        // Convert repeated per-block metadata to one context row per stream.
+    fn seed(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, cs: *const prompt.Caches, rings: []const u64, n: usize, steps: usize) !void {
+        try prompt.fill(e, ch.wlo, 0, 8);
+        try prompt.fill(e, dr.alive, 1, n);
+        try e.ops.copyRows(e.s, dr.coord(.ids), block * 8, dr.prev, 8, 8, n);
+        try dr.fusion(e, ch, n);
+        try dr.backbone(e, ch, cs, rings, n);
         try e.ops.copyRows(e.s, dr.coord(.last), block * 8, ch.vis, 8, 8, n);
         try e.ops.copyRows(e.s, dr.coord(.ring), block * 8, ch.groups, 8, 8, n);
         try e.ops.copyRows(e.s, dr.coord(if (e.kv != null) .fetch_base else .comp), block * 8, ch.gpos, 8, 8, n);
+        if (dr.w.prebatch) try dr.precomputeHidden(e, n, steps);
+        try dr.step(e, ch, cs, rings[36], n, 0, steps);
+    }
+
+    fn step(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, cs: *const prompt.Caches, ring: u64, n: usize, slot: usize, steps: usize) !void {
+        const w = dr.w;
+        const pos = dr.coord(.step);
+        try e.ops.copyRows(e.s, dr.coord(.rope) + slot * 8, block * 8, pos, 8, 8, n);
+        try e.ops.gatherRows(e.s, e.w.embed, e.c.vocab, dr.prev, dr.embedding, h_bytes, n, ch.invalid);
+        const predicted = dr.pred + slot * h_bytes;
+        if (w.prebatch) {
+            try e.ops.copyRows(e.s, dr.normalized_h + slot * n * h_bytes, h_bytes, dr.inputs, 2 * h_bytes, h_bytes, n);
+            try dr.dflashNorm(e, dr.embedding, hidden, w.embed_norm, dr.embedding, hidden, n);
+            try e.ops.copyRows(e.s, dr.embedding, h_bytes, dr.inputs + h_bytes, 2 * h_bytes, h_bytes, n);
+        } else try dr.normalizedPair(e, predicted, block * hidden, w.hidden_norm, dr.embedding, hidden, w.embed_norm, n);
+        try e.blas.linearBf16(dr.inputs, w.attention.kv_in, ch.y, n, 2 * hidden, hd);
+        try dr.finishKey(e, ch, w.attention, pos, n);
+        try e.ops.copyRows(e.s, dr.keys, hd * 2, dr.cache + slot * hd * 2, block * hd * 2, hd * 2, n);
+        if (slot == 0) return;
+        const comp: attn.Comp = .{ .fp4 = if (e.kv != null) .{ .codes = dr.fc, .scales = dr.fs } else .{ .codes = cs.comp_codes[20], .scales = cs.comp_scales[20] } };
         var a = dr.attentionArgs(e, ch, ring, comp, w.attention.sink, n);
         a.idx = dr.normalized_idx;
         a.pos = ch.vis;
         a.wbase = ch.groups;
         a.cbase = ch.gpos;
-        if (w.prebatch) try dr.precomputeHidden(e, n, steps);
-        for (0..steps + 1) |slot| {
-            const pos = dr.coord(.step);
-            try e.ops.copyRows(e.s, dr.coord(.rope) + slot * 8, block * 8, pos, 8, 8, n);
-            try e.ops.gatherRows(e.s, e.w.embed, e.c.vocab, dr.prev, dr.embedding, h_bytes, n, ch.invalid);
-            const predicted = dr.pred + slot * h_bytes;
-            if (w.prebatch) {
-                try dr.dflashNorm(e, dr.embedding, hidden, w.embed_norm, dr.inputs, hidden, n);
-            } else try dr.normalizedPair(e, predicted, block * hidden, w.hidden_norm, dr.embedding, hidden, w.embed_norm, n);
-            try dr.correctionLinear(e, .key, ch.y, n, slot);
-            try dr.finishKey(e, ch, w.attention, pos, n);
-            try e.ops.copyRows(e.s, dr.keys, hd * 2, dr.cache + slot * hd * 2, block * hd * 2, hd * 2, n);
-            if (slot == 0) continue;
-            try dr.correctionLinear(e, .query, ch.qa, n, slot);
-            try dr.finishQuery(e, ch, w.attention, pos, n);
-            try attn.sparseAttn(e.t, a);
-            try dr.correctionLinear(e, .block_gate, dr.gate_logits, n, slot);
-            try mx.run(dr.k.gated, e.s, n, heads, 128, 0, .{ ch.q, dr.cache, ch.o, dr.alive, w.block_rel_bias, w.block_sink, dr.gate_logits, w.block_gate_bias, ch.o, @as(i32, block), @as(i32, @intCast(slot)), @as(i32, 0) });
-            try projectOut(e, ch, w.attention, pos, n);
-            try dr.correctionLinear(e, .gate, dr.gate, n, slot);
-            try dr.correctionLinear(e, .up, dr.up, n, slot);
-            try dr.activate(e, n, 2560, false);
-            try e.blas.linearBf16ToF32(dr.act, w.down_proj, ch.pm, n, 2560, hidden);
-            try e.blas.addF32(ch.pm, ch.pa, n * hidden);
-            try e.gatherF32(ch.pa, ch.ga, n * hidden);
-            try e.ops.add2Bf16(e.s, ch.ga, ch.ga + n * hidden * 4, ch.x, n * hidden);
-            try e.ops.copyRows(e.s, predicted, block * h_bytes, dr.embedding, h_bytes, h_bytes, n);
-            try mx.run(dr.add, e.s, (n * hidden + 255) / 256, 1, 256, 0, .{ ch.x, dr.embedding, @as(u64, n * hidden) });
-            try Probe.check(dr.probe, .correction, slot - 1, ch.x, n * h_bytes);
-            const vocab = e.w.head.n;
-            try prompt.grouped(e, ch, n, &.{e.w.head}, &.{ch.x}, &.{hidden}, &.{dr.logits}, &.{vocab}, &.{.f32});
-            try mx.run(dr.k.top1, e.s, n, 1, 256, 0, .{ dr.logits, dr.best, @as(i32, @intCast(vocab)), @as(i32, @intCast(e.comm.rank)) });
-            try e.gatherF32(dr.best, dr.gathered, n * 4);
-            const ids = dr.result + (slot - 1) * 8;
-            const probs = dr.result + n * steps * 8 + (slot - 1) * 4;
-            try mx.run(dr.choose, e.s, 1, 1, 32, 0, .{ dr.gathered, dr.prev, ids, probs, @as(u32, @intCast(steps)), @as(u32, @intCast(n)) });
+        try e.blas.linearBf16(dr.inputs, w.attention.q_in, ch.qa, n, 2 * hidden, 1280);
+        try dr.finishQuery(e, ch, w.attention, pos, n);
+        try attn.sparseAttn(e.t, a);
+        if (w.prebatch) {
+            const gate_logits = dr.partial(.block_gate, slot, n);
+            try e.blas.linearBf16AccF32(dr.embedding, w.block_gate + heads * h_bytes, gate_logits, n, hidden, heads, 1);
+            try e.ops.toBf16(e.s, gate_logits, dr.gate_logits, n * heads);
+        } else try e.blas.linearBf16(dr.inputs, w.block_gate, dr.gate_logits, n, 2 * hidden, heads);
+        try mx.run(dr.k.gated, e.s, n, heads, 128, 0, .{ ch.q, dr.cache, ch.o, dr.alive, w.block_rel_bias, w.block_sink, dr.gate_logits, w.block_gate_bias, ch.o, @as(i32, block), @as(i32, @intCast(slot)), @as(i32, 0) });
+        try projectOut(e, ch, w.attention, pos, n);
+        if (w.prebatch) {
+            const off = 2560 * h_bytes;
+            try e.blas.linearBf16ToF32(dr.embedding, w.gate_proj + off, dr.gate, n, hidden, 2560);
+            try e.blas.linearBf16ToF32(dr.embedding, w.up_proj + off, dr.up, n, hidden, 2560);
+            try dr.k.siluMul(e.s, dr.gate, dr.up, dr.partial(.gate, slot, n), dr.partial(.up, slot, n), dr.act, n, 2560, false);
+        } else {
+            try e.blas.linearBf16(dr.inputs, w.gate_proj, dr.gate, n, 2 * hidden, 2560);
+            try e.blas.linearBf16(dr.inputs, w.up_proj, dr.up, n, 2 * hidden, 2560);
+            try dr.k.siluMul(e.s, dr.gate, dr.up, 0, 0, dr.act, n, 2560, false);
         }
-        try Probe.check(dr.probe, .tokens, 0, dr.result, n * steps * 8);
+        try e.blas.linearBf16ToF32(dr.act, w.down_proj, ch.pm, n, 2560, hidden);
+        try e.blas.addF32(ch.pm, ch.pa, n * hidden);
+        try e.gatherF32(ch.pa, ch.ga, n * hidden);
+        try e.ops.add2Bf16(e.s, ch.ga, ch.ga + n * hidden * 4, ch.x, n * hidden);
+        try e.ops.copyRows(e.s, predicted, block * h_bytes, dr.embedding, h_bytes, h_bytes, n);
+        try mx.run(dr.add, e.s, (n * hidden + 255) / 256, 1, 256, 0, .{ ch.x, dr.embedding, @as(u64, n * hidden) });
+        try Probe.check(dr.probe, .correction, slot - 1, ch.x, n * h_bytes);
+        const vocab = e.w.head.n;
+        try prompt.grouped(e, ch, n, &.{e.w.head}, &.{ch.x}, &.{hidden}, &.{dr.logits}, &.{vocab}, &.{.f32});
+        try mx.run(dr.k.top1, e.s, n, 1, 256, 0, .{ dr.logits, dr.best, @as(i32, @intCast(vocab)), @as(i32, @intCast(e.comm.rank)) });
+        try e.gatherF32(dr.best, dr.gathered, n * 4);
+        const k = slot - 1;
+        const out = dr.result;
+        try mx.run(dr.choose, e.s, 1, 1, 32, 0, .{ dr.gathered, dr.prev, out + k * 8, out + n * steps * 8 + k * 4, @as(u32, @intCast(steps)), @as(u32, @intCast(n)) });
     }
 
     fn body(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, cs: *const prompt.Caches, rings: []const u64, n: usize, steps: usize) !void {
-        try prompt.fill(e, ch.wlo, 0, 8);
-        try prompt.fill(e, dr.alive, 1, n);
-        try e.ops.copyRows(e.s, dr.coord(.ids), block * 8, dr.prev, 8, 8, n);
-        try dr.fusion(e, ch, n);
-        const comp = try dr.backbone(e, ch, cs, rings, n);
-        try dr.correction(e, ch, rings[36], comp, n, steps);
+        try dr.seed(e, ch, cs, rings, n, steps);
+        for (1..steps + 1) |j| try dr.step(e, ch, cs, rings[36], n, j, steps);
+        try Probe.check(dr.probe, .tokens, 0, dr.result, n * steps * 8);
         try e.d.check(e.d.api.cuMemcpyDtoHAsync_v2(dr.host_result.bytes.ptr, dr.result, n * steps * 12, e.s.handle), "cuMemcpyDtoHAsync");
     }
 
@@ -731,7 +733,10 @@ pub const Drafter = struct {
             if (s < 0 or s >= dr.slots or t < 0 or t >= e.c.vocab) return error.BadDraftPass;
             try dr.target.resolve(e, rd, @intCast(s), q);
         }
-        errdefer e.s.synchronize() catch {};
+        errdefer {
+            if (dr.side) |sd| sd.sync.s.synchronize() catch {};
+            e.s.synchronize() catch {};
+        }
         try dr.prepare(e, tokens, q0, slots);
         if (dr.use_graphs and dr.probe == null) {
             try dr.graphs.run(dr, e, ch, cs, rings, n, steps);
@@ -1012,7 +1017,7 @@ fn checkKernels(init: std.process.Init, root: []const u8, moe_path: []const u8, 
         try kernels.experts(s, w, r, x, ids, prob, 3, 3, act, 0, out);
         try c.check(try std.fmt.allocPrint(a, "R{d}_gate_up_bf16", .{r}), "bfloat16", &.{ r, 3, inter }, act);
         try c.check(try std.fmt.allocPrint(a, "R{d}_down_fp32", .{r}), "float32", &.{ r, hidden }, out);
-        try kernels.expertsGrouped(s, w, r, x, ids, prob, 3, 3, act, work, partial, 0, out);
+        try kernels.expertsGrouped(s, w, r, x, ids, prob, 3, 3, act, work, partial, 0, out, null);
         try c.check(try std.fmt.allocPrint(a, "R{d}_gate_up_bf16", .{r}), "bfloat16", &.{ r, 3, inter }, act);
         try c.check(try std.fmt.allocPrint(a, "R{d}_down_fp32", .{r}), "float32", &.{ r, hidden }, out);
     }
@@ -1077,6 +1082,7 @@ pub fn fixtureMain(init: std.process.Init) !u8 {
     defer ctx.deinit();
     const m = try @import("model.zig").Model.open(init.gpa, init.io, &ctx, .{
         .draft_kind = .dfly2,
+        .side = true,
         .model_dir = args[3],
         .cache_dir = args[4],
         .kit_dir = args[5],

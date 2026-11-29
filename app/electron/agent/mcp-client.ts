@@ -9,6 +9,12 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { detachedProcessGroup, terminateChildProcess } from './child-process-lifecycle'
 import { redactSecretValues } from './secret-detection'
 import { SECRET_MASK } from './security'
+import { connectMcpHttp, type McpHttpHostState } from './mcp-http-host'
+import { mcpHttpUrl } from './mcp-http-config'
+import type { McpHttpDeps } from './mcp-http'
+import { assertListPageBudget, redactMcpConfig } from './mcp-host-utils'
+import { refreshMcpCatalog, refreshMcpDiscovery, type McpDiscoveryScope } from './mcp-discovery'
+export { assertListPageBudget } from './mcp-host-utils'
 import type {
   McpPromptDefinition,
   McpResourceDefinition,
@@ -25,7 +31,6 @@ const MAX_LOG_LINES = 80
 const MAX_STARTUP_STDERR_BYTES = 64 * 1024
 // Cap *_list pagination so a server that returns a non-advancing or never-terminating
 // nextCursor can't wedge connect() in an unbounded request loop.
-const MAX_LIST_PAGES = 1000
 // Bound each complete frame and any unfinished stdout frame before JSON parsing.
 const MAX_STDOUT_BUFFER_BYTES = 8 * 1024 * 1024
 
@@ -37,7 +42,7 @@ interface PendingRequest {
   timer: ReturnType<typeof setTimeout>
 }
 
-interface ClientState {
+interface ClientState extends McpHttpHostState {
   config: McpServerConfig
   runtime: McpServerRuntime
   proc: ChildProcessWithoutNullStreams | null
@@ -52,6 +57,8 @@ interface ClientState {
 export class McpHost {
   private configs: McpServerConfig[] = []
   private clients = new Map<string, ClientState>()
+
+  constructor(private readonly httpDeps: McpHttpDeps = {}) {}
 
   setConfigs(configs: McpServerConfig[]) {
     this.configs = configs.map(normalizeServerConfig)
@@ -69,7 +76,7 @@ export class McpHost {
 
   snapshot(): McpSnapshot {
     const servers = this.configs.map((config) => ({
-      ...redactConfig(config),
+      ...redactMcpConfig(config),
       runtime: this.getRuntime(config),
     }))
     return {
@@ -94,7 +101,8 @@ export class McpHost {
     const fingerprint = mcpSpawnFingerprint(config)
     if (expectedFingerprint && fingerprint !== expectedFingerprint) throw new Error('MCP server configuration changed before launch.')
     if (!config.enabled) throw new Error(`${config.name} is disabled.`)
-    if (!config.command.trim()) throw new Error(`${config.name} needs a command.`)
+    if (config.transport !== 'streamable_http' && !config.command.trim()) throw new Error(`${config.name} needs a command.`)
+    if (config.transport === 'streamable_http') mcpHttpUrl(config.url, config.allowPrivateNetwork === true)
     const verified = await verifyConfiguredManifest(config)
     const current = this.assertConfigCurrent(id, fingerprint)
     if (mcpSignatureRequired(current) && !verified.ok) throw new Error(verified.error || `${current.name} requires a signed MCP manifest.`)
@@ -115,16 +123,16 @@ export class McpHost {
   async refresh(id: string): Promise<McpServerRuntime> {
     const state = this.clients.get(id)
     if (!state || state.runtime.status !== 'connected') return this.connect(id)
-    await this.refreshTools(state)
-    await this.refreshResources(state)
-    await this.refreshPrompts(state)
+    await refreshMcpDiscovery(state, this.httpDeps.discovery, (scope) => this.refreshCatalogs(state, scope))
     return state.runtime
   }
 
   async disconnect(id: string): Promise<McpServerRuntime> {
     const state = this.clients.get(id)
     if (!state) return this.defaultRuntime(id)
+    const closing = state.http?.close()
     this.stopState(state)
+    await closing
     state.runtime = {
       ...state.runtime,
       status: 'stopped',
@@ -137,17 +145,19 @@ export class McpHost {
     return state.runtime
   }
 
-  async callTool(callName: string, args: Record<string, any>): Promise<McpToolCallResult> {
+  async callTool(callName: string, args: Record<string, any>, signal?: AbortSignal): Promise<McpToolCallResult> {
     const tool = this.toolDefinitions().find((candidate) => candidate.callName === callName)
     if (!tool) throw new Error(`MCP tool not found: ${callName}`)
     const state = await this.ensureConnected(tool.serverId)
-    const result = await this.request(state, 'tools/call', { name: tool.name, arguments: args ?? {} }, 120_000)
+    const result = await this.request(state, 'tools/call', { name: tool.name, arguments: args ?? {} }, 120_000, signal)
     return formatToolResult(tool, result)
   }
 
   async shutdown() {
+    const closing = [...this.clients.values()].map((state) => state.http?.close())
     for (const state of this.clients.values()) this.stopState(state)
     this.clients.clear()
+    await Promise.allSettled(closing)
   }
 
   private async ensureConnected(id: string): Promise<ClientState> {
@@ -175,6 +185,7 @@ export class McpHost {
       config,
       runtime: this.defaultRuntime(config.id),
       proc: null,
+      http: null,
       buffer: '',
       decoder: new StringDecoder('utf8'),
       pending: new Map(),
@@ -235,6 +246,10 @@ export class McpHost {
     }
 
     const config = state.config
+    if (config.transport === 'streamable_http') return connectMcpHttp(state, this.httpDeps,
+      () => this.assertLaunchCurrent(state, fingerprint, generation),
+      () => refreshMcpDiscovery(state, this.httpDeps.discovery, (scope) => this.refreshCatalogs(state, scope)),
+      (message) => this.handleMessage(state, JSON.stringify(message)))
     let finishStartupStderr: (() => void) | undefined
     try {
       const provenance = await commandProvenance(config).catch(() => null)
@@ -283,10 +298,8 @@ export class McpHost {
         capabilities: isRecord(initialized?.capabilities) ? initialized.capabilities : {},
         serverInfo: isRecord(initialized?.serverInfo) ? initialized.serverInfo as { name?: string; version?: string } : null,
       }
-      this.notify(state, 'notifications/initialized')
-      await this.refreshTools(state)
-      await this.refreshResources(state)
-      await this.refreshPrompts(state)
+      await this.notify(state, 'notifications/initialized')
+      await refreshMcpDiscovery(state, this.httpDeps.discovery, (scope) => this.refreshCatalogs(state, scope))
       this.assertLaunchCurrent(state, fingerprint, generation)
       finishStartupStderr()
       state.runtime = {
@@ -308,7 +321,17 @@ export class McpHost {
     }
   }
 
-  private async refreshTools(state: ClientState) {
+  private async refreshCatalogs(state: ClientState, scope?: McpDiscoveryScope) {
+    await this.refreshTools(state, scope)
+    await this.refreshResources(state, scope)
+    await this.refreshPrompts(state, scope)
+  }
+
+  private refreshTools(state: ClientState, scope?: McpDiscoveryScope) { return refreshMcpCatalog(state, 'tools', this.httpDeps.discovery, scope, (active) => this.loadTools(state, active)) }
+  private refreshResources(state: ClientState, scope?: McpDiscoveryScope) { return refreshMcpCatalog(state, 'resources', this.httpDeps.discovery, scope, (active) => this.loadResources(state, active)) }
+  private refreshPrompts(state: ClientState, scope?: McpDiscoveryScope) { return refreshMcpCatalog(state, 'prompts', this.httpDeps.discovery, scope, (active) => this.loadPrompts(state, active)) }
+
+  private async loadTools(state: ClientState, scope?: McpDiscoveryScope) {
     if (!serverSupports(state, 'tools')) {
       state.runtime = { ...state.runtime, tools: [] }
       return
@@ -320,18 +343,21 @@ export class McpHost {
     let page = 0
     do {
       assertListPageBudget(state.config.name, 'tools/list', ++page, cursor, seenCursors)
-      const result = await this.request(state, 'tools/list', cursor ? { cursor } : undefined)
+      const result = await this.request(state, 'tools/list', cursor ? { cursor } : undefined, REQUEST_TIMEOUT_MS, scope?.signal,
+        scope ? (bytes) => scope.chargeBytes(bytes) : undefined)
       for (const tool of Array.isArray(result?.tools) ? result.tools : []) {
         const name = String(tool?.name ?? '').trim()
         if (!name) continue
-        tools.push(normalizeTool(state.config, tool, name, tools.length, usedCallNames))
+        const normalized = normalizeTool(state.config, tool, name, tools.length, usedCallNames)
+        scope?.retain(normalized)
+        tools.push(normalized)
       }
       cursor = typeof result?.nextCursor === 'string' && result.nextCursor ? result.nextCursor : undefined
     } while (cursor)
     state.runtime = { ...state.runtime, tools, lastError: null }
   }
 
-  private async refreshResources(state: ClientState) {
+  private async loadResources(state: ClientState, scope?: McpDiscoveryScope) {
     if (!serverSupports(state, 'resources')) {
       state.runtime = { ...state.runtime, resources: [] }
       return
@@ -342,17 +368,21 @@ export class McpHost {
     let page = 0
     do {
       assertListPageBudget(state.config.name, 'resources/list', ++page, cursor, seenCursors)
-      const result = await this.request(state, 'resources/list', cursor ? { cursor } : undefined)
+      const result = await this.request(state, 'resources/list', cursor ? { cursor } : undefined, REQUEST_TIMEOUT_MS, scope?.signal,
+        scope ? (bytes) => scope.chargeBytes(bytes) : undefined)
       for (const resource of Array.isArray(result?.resources) ? result.resources : []) {
         const normalized = normalizeMcpResource(state.config, resource, resources.length)
-        if (normalized) resources.push(normalized)
+        if (normalized) {
+          scope?.retain(normalized)
+          resources.push(normalized)
+        }
       }
       cursor = typeof result?.nextCursor === 'string' && result.nextCursor ? result.nextCursor : undefined
     } while (cursor)
     state.runtime = { ...state.runtime, resources, lastError: null }
   }
 
-  private async refreshPrompts(state: ClientState) {
+  private async loadPrompts(state: ClientState, scope?: McpDiscoveryScope) {
     if (!serverSupports(state, 'prompts')) {
       state.runtime = { ...state.runtime, prompts: [] }
       return
@@ -363,17 +393,28 @@ export class McpHost {
     let page = 0
     do {
       assertListPageBudget(state.config.name, 'prompts/list', ++page, cursor, seenCursors)
-      const result = await this.request(state, 'prompts/list', cursor ? { cursor } : undefined)
+      const result = await this.request(state, 'prompts/list', cursor ? { cursor } : undefined, REQUEST_TIMEOUT_MS, scope?.signal,
+        scope ? (bytes) => scope.chargeBytes(bytes) : undefined)
       for (const prompt of Array.isArray(result?.prompts) ? result.prompts : []) {
         const normalized = normalizeMcpPrompt(state.config, prompt, prompts.length)
-        if (normalized) prompts.push(normalized)
+        if (normalized) {
+          scope?.retain(normalized)
+          prompts.push(normalized)
+        }
       }
       cursor = typeof result?.nextCursor === 'string' && result.nextCursor ? result.nextCursor : undefined
     } while (cursor)
     state.runtime = { ...state.runtime, prompts, lastError: null }
   }
 
-  private request(state: ClientState, method: string, params?: Record<string, unknown>, timeoutMs = REQUEST_TIMEOUT_MS): Promise<any> {
+  private request(state: ClientState, method: string, params?: Record<string, unknown>, timeoutMs = REQUEST_TIMEOUT_MS, signal?: AbortSignal, onBytes?: (count: number) => void): Promise<any> {
+    if (state.http) {
+      const generation = state.generation
+      return state.http.request(method, params, timeoutMs, signal, onBytes).then((value) => {
+        if (state.generation !== generation) throw new Error('MCP configuration changed during the request.')
+        return value
+      })
+    }
     if (!state.proc || !state.proc.stdin.writable) return Promise.reject(new Error(`${state.config.name} is not running.`))
     const id = state.nextId++
     const message: Record<string, unknown> = { jsonrpc: '2.0', id, method }
@@ -389,6 +430,7 @@ export class McpHost {
   }
 
   private notify(state: ClientState, method: string, params?: Record<string, unknown>) {
+    if (state.http) return state.http.notify(method, params)
     if (!state.proc || !state.proc.stdin.writable) return
     const message: Record<string, unknown> = { jsonrpc: '2.0', method }
     if (params !== undefined) message.params = params
@@ -442,21 +484,27 @@ export class McpHost {
     }
 
     if (message.method === 'notifications/tools/list_changed') {
+      const generation = state.generation
       this.refreshTools(state).catch((error) => {
+        if (state.generation !== generation) return
         state.runtime = { ...state.runtime, lastError: error?.message ? String(error.message) : String(error) }
       })
       return
     }
 
     if (message.method === 'notifications/resources/list_changed') {
+      const generation = state.generation
       this.refreshResources(state).catch((error) => {
+        if (state.generation !== generation) return
         state.runtime = { ...state.runtime, lastError: error?.message ? String(error.message) : String(error) }
       })
       return
     }
 
     if (message.method === 'notifications/prompts/list_changed') {
+      const generation = state.generation
       this.refreshPrompts(state).catch((error) => {
+        if (state.generation !== generation) return
         state.runtime = { ...state.runtime, lastError: error?.message ? String(error.message) : String(error) }
       })
       return
@@ -522,6 +570,8 @@ export class McpHost {
 
   private stopState(state: ClientState) {
     state.generation++
+    void state.http?.close()
+    state.http = null
     this.rejectAll(state, new Error(`${state.config.name} stopped.`))
     state.connectPromise = null
     if (state.proc) {
@@ -540,33 +590,4 @@ function serverSupports(state: ClientState, key: 'tools' | 'resources' | 'prompt
   const capabilities = state.runtime.capabilities
   if (!capabilities) return false
   return isRecord(capabilities[key])
-}
-
-// Guards a paginated *_list loop: throws if a server exceeds the page cap or repeats a cursor it
-// already returned (a non-advancing cursor would otherwise loop forever). Call before each request
-// with the cursor that is ABOUT to be sent (undefined on the first page). `page` is 1-based.
-export function assertListPageBudget(
-  serverName: string,
-  method: string,
-  page: number,
-  cursor: string | undefined,
-  seenCursors: Set<string>,
-  maxPages: number = MAX_LIST_PAGES,
-): void {
-  if (page > maxPages) {
-    throw new Error(`${serverName} ${method} exceeded ${maxPages} pages of pagination.`)
-  }
-  if (cursor !== undefined) {
-    if (seenCursors.has(cursor)) {
-      throw new Error(`${serverName} ${method} returned a repeated pagination cursor.`)
-    }
-    seenCursors.add(cursor)
-  }
-}
-
-function redactConfig(config: McpServerConfig): McpServerConfig {
-  return {
-    ...config,
-    env: Object.fromEntries(Object.keys(config.env ?? {}).map((key) => [key, '[set]'])),
-  }
 }

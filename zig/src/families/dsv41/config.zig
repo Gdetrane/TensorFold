@@ -16,6 +16,8 @@ pub const DFlyConfig = struct {
 
     draft_top_k: usize,
     eps: f32,
+    hc_eps: f32,
+    hc_iters: usize,
 
     pub fn parse(gpa: std.mem.Allocator, text: []const u8) !DFlyConfig {
         const Correction = struct {
@@ -58,7 +60,7 @@ pub const DFlyConfig = struct {
             t.swiglu_limit != 10 or t.rms_norm_eps != 1e-20 or t.hc_mult != 4 or t.hc_sinkhorn_iters != 20 or t.hc_eps != 1e-6 or
             d.rope.theta != 160000 or d.rope.original_seq_len != 65536 or d.rope.factor != 16 or
             d.rope.beta_fast != 32 or d.rope.beta_slow != 1) return error.UnsupportedDFlyConfig;
-        return .{ .draft_top_k = k, .eps = t.rms_norm_eps };
+        return .{ .draft_top_k = k, .eps = t.rms_norm_eps, .hc_eps = t.hc_eps, .hc_iters = t.hc_sinkhorn_iters };
     }
 };
 

@@ -539,7 +539,7 @@ pub const Drafter = struct {
     }
 
     fn mixes(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, params: [3]u64, pre_in: u64, nw: u64, pre_out: u64, rows: usize) !void {
-        _ = try hc.hcPre2(e.t, ch.h, params[0], params[1], params[2], pre_in, dr.ones, dr.cfg.eps, e.c.hc_eps, e.c.hc_iters, ch.x, pre_out, ch.post, ch.comb, ch.part, null, null, rows, hidden);
+        _ = try hc.hcPre2(e.t, ch.h, params[0], params[1], params[2], pre_in, dr.ones, dr.cfg.eps, dr.cfg.hc_eps, dr.cfg.hc_iters, ch.x, pre_out, ch.post, ch.comb, ch.part, null, null, rows, hidden);
         try mx.run(dr.gain, e.s, hidden / 256, rows, 256, 0, .{ ch.x, nw, @as(u32, hidden) });
     }
 
@@ -873,6 +873,8 @@ fn checkKernels(init: std.process.Init, root: []const u8, moe_path: []const u8, 
 }
 
 pub fn fixtureMain(init: std.process.Init) !u8 {
+    // Track A exercises empty, padded and full sparse lists.
+    const cases = [_][2]usize{ .{ 1, 47 }, .{ 4, 47 }, .{ 2, 300 }, .{ 1, 2113 }, .{ 4, 2113 } };
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
     if (args.len == 5 and std.mem.eql(u8, args[1], "kernels")) return if (try checkKernels(init, args[2], args[3], args[4])) 0 else 1;
@@ -885,7 +887,8 @@ pub fn fixtureMain(init: std.process.Init) !u8 {
         const cfg = try C.parse(a, json);
         for (0..2) |rank| try weights.checkDFly(a, init.io, try std.fs.path.join(a, &.{ args[3], try std.fmt.allocPrint(a, "rank{d}.safetensors", .{rank}) }), @intCast(rank));
         var count: usize = 0;
-        for ([_]usize{ 47, 2113 }) |length| for ([_]usize{ 1, 4 }) |b| {
+        for (cases) |case| {
+            const b, const length = case;
             var arena = std.heap.ArenaAllocator.init(init.gpa);
             defer arena.deinit();
             const alloc = arena.allocator();
@@ -895,8 +898,8 @@ pub fn fixtureMain(init: std.process.Init) !u8 {
                 _ = try f.read(item.key_ptr.*, item.value_ptr.dtype, item.value_ptr.shape);
                 count += 1;
             }
-        };
-        std.debug.print("DFly2 config top_k={d} eps={e} valid TP2 shards=2 validated fixture tensors={d}\n", .{ cfg.draft_top_k, cfg.eps, count });
+        }
+        std.debug.print("DFly2 config top_k={d} eps={e} hc_eps={e} hc_iters={d} valid TP2 shards=2 validated fixture tensors={d}\n", .{ cfg.draft_top_k, cfg.eps, cfg.hc_eps, cfg.hc_iters, count });
         return 0;
     }
     if (args.len != 9 or !std.mem.eql(u8, args[1], "replay")) {
@@ -927,13 +930,14 @@ pub fn fixtureMain(init: std.process.Init) !u8 {
     });
     defer m.close();
     var passed = true;
-    for ([_]usize{ 47, 2113 }) |length| for ([_]usize{ 1, 4 }) |b| {
+    for (cases) |case| {
+        const b, const length = case;
         var arena = std.heap.ArenaAllocator.init(init.gpa);
         defer arena.deinit();
         const alloc = arena.allocator();
         const f = try Fixture.open(alloc, init.io, try std.fmt.allocPrint(alloc, "{s}/dfly2_e2e_fixture/B{d}_L{d}", .{ args[2], b, length }));
         if (!try replayFixture(m, f, b, length)) passed = false;
-    };
+    }
     return if (passed) 0 else 1;
 }
 

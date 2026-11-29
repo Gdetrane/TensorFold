@@ -1210,16 +1210,23 @@ pub const DFlyLoader = struct {
         return b.ptr;
     }
 
-    fn attention(l: DFlyLoader, corr: bool) !DFlyAttention {
-        // Q and K feed a second normalization. Reassemble their split-file rows
-        // so the 10240-term dot keeps the same accumulator as the trained projection.
+    fn correctionAttentionInput(l: DFlyLoader, comptime name: []const u8, rows: usize) !DenseWeight {
+        // Both Q/K paths use [out,10240] on device. A shard can split the MLP
+        // while storing one or both attention matrices in their original layout.
+        var buf: [160]u8 = undefined;
+        const fused = try std.fmt.bufPrint(&buf, "{s}{s}.{s}", .{ l.prefix, name, if (l.quant == .none) "weight" else "qweight" });
+        if (l.file.names.contains(fused)) return l.dense(name, rows, 10240);
         var joined = l;
         joined.prebatch = false;
+        return joined.projection(name, rows);
+    }
+
+    fn attention(l: DFlyLoader, corr: bool) !DFlyAttention {
         return .{
-            .q_in = if (corr) try joined.projection("q_in", 1280) else try l.dense("wq_a", 1280, 5120),
+            .q_in = if (corr) try l.correctionAttentionInput("q_in", 1280) else try l.dense("wq_a", 1280, 5120),
             .q_norm = try l.tensor("q_norm.weight", .bf16, &.{1280}),
             .wq_b = try l.dense("wq_b", 16384, 1280),
-            .kv_in = if (corr) try joined.projection("kv_in", 512) else try l.dense("wkv", 512, 5120),
+            .kv_in = if (corr) try l.correctionAttentionInput("kv_in", 512) else try l.dense("wkv", 512, 5120),
             .kv_norm = try l.tensor("kv_norm.weight", .bf16, &.{512}),
             .wo_a = try l.dense("wo_a", 4096, 4096),
             .wo_b = try l.dense("wo_b", 5120, 4096),
@@ -1294,13 +1301,13 @@ test "DFly shard metadata selects the BF16 or W8A16 dense tensors in each scope"
         \\{"__metadata__":{"model":"DFly2-B6","tp_rank":"0","tp_size":"2","split_wh_we":"false",
     ;
     const entries =
-        \\},"a.weight":{"dtype":"BF16","shape":[1,128],"data_offsets":[0,256]},
-        \\"a.qweight":{"dtype":"I8","shape":[1,128],"data_offsets":[256,384]},
-        \\"a.scale":{"dtype":"F32","shape":[1,1],"data_offsets":[384,388]}}
+        \\},"a.weight":{"dtype":"BF16","shape":[1,10240],"data_offsets":[0,20480]},
+        \\"a.qweight":{"dtype":"I8","shape":[1,10240],"data_offsets":[20480,30720]},
+        \\"a.scale":{"dtype":"F32","shape":[1,80],"data_offsets":[30720,31040]}}
     ;
     inline for (.{ QuantW8A16.none, QuantW8A16.hc_g128, QuantW8A16.all_g128 }) |mode| {
         const header = prefix ++ "\"quant_w8a16\":\"" ++ @tagName(mode) ++ "\"" ++ entries;
-        var file: [8 + header.len + 388]u8 = @splat(0);
+        var file: [8 + header.len + 31040]u8 = @splat(0);
         std.mem.writeInt(u64, file[0..8], header.len, .little);
         @memcpy(file[8..][0..header.len], header);
         try tmp.dir.writeFile(io, .{ .sub_path = "rank0.safetensors", .data = &file });
@@ -1309,10 +1316,13 @@ test "DFly shard metadata selects the BF16 or W8A16 dense tensors in each scope"
         try std.testing.expectEqual(mode, shard_file.quant_w8a16);
         var loader = DFlyLoader.init(&shard_file, null, null, &.{}, false);
         loader.prefix = "";
-        const correction = try loader.dense("a", 1, 128);
+        const correction = try loader.dense("a", 1, 10240);
         try std.testing.expectEqual(mode != .none, correction == .w8a16);
+        loader.split_file = true;
+        loader.prebatch = true;
+        try std.testing.expectEqual(correction, try loader.correctionAttentionInput("a", 1));
         loader.quant = mode.backbone();
-        const layer = try loader.dense("a", 1, 128);
+        const layer = try loader.dense("a", 1, 10240);
         try std.testing.expectEqual(mode == .all_g128, layer == .w8a16);
     }
     try std.testing.expectError(error.BadDFlyShard, shardLayout(a, prefix ++ "\"quant_w8a16\":\"hc_g128\",\"w8a16_group_size\":\"32\"}}", 0));

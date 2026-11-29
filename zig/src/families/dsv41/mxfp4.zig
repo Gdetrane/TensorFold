@@ -128,6 +128,7 @@ pub const Kernels = struct {
     top1: cuda.Function,
     silu_mul_add: cuda.Function,
     dflash_norm: cuda.Function,
+    correction_epilogue: cuda.Function,
 
     pub fn load(driver: *const cuda.Driver, moe_image: []const u8, attention_image: []const u8, w8_image: ?[]const u8) !Kernels {
         var moe = try cuda.Module.load(driver, moe_image);
@@ -150,6 +151,7 @@ pub const Kernels = struct {
             .fuse = try attn.function("tf_dfly_mtp_slot0_kernel"),
             .top1 = try attn.function("tf_dfly_argmax_lse_kernel"),
             .silu_mul_add = try attn.function("tf_dfly_silu_mul_add_kernel"),
+            .correction_epilogue = try attn.function("tf_dfly_correction_epilogue_kernel"),
             .dflash_norm = try attn.function("tf_dfly_dflash_rmsnorm_kernel"),
             .w8a16 = if (w8_image) |image| try W8A16Kernels.load(driver, image) else null,
         };

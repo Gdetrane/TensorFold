@@ -419,6 +419,19 @@ const Side = struct {
     blas: Blas,
 };
 
+// Q/K use the joined checkpoint rows in both modes. Save an accumulator per
+// warp lane, before the reduction in the full-width W8 kernel.
+const QkvPrebatch = struct {
+    kernel: cuda.Function,
+    q_lanes: u64, // [steps,n,1280,32]
+    kv_lanes: u64, // [steps+1,n,hd,32]
+
+    fn project(qk: QkvPrebatch, s: cuda.Stream, x: u64, weight: weights.DenseWeight, lanes: u64, out: u64, rows: usize, width: usize) !void {
+        const w = weight.w8a16;
+        try mx.run(qk.kernel, s, width / 4, (rows + 3) / 4, 128, 0, .{ x, w.qweight, w.scale, lanes, out, @as(i32, @intCast(rows)), @as(i32, @intCast(width)), @as(i32, @intCast(w.group_size)) });
+    }
+};
+
 pub const GroupedMoe = enum(u8) {
     off,
     on,
@@ -485,7 +498,8 @@ pub const Drafter = struct {
     side: ?Side = null,
     clip: cuda.Function,
     choose: cuda.Function,
-    add: cuda.Function,
+    step_overlap: bool = true,
+    qkv_prebatch: ?QkvPrebatch,
     target: Target,
     // Scratch independent of prompt/verify results. Large temporary linears and
     // mHC buffers borrow the idle chunk; rd.xc and rd.dfly_cidx remain live.
@@ -576,7 +590,11 @@ pub const Drafter = struct {
             .ones = ones,
             .clip = try glue.function("clip_picks"),
             .choose = try glue.function("choose_token"),
-            .add = try e.ops.family.function("tf_ds_add_bf16_kernel"),
+            .qkv_prebatch = if (w.prebatch and w.attention.q_in == .w8a16 and w.attention.kv_in == .w8a16) .{
+                .kernel = try k.attention.function("tf_dfly_correction_w8_half_kernel"),
+                .q_lanes = try a.take(steps_max * slots * 1280 * 32 * 4),
+                .kv_lanes = try a.take(r * hd * 32 * 4),
+            } else null,
             .target = try Target.init(e, a, slots),
             .slots = slots,
             .embedding = try a.take(r * h_bytes),
@@ -843,6 +861,10 @@ pub const Drafter = struct {
         for (split_projections) |p| {
             try dr.linearDense(e.s, e.blas, dr.normalized_h + n * h_bytes, p.matrix(&dr.w), dr.pre_h[@backingInt(p)], n * steps, hidden, p.width(), true);
         }
+        if (dr.qkv_prebatch) |qk| {
+            try qk.project(e.s, dr.normalized_h, dr.w.attention.kv_in, qk.kv_lanes, 0, n * (steps + 1), hd);
+            try qk.project(e.s, dr.normalized_h + n * h_bytes, dr.w.attention.q_in, qk.q_lanes, 0, n * steps, 1280);
+        }
     }
 
     fn partial(dr: *const Drafter, p: Projection, slot: usize, n: usize) u64 {
@@ -865,6 +887,20 @@ pub const Drafter = struct {
         if (timed) try dr.markFixed(e.s, .seed_end);
     }
 
+    fn stepMlp(dr: *const Drafter, s: cuda.Stream, blas: *const Blas, out: u64, n: usize, slot: usize) !void {
+        const w = dr.w;
+        if (w.prebatch) {
+            const gate_h = try dr.linearDenseAdd(s, blas, dr.embedding, w.gate_proj.embeddingHalf(2560, hidden), dr.partial(.gate, slot, n), dr.gate, n, hidden, 2560);
+            const up_h = try dr.linearDenseAdd(s, blas, dr.embedding, w.up_proj.embeddingHalf(2560, hidden), dr.partial(.up, slot, n), dr.up, n, hidden, 2560);
+            try dr.k.siluMul(s, dr.gate, dr.up, gate_h, up_h, dr.act, n, 2560, false);
+        } else {
+            try dr.linearDense(s, blas, dr.inputs, w.gate_proj, dr.gate, n, 2 * hidden, 2560, false);
+            try dr.linearDense(s, blas, dr.inputs, w.up_proj, dr.up, n, 2 * hidden, 2560, false);
+            try dr.k.siluMul(s, dr.gate, dr.up, 0, 0, dr.act, n, 2560, false);
+        }
+        try dr.linearDense(s, blas, dr.act, w.down_proj, out, n, 2560, hidden, true);
+    }
+
     fn step(dr: *Drafter, comptime timed: bool, e: *const Engine, ch: *const prompt.Chunk, cs: *const prompt.Caches, ring: u64, n: usize, slot: usize, steps: usize, segmented: bool) !void {
         const w = dr.w;
         if (timed and slot != 0) try dr.markStep(e.s, slot, .correction);
@@ -873,11 +909,22 @@ pub const Drafter = struct {
         try e.ops.gatherRows(e.s, e.w.embed, e.c.vocab, dr.prev, dr.embedding, h_bytes, n, ch.invalid);
         const predicted = dr.pred + slot * h_bytes;
         if (w.prebatch) {
-            try e.ops.copyRows(e.s, dr.normalized_h + slot * n * h_bytes, h_bytes, dr.inputs, 2 * h_bytes, h_bytes, n);
             try dr.dflashNorm(e, dr.embedding, hidden, w.embed_norm, dr.embedding, hidden, n);
-            try e.ops.copyRows(e.s, dr.embedding, h_bytes, dr.inputs + h_bytes, 2 * h_bytes, h_bytes, n);
+            if (dr.qkv_prebatch == null) {
+                try e.ops.copyRows(e.s, dr.normalized_h + slot * n * h_bytes, h_bytes, dr.inputs, 2 * h_bytes, h_bytes, n);
+                try e.ops.copyRows(e.s, dr.embedding, h_bytes, dr.inputs + h_bytes, 2 * h_bytes, h_bytes, n);
+            }
         } else try dr.normalizedPair(e, predicted, block * hidden, w.hidden_norm, dr.embedding, hidden, w.embed_norm, n);
-        try dr.linearDense(e.s, e.blas, dr.inputs, w.attention.kv_in, ch.y, n, 2 * hidden, hd, false);
+        const side = if (slot != 0 and dr.step_overlap) dr.side else null;
+        if (side) |sd| {
+            try sd.sync.fork.record(e.s);
+            try sd.sync.s.wait(sd.sync.fork);
+            try dr.stepMlp(sd.sync.s, &sd.blas, ch.pm, n, slot);
+            try sd.sync.join.record(sd.sync.s);
+        }
+        if (dr.qkv_prebatch) |qk| {
+            try qk.project(e.s, dr.embedding, w.attention.kv_in, qk.kv_lanes + slot * n * hd * 32 * 4, ch.y, n, hd);
+        } else try dr.linearDense(e.s, e.blas, dr.inputs, w.attention.kv_in, ch.y, n, 2 * hidden, hd, false);
         try dr.finishKey(e, ch, w.attention, pos, n);
         try e.ops.copyRows(e.s, dr.keys, hd * 2, dr.cache + slot * hd * 2, block * hd * 2, hd * 2, n);
         if (slot == 0) return;
@@ -887,7 +934,9 @@ pub const Drafter = struct {
         a.pos = ch.vis;
         a.wbase = ch.groups;
         a.cbase = ch.gpos;
-        try dr.linearDense(e.s, e.blas, dr.inputs, w.attention.q_in, ch.qa, n, 2 * hidden, 1280, false);
+        if (dr.qkv_prebatch) |qk| {
+            try qk.project(e.s, dr.embedding, w.attention.q_in, qk.q_lanes + (slot - 1) * n * 1280 * 32 * 4, ch.qa, n, 1280);
+        } else try dr.linearDense(e.s, e.blas, dr.inputs, w.attention.q_in, ch.qa, n, 2 * hidden, 1280, false);
         try dr.finishQuery(e, ch, w.attention, pos, n);
         try attn.sparseAttn(e.t, a);
         if (w.prebatch) {
@@ -897,21 +946,10 @@ pub const Drafter = struct {
         } else try e.blas.linearBf16(dr.inputs, w.block_gate, dr.gate_logits, n, 2 * hidden, heads);
         try mx.run(dr.k.gated, e.s, n, heads, 128, 0, .{ ch.q, dr.cache, ch.o, dr.alive, w.block_rel_bias, w.block_sink, dr.gate_logits, w.block_gate_bias, ch.o, @as(i32, block), @as(i32, @intCast(slot)), @as(i32, 0) });
         try dr.projectOut(e, ch, w.attention, pos, n);
-        if (w.prebatch) {
-            const gate_h = try dr.linearDenseAdd(e.s, e.blas, dr.embedding, w.gate_proj.embeddingHalf(2560, hidden), dr.partial(.gate, slot, n), dr.gate, n, hidden, 2560);
-            const up_h = try dr.linearDenseAdd(e.s, e.blas, dr.embedding, w.up_proj.embeddingHalf(2560, hidden), dr.partial(.up, slot, n), dr.up, n, hidden, 2560);
-            try dr.k.siluMul(e.s, dr.gate, dr.up, gate_h, up_h, dr.act, n, 2560, false);
-        } else {
-            try dr.linearDense(e.s, e.blas, dr.inputs, w.gate_proj, dr.gate, n, 2 * hidden, 2560, false);
-            try dr.linearDense(e.s, e.blas, dr.inputs, w.up_proj, dr.up, n, 2 * hidden, 2560, false);
-            try dr.k.siluMul(e.s, dr.gate, dr.up, 0, 0, dr.act, n, 2560, false);
-        }
-        try dr.linearDense(e.s, e.blas, dr.act, w.down_proj, ch.pm, n, 2560, hidden, true);
+        if (side) |sd| try e.s.wait(sd.sync.join) else try dr.stepMlp(e.s, e.blas, ch.pm, n, slot);
         try e.blas.addF32(ch.pm, ch.pa, n * hidden);
         try e.gatherF32(ch.pa, ch.ga, n * hidden);
-        try e.ops.add2Bf16(e.s, ch.ga, ch.ga + n * hidden * 4, ch.x, n * hidden);
-        try e.ops.copyRows(e.s, predicted, block * h_bytes, dr.embedding, h_bytes, h_bytes, n);
-        try mx.run(dr.add, e.s, (n * hidden + 255) / 256, 1, 256, 0, .{ ch.x, dr.embedding, @as(u64, n * hidden) });
+        try mx.run(dr.k.correction_epilogue, e.s, hidden / 256, n, 256, 0, .{ ch.ga, ch.ga + n * hidden * 4, predicted, ch.x, @as(i32, hidden), @as(i32, block * hidden) });
         try Probe.check(dr.probe, .correction, slot - 1, ch.x, n * h_bytes);
         if (timed) try dr.markStep(e.s, slot, .head);
         if (dr.fast_head) |*head| {
@@ -1260,7 +1298,19 @@ fn replayFixture(m: *@import("model.zig").Model, f: Fixture, b: usize, length: u
     defer dr.use_graphs = graphs;
     for (1..steps_max + 1) |steps| {
         dr.use_graphs = false;
-        try m.pass(anchors, pos, slots[0..b], steps, false);
+        {
+            // Compare the captured candidate with serial, full-width Q/K on
+            // the same resident weights, including every confidence bit.
+            const qk = dr.qkv_prebatch;
+            const overlap = dr.step_overlap;
+            defer dr.qkv_prebatch = qk;
+            defer dr.step_overlap = overlap;
+            if (graphs) {
+                dr.qkv_prebatch = null;
+                dr.step_overlap = false;
+            }
+            try m.pass(anchors, pos, slots[0..b], steps, false);
+        }
         const eager_ids = dr.drafts;
         const eager_probs = dr.confs;
         if (graphs) {

@@ -409,3 +409,77 @@ tf_dfly_dflash_rmsnorm_kernel(const __nv_bfloat16* x,const __nv_bfloat16* gain,_
         out[size_t(blockIdx.x)*ldo+c]=__float2bfloat16_rn(unit*w);
     }
 }
+
+// Resume the existing 10240-column W8 dot at its 5120-column tile boundary.
+// Each lane sums packets of 16 codes in order. Saving a reduced scalar would
+// move the warp shuffle tree before the embedding FMAs and change BF16 ties.
+struct alignas(16) CorrectionPacket { uint32_t words[4]; };
+
+template<int Rows, bool Finish>
+__device__ __forceinline__ void correction_half(const __nv_bfloat16* x, const int8_t* w,
+        const float* scales, float* lanes, __nv_bfloat16* out, int rows, int width, int group_size) {
+    constexpr int half_k = 5120;
+    const int lane = threadIdx.x % 32, channel = blockIdx.x * 4 + threadIdx.x / 32;
+    const int first = blockIdx.y * 4;
+    const int offset = Finish ? half_k : 0;
+    const int scale_shift = group_size == 32 ? 5 : 7;
+    const int scale_row = channel * (group_size ? ((2 * half_k) >> scale_shift) : 1);
+    float total[Rows] = {};
+    if constexpr (Finish) {
+#pragma unroll
+        for (int r = 0; r < Rows; ++r)
+            if (first + r < rows) total[r] = lanes[((first + r) * width + channel) * 32 + lane];
+    }
+    for (int col = lane * 16; col < half_k; col += 512) {
+        const auto codes = *reinterpret_cast<const CorrectionPacket*>(w + channel * 2 * half_k + offset + col);
+        const float scale = scales[scale_row + (group_size ? (offset + col) >> scale_shift : 0)];
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            if (first + r >= rows) continue;
+            const auto* input = reinterpret_cast<const CorrectionPacket*>(x + (first + r) * half_k + col);
+            float packet = 0.f;
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const auto values = input[h];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const uint32_t pair = values.words[j / 2];
+                    const float a = __bfloat162float(__ushort_as_bfloat16(uint16_t(pair >> (16 * (j % 2)))));
+                    const uint32_t word = codes.words[2 * h + j / 4];
+                    packet = __fmaf_rn(float(int8_t(word >> (8 * (j % 4)))), a, packet);
+                }
+            }
+            total[r] = __fmaf_rn(packet, scale, total[r]);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        if (first + r >= rows) break;
+        const int i = (first + r) * width + channel;
+        if constexpr (Finish) {
+            float v = total[r];
+#pragma unroll
+            for (int d = 16; d; d >>= 1) v += __shfl_down_sync(0xffffffff, v, d);
+            if (lane == 0) out[i] = __float2bfloat16_rn(v);
+        } else lanes[i * 32 + lane] = total[r];
+    }
+}
+
+// Grid (width/4, ceil(rows/4)), 128 threads. Q and KV widths are divisible by four.
+extern "C" __global__ void tf_dfly_correction_w8_half_kernel(const __nv_bfloat16* x, const int8_t* w,
+        const float* scales, float* lanes, __nv_bfloat16* out, int rows, int width, int group_size) {
+    if (!out) correction_half<4, false>(x, w, scales, lanes, out, rows, width, group_size);
+    else if (rows == 1) correction_half<1, true>(x, w, scales, lanes, out, rows, width, group_size);
+    else correction_half<4, true>(x, w, scales, lanes, out, rows, width, group_size);
+}
+
+// One grid row per stream. predicted points at this slot in [streams,6,hidden].
+extern "C" __global__ void tf_dfly_correction_epilogue_kernel(const float* g0, const float* g1,
+        const __nv_bfloat16* predicted, __nv_bfloat16* out, int width, int pred_stride) {
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= width) return;
+    const int i = blockIdx.y * width + col;
+    const __nv_bfloat16 sum = __float2bfloat16_rn(__fadd_rn(g0[i], g1[i]));
+    out[i] = __float2bfloat16_rn(__fadd_rn(__bfloat162float(sum),
+                                           __bfloat162float(predicted[blockIdx.y * pred_stride + col])));
+}

@@ -1,6 +1,7 @@
 // DFly2 TP2 MXFP4 kernel ABI. All pointers are device pointers, matrices are contiguous.
 // The three declarations below are the launch contract. One CTA computes eight output
-// channels for one route/row, with 256 threads. d=5120, inter=1152, topk=3 or 6.
+// channels for one route/row, with 256 threads. d=5120, inter=1152. Pass topk=3
+// for the DFly2 checkpoint (128 routed experts). The kernels also support topk=6.
 // gate_up grid=(ceil(inter/8),R*topk); down grid=(ceil(d/8),R);
 // linear grid=(ceil(n/8),M). For EACH launch pass 68*(K/32) dynamic shared bytes,
 // K=d/inter/k respectively. K must be divisible by 32. Compile with --ftz=false.
@@ -16,7 +17,9 @@
 // Down/linear codes [expert,n,K/2], scales [expert,n,K/32] (linear omits expert).
 // Full stripes follow one another in row-major order; store the last partial stripe
 // tightly (w2: 4 full stripes + 64 bytes, 36 scales/row). No padding between rows.
-// Byte c/2: low nibble for even c. Each entire buffer is contiguous across experts.
+// Checkpoint I8 codes are raw E2M1 pairs: low nibble for even c, high for odd c.
+// F8_E8M0 scale byte s scales 32 columns by 2^(s-127), including 0 -> 2^-127;
+// 255 denotes NaN. Each entire buffer is contiguous across experts.
 // BF16 x[R,d], int32 pick[R,route_stride], float route[R,route_stride]; use first
 // topk slots (route_stride may include the shared expert). gate_up writes BF16
 // act[R,topk,inter]. Project and evaluate SwiGLU in FP32, then cast once. down sums routed experts then adds

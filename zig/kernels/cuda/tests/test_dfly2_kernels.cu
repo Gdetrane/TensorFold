@@ -203,6 +203,19 @@ static void test_linear() {
     auto got = dst.read();
     require(got[0] == std::ldexp(1.f, -127) && got[1] == std::ldexp(1.f, 127) && std::isnan(got[2]),
             "E8M0 0,254,255");
+    // Track A's first checkpoint byte is 0x93 with scale 0x79. Select each nibble in turn.
+    Vec<B> selectors(2 * 32, B(0.f));
+    selectors[0] = selectors[32 + 1] = B(1.f);
+    Vec<uint8_t> first_group(16, 0);
+    first_group[0] = 0x93;
+    Device<B> inputs(selectors);
+    Device<uint8_t> packed(first_group), exponent(Vec<uint8_t>{0x79});
+    Device<float> decoded(2);
+    replay([&] {
+        tf_mxfp4_linear_kernel<<<dim3(1, 2), 256, 68, stream>>>(inputs.p, packed.p, exponent.p, decoded.p,
+                                                               32, 1, 1);
+    });
+    require(decoded.read() == Vec<float>{0.0234375f, -0.0078125f}, "checkpoint E2M1 pair 0x93 at scale 0x79");
     // 32 x 2^127 activations, weight 6 x 2^-127. Applying the tiny group scale
     // after an ordinary FP32 dot would already have overflowed the accumulator.
     a.write(Vec<B>(32, B(0x1p127f)));
@@ -587,16 +600,26 @@ static void test_fixtures(const std::string& root) {
     Device<B> cache(load<B>(attn + "cache", 2 * 6 * 512));
     Device<float> rel(load<float>(attn + "rel_bias", 32 * 16)), bs(load<float>(attn + "block_sink", 32)),
         bias(load<float>(attn + "gate_bias", 32 * 16));
-    for (int slot = 1; slot <= 5; ++slot) {
-        std::string prefix = attn + "k" + std::to_string(slot - 1) + "_";
+    for (int proposal = 0; proposal < 5; ++proposal) {
+        const int slot_s = proposal + 1;
+        std::string prefix = attn + "k" + std::to_string(proposal) + "_";
         Device<B> query(load<B>(prefix + "q", 2 * 32 * 512)), ctx(load<B>(prefix + "ctx", query.n)),
             logits(load<B>(prefix + "gate_logits", 2 * 32)), out(query.n);
-        replay([&] {
+        auto launch = [&] {
             tf_dfly_gated_block_attn_kernel<<<dim3(2, 32), 128, 0, stream>>>(
-                query.p, cache.p, ctx.p, alive.p, rel.p, bs.p, logits.p, bias.p, out.p, 6, slot, 0);
-        });
-        compare("PyTorch gated slot " + std::to_string(slot), out.read(),
-                as_double(load<B>(prefix + "out", query.n)), 1e-2);
+                query.p, cache.p, ctx.p, alive.p, rel.p, bs.p, logits.p, bias.p, out.p, 6, slot_s, 0);
+        };
+        auto expected = as_double(load<B>(prefix + "out", query.n));
+        replay(launch);
+        compare("PyTorch gated slot " + std::to_string(slot_s), out.read(), expected, 1e-2);
+        if (slot_s == 5) {
+            auto masked = rel.read();
+            for (int h = 0; h < 32; ++h)
+                masked[h * 16 + slot_s] = -INFINITY; // j=0 is the only key at this distance.
+            rel.write(masked);
+            replay(launch);
+            negative("omitted anchor at slot 5", max_diff(out.read(), expected));
+        }
     }
 }
 

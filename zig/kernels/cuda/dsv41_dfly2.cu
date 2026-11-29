@@ -8,8 +8,9 @@
 // gated: grid=(N,32), block=128. q,ctx_read,out BF16[N,32,512], cache
 // BF16[N,max_slots,512], alive u8[N], rel_bias,gate_bias float[32,16],
 // sink float[32], gate_logits[N,32] (gate_f32=0 BF16, 1 FP32).
-// slot_k is a physical slot, 0..5, max_slots>slot_k. Track A P0 maps proposal
-// step k to physical k+1 with the anchor cached at 0. Out may alias ctx_read.
+// Caller seeds cache[:,0] with the key derived from H[:,0] and E(anchor).
+// Proposal step k=0..4 passes physical slot_s=k+1 (1..5), max_slots>slot_s.
+// Attend to j=0..slot_s with rel_bias[h,slot_s-j] and gate_bias[h,slot_s]. Out may alias ctx_read.
 // mtp: grid=(ceil(d/256),N), block=256. e BF16[N,6,d] in-place, f BF16[N,d],
 // gate BF16[d]; d=5120. Round product before add as in MTPFusion.forward.
 // argmax: grid=(N), block=256. logits float[N,local_vocab], local_vocab=64640.
@@ -34,7 +35,7 @@ __global__ void tf_dfly_gated_block_attn_kernel(const __nv_bfloat16* q, const __
                                                 const __nv_bfloat16* ctx_read, const uint8_t* alive,
                                                 const float* rel_bias, const float* sink,
                                                 const void* gate_logits, const float* gate_bias,
-                                                __nv_bfloat16* out, int32_t max_slots, int32_t slot_k,
+                                                __nv_bfloat16* out, int32_t max_slots, int32_t slot_s,
                                                 int32_t gate_f32);
 __global__ void tf_dfly_mtp_slot0_kernel(__nv_bfloat16* e, const __nv_bfloat16* f, const __nv_bfloat16* gate,
                                          int32_t d);
@@ -58,17 +59,17 @@ __device__ __forceinline__ float warp_max(float x) {
 }
 
 // One warp per key, 16 coalesced reads per lane. q is already RoPE-transformed.
-__device__ __forceinline__ void block_logits(const __nv_bfloat16* q, const __nv_bfloat16* keys, int count,
+__device__ __forceinline__ void block_logits(const __nv_bfloat16* q, const __nv_bfloat16* keys, int last_slot,
                                              float* logits, const float* rel_bias) {
     int lane = threadIdx.x % 32;
-    for (int j = threadIdx.x / 32; j < count; j += 4) {
+    for (int j = threadIdx.x / 32; j <= last_slot; j += 4) {
         float dot = 0.f;
 #pragma unroll
         for (int d = lane; d < hd; d += 32)
             dot = fmaf(__bfloat162float(q[d]), __bfloat162float(keys[j * hd + d]), dot);
         dot = warp_sum(dot) * 0x1.6a09e6p-5f;
         if (lane == 0)
-            logits[j] = rel_bias ? dot + rel_bias[count - 1 - j] : dot;
+            logits[j] = rel_bias ? dot + rel_bias[last_slot - j] : dot;
     }
     __syncthreads();
 }
@@ -83,7 +84,7 @@ extern "C" __global__ void __launch_bounds__(128)
     int base = ((row * 2 + head / 16) * splits) * 16 + head % 16;
     const __nv_bfloat16* keys = kv_blk + (row / 6) * 6 * 512;
     __shared__ float block[6], part[32], inv;
-    dfly::block_logits(q + qbase, keys, 6, block, nullptr);
+    dfly::block_logits(q + qbase, keys, 5, block, nullptr);
     if (lane < 32) {
         float mass = lane < splits ? pl[base + lane * 16] : 0.f;
         float m = mass > 0.f ? pm[base + lane * 16] : -CUDART_INF_F;
@@ -115,28 +116,28 @@ extern "C" __global__ void __launch_bounds__(128)
     tf_dfly_gated_block_attn_kernel(const __nv_bfloat16* q, const __nv_bfloat16* cache,
                                     const __nv_bfloat16* ctx_read, const uint8_t* alive, const float* rel_bias,
                                     const float* sink, const void* gate_logits, const float* gate_bias,
-                                    __nv_bfloat16* out, int32_t max_slots, int32_t slot_k, int32_t gate_f32) {
+                                    __nv_bfloat16* out, int32_t max_slots, int32_t slot_s, int32_t gate_f32) {
     int row = blockIdx.x, head = blockIdx.y, h = row * 32 + head, lane = threadIdx.x;
     const __nv_bfloat16* keys = cache + row * max_slots * 512;
     __shared__ float weights[6], gate;
-    dfly::block_logits(q + h * 512, keys, slot_k + 1, weights, rel_bias + head * 16);
+    dfly::block_logits(q + h * 512, keys, slot_s, weights, rel_bias + head * 16);
     if (lane < 32) {
-        float b = lane <= slot_k ? weights[lane] : -CUDART_INF_F;
+        float b = lane <= slot_s ? weights[lane] : -CUDART_INF_F;
         float peak = dfly::warp_max(fmaxf(b, sink[head]));
         float w = expf(b - peak);
         float total = dfly::warp_sum(w) + expf(sink[head] - peak);
-        if (lane <= slot_k)
+        if (lane <= slot_s)
             weights[lane] = w / total;
         if (lane == 0) {
             float g = gate_f32 ? static_cast<const float*>(gate_logits)[h]
                                : __bfloat162float(static_cast<const __nv_bfloat16*>(gate_logits)[h]);
-            gate = tanhf(g + gate_bias[head * 16 + slot_k]);
+            gate = tanhf(g + gate_bias[head * 16 + slot_s]);
         }
     }
     __syncthreads();
     for (int d = lane; d < 512; d += 128) {
         float raw = 0.f;
-        for (int j = 0; j <= slot_k; ++j)
+        for (int j = 0; j <= slot_s; ++j)
             raw = fmaf(weights[j], __bfloat162float(keys[j * 512 + d]), raw);
         float ctx = alive[row] ? __bfloat162float(ctx_read[h * 512 + d]) : 0.f;
         out[h * 512 + d] = __float2bfloat16_rn(fmaf(raw, gate, ctx));

@@ -1,5 +1,7 @@
 // nvcc -O3 --ftz=false -std=c++17 -arch=sm_75 test_dfly2_kernels.cu -o /tmp/test_dfly2
 // /tmp/test_dfly2                        # deterministic FP64 oracles, graph replay
+// /tmp/test_dfly2 --moe-parity           # full TP2 shapes, bitwise CPU and solo oracles
+// /tmp/test_dfly2 --moe-profile BASE/cubins  # paired one- and three-layer graphs plus stage timings
 // /tmp/test_dfly2 --fixtures DIR [BASE/cubins]  # Track A goldens and optional exact frozen gate comparison
 // /tmp/test_dfly2 --bench-grouped       # paired CUDA graph medians at R=6,24; uniform and Zipf(1)
 // /tmp/test_dfly2 --compare BASE/cubins # alternate frozen and compiled kernels with the same descriptor ABI
@@ -277,17 +279,18 @@ struct GroupBuffers {
     Device<float> partial;
     GroupBuffers(int pairs, int d)
         : work(mxfp4::group_workspace_bytes(pairs) / sizeof(int32_t)), partial(pairs * d) {}
-    void run(const B *x, const uint8_t *gu, const uint8_t *gs, const uint8_t *down, const uint8_t *ds,
-             const int32_t *ids, const float *weights, const void *shared, int shared_f32, B *act, float *out,
-             int rows, int d, int inter, int topk, int stride) {
+    void run(const B* x, const uint8_t* gu, const uint8_t* gs, const uint8_t* down, const uint8_t* ds,
+             const int32_t* ids, const float* weights, const void* shared, int shared_f32, B* act, float* out, int rows,
+             int d, int inter, int topk, int stride) {
         int pairs = rows * topk;
-        tf_mxfp4_group_pairs_kernel<<<1, 256, 0, stream>>>(ids, work.p, rows, topk, stride);
-        tf_mxfp4_moe_grouped_gate_up_kernel<<<dim3((inter + 31) / 32, pairs), 256, mxfp4::gate_shared_bytes(d), stream>>>(
-            x, gu, gs, work.p, act, d, inter, topk);
-        tf_mxfp4_moe_grouped_down_kernel<<<dim3((d + 31) / 32, pairs), 256, 4 * 68 * (inter / 32), stream>>>(
+        tf_mxfp4_moe_prepare_kernel<<<1 + (rows * (d / 8) + 255) / 256, 256, 0, stream>>>(
+            ids, work.p, rows, topk, stride, x, reinterpret_cast<uint4*>(partial.p), d);
+        tf_mxfp4_moe_cached_gate_up_kernel<<<dim3((inter + 3) / 4, std::min(pairs, 8)), 256, 0, stream>>>(
+            reinterpret_cast<const uint32_t*>(partial.p), gu, gs, work.p, act, d, inter, topk, pairs);
+        tf_mxfp4_moe_grouped_down_kernel<<<dim3((d + 31) / 32, pairs), 256, 4 * 64 * (inter / 32), stream>>>(
             act, down, ds, work.p, partial.p, d, inter);
-        tf_mxfp4_moe_reduce_kernel<<<dim3((d + 255) / 256, rows), 256, 0, stream>>>(
-            partial.p, weights, shared, out, d, topk, stride, shared_f32);
+        tf_mxfp4_moe_reduce_kernel<<<dim3((d + 255) / 256, rows), 256, 0, stream>>>(partial.p, weights, shared, out, d,
+                                                                                    topk, stride, shared_f32);
     }
 };
 
@@ -402,39 +405,49 @@ static void test_dflash_rms() {
 }
 
 static void test_buckets() {
-    constexpr int r = 96, k = 6, pairs = r * k, stride = k + 1;
-    Device<int32_t> pick(r * stride), work(2 * pairs);
-    for (int routing = 0; routing < 3; ++routing) {
-        Vec<int32_t> ids(r * stride, 128);
-        for (int p = 0; p < pairs; ++p)
-            ids[(p / k) * stride + p % k] = routing == 0 ? 127 : routing == 1 ? p % 128 : (31 * p + 7) % 37;
-        pick.write(ids);
-        replay([&] { tf_mxfp4_group_pairs_kernel<<<1, 256, 0, stream>>>(pick.p, work.p, r, k, stride); });
-        auto packed = work.read();
-        Vec<int> seen(pairs);
-        bool empty = false, valid = true;
-        for (int tile = 0; tile < pairs; ++tile) {
-            int desc = packed[tile], len = (desc >> 8) & 7, start = desc >> 11;
-            if (!desc) {
-                empty = true;
-                continue;
-            }
-            if (empty || len < 1 || len > 4 || start < 0 || start + len > pairs) {
-                valid = false;
-                break;
-            }
-            for (int i = start; i < start + len; ++i) {
-                int p = packed[pairs + i];
-                if (p < 0 || p >= pairs) {
+    for (int r : {6, 12, 24, 96}) {
+        int k = r == 96 ? 6 : 3, pairs = r * k, stride = k + 1;
+        Device<int32_t> pick(r * stride), work(2 * pairs);
+        cudaGraph_t graph;
+        cudaGraphExec_t exec;
+        CU(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+        tf_mxfp4_group_pairs_kernel<<<1, 256, 0, stream>>>(pick.p, work.p, r, k, stride);
+        CU(cudaStreamEndCapture(stream, &graph));
+        CU(cudaGraphInstantiate(&exec, graph, 0));
+        for (int routing : {1, 0, 2}) {
+            Vec<int32_t> ids(r * stride, 128);
+            for (int p = 0; p < pairs; ++p)
+                ids[(p / k) * stride + p % k] = routing == 0 ? 127 : routing == 1 ? p % 128 : (31 * p + 7) % 37;
+            pick.write(ids);
+            CU(cudaGraphLaunch(exec, stream));
+            auto packed = work.read();
+            Vec<int> seen(pairs);
+            bool empty = false, valid = true;
+            for (int tile = 0; tile < pairs; ++tile) {
+                int desc = packed[tile], len = (desc >> 8) & 7, start = desc >> 11;
+                if (!desc) {
+                    empty = true;
+                    continue;
+                }
+                if (empty || len < 1 || len > 4 || start < 0 || start + len > pairs) {
                     valid = false;
                     break;
                 }
-                ++seen[p];
-                valid &= ids[(p / k) * stride + p % k] == (desc & 127);
+                for (int i = start; i < start + len; ++i) {
+                    int p = packed[pairs + i];
+                    if (p < 0 || p >= pairs) {
+                        valid = false;
+                        break;
+                    }
+                    ++seen[p];
+                    valid &= ids[(p / k) * stride + p % k] == (desc & 127);
+                }
             }
+            require(valid && std::all_of(seen.begin(), seen.end(), [](int n) { return n == 1; }),
+                    "complete expert buckets");
         }
-        require(valid && std::all_of(seen.begin(), seen.end(), [](int n) { return n == 1; }),
-                "complete expert buckets");
+        CU(cudaGraphExecDestroy(exec));
+        CU(cudaGraphDestroy(graph));
     }
 }
 
@@ -1317,6 +1330,296 @@ static void bench_grouped(const BaselineImage* baseline = nullptr, bool gate_onl
     CU(cudaEventDestroy(end));
 }
 
+// Three independent rank-local layers. Compact only the expert IDs that were
+// drawn so the three disjoint weight banks fit alongside a desktop GPU session.
+struct MoeEntries {
+    bool transposed;
+    const void *bucket, *gate, *down, *group_gate, *group_down, *reduce;
+    MoeEntries(const BaselineImage* image, bool cached) : transposed(cached) {
+#define ENTRY(member, name) member = image ? (const void*)image->get(#name) : (const void*)name
+        if (cached) {
+            ENTRY(bucket, tf_mxfp4_moe_prepare_kernel);
+            ENTRY(group_gate, tf_mxfp4_moe_cached_gate_up_kernel);
+        } else {
+            ENTRY(bucket, tf_mxfp4_group_pairs_kernel);
+            ENTRY(group_gate, tf_mxfp4_moe_grouped_gate_up_kernel);
+        }
+        ENTRY(gate, tf_mxfp4_moe_gate_up_kernel);
+        ENTRY(down, tf_mxfp4_moe_down_kernel);
+        ENTRY(group_down, tf_mxfp4_moe_grouped_down_kernel);
+        ENTRY(reduce, tf_mxfp4_moe_reduce_kernel);
+#undef ENTRY
+    }
+};
+
+static Vec<int32_t> draw_routes(int rows, bool clustered, int seed) {
+    constexpr int k = 3, stride = 4;
+    Vec<int32_t> ids(rows * stride, 128);
+    Vec<double> masses(128);
+    for (int e = 0; e < 128; ++e)
+        masses[e] = clustered ? std::pow(1. + e, -1.2) : 1.;
+    std::discrete_distribution<int> draw(masses.begin(), masses.end());
+    std::mt19937 gen(seed);
+    for (int r = 0; r < rows; ++r) {
+        int* first = ids.data() + r * stride;
+        int keep = clustered && r % 6 ? 1 + ((r + seed) % 2) : 0;
+        int start = gen() % k;
+        for (int j = 0; j < k; ++j) {
+            if (j < keep)
+                first[j] = first[-stride + (start + j) % k];
+            else
+                do {
+                    first[j] = draw(gen);
+                } while (std::find(first, first + j, first[j]) != first + j ||
+                         (keep && std::find(first - stride, first - stride + k, first[j]) != first - stride + k));
+        }
+    }
+    return ids;
+}
+
+// Repeat eight distinct channels per expert so the scalar CPU oracle can cover
+// every output of a full TP2 layer quickly. The timing benchmark exercises the full packed channel layout.
+static Vec<uint8_t> expand_channels(const Vec<uint8_t>& packed, int experts, int channels) {
+    size_t tile = packed.size() / experts;
+    Vec<uint8_t> result(tile * experts * (channels / 8));
+    for (int e = 0; e < experts; ++e)
+        for (int c = 0; c < channels; c += 8)
+            std::copy_n(packed.data() + e * tile, tile, result.data() + (e * channels + c) / 8 * tile);
+    return result;
+}
+
+static float down_reference(const B* x, const double* weights, int width) {
+    float lanes[32]{};
+    for (int g = 0; g < width / 32; ++g) {
+        float words[4]{};
+        for (int j = 0; j < 32; ++j) {
+            int i = 32 * g + j;
+            words[j / 8] = std::fma(float(x[i]), float(weights[i]), words[j / 8]);
+        }
+        lanes[g % 32] += (words[0] + words[1]) + (words[2] + words[3]);
+    }
+    for (int delta = 16; delta; delta /= 2)
+        for (int i = 0; i < delta; ++i)
+            lanes[i] += lanes[i + delta];
+    return lanes[0];
+}
+
+static void test_moe_parity() {
+    constexpr int rows = 24, d = 5120, inter = 1152, k = 3, stride = 4;
+    for (bool clustered : {false, true}) {
+        auto ids = draw_routes(rows, clustered, 764);
+        int experts = 0;
+        Vec<int> remap(128, -1);
+        for (int& e : ids)
+            if (e < 128) {
+                if (remap[e] < 0)
+                    remap[e] = experts++;
+                e = remap[e];
+            }
+        Pack gu(experts * 8, d, 2, 119), down(experts * 8, inter, 1, 120);
+        Device<uint8_t> gc(expand_channels(gu.code, experts, inter)), gs(expand_channels(gu.scale, experts, inter));
+        Device<uint8_t> dc(expand_channels(down.code, experts, d)), ds(expand_channels(down.scale, experts, d));
+        Vec<B> input(rows * d), reference_act(rows * k * inter);
+        // Bounded dyadic inputs exercise an independent sequential FP32 gate/up oracle.
+        for (auto& v : input)
+            v = B((int(rng() % 255) - 127) / 128.f);
+        Vec<float> weights(rows * stride), shared(rows * d), reference_out(rows * d);
+        for (float& v : weights)
+            v = uniform(0.75f);
+        for (float& v : shared)
+            v = uniform(.25f);
+        for (int r = 0; r < rows; ++r) {
+            float output[8]{};
+            for (int slot = 0; slot < k; ++slot) {
+                int e = ids[r * stride + slot];
+                B* a = reference_act.data() + (r * k + slot) * inter;
+                for (int c = 0; c < 8; ++c) {
+                    float gate = 0, up = 0;
+                    const double* w = gu.weights.data() + (e * 8 + c) * 2 * d;
+                    for (int i = 0; i < d; ++i) {
+                        gate = std::fma(float(input[r * d + i]), float(w[i]), gate);
+                        up = std::fma(float(input[r * d + i]), float(w[d + i]), up);
+                    }
+                    gate = std::min(gate, 10.f);
+                    a[c] = B(gate / (1.f + std::exp(-gate)) * std::clamp(up, -10.f, 10.f));
+                }
+                for (int i = 8; i < inter; ++i)
+                    a[i] = a[i % 8];
+                for (int c = 0; c < 8; ++c) {
+                    float v = down_reference(a, down.weights.data() + (e * 8 + c) * inter, inter);
+                    output[c] = std::fma(v, weights[r * stride + slot], output[c]);
+                }
+            }
+            for (int c = 0; c < d; ++c)
+                reference_out[r * d + c] = output[c % 8] + shared[r * d + c];
+        }
+        Device<B> x(input), act(reference_act.size());
+        Device<float> route(weights), residual(shared), out(reference_out.size());
+        Device<int> pick(ids);
+        GroupBuffers buffers(rows * k, d);
+        Vec<float> solo;
+        Vec<B> solo_act;
+        for (int batch : {1, 6, 12, 24})
+            for (bool grouped : {false, true}) {
+                replay([&] {
+                    CU(cudaMemsetAsync(out.p, 0xa5, out.n * sizeof(float), stream));
+                    CU(cudaMemsetAsync(act.p, 0xa5, act.n * sizeof(B), stream));
+                    for (int r = 0; r < rows; r += batch) {
+                        B *input_row = x.p + r * d, *a = act.p + r * k * inter;
+                        int* id = pick.p + r * stride;
+                        float *w = route.p + r * stride, *res = residual.p + r * d, *y = out.p + r * d;
+                        if (grouped)
+                            buffers.run(input_row, gc.p, gs.p, dc.p, ds.p, id, w, res, 1, a, y, batch, d, inter, k,
+                                        stride);
+                        else {
+                            tf_mxfp4_moe_gate_up_kernel<<<dim3(inter / 8, batch * k), 256, 68 * (d / 32), stream>>>(
+                                input_row, gc.p, gs.p, id, a, d, inter, k, stride);
+                            tf_mxfp4_moe_down_kernel<<<dim3(d / 8, batch), 256, 68 * (inter / 32), stream>>>(
+                                a, dc.p, ds.p, id, w, res, y, d, inter, k, stride, 1);
+                        }
+                    }
+                });
+                auto got = out.read();
+                auto activation = act.read();
+                std::string label = (clustered ? "clustered" : "uniform") +
+                                    std::string(grouped ? " grouped R" : " ungrouped R") + std::to_string(batch);
+                if (batch == 1 && !grouped) {
+                    bits(label + " CPU FP32 gate", activation, reference_act);
+                    bits(label + " CPU FP32 output", got, reference_out);
+                    solo = got;
+                    solo_act = activation;
+                } else {
+                    bits(label + " solo gate", activation, solo_act);
+                    bits(label + " solo output", got, solo);
+                }
+            }
+    }
+}
+
+static void bench_moe_layers(const BaselineImage& baseline, const BaselineImage* candidate, bool profile) {
+    constexpr int d = 5120, inter = 1152, k = 3, stride = 4, layers = 3;
+    MoeEntries old(&baseline, false), next(candidate, true);
+    enum Stage { gate_up, project_down, prepare, grouped_gate, grouped_down, reduce, stage_count };
+    for (int rows : {6, 24})
+        for (bool clustered : {false, true}) {
+            Vec<int32_t> ids;
+            int bases[layers], total = 0, tiles[layers];
+            for (int l = 0; l < layers; ++l) {
+                auto picks = draw_routes(rows, clustered, 513 + l);
+                Vec<int> hist(128), remap(128);
+                for (int e : picks)
+                    if (e < 128)
+                        ++hist[e];
+                bases[l] = total;
+                tiles[l] = 0;
+                for (int e = 0; e < 128; ++e)
+                    if (hist[e]) {
+                        remap[e] = total++ - bases[l];
+                        tiles[l] += (hist[e] + 3) / 4;
+                    }
+                for (int e : picks)
+                    ids.push_back(e == 128 ? e : remap[e]);
+            }
+            size_t matrix = size_t(d) * inter;
+            Device<uint8_t> gu(total * matrix), gs(gu.n / 16), down(gu.n / 2), ds(gu.n / 32);
+            bench_bytes(gu, 0, 255);
+            bench_bytes(gs, 117, 7);
+            bench_bytes(down, 0, 255);
+            bench_bytes(ds, 117, 7);
+            Device<int32_t> pick(ids);
+            Device<B> x(bf_random(layers * rows * d, 1.f)), act(rows * k * inter);
+            Device<float> route(Vec<float>(rows * stride, 1.f / k)), shared(Vec<float>(rows * d, .125f)), out(rows * d);
+            GroupBuffers buffers(rows * k, d);
+            auto stage = [&](const MoeEntries& f, int l, int which) {
+                auto base = size_t(bases[l]) * matrix;
+                auto* p = pick.p + l * rows * stride;
+                auto* input = x.p + l * rows * d;
+                switch (which) {
+                case gate_up:
+                    launch(f.gate, dim3(inter / 8, rows * k), 256, 68 * (d / 32), input, gu.p + base, gs.p + base / 16,
+                           p, act.p, d, inter, k, stride);
+                    break;
+                case project_down:
+                    launch(f.down, dim3(d / 8, rows), 256, 68 * (inter / 32), act.p, down.p + base / 2,
+                           ds.p + base / 32, p, route.p, shared.p, out.p, d, inter, k, stride, 1);
+                    break;
+                case prepare:
+                    if (f.transposed) {
+                        launch(f.bucket, 1 + (rows * d / 8 + 255) / 256, 256, 0, p, buffers.work.p, rows, k, stride,
+                               input, buffers.partial.p, d);
+                        break;
+                    }
+                    launch(f.bucket, 1, 256, 0, p, buffers.work.p, rows, k, stride);
+                    break;
+                case grouped_gate:
+                    if (f.transposed) {
+                        launch(f.group_gate, dim3(inter / 4, std::min(rows * k, 8)), 256, 0, buffers.partial.p,
+                               gu.p + base, gs.p + base / 16, buffers.work.p, act.p, d, inter, k, rows * k);
+                        break;
+                    }
+                    launch(f.group_gate, dim3(inter / 32, rows * k), 256, 8192, input, gu.p + base, gs.p + base / 16,
+                           buffers.work.p, act.p, d, inter, k);
+                    break;
+                case grouped_down:
+                    launch(f.group_down, dim3(d / 32, rows * k), 256, 4 * 64 * (inter / 32), act.p, down.p + base / 2,
+                           ds.p + base / 32, buffers.work.p, buffers.partial.p, d, inter);
+                    break;
+                case reduce:
+                    launch(f.reduce, dim3(d / 256, rows), 256, 0, buffers.partial.p, route.p, shared.p, out.p, d, k,
+                           stride, 1);
+                    break;
+                }
+            };
+            const std::string cell = " R" + std::to_string(rows) + (clustered ? " clustered" : " uniform");
+            std::printf("%s active tiles %d,%d,%d out of %d/layer\n", cell.c_str(), tiles[0], tiles[1], tiles[2],
+                        rows * k);
+            for (bool grouped : {false, true}) {
+                auto layer = [&](const MoeEntries& entry, int l) {
+                    for (int s = grouped ? prepare : gate_up; s < (grouped ? stage_count : prepare); ++s)
+                        stage(entry, l, s);
+                };
+                auto run = [&](const MoeEntries& entry) {
+                    for (int l = 0; l < layers; ++l)
+                        layer(entry, l);
+                };
+                std::string label = (grouped ? "grouped" : "ungrouped") + cell;
+                paired(
+                    label, (grouped ? tiles[0] + tiles[1] + tiles[2] : layers * rows * k) * matrix * 51 / 32, 1,
+                    [&] { run(old); }, [&] { run(next); });
+                if (profile) {
+                    paired(
+                        "one layer " + label, (grouped ? tiles[0] : rows * k) * matrix * 51 / 32, 1,
+                        [&] { layer(old, 0); }, [&] { layer(next, 0); });
+                }
+                // Compare each layer's intermediate and output to frozen ungrouped.
+                for (int l = 0; l < layers; ++l) {
+                    replay([&] {
+                        stage(old, l, gate_up);
+                        stage(old, l, project_down);
+                    });
+                    auto activation = act.read();
+                    auto output = out.read();
+                    replay([&] { layer(next, l); });
+                    bits(label + " activation", activation, act.read());
+                    bits(label + " output", output, out.read());
+                }
+            }
+            if (profile) {
+                const char* names[] = {"gate", "down", "bucket", "group gate", "group down", "reduce"};
+                for (int s = gate_up; s < stage_count; ++s) {
+                    // Seed dependencies for this layer before timing its individual stages.
+                    replay([&] {
+                        for (int i = prepare; i < stage_count; ++i)
+                            stage(old, 0, i);
+                    });
+                    if (s == grouped_gate)
+                        replay([&] { stage(next, 0, prepare); });
+                    paired(names[s] + cell, 0, 3, [&] { stage(old, 0, s); }, [&] { stage(next, 0, s); });
+                }
+            }
+        }
+}
+
 static void bench_linear() {
     struct Shape { int n,k; bool fp32; };
     for (Shape shape : {Shape{2560,5120,false},{5120,2560,true},{1280,5120,false},{16384,1280,false},
@@ -1433,6 +1736,18 @@ int main(int argc, char** argv) {
             return 2;
         std::printf("microbench streams=%d rows=%d topk=3 experts=128\n", n, 6 * n);
         bench(n);
+    } else if (argc == 2 && std::string(argv[1]) == "--moe-parity") {
+        test_moe_parity();
+        std::printf("%d parity checks passed, %d failed\n", passed, failed);
+    } else if ((argc == 3 || argc == 4) &&
+               (std::string(argv[1]) == "--moe-layers" || std::string(argv[1]) == "--moe-profile")) {
+        BaselineImage baseline(argv[2], "dsv41_mxfp4_moe");
+        bool profile = std::string(argv[1]) == "--moe-profile";
+        if (argc == 4) {
+            BaselineImage candidate(argv[3], "dsv41_mxfp4_moe");
+            bench_moe_layers(baseline, &candidate, profile);
+        } else
+            bench_moe_layers(baseline, nullptr, profile);
     } else if (argc == 2 && std::string(argv[1]) == "--bench-linear") {
         bench_linear();
     } else if (argc == 2 && std::string(argv[1]) == "--bench-grouped") {

@@ -35,11 +35,14 @@
 // On one stream, allocate int32 work[2*P] and FP32 partial[P,d], then launch:
 // group_pairs      <<<1,256>>>                                    pick -> work
 // grouped_gate_up  <<<(ceil(inter/32),P),256,4*64*min(32,d/32)>>>       x -> act[P,inter]
-// grouped_down     <<<(ceil(d/32),P),256,4*68*(inter/32)>>>       act -> partial (unweighted)
+// grouped_down     <<<(ceil(d/32),P),256,4*64*(inter/32)>>>       act -> partial (unweighted)
 // moe_reduce       <<<(ceil(d/256),R),256>>>                      partial -> out[R,d]
 // grouped_gate_up also accepts 512 threads and the original larger shared allocation.
 // Tiles carry up to four routes. Empty descriptors exit before touching activations.
-// All grids are shape-only. The only atomics assign integer positions in an expert bucket.
+// The current host substitutes prepare + cached_gate for the first two stages.
+// prepare: <<<1+ceil(R*d/2048),256>>> writes work and transposed BF16 into partial.
+// cached_gate: <<<(ceil(inter/4),min(P,8)),256>>> reads those rows; down then reuses partial.
+// All grids are shape-only. The only atomics assign integer positions in a large bucket.
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <stdint.h>
@@ -178,13 +181,6 @@ struct GateSum {
     }
 };
 
-__device__ __forceinline__ void gate_group(uint4 w, uint8_t scale, const uint32_t* x, GateSum& sum) {
-    sum.add(apply_scale(dot_word<float>(w.x, x), scale));
-    sum.add(apply_scale(dot_word<float>(w.y, x + 4), scale));
-    sum.add(apply_scale(dot_word<float>(w.z, x + 8), scale));
-    sum.add(apply_scale(dot_word<float>(w.w, x + 12), scale));
-}
-
 __device__ __forceinline__ __nv_bfloat16 gate_activation(float gate, float up) {
     if (gate > 10.f) gate = 10.f;
     if (up > 10.f) up = 10.f;
@@ -192,70 +188,6 @@ __device__ __forceinline__ __nv_bfloat16 gate_activation(float gate, float up) {
     return __float2bfloat16_rn((gate / (1.f + expf(-gate))) * up);
 }
 
-__device__ __forceinline__ float dot(const uint8_t* codes, const uint8_t* scales, const uint32_t* tile,
-                                     int groups) {
-    float accum = 0.f;
-    for (int g = threadIdx.x % 32; g < groups; g += 32)
-        accum += apply_scale(dot_group(codes + 16 * g, tile + 17 * g), scales[g]);
-    return sum_warp(accum);
-}
-
-} // namespace mxfp4
-
-extern "C" __global__ void __launch_bounds__(256, 4)
-    tf_mxfp4_moe_gate_up_kernel(const __nv_bfloat16* x, const uint8_t* codes, const uint8_t* scales,
-                                const int32_t* pick, __nv_bfloat16* act, int32_t d, int32_t inter, int32_t topk,
-                                int32_t route_stride) {
-    extern __shared__ uint32_t tile[];
-    int pair = blockIdx.y, row = pair / topk, o = blockIdx.x * 8 + threadIdx.x / 32;
-    int groups = d / 32;
-    mxfp4::stage(x + row * d, tile, groups);
-    if (o >= inter)
-        return;
-    int expert = pick[row * route_stride + pair % topk];
-    size_t base = (size_t(expert) * inter + o) * (2 * groups);
-    mxfp4::GateSum gate_sum{}, up_sum{};
-    const uint4* weights = reinterpret_cast<const uint4*>(codes);
-    for (int g = threadIdx.x % 32; g < groups; g += 32) {
-        size_t i = base + (g / 8) * 16 + g % 8;
-        const uint32_t* xg = tile + 17 * g;
-        mxfp4::gate_group(__ldcs(weights + i), __ldcs(scales + i), xg, gate_sum);
-        mxfp4::gate_group(__ldcs(weights + i + 8), __ldcs(scales + i + 8), xg, up_sum);
-    }
-    float gate = gate_sum.reduce();
-    float up = up_sum.reduce();
-    if (threadIdx.x % 32 == 0)
-        act[pair * inter + o] = mxfp4::gate_activation(gate, up);
-}
-
-extern "C" __global__ void __launch_bounds__(256, 4)
-    tf_mxfp4_moe_down_kernel(const __nv_bfloat16* act, const uint8_t* codes, const uint8_t* scales,
-                             const int32_t* pick, const float* route, const void* shared, float* out, int32_t d,
-                             int32_t inter, int32_t topk, int32_t route_stride, int32_t shared_f32) {
-    extern __shared__ uint32_t tile[];
-    int row = blockIdx.y, o = blockIdx.x * 8 + threadIdx.x / 32;
-    int groups = inter / 32;
-    float sum = 0.f;
-    for (int k = 0; k < topk; ++k) {
-        mxfp4::stage(act + (row * topk + k) * inter, tile, groups);
-        if (o < d) {
-            int i = row * route_stride + k;
-            size_t base = (size_t(pick[i]) * d + o) * groups;
-            float value = mxfp4::dot(codes + 16 * base, scales + base, tile, groups);
-            sum = fmaf(value, route[i], sum);
-        }
-        __syncthreads();
-    }
-    if (threadIdx.x % 32 == 0 && o < d) {
-        int i = row * d + o;
-        if (shared)
-            sum += shared_f32 ? static_cast<const float*>(shared)[i]
-                              : __bfloat162float(static_cast<const __nv_bfloat16*>(shared)[i]);
-        out[i] = sum;
-    }
-}
-
-namespace mxfp4 {
 constexpr int tile_rows = 4;
 constexpr int expert_count = 128;
 constexpr int max_pairs = 96 * 6;
@@ -273,18 +205,29 @@ __device__ __forceinline__ uint32_t fp4_half_bytes(uint32_t nibbles) {
 
 // The packed weight and scale are shared across all M products. Keep the same
 // eight-term FP32 subtotals and projection-specific sum as the single-row ABI.
-template <int M, bool Bounds = false, bool Grouped = false, class Sum = float>
-__device__ __forceinline__ void tile_dot(uint4 w, uint8_t scale, const uint32_t *x, int pitch, Sum (&acc)[M], float* bound=nullptr) {
+enum class TileInput { padded, shared, cached };
+
+template <int M, bool Bounds = false, TileInput Input = TileInput::padded, class Sum = float>
+__device__ __forceinline__ void tile_dot(uint4 w, uint8_t scale, const uint32_t* x, int pitch, Sum (&acc)[M],
+                                         float* bound = nullptr, const int* offsets = nullptr) {
     float left[M], right[M];
+#if __CUDA_ARCH__ >= 1200
+// Keeping a word at a time live avoids spilling multi-row activations on GB10.
+#pragma unroll((Input == TileInput::cached || (Input == TileInput::shared && !std::is_same_v<Sum, GateSum>)) ? 1 : 4)
+#else
 #pragma unroll
+#endif
     for (int j = 0; j < 4; ++j) {
         uint32_t word = j == 0 ? w.x : j == 1 ? w.y : j == 2 ? w.z : w.w;
         float subtotal[M] = {};
         uint4 activation[M];
-        if constexpr (Grouped) {
+        if constexpr (Input != TileInput::padded) {
 #pragma unroll
             for (int m = 0; m < M; ++m)
-                activation[m] = reinterpret_cast<const uint4*>(x + m * pitch)[j * (pitch / 16)];
+                if constexpr (Input == TileInput::cached)
+                    activation[m] = __ldg(reinterpret_cast<const uint4*>(x + offsets[m]) + j * (pitch / 16));
+                else
+                    activation[m] = reinterpret_cast<const uint4*>(x + m * pitch)[j * (pitch / 16)];
         }
 #if __CUDA_ARCH__ < 1200 || (!defined(__CUDA_ARCH_SPECIFIC__) && !defined(__CUDA_ARCH_FAMILY_SPECIFIC__))
         uint32_t h0 = fp4_half_bytes(word), h1 = fp4_half_bytes(word >> 16);
@@ -299,7 +242,7 @@ __device__ __forceinline__ void tile_dot(uint4 w, uint8_t scale, const uint32_t 
 #pragma unroll
             for (int m = 0; m < M; ++m) {
                 uint32_t a;
-                if constexpr (Grouped) {
+                if constexpr (Input != TileInput::padded) {
                     uint4 v = activation[m];
                     a = b == 0 ? v.x : b == 1 ? v.y : b == 2 ? v.z : v.w;
                 } else {
@@ -396,8 +339,10 @@ constexpr int gate_stripe_groups = 32;
 // SM75 has at most two resident 512-thread blocks. GB10 supports three.
 #if __CUDA_ARCH__ >= 1200
 constexpr int gate_min_blocks = 3;
+constexpr int cached_gate_min_blocks = 4;
 #else
 constexpr int gate_min_blocks = 2;
+constexpr int cached_gate_min_blocks = 2;
 #endif
 constexpr int gate_shared_bytes(int k) {
     return tile_rows * 64 * (k / 32 < gate_stripe_groups ? k / 32 : gate_stripe_groups);
@@ -423,6 +368,39 @@ __device__ __forceinline__ void stage_rows(const __nv_bfloat16* x, const int32_t
     __syncthreads();
 }
 
+// W2 has 36 quantization groups. Each warp handles four consecutive
+// channels. Compute their four-group tails together, then return each
+// subtotal to the lane that owns it in the ordinary 32-lane reduction.
+template <int M>
+__device__ __forceinline__ void down36(const uint4* weights, const uint8_t* scales, const int* order, int expert,
+                                       float* out, int n, const uint32_t* tile) {
+    constexpr int groups = 36;
+    int lane = threadIdx.x % 32;
+    int first = blockIdx.x * 32 + (threadIdx.x / 32) * 4;
+    float tail[M]{};
+    int o = first + lane / 4;
+    if (lane < 16 && o < n) {
+        int g = 32 + lane % 4;
+        size_t i = (size_t(expert) * n + o) * groups + g;
+        tile_dot<M, false, TileInput::shared>(__ldg(weights + i), __ldg(scales + i), tile + 4 * g, groups * 16, tail);
+    }
+#pragma unroll 1
+    for (int q = 0; q < 4 && first + q < n; ++q) {
+        size_t i = (size_t(expert) * n + first + q) * groups + lane;
+        float accum[M]{};
+        tile_dot<M, false, TileInput::shared>(__ldg(weights + i), __ldg(scales + i), tile + 4 * lane, groups * 16,
+                                              accum);
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            float extra = __shfl_sync(0xffffffff, tail[m], 4 * q + lane % 4);
+            if (lane < 4)
+                accum[m] += extra;
+            float value = sum_warp(accum[m]);
+            if (lane == 0)
+                out[order[m] * n + first + q] = value;
+        }
+    }
+}
 template <bool Gate, int M>
 __device__ void grouped(const __nv_bfloat16 *x, const uint8_t *codes, const uint8_t *scales,
                         const int32_t *order, int expert, void *out, int k, int n, int topk, uint32_t *tile) {
@@ -445,7 +423,7 @@ __device__ void grouped(const __nv_bfloat16 *x, const uint8_t *codes, const uint
                     for (int g = lane; g < count; g += 32) {
                         int kg = first + g;
                         size_t i = base + (kg / 8) * 16 + kg % 8;
-                        tile_dot<M, false, true>(__ldcs(weights + i), __ldcs(scales + i),
+                        tile_dot<M, false, TileInput::shared>(__ldcs(weights + i), __ldcs(scales + i),
                                                  tile + 4 * g, count * 16, accum);
                     }
                 }
@@ -470,6 +448,10 @@ __device__ void grouped(const __nv_bfloat16 *x, const uint8_t *codes, const uint
         }
     } else {
         stage_rows<M, false>(x, order, k, topk, 0, groups, tile);
+        if (groups == 36) {
+            down36<M>(weights,scales,order,expert,static_cast<float*>(out),n,tile);
+            return;
+        }
 #pragma unroll 1
         for (int wave = 0; wave < 32; wave += 8) {
             int o = blockIdx.x * 32 + wave + warp;
@@ -478,7 +460,7 @@ __device__ void grouped(const __nv_bfloat16 *x, const uint8_t *codes, const uint
             float accum[M] = {};
             for (int g = lane; g < groups; g += 32) {
                 size_t i = base + g;
-                tile_dot<M, false, true>(__ldcs(weights + i), __ldcs(scales + i),
+                tile_dot<M, false, TileInput::shared>(__ldg(weights + i), __ldg(scales + i),
                                          tile + 4 * g, groups * 16, accum);
             }
 #pragma unroll
@@ -510,15 +492,193 @@ __device__ __forceinline__ void grouped_tile(const __nv_bfloat16 *x, const uint8
     else
         grouped<Gate, 4>(x, codes, scales, order, expert, out, k, n, topk, tile);
 }
+// The prepare kernel transposed each input row once. Paired warps read
+// gate and up for the same channel and share their scalar projection at the end.
+template <int M>
+__device__ __forceinline__ void cached_gate(const uint32_t* x, const uint8_t* codes, const uint8_t* scales,
+                                            const int32_t* order, int expert, __nv_bfloat16* out, int k, int n,
+                                            int topk, float (*exchange)[4]) {
+    int warp = threadIdx.x / 32;
+    int channels = blockDim.x / 64;
+    int o = blockIdx.x * channels + warp / 2;
+    int groups = k / 32;
+    int pitch = groups * 16, offsets[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m)
+        offsets[m] = (order[m] / topk) * pitch;
+    GateSum sum[M]{};
+    size_t base = (size_t(expert) * n + o) * groups * 2;
+    const uint4* weights = reinterpret_cast<const uint4*>(codes);
+    for (int g = threadIdx.x % 32; o < n && g < groups; g += 32) {
+        size_t i = base + (g / 8) * 16 + g % 8 + 8 * (warp % 2);
+        tile_dot<M, false, TileInput::cached>(__ldcs(weights + i), __ldcs(scales + i), x + 4 * g, pitch, sum, nullptr,
+                                              offsets);
+    }
+    float projected[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+        projected[m] = sum[m].reduce();
+        if (warp % 2 == 0 && threadIdx.x % 32 == 0)
+            exchange[m][warp / 2] = projected[m];
+    }
+    __syncthreads();
+    if (warp % 2 && threadIdx.x % 32 == 0 && o < n) {
+#pragma unroll
+        for (int m = 0; m < M; ++m)
+            out[order[m] * n + o] = gate_activation(exchange[m][warp / 2], projected[m]);
+    }
+    __syncthreads();
+}
 } // namespace mxfp4
 
-extern "C" __global__ void __launch_bounds__(256)
-    tf_mxfp4_group_pairs_kernel(const int32_t *pick, int32_t *work, int32_t rows, int32_t topk,
+extern "C" __global__ void __launch_bounds__(256, mxfp4::cached_gate_min_blocks)
+    tf_mxfp4_moe_cached_gate_up_kernel(const uint32_t* x, const uint8_t* codes, const uint8_t* scales,
+                                       const int32_t* work, __nv_bfloat16* act, int d, int inter, int topk, int pairs) {
+    __shared__ float exchange[mxfp4::tile_rows][4];
+    for (int t = blockIdx.y; t < pairs; t += int(gridDim.y)) {
+        int descriptor = work[t];
+        if (!descriptor)
+            break;
+        int len = (descriptor >> 8) & 7, expert = descriptor & 127;
+        const int* order = work + pairs + (descriptor >> 11);
+        if (len == 1)
+            mxfp4::cached_gate<1>(x, codes, scales, order, expert, act, d, inter, topk, exchange);
+        else if (len == 2)
+            mxfp4::cached_gate<2>(x, codes, scales, order, expert, act, d, inter, topk, exchange);
+        else if (len == 3)
+            mxfp4::cached_gate<3>(x, codes, scales, order, expert, act, d, inter, topk, exchange);
+        else
+            mxfp4::cached_gate<4>(x, codes, scales, order, expert, act, d, inter, topk, exchange);
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4)
+    tf_mxfp4_moe_gate_up_kernel(const __nv_bfloat16* x, const uint8_t* codes, const uint8_t* scales,
+                                const int32_t* pick, __nv_bfloat16* act, int32_t d, int32_t inter, int32_t topk,
                                 int32_t route_stride) {
-    using namespace mxfp4;
+    extern __shared__ uint4 staged_vectors[];
+    auto* tile = reinterpret_cast<uint32_t*>(staged_vectors);
+    int pair = blockIdx.y, row = pair / topk, o = blockIdx.x * 8 + threadIdx.x / 32;
+    int groups = d / 32;
+    mxfp4::stage_rows<1, true>(x, &pair, d, topk, 0, groups, tile);
+    if (o >= inter)
+        return;
+    int expert = pick[row * route_stride + pair % topk];
+    size_t base = (size_t(expert) * inter + o) * (2 * groups);
+    mxfp4::GateSum gate_sum[1]{}, up_sum[1]{};
+    const uint4* weights = reinterpret_cast<const uint4*>(codes);
+    for (int g = threadIdx.x % 32; g < groups; g += 32) {
+        size_t i = base + (g / 8) * 16 + g % 8;
+        const uint32_t* xg = tile + 4 * g;
+        mxfp4::tile_dot<1, false, mxfp4::TileInput::shared>(__ldg(weights + i), __ldg(scales + i), xg, groups * 16,
+                                                            gate_sum);
+        mxfp4::tile_dot<1, false, mxfp4::TileInput::shared>(__ldg(weights + i + 8), __ldg(scales + i + 8), xg,
+                                                            groups * 16, up_sum);
+    }
+    float gate = gate_sum[0].reduce();
+    float up = up_sum[0].reduce();
+    if (threadIdx.x % 32 == 0)
+        act[pair * inter + o] = mxfp4::gate_activation(gate, up);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4)
+    tf_mxfp4_moe_down_kernel(const __nv_bfloat16* act, const uint8_t* codes, const uint8_t* scales, const int32_t* pick,
+                             const float* route, const void* shared, float* out, int32_t d, int32_t inter, int32_t topk,
+                             int32_t route_stride, int32_t shared_f32) {
+    extern __shared__ uint4 staged_vectors[];
+    auto* tile = reinterpret_cast<uint32_t*>(staged_vectors);
+    int row = blockIdx.y, o = blockIdx.x * 8 + threadIdx.x / 32;
+    int groups = inter / 32;
+    float sum = 0.f;
+    for (int k = 0; k < topk; ++k) {
+        int pair = row * topk + k;
+        mxfp4::stage_rows<1, false>(act, &pair, inter, 1, 0, groups, tile);
+        if (groups == 36) {
+            int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+            const uint4* weights = reinterpret_cast<const uint4*>(codes);
+            int r = row * route_stride + k;
+            size_t expert_base = size_t(pick[r]) * d;
+            // The ABI reserves 17 words per group and staging uses 16. One
+            // warp covers the tails of all eight channels in those spare words.
+            float* tail = reinterpret_cast<float*>(tile + 16 * 36);
+            int channel = blockIdx.x * 8 + lane / 4;
+            if (warp == 0 && channel < d) {
+                int g = 32 + lane % 4;
+                size_t i = (expert_base + channel) * 36 + g;
+                float part[1]{};
+                mxfp4::tile_dot<1, false, mxfp4::TileInput::shared>(__ldg(weights + i), __ldg(scales + i), tile + 4 * g,
+                                                                    36 * 16, part);
+                tail[lane] = part[0];
+            }
+            float acc[1]{};
+            if (o < d) {
+                size_t i = (expert_base + o) * 36 + lane;
+                mxfp4::tile_dot<1, false, mxfp4::TileInput::shared>(__ldg(weights + i), __ldg(scales + i),
+                                                                    tile + 4 * lane, 36 * 16, acc);
+            }
+            __syncthreads();
+            if (o < d) {
+                if (lane < 4)
+                    acc[0] += tail[4 * warp + lane];
+                sum = fmaf(mxfp4::sum_warp(acc[0]), route[r], sum);
+            }
+            continue;
+        }
+        if (o < d) {
+            int i = row * route_stride + k;
+            size_t base = (size_t(pick[i]) * d + o) * groups;
+            float accum[1] = {};
+            for (int g = threadIdx.x % 32; g < groups; g += 32) {
+                size_t j = base + g;
+                mxfp4::tile_dot<1, false, mxfp4::TileInput::shared>(__ldg(reinterpret_cast<const uint4*>(codes) + j),
+                                                                    __ldg(scales + j), tile + 4 * g, groups * 16,
+                                                                    accum);
+            }
+            float value = mxfp4::sum_warp(accum[0]);
+            sum = fmaf(value, route[i], sum);
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x % 32 == 0 && o < d) {
+        int i = row * d + o;
+        if (shared)
+            sum += shared_f32 ? static_cast<const float*>(shared)[i]
+                              : __bfloat162float(static_cast<const __nv_bfloat16*>(shared)[i]);
+        out[i] = sum;
+    }
+}
+
+namespace mxfp4 {
+__device__ __forceinline__ void group_pairs(const int* pick, int* work, int rows, int topk, int route_stride) {
     __shared__ int count[expert_count], starts[expert_count], warps[4], tile_warps[4];
     __shared__ int rank_expert[max_pairs];
     int tid = threadIdx.x, pairs = rows * topk;
+    if (pairs <= 32) {
+        if (tid >= 32) return;
+        unsigned valid = __ballot_sync(0xffffffff, tid < pairs);
+        int e = tid < pairs ? pick[(tid / topk) * route_stride + tid % topk] : expert_count;
+        unsigned same = __match_any_sync(0xffffffff, e) & valid;
+        int rank = __popc(same & ((1u << tid) - 1));
+        // Count lanes belonging to lower-numbered experts, most significant
+        // differing bit wins. Leaders also give the compact descriptor index.
+        unsigned less = 0;
+#pragma unroll
+        for (int bit = 1; bit < expert_count; bit <<= 1) {
+            unsigned zeros = __ballot_sync(0xffffffff, !(e & bit));
+            less = e & bit ? less | zeros : less & zeros;
+        }
+        unsigned leaders = __ballot_sync(0xffffffff, tid < pairs && rank % tile_rows == 0);
+        if (tid < pairs) {
+            int pos = __popc(less & valid) + rank;
+            work[pairs + pos] = tid;
+            if (tid >= __popc(leaders))
+                work[tid] = 0;
+            if (rank % tile_rows == 0)
+                work[__popc(less & leaders) + rank / tile_rows] =
+                    (pos << 11) | (min(tile_rows, __popc(same) - rank) << 8) | e;
+        }
+        return;
+    }
     if (tid < expert_count)
         count[tid] = 0;
     __syncthreads();
@@ -566,6 +726,33 @@ extern "C" __global__ void __launch_bounds__(256)
     }
 }
 
+} // namespace mxfp4
+
+extern "C" __global__ void __launch_bounds__(256)
+    tf_mxfp4_group_pairs_kernel(const int* pick, int* work, int rows, int topk, int route_stride) {
+    mxfp4::group_pairs(pick, work, rows, topk, route_stride);
+}
+
+// Block zero builds the descriptors. The remaining CTAs transpose the BF16
+// rows into the unused partial-output buffer before the cached gate projection.
+extern "C" __global__ void __launch_bounds__(256)
+    tf_mxfp4_moe_prepare_kernel(const int* pick, int* work, int rows, int topk, int route_stride,
+                                const __nv_bfloat16* x, uint4* transposed, int k) {
+    if (blockIdx.x == 0) {
+        mxfp4::group_pairs(pick, work, rows, topk, route_stride);
+        return;
+    }
+    int first = (int(blockIdx.x) - 1) * blockDim.x + threadIdx.x;
+    int groups = k / 32, width = groups * 4;
+    if (first >= rows * width)
+        return;
+    int row = first / width, i = first % width;
+    auto* src = reinterpret_cast<const uint32_t*>(x) + 4 * first;
+    uint4 v = reinterpret_cast<uintptr_t>(src) % alignof(uint4) == 0 ? *reinterpret_cast<const uint4*>(src)
+                                                                     : make_uint4(src[0], src[1], src[2], src[3]);
+    transposed[row * width + (i % 4) * groups + i / 4] = v;
+}
+
 extern "C" __global__ void __launch_bounds__(512, mxfp4::gate_min_blocks)
     tf_mxfp4_moe_grouped_gate_up_kernel(const __nv_bfloat16 *x, const uint8_t *codes, const uint8_t *scales,
                                         const int32_t *work, __nv_bfloat16 *act, int32_t d, int32_t inter,
@@ -586,12 +773,20 @@ extern "C" __global__ void __launch_bounds__(256)
     if (o >= d)
         return;
     float sum = 0.f;
-    for (int k = 0; k < topk; ++k)
-        sum = fmaf(partial[(row * topk + k) * d + o], route[row * route_stride + k], sum);
+    if (topk == 3) {
+        const float* values = partial + row * 3 * d + o;
+        const float* weights = route + row * route_stride;
+#pragma unroll
+        for (int k = 0; k < 3; ++k)
+            sum = fmaf(values[k * d], weights[k], sum);
+    } else {
+        for (int k = 0; k < topk; ++k)
+            sum = fmaf(partial[(row * topk + k) * d + o], route[row * route_stride + k], sum);
+    }
     int i = row * d + o;
     if (shared)
-        sum += shared_f32 ? static_cast<const float *>(shared)[i]
-                          : __bfloat162float(static_cast<const __nv_bfloat16 *>(shared)[i]);
+        sum += shared_f32 ? static_cast<const float*>(shared)[i]
+                          : __bfloat162float(static_cast<const __nv_bfloat16*>(shared)[i]);
     out[i] = sum;
 }
 

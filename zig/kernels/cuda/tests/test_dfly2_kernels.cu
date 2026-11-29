@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <cstdlib>
 #include <limits>
@@ -450,7 +451,6 @@ static void test_argmax() {
         }
         compare("argmax LSE rank " + std::to_string(rank), actual, ref, 1e-4);
     }
-    std::printf("argmax top-1 IDs 10/10 (both rank offsets, ties, infinities and NaNs)\n");
 }
 
 // Read the little-endian, contiguous files produced by Track A's dump_fixtures.py.
@@ -518,6 +518,21 @@ static void test_fixtures(const std::string& root) {
                 as_double(load<B>(prefix + "gate_up_bf16", act.n)), 1e-2);
         auto published_down = as_double(load<float>(prefix + "down_fp32", out.n));
         compare("PyTorch chained down R" + std::to_string(r), out.read(), published_down, 1e-4);
+        auto batched_act = act.read();
+        auto batched_down = out.read();
+        replay([&] {
+            for (int row = 0; row < r; ++row) {
+                tf_mxfp4_moe_gate_up_kernel<<<dim3(inter / 8, k), 256, 68 * d / 32, stream>>>(
+                    x.p + row * d, gu.p, gs.p, ids.p + row * k, act.p + row * k * inter, d, inter, k, k);
+                tf_mxfp4_moe_down_kernel<<<dim3(d / 8, 1), 256, 68 * inter / 32, stream>>>(
+                    act.p + row * k * inter, down.p, ds.p, ids.p + row * k, route.p + row * k, nullptr,
+                    out.p + row * d, d, inter, k, k, 0);
+            }
+        });
+        bool identical = std::memcmp(batched_act.data(), act.read().data(), act.n * sizeof(B)) == 0 &&
+                         std::memcmp(batched_down.data(), out.read().data(), out.n * sizeof(float)) == 0;
+        std::printf("MoE batched vs solo R%d: %s\n", r, identical ? "bit identical" : "different");
+        require(identical, "MoE batch invariance");
         auto input = as_double(x.read());
         auto picks = ids.read();
         auto prob = route.read();

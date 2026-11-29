@@ -117,6 +117,7 @@ pub const Kernels = struct {
     gu: cuda.Function,
     down: cuda.Function,
     group_pairs: cuda.Function,
+    prepare: ?cuda.Function,
     grouped_gu: cuda.Function,
     grouped_down: cuda.Function,
     moe_reduce: cuda.Function,
@@ -135,13 +136,20 @@ pub const Kernels = struct {
         errdefer moe.unload();
         var attn = try cuda.Module.load(driver, attention_image);
         errdefer attn.unload();
+        // The sidecar is installed independently of the engine. Its prepare
+        // entry and cached gate projection were introduced together.
+        var handle: cuda.abi.Function = null;
+        const result = driver.api.cuModuleGetFunction(&handle, moe.handle, "tf_mxfp4_moe_prepare_kernel");
+        if (result != cuda.abi.error_not_found) try driver.check(result, "tf_mxfp4_moe_prepare_kernel");
+        const prepare: ?cuda.Function = if (result == cuda.abi.success) .{ .d = driver, .handle = handle } else null;
         return .{
             .moe = moe,
             .attention = attn,
             .gu = try moe.function("tf_mxfp4_moe_gate_up_kernel"),
             .down = try moe.function("tf_mxfp4_moe_down_kernel"),
             .group_pairs = try moe.function("tf_mxfp4_group_pairs_kernel"),
-            .grouped_gu = try moe.function("tf_mxfp4_moe_grouped_gate_up_kernel"),
+            .prepare = prepare,
+            .grouped_gu = if (prepare != null) try moe.function("tf_mxfp4_moe_cached_gate_up_kernel") else try moe.function("tf_mxfp4_moe_grouped_gate_up_kernel"),
             .grouped_down = try moe.function("tf_mxfp4_moe_grouped_down_kernel"),
             .moe_reduce = try moe.function("tf_mxfp4_moe_reduce_kernel"),
             .linear_fn = try moe.function("tf_mxfp4_linear_kernel"),
@@ -187,9 +195,17 @@ pub const Kernels = struct {
         const inter: u32 = 1152;
         const pairs: usize = rows * topk;
         if (topk == 0 or topk > stride or pairs == 0 or pairs > 96 * 6) return error.BadMXFP4Shape;
-        try run(k.group_pairs, s, 1, 1, 256, 0, .{ pick, work, @as(i32, @intCast(rows)), @as(i32, @intCast(topk)), @as(i32, @intCast(stride)) });
-        const gu_smem: usize = 8192; // 4 * 64 * min(d/32, 32)
-        try run(k.grouped_gu, s, (inter + 31) / 32, pairs, 256, gu_smem, .{ x, w.gu_codes, w.gu_scales, work, act, @as(i32, d), @as(i32, inter), @as(i32, @intCast(topk)) });
+        const routing = .{ pick, work, @as(i32, @intCast(rows)), @as(i32, @intCast(topk)), @as(i32, @intCast(stride)) };
+        const weights = .{ w.gu_codes, w.gu_scales, work, act, @as(i32, d), @as(i32, inter), @as(i32, @intCast(topk)) };
+        if (k.prepare) |prepare| {
+            // A float-aligned partial subview has room to align the smaller BF16 copy.
+            const transposed = std.mem.alignForward(u64, partial, 16);
+            try run(prepare, s, 1 + (rows * (d / 8) + 255) / 256, 1, 256, 0, routing ++ .{ x, transposed, @as(i32, d) });
+            try run(k.grouped_gu, s, inter / 4, @min(pairs, 8), 256, 0, .{transposed} ++ weights ++ .{@as(i32, @intCast(pairs))});
+        } else {
+            try run(k.group_pairs, s, 1, 1, 256, 0, routing);
+            try run(k.grouped_gu, s, inter / 32, pairs, 256, 8192, .{x} ++ weights);
+        }
         try run(k.grouped_down, s, (d + 31) / 32, pairs, 256, 4 * 64 * (inter / 32), .{ act, w.down_codes, w.down_scales, work, partial, @as(i32, d), @as(i32, inter) });
         if (shared_ready) |event| try s.wait(event);
         try run(k.moe_reduce, s, (d + 255) / 256, rows, 256, 0, .{ partial, route, shared, out, @as(i32, d), @as(i32, @intCast(topk)), @as(i32, @intCast(stride)), @as(i32, 1) });
@@ -233,4 +249,46 @@ test "fused epilogue bindings preserve strides, BF16 rounding modes and launch g
     try k.dflashNorm(s, 10, 11, 12, 4, 5120, 30720, 10240, 1e-20);
     try k.siluMul(s, 10, 11, 12, 13, 14, 4, 2560, false);
     try std.testing.expectEqual(2, Host.calls);
+}
+
+test "grouped MoE selects the sidecar ABI and reuses float-aligned partials" {
+    const Host = struct {
+        const Params = ?[*]?*anyopaque;
+        var calls: usize = 0;
+        var cached: bool = false;
+        fn launch(f: cuda.abi.Function, gx: u32, gy: u32, _: u32, tx: u32, _: u32, _: u32, smem: u32, _: cuda.abi.Stream, params: Params, _: Params) callconv(.c) c_int {
+            const id = @intFromPtr(f);
+            const grid = [2]u32{ gx, gy };
+            const expected: [2]u32 = switch (calls) {
+                0 => if (cached) .{ 16, 1 } else .{ 1, 1 },
+                1 => if (cached) .{ 288, 8 } else .{ 36, 18 },
+                2 => .{ 160, 18 },
+                else => .{ 20, 6 },
+            };
+            std.debug.assert(tx == 256 and std.meta.eql(grid, expected));
+            std.debug.assert(id == (if (cached and calls == 0) 5 else calls + 1));
+            std.debug.assert(smem == (if (calls == 2) @as(u32, 9216) else if (calls == 1 and !cached) @as(u32, 8192) else 0));
+            if (id == 5 or calls > 0) {
+                const index: usize = if (id == 5) 6 else if (calls == 2) 4 else 0;
+                const ptr: *const u64 = @ptrCast(@alignCast(params.?[index].?));
+                const want: u64 = if (id == 5 or (cached and calls == 1)) 0x1010 else if (calls == 1) 0x800 else 0x1004;
+                std.debug.assert(ptr.* == want);
+            }
+            calls += 1;
+            return cuda.abi.success;
+        }
+    };
+    var driver: cuda.Driver = undefined;
+    driver.api.cuLaunchKernel = Host.launch;
+    var kernels: Kernels = undefined;
+    inline for (.{ "group_pairs", "grouped_gu", "grouped_down", "moe_reduce" }, 1..) |name, id|
+        @field(kernels, name) = .{ .d = &driver, .handle = @ptrFromInt(id) };
+    const w: Packed = .{ .gu_codes = 0, .gu_scales = 0, .down_codes = 0, .down_scales = 0 };
+    for ([_]bool{ false, true }) |cached| {
+        Host.calls = 0;
+        Host.cached = cached;
+        kernels.prepare = if (cached) .{ .d = &driver, .handle = @ptrFromInt(5) } else null;
+        try kernels.expertsGrouped(.{ .d = &driver, .handle = null }, w, 6, 0x800, 0, 0, 3, 4, 0, 0, 0x1004, 0, 0, null);
+        try std.testing.expectEqual(@as(usize, 4), Host.calls);
+    }
 }

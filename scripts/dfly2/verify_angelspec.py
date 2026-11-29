@@ -15,7 +15,7 @@ import torch.nn.functional as F
 from torch.distributed.checkpoint.quantized_hf_storage import QuantizedHuggingFaceStorageReader
 
 from dfly2_ref import BF, Weights
-from dump_fixtures import SCRATCH, TARGET, load_fixture, target_weights
+from dump_fixtures import E2E_CASES, SCRATCH, TARGET, load_fixture, target_weights
 from inspect_checkpoint import DEFAULT_MODEL
 
 
@@ -126,8 +126,8 @@ def verify(args):
     target = target_weights(args.target)
     model = upstream_model(args.source, Weights.draft(args.model), target)
     failed = False
-    for name in ("B1_L47", "B4_L47", "B1_L2113", "B4_L2113"):
-        folder = args.fixtures / name
+    for batch, length in E2E_CASES:
+        folder = args.fixtures / f"B{batch}_L{length}"
         cell = load_fixture(folder)
         result = predictions(model, target, cell)
         for key, val in result.items():

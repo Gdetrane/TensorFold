@@ -16,6 +16,7 @@ from inspect_checkpoint import DEFAULT_MODEL
 SCRATCH = Path("/home/giorgio/.gemini/antigravity-cli/brain/61570494-2c4c-473f-9ec5-f410d33ecbaf/scratch/dfly2")
 TARGET = Path("/mnt/truenas_nfs/models/deepseek-v41-flash-1017-release")
 SEED = 230621
+E2E_CASES = ((1, 47), (4, 47), (2, 300), (1, 2113), (4, 2113))
 
 
 def raw_bytes(t):
@@ -181,8 +182,11 @@ def round_inputs(batch, length):
     streams = []
     for b in range(batch):
         anchor = length - b
-        ids = torch.stack([torch.randperm(anchor, generator=gen)[:512] for _ in range(3)]
-                          ) if length > 128 else torch.empty(3, 0, dtype=torch.int64)
+        if length > 128:
+            picks = torch.stack([torch.randperm(anchor, generator=gen)[:512] for _ in range(3)])
+            ids = F.pad(picks, (0, 512 - picks.size(1)), value=-1)
+        else:
+            ids = torch.empty(3, 0, dtype=torch.int64)
         streams.append((torch.randint(3, 128000, (), generator=gen), torch.tensor(anchor),
                         torch.randn(5120, generator=gen).to(BF),
                         torch.randn(3, min(128, length), 512, generator=gen).to(BF),
@@ -197,19 +201,18 @@ def target_weights(directory):
 
 
 def e2e_fixture(w, target, root):
-    for length in (47, 2113):
-        for b in (1, 4):
-            inputs = round_inputs(b, length)
-            probes = draft_round(w, target, *inputs)
-            tensors = dict(zip(("anchor_ids", "anchor_pos", "prev_hidden", "rings", "plane", "indices"),
-                               inputs))
-            tensors.update(probes)
-            write_fixture(root / "dfly2_e2e_fixture" / f"B{b}_L{length}", tensors,
-                checkpoint="AngelSlim/DS-V4.1-Flash-DFly2-B6", target="DeepSeek-V4.1-Flash-1017 release BF16",
-                target_state="seeded synthetic post-RoPE latents and post-norm previous hidden",
-                ring_layout="layer,batch,chronological right-aligned window,channel",
-                sparse_layout="shared batch,absolute position,channel", layer_out="post-FFN mHC collapse",
-                torch_version=str(torch.__version__), threads=torch.get_num_threads())
+    for b, length in E2E_CASES:
+        inputs = round_inputs(b, length)
+        probes = draft_round(w, target, *inputs)
+        tensors = dict(zip(("anchor_ids", "anchor_pos", "prev_hidden", "rings", "plane", "indices"),
+                           inputs))
+        tensors.update(probes)
+        write_fixture(root / "dfly2_e2e_fixture" / f"B{b}_L{length}", tensors,
+            checkpoint="AngelSlim/DS-V4.1-Flash-DFly2-B6", target="DeepSeek-V4.1-Flash-1017 release BF16",
+            target_state="seeded synthetic post-RoPE latents and post-norm previous hidden",
+            ring_layout="layer,batch,chronological right-aligned window,channel",
+            sparse_layout="shared batch,absolute position,channel", layer_out="post-FFN mHC collapse",
+            torch_version=str(torch.__version__), threads=torch.get_num_threads())
 
 
 if __name__ == "__main__":

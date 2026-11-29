@@ -49,6 +49,6 @@ uv run --no-project --python 3.12 scripts/dfly2/repack_dfly2.py --out "$DFLY2_TP
 "${cpu[@]}" --with transformers==5.6.0 python scripts/dfly2/verify_angelspec.py --source "$ANGELSPEC_SOURCE"
 ```
 
-The CPU oracle retains six-slot matrix and reduction shapes for the five serial decisions to reproduce trained BF16 intermediates. Its runtime includes repeated computation of masked future rows. Kernel timing requires the engine implementation. The four fixtures use authentic release weights with deterministic synthetic target state.
+The CPU oracle retains six-slot matrix and reduction shapes for the five serial decisions to reproduce trained BF16 intermediates. Its runtime includes repeated computation of masked future rows. Kernel timing requires the engine implementation. The five end-to-end fixtures use authentic release weights with deterministic synthetic target state. In `B2_L300`, the int64 index tensor has shape [3,2,512]. Each layer contains 300 valid IDs for stream 0 and 299 for stream 1, followed by 212 and 213 copies of `-1`, respectively.
 
 The default rank file SHA-256 values on this checkpoint are `5ca6b0db07a18d2e861d256e9f66594d9f10339b7afcaa57458ad0cb8bdc1d2c` (rank 0) and `dde67e94ab76ce7f4f8efe8a750b4fc4629b8934d60ae62f3d68ab434d1cc187` (rank 1).

@@ -152,11 +152,11 @@ class CheckpointReplay(unittest.TestCase):
 
     def test_all_rounds_reconstruct(self):
         from dfly2_ref import draft_round
-        from dump_fixtures import TARGET, load_fixture, target_weights
+        from dump_fixtures import E2E_CASES, TARGET, load_fixture, target_weights
         target = target_weights(TARGET)
-        for batch in (1, 4):
-            for length in (47, 2113):
-                label = f"B{batch}_L{length}"
+        for batch, length in E2E_CASES:
+            label = f"B{batch}_L{length}"
+            with self.subTest(case=label):
                 cell = load_fixture(self.fixtures / "dfly2_e2e_fixture" / label)
                 probes = draft_round(self.weights, target, *(cell[k] for k in (
                     "anchor_ids", "anchor_pos", "prev_hidden", "rings", "plane", "indices")))
@@ -165,6 +165,18 @@ class CheckpointReplay(unittest.TestCase):
                                     (label, key))
                 print(f"TP2 {label} {len(probes)} probes bit-exact; max_abs=0 cosine=1 "
                       f"top1={probes['draft_tokens'].numel()}/{batch*5}")
+
+    def test_padded_indices_fixture(self):
+        from dump_fixtures import load_fixture
+        cell = load_fixture(self.fixtures / "dfly2_e2e_fixture" / "B2_L300")
+        ids = cell["indices"]
+        self.assertEqual(tuple(ids.shape), (3, 2, 512))
+        self.assertEqual(ids.dtype, torch.int64)
+        self.assertEqual(cell["anchor_pos"].tolist(), [300, 299])
+        for stream, count in enumerate((300, 299)):
+            expected = torch.arange(count).expand(3, -1)
+            self.assertTrue(torch.equal(ids[:, stream, :count].sort().values, expected))
+            self.assertTrue((ids[:, stream, count:] == -1).all())
 
     def test_split_k_merge_fixture(self):
         from dump_fixtures import load_fixture

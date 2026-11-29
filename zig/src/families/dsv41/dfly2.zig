@@ -358,6 +358,8 @@ pub const Drafter = struct {
     inputs: u64,
     pred: u64,
     act: u64,
+    moe_work: u64,
+    moe_partial: u64,
     gate: u64,
     up: u64,
     gu: u64,
@@ -387,6 +389,7 @@ pub const Drafter = struct {
     image_routes: cuda.Function,
     graphs: DFlyPassGraphs,
     use_graphs: bool = true,
+    grouped_moe: bool = true,
     slots: usize,
     drafts: [draft.max_streams][steps_max]i64 = undefined,
     confs: [draft.max_streams][steps_max]f32 = undefined,
@@ -443,6 +446,8 @@ pub const Drafter = struct {
             .up = try a.take(width * 2),
             .gu = try a.take(width * 4),
             .act = try a.take(@max(r * cfg.draft_top_k * inter, width) * 2),
+            .moe_work = try a.take(r * cfg.draft_top_k * 8),
+            .moe_partial = try a.take(r * cfg.draft_top_k * hidden * 4),
             .pre_h = pre_h,
             .keys = try a.take(r * hd * 2),
             .cache = try a.take(slots * block * hd * 2),
@@ -587,7 +592,11 @@ pub const Drafter = struct {
         try e.blas.linearBf16(ch.x, w.shared_up, dr.up, rows, hidden, inter);
         try dr.activate(e, rows, inter, true);
         try e.blas.linearBf16ToF32(dr.act, w.shared_down, ch.pa, rows, inter, hidden);
-        try dr.k.experts(e.s, w.experts, rows, ch.x, ch.pick, ch.wts, @intCast(k), @intCast(k + 1), dr.act, ch.pa, ch.pm);
+        if (dr.grouped_moe) {
+            try dr.k.expertsGrouped(e.s, w.experts, rows, ch.x, ch.pick, ch.wts, @intCast(k), @intCast(k + 1), dr.act, dr.moe_work, dr.moe_partial, ch.pa, ch.pm);
+        } else {
+            try dr.k.experts(e.s, w.experts, rows, ch.x, ch.pick, ch.wts, @intCast(k), @intCast(k + 1), dr.act, ch.pa, ch.pm);
+        }
     }
 
     fn mixes(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, params: [3]u64, pre_in: u64, nw: u64, pre_out: u64, rows: usize) !void {
@@ -998,7 +1007,12 @@ fn checkKernels(init: std.process.Init, root: []const u8, moe_path: []const u8, 
         const prob = try c.device(try std.fmt.allocPrint(a, "R{d}_route", .{r}), "float32", &.{ r, 3 });
         const act = try pool.take(r * 3 * inter * 2);
         const out = try pool.take(r * hidden * 4);
+        const work = try pool.take(r * 3 * 8);
+        const partial = try pool.take(r * 3 * hidden * 4);
         try kernels.experts(s, w, r, x, ids, prob, 3, 3, act, 0, out);
+        try c.check(try std.fmt.allocPrint(a, "R{d}_gate_up_bf16", .{r}), "bfloat16", &.{ r, 3, inter }, act);
+        try c.check(try std.fmt.allocPrint(a, "R{d}_down_fp32", .{r}), "float32", &.{ r, hidden }, out);
+        try kernels.expertsGrouped(s, w, r, x, ids, prob, 3, 3, act, work, partial, 0, out);
         try c.check(try std.fmt.allocPrint(a, "R{d}_gate_up_bf16", .{r}), "bfloat16", &.{ r, 3, inter }, act);
         try c.check(try std.fmt.allocPrint(a, "R{d}_down_fp32", .{r}), "float32", &.{ r, hidden }, out);
     }

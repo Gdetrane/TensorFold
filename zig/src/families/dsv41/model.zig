@@ -506,10 +506,11 @@ pub const Model = struct {
             const w = try weights.loadDFly(&m.w, d, io, path, o.rank, dfly_prebatch);
             m.dfly = try dfly2.Drafter.init(gpa, &m.eng, &m.arena, cfg, w, o.streams, try readDFlyFatbin(a, io, dfly_dir, o.kit_dir, "dsv41_mxfp4_moe.fatbin"), try readDFlyFatbin(a, io, dfly_dir, o.kit_dir, "dsv41_dfly2.fatbin"));
             m.dfly.?.use_graphs = dfly_graphs;
+            m.dfly.?.grouped_moe = try envSwitch("TF_DS_DFLY2_GROUPED_MOE", true);
             m.dfly.?.confidence = try envSwitch("TF_DS_DFLY2_CONF", true);
             m.dfly.?.conf_a = try envFloat("TF_DS_DFLY2_CONF_A", 1);
             m.dfly.?.conf_b = try envFloat("TF_DS_DFLY2_CONF_B", 0);
-            std.log.info("dfly2: rank {d} loaded from {s} (block_size={d}, top_k={d}, fixed_ms={d:.2}, step_ms={d:.2}, confidence={}, graphs={}, prebatch={}, digest={x:0>16})", .{ o.rank, dfly_dir, DFlyConfig.block_size, cfg.draft_top_k, m.draft_fixed_ms, m.draft_ms, m.dfly.?.confidence, dfly_graphs, dfly_prebatch, m.dfly_digest });
+            std.log.info("dfly2: rank {d} loaded from {s} (block_size={d}, top_k={d}, fixed_ms={d:.2}, step_ms={d:.2}, confidence={}, graphs={}, grouped_moe={}, prebatch={}, digest={x:0>16})", .{ o.rank, dfly_dir, DFlyConfig.block_size, cfg.draft_top_k, m.draft_fixed_ms, m.draft_ms, m.dfly.?.confidence, dfly_graphs, m.dfly.?.grouped_moe, dfly_prebatch, m.dfly_digest });
         }
         if (m.draft_kind == .dspark) {
             m.dpool = try draft.Pool.init(&m.eng, &m.arena, m.streams);

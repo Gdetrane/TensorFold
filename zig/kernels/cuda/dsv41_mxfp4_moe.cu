@@ -9,11 +9,12 @@
 // Compile the production MoE image for sm_121a or sm_121f to enable native packed
 // FP4 conversion. Both generic sm_121 and sm_75 use an integer magnitude LUT.
 //
-// Rank-local pack (two distinct device buffers for codes and scales, codes 128 B aligned):
-// gate/up codes [expert,inter,d/256,2,128] u8, scales [expert,inter,d/256,2,8] u8.
-// Projection 0 = w1, 1 = w3. Each 128-byte K stripe covers 256 consecutive columns.
-// Its 8 adjacent scales cover groups of 32. Eight consecutive lanes fetch a stripe
-// via eight aligned uint4 loads. Interleave on the stripe boundary. d divisible by 256.
+// Rank-local repack_dfly2.py ABI, four contiguous U8 buffers, 128 B aligned:
+// gate_up.weight [128,1152,20,256] = 128 B w1 then 128 B w3 per K stripe.
+// gate_up.scale  [128,1152,20,16]  =   8 B w1 then   8 B w3 per K stripe.
+// down.weight [128,5120,576], down.scale [128,5120,36].
+// A gate/up stripe covers 256 logical K columns per projection. Eight consecutive
+// lanes load one projection's stripe via eight aligned uint4 loads. d divisible by 256.
 // Down/linear codes [expert,n,K/2], scales [expert,n,K/32] (linear omits expert).
 // Full stripes follow one another in row-major order; store the last partial stripe
 // tightly (w2: 4 full stripes + 64 bytes, 36 scales/row). No padding between rows.

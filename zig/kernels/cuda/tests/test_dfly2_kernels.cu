@@ -1,7 +1,7 @@
 // nvcc -O3 -std=c++17 -arch=sm_75 test_dfly2_kernels.cu -o /tmp/test_dfly2
 // /tmp/test_dfly2                        # deterministic FP64 oracles, graph replay
 // /tmp/test_dfly2 --fixtures DIR          # Track A dump_fixtures.py output root
-// Build with -arch=sm_121a for GB10. --bench [N] times all seven kernels on device
+// Build with -arch=sm_121a for GB10. --bench [N] times all eight kernels on device
 // at production TP2 shapes, default N=1; N=1..16. Run on a drained candidate.
 #include "../dsv41_mxfp4_moe.cu"
 #include "../dsv41_dfly2.cu"
@@ -224,6 +224,44 @@ static void test_linear() {
     require(dst.read()[0] == 192.f, "E8M0 minimum scale with large finite activations");
 }
 
+// Exercise the launch ABI used by B2, including the extra shared-expert column.
+static void test_route() {
+    constexpr int rows = 6, ne = 128, k = 3, stride = k + 1;
+    Vec<float> logits(rows * ne), bias(ne, -8.f);
+    for (int e : {1, 33, 65, 97, 127})
+        bias[e] = 4.f;
+    for (int e = 0; e < ne; ++e) {
+        logits[e] = 0.f;                             // cross-warp bias ties
+        logits[ne + e] = (e % 7) - 3.f;              // biased winners, unequal raw scores
+        logits[2 * ne + e] = e == 126 ? 10000.f : -500.f;
+        logits[3 * ne + e] = -200.f;                  // all raw FP32 scores underflow
+        logits[4 * ne + e] = -90.f + e % 3;           // exercise the 1e-20 denominator term
+        logits[5 * ne + e] = (e % 2) ? 21.f : 19.f;
+    }
+    Vec<int32_t> ids_ref(rows * stride, ne);
+    Vec<double> w_ref(rows * stride, 1.);
+    for (int r = 0; r < rows; ++r) {
+        Vec<int> ids(ne);
+        Vec<float> raw(ne);
+        for (int e = 0; e < ne; ++e) {
+            ids[e] = e;
+            double x = logits[r * ne + e];
+            raw[e] = std::sqrt(float(x > 20. ? x : std::log1p(std::exp(x))));
+        }
+        std::stable_sort(ids.begin(), ids.end(), [&](int a, int b) { return raw[a] + bias[a] > raw[b] + bias[b]; });
+        float total = raw[ids[0]] + raw[ids[1]] + raw[ids[2]];
+        for (int j = 0; j < k; ++j) {
+            ids_ref[r * stride + j] = ids[j];
+            w_ref[r * stride + j] = bf_round(raw[ids[j]] / (total + 1e-20f) * 1.5f);
+        }
+    }
+    Device<float> x(logits), b(bias), w(rows * stride);
+    Device<int32_t> ids(rows * stride);
+    replay([&] { tf_dfly_route_kernel<<<rows, 128, 0, stream>>>(x.p, b.p, ids.p, w.p, k); });
+    require(ids.read() == ids_ref, "router exact expert IDs and shared column");
+    compare("router unbiased weights", w.read(), w_ref, 1e-4);
+}
+
 static void test_moe(int rows, int topk) {
     constexpr int d = 512, inter = 96, experts = 7;
     const int stride = topk + 1;
@@ -233,16 +271,21 @@ static void test_moe(int rows, int topk) {
     Vec<float> shared32(shared.size());
     for (auto& v : shared32)
         v = uniform(.5f);
-    Vec<int32_t> pick(rows * stride, experts);
-    Vec<float> route(rows * stride, NAN);
+    Vec<float> router_logits(rows * 128, -100.f);
+    Vec<float> chosen(topk);
+    float total = 0.f;
+    for (int j = 0; j < topk; ++j) {
+        chosen[j] = std::sqrt(std::log1p(std::exp(float(topk - j))));
+        total += chosen[j];
+    }
     Vec<double> act_ref(rows * topk * inter), out_ref(rows * d, 0);
     Vec<B> act_bf(act_ref.size());
     int clamped_gate = 0, clamped_up = 0;
     for (int r = 0; r < rows; ++r)
         for (int j = 0; j < topk; ++j) {
             int e = (r * 3 + j * 2) % experts, pair = r * topk + j;
-            pick[r * stride + j] = e;
-            route[r * stride + j] = .5f + uniform(.35f);
+            router_logits[r * 128 + e] = float(topk - j);
+            double weight = bf_round(chosen[j] / (total + 1e-20f) * 1.5f);
             for (int o = 0; o < inter; ++o) {
                 double g = gu.dot(e * inter + o, 0, &x[r * d]), u = gu.dot(e * inter + o, 1, &x[r * d]);
                 clamped_gate += g > 10;
@@ -256,14 +299,16 @@ static void test_moe(int rows, int topk) {
                 act_bf[pair * inter + o] = B(float(a));
             }
             for (int o = 0; o < d; ++o)
-                out_ref[r * d + o] += route[r * stride + j] * down.dot(e * d + o, 0, &act_bf[pair * inter]);
+                out_ref[r * d + o] += weight * down.dot(e * d + o, 0, &act_bf[pair * inter]);
         }
     require(clamped_gate && clamped_up, "MoE inputs exercise both clamps");
     Device<B> dx(x), act(act_ref.size()), ds(shared);
     Device<uint8_t> gu_c(gu.code), gu_s(gu.scale), down_c(down.code), down_s(down.scale);
-    Device<int32_t> ids(pick);
-    Device<float> routes(route), ds32(shared32), out(out_ref.size());
+    Device<int32_t> ids(rows * stride);
+    Device<float> routes(rows * stride), ds32(shared32), out(out_ref.size());
+    Device<float> logits(router_logits), bias(Vec<float>(128, 0.f));
     replay([&] {
+        tf_dfly_route_kernel<<<rows, 128, 0, stream>>>(logits.p, bias.p, ids.p, routes.p, topk);
         tf_mxfp4_moe_gate_up_kernel<<<dim3((inter + 7) / 8, rows * topk), 256, 68 * d / 32, stream>>>(
             dx.p, gu_c.p, gu_s.p, ids.p, act.p, d, inter, topk, stride);
     });
@@ -344,7 +389,7 @@ static void test_reduce() {
 }
 
 static void test_gated() {
-    constexpr int n = 3, slots = 8;
+    constexpr int n = 3, slots = 6;
     auto q = bf_random(n * 32 * 512, 1.f), cache = bf_random(n * slots * 512, 1.f);
     auto ctx = bf_random(q.size(), .5f), gates = bf_random(n * 32, 1.f);
     Vec<float> gates32(n * 32), rel(32 * 16), bias(32 * 16), sink(32);
@@ -669,26 +714,27 @@ static void bench(int n) {
     Device<uint8_t> gu(matrix), gs(matrix / 16), down(matrix / 2), ds(matrix / 32);
     Device<B> x(r * d), act(r * topk * inter);
     Device<float> out(r * d);
-    Vec<int32_t> pick(r * topk);
-    for (int i = 0; i < r; ++i) {
-        int start = rng() % experts;
-        for (int j = 0; j < topk; ++j)
-            pick[i * topk + j] = (start + 37 * j) % experts;
-    }
-    Device<int32_t> ids(pick);
-    Device<float> weights(Vec<float>(r * topk, .5f));
+    constexpr int stride = topk + 1;
+    Vec<float> scores(r * experts);
+    for (auto& v : scores)
+        v = uniform(2.f);
+    Device<float> router_logits(scores), router_bias(Vec<float>(experts, 0.f)), weights(r * stride);
+    Device<int32_t> ids(r * stride);
     bench_bytes(gu, 0, 255);
     bench_bytes(gs, 117, 7);
     bench_bytes(down, 0, 255);
     bench_bytes(ds, 117, 7);
     x.write(bf_random(r * d, 1));
+    time_kernel("route", tf_dfly_route_kernel, 128, 0, [&] {
+        tf_dfly_route_kernel<<<r, 128, 0, stream>>>(router_logits.p, router_bias.p, ids.p, weights.p, topk);
+    });
     time_kernel("gate_up", tf_mxfp4_moe_gate_up_kernel, 256, 68 * d / 32, [&] {
         tf_mxfp4_moe_gate_up_kernel<<<dim3(inter / 8, r * topk), 256, 68 * d / 32, stream>>>(
-            x.p, gu.p, gs.p, ids.p, act.p, d, inter, topk, topk);
+            x.p, gu.p, gs.p, ids.p, act.p, d, inter, topk, stride);
     });
     time_kernel("down", tf_mxfp4_moe_down_kernel, 256, 68 * inter / 32, [&] {
         tf_mxfp4_moe_down_kernel<<<dim3(d / 8, r), 256, 68 * inter / 32, stream>>>(
-            act.p, down.p, ds.p, ids.p, weights.p, nullptr, out.p, d, inter, topk, topk, 0);
+            act.p, down.p, ds.p, ids.p, weights.p, nullptr, out.p, d, inter, topk, stride, 0);
     });
     // TP2 hidden-correction down projection, BF16[N,2560] x MXFP4[5120,2560].
     time_kernel("linear", tf_mxfp4_linear_kernel, 256, 68 * 2560 / 32, [&] {
@@ -740,6 +786,7 @@ int main(int argc, char** argv) {
         std::printf("%d fixture checks passed, %d failed\n", passed, failed);
     } else if (argc == 1) {
         test_linear();
+        test_route();
         test_moe(6, 3);
         test_moe(24, 6);
         test_moe(96, 3);

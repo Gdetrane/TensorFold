@@ -7,6 +7,9 @@
 //! path (prompt.zig, round.zig, draft.zig) with no checks.
 const std = @import("std");
 const cuda = @import("cuda");
+const dfly2 = @import("dfly2.zig");
+const DraftKind = @import("config.zig").DraftKind;
+const DFlyConfig = @import("config.zig").DFlyConfig;
 const Config = @import("config.zig").Config;
 const rank_cache = @import("rank_cache.zig");
 const weights = @import("weights.zig");
@@ -63,7 +66,9 @@ pub const Options = struct {
     // TF_DS_KV_SHARD (shard.zig): owner-only compressed rows over the TP2 ranks; null: read from the environment on
     // every rank alike (TF_DS_KV_SHARD, TF_DS_KV_SHARD_DECODE), as TF_DS_IDX_SPLIT is
     kv_shard: ?shard.Mode = null,
-    drafts: bool = true, // load the DSpark drafter
+    drafts: bool = true,
+    draft_kind: ?DraftKind = null, // TF_DS_DRAFT_KIND, default dspark
+    draft_ms: ?f64 = null, // TF_DS_DFLY2_DRAFT_MS
     rdma_devices: ?[]const u8 = null, // the decode gathers over RDMA on these devices (comma separated), else NCCL: TP2's
     // ring (rdma.zig), or at world 4 the 2D split's decode-size exchanges over its rings (ring2d.zig)
     rdma_kernels: ?[]const u8 = null, // world 4: the rings' kernels' image (rdma_gather.cu's fatbin; null: the embedded one)
@@ -123,6 +128,10 @@ pub const Model = struct {
     pgraphs: ?draft.PassGraphs = null, // the drafter pass as CUDA graphs (with graphs)
     dpool: ?draft.Pool = null,
     dr: ?draft.Drafter = null,
+    dfly: ?dfly2.Drafter = null,
+    draft_kind: DraftKind,
+    draft_ms: f64,
+    dfly_digest: u64,
     tables: ?engram_io.Tables = null,
     epool: ?*engram_io.Pool = null,
     aio: ?*engram_aio.Aio = null,
@@ -217,6 +226,24 @@ pub const Model = struct {
         m.t_absorb = 0;
         m.dpool = null;
         m.dr = null;
+        m.dfly = null;
+        m.draft_kind = if (!o.drafts) .none else o.draft_kind orelse
+            (std.meta.stringToEnum(DraftKind, envOf("TF_DS_DRAFT_KIND") orelse "dspark") orelse return error.BadDraftKind);
+        m.draft_ms = draft.draft_ms;
+        var sidecar: ?DFlyConfig = null;
+        var dfly_dir: []const u8 = "";
+        m.dfly_digest = 0;
+        if (m.draft_kind == .dfly2) {
+            if (o.world != 2) return error.DFlyNeedsTP2;
+            dfly_dir = envOf("TF_DS_DFLY2_DIR") orelse return error.MissingDFlyDirectory;
+            const path = envOf("TF_DS_DFLY2_CONFIG") orelse try std.fs.path.join(a, &.{ dfly_dir, "config.json" });
+            const json = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20));
+            defer gpa.free(json);
+            sidecar = try DFlyConfig.parse(gpa, json);
+            m.dfly_digest = std.hash.Wyhash.hash(@backingInt(DraftKind.dfly2), json);
+            m.draft_ms = o.draft_ms orelse if (envOf("TF_DS_DFLY2_DRAFT_MS")) |ms| try std.fmt.parseFloat(f64, ms) else draft.draft_ms;
+            if (!std.math.isFinite(m.draft_ms) or m.draft_ms <= 0) return error.BadDraftCost;
+        }
         m.tables = null;
         m.epool = null;
         m.aio = null;
@@ -264,7 +291,7 @@ pub const Model = struct {
         const tq_cfg = try tfq3.fromEnv(c.layers);
         if (tq_cfg != null and (o.world != 2 or sp.pair != null)) return error.Tfq3NeedsTp2;
         var tq_got: tfq3.Loaded = .{};
-        m.w = try weights.loadWith(gpa, d, .{ .cache = .{ .file = m.cache_file, .index = &m.ix, .io = io } }, c.*, sp, o.drafts, tq_cfg, &tq_got);
+        m.w = try weights.loadWith(gpa, d, .{ .cache = .{ .file = m.cache_file, .index = &m.ix, .io = io } }, c.*, sp, m.draft_kind == .dspark, tq_cfg, &tq_got);
         errdefer m.w.deinit();
         errdefer if (m.tq_tables) |*b| b.free();
         errdefer if (m.tq_k) |*k| k.unload();
@@ -300,7 +327,7 @@ pub const Model = struct {
             }
             std.log.info("tfq3: {d} layers (mask 0x{x}) from {s}: {d:.2} GiB of TFPW sections; codebook sha256 {x}; digest {x:0>16}; per-slot kernels up to {d} rows; decode-window kernels {s}", .{ @popCount(tq_got.layers), tq_got.layers, tc.dir, @as(f64, @floatFromInt(tq_got.bytes)) / (1 << 30), sha[0..4], m.tq_digest, tc.slot_rows, if (!tc.dw) "off" else if (tc.dw_side) "on (up to 128 rows), the shared expert on its own stream" else "on (up to 128 rows), the shared expert on the caller's stream" });
         }
-        if (o.drafts and m.w.dspark == null) return error.NoDrafter;
+        if (m.draft_kind == .dspark and m.w.dspark == null) return error.NoDrafter;
 
         // the ranks' link and NCCL (rank 0 takes the connections its ports have waiting; rank 1 connects)
         m.fan = try prompt2d.Fan.openBound(io, &ports, o.master, o.port, o.rank, o.world);
@@ -397,6 +424,7 @@ pub const Model = struct {
             }
         }
         m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream }, .blas = undefined, .comm = &m.comm, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (m.two) |*t| t else null };
+        m.eng.draft_kind = m.draft_kind;
         m.eng.round_rows = o.round_rows;
         m.eng.window_rows = m.window_rows;
         m.eng.gemm_rows = m.gemm_rows;
@@ -462,7 +490,13 @@ pub const Model = struct {
         if (o.graphs) m.graphs = round.Graphs.init(gpa, o.graph_cap);
         if (o.side) try m.rd.useSide(&m.eng);
         if (o.prefetch) try m.rd.usePrefetch(&m.eng);
-        if (o.drafts) {
+        errdefer if (m.dfly) |*dr| dr.deinit();
+        if (sidecar) |cfg| {
+            const path = try std.fs.path.join(a, &.{ dfly_dir, try std.fmt.allocPrint(a, "rank{d}.safetensors", .{o.rank}) });
+            const w = try weights.loadDFly(&m.w, d, io, path, o.rank);
+            m.dfly = try dfly2.Drafter.init(&m.eng, &m.arena, cfg, w, o.streams, try readKit(a, io, o.kit_dir, "dsv41_mxfp4_moe.fatbin"), try readKit(a, io, o.kit_dir, "dsv41_dfly2.fatbin"));
+        }
+        if (m.draft_kind == .dspark) {
             m.dpool = try draft.Pool.init(&m.eng, &m.arena, m.streams);
             m.dr = try draft.Drafter.init(&m.eng, &m.arena, sp);
             if (o.graphs) {
@@ -567,7 +601,8 @@ pub const Model = struct {
             o.round_rows,
             o.window_rows,
             o.gemm_rows,
-            m.tq_digest, // arm T: the TFQ3 layers, their files' shared headers and the codebook (0: off)
+            // Keep the existing seven-word startup exchange. DSpark keeps its original digest.
+            if (m.draft_kind == .dfly2) std.hash.Wyhash.hash(m.tq_digest, std.mem.asBytes(&m.dfly_digest)) else m.tq_digest,
         };
         var dev = try cuda.DeviceBuffer.alloc(m.ctx.d, (1 + o.world) * n * 8);
         defer dev.free();
@@ -585,7 +620,7 @@ pub const Model = struct {
             if (r[0] == bad_setting or r[1] == 0 or r[2] == bad_setting) return error.KvShardMismatch;
             if (r[0] != all[0][0] or r[1] != all[0][1] or r[3] != all[0][3]) return error.KvShardMismatch;
             if (r[4] != all[0][4] or r[5] != all[0][5]) return error.PromptRowsMismatch;
-            if (r[6] != all[0][6]) return error.Tfq3Mismatch;
+            if (r[6] != all[0][6]) return if (m.draft_kind == .dfly2) error.DFlyOrTfq3Mismatch else error.Tfq3Mismatch;
             if (r[2] != 0 and all[0][2] != 0 and r[2] != all[0][2]) return error.KvShardMismatch;
         }
         const window = if (own_window) |w| w else if (all[0][2] != 0) all[0][2] else pool;
@@ -635,6 +670,7 @@ pub const Model = struct {
             t.deinit();
             m.gpa.destroy(t);
         }
+        if (m.dfly) |*dr| dr.deinit();
         m.rd.dropSide(&m.eng);
         m.rd.dropPrefetch();
         m.rd.dropShard();
@@ -713,7 +749,7 @@ pub const Model = struct {
     }
 
     pub fn drafting(m: *const Model) bool {
-        return m.dr != null;
+        return m.dr != null or m.dfly != null;
     }
 
     // -- the primitives (both ranks, in the same order) ----------------------------------------------------------
@@ -728,7 +764,7 @@ pub const Model = struct {
 
     /// A kept prompt state's own bytes (the prompt cache's snapshots; the compressed plane stays in the stream's
     /// extent): one slot's window ring of every layer and positional stores of every ratio-2 layer.
-    pub fn snapBytes(m: *const Model) usize {
+    fn targetSnapBytes(m: *const Model) usize {
         const pb = prompt.raw_rows * m.eng.c.head_dim * 4;
         var n: usize = m.rings.len * m.eng.ringBytes();
         for (m.caches.raw_kv[0..m.eng.c.layers], m.caches.raw_score[0..m.eng.c.layers]) |k, sc| {
@@ -736,6 +772,16 @@ pub const Model = struct {
             if (sc != 0) n += pb;
         }
         return n;
+    }
+
+    pub fn snapBytes(m: *const Model) usize {
+        return m.targetSnapBytes() + @as(usize, if (m.dfly != null) dfly2.snapshot_bytes + 8 else 0);
+    }
+
+    // Disk prefix points precede the decoder replay. The replay reconstructs
+    // these rows; an invalid position also prevents use of a stale slot.
+    pub fn initDiskSnap(m: *Model, buf: u64) !void {
+        if (m.dfly != null) try prompt.fill(&m.eng, buf + m.targetSnapBytes(), 0xff, dfly2.snapshot_bytes + 8);
     }
 
     /// Slot `slot`'s own state into `buf` (save: true) or back from it, in the stream's order (no wait): with the
@@ -753,6 +799,18 @@ pub const Model = struct {
                 try m.copyState(live + slot * pb, at, pb, save);
                 at += pb;
             };
+        }
+        if (m.dfly) |*dr| {
+            if (save and dr.target.pos[slot] < 0) try prompt.fill(&m.eng, at, 0xff, dfly2.snapshot_bytes) else try m.copyState(dr.target.hiddenRow(slot), at, dfly2.snapshot_bytes, save);
+            const tag = at + dfly2.snapshot_bytes;
+            if (save) {
+                try prompt.upload(&m.eng, tag, &dr.target.pos[slot], 8);
+            } else {
+                dr.target.windows[slot] = .{};
+                const d = m.ctx.d;
+                try d.check(d.api.cuMemcpyDtoHAsync_v2(&dr.target.pos[slot], tag, 8, m.stream.handle), "cuMemcpyDtoHAsync");
+                try m.stream.synchronize();
+            }
         }
     }
 
@@ -1011,7 +1069,7 @@ pub const Model = struct {
         const sh = m.caches.shard;
         const raw = try spill.StateLayout.init(shapes[0..layers.len], spill.Geometry.of(m.eng.c, chunk_rows, prompt.ring_extra, prompt.raw_rows), if (sh != null) .owner_sharded else .replicated);
         const l = if (sh) |x| try raw.withParts(x.part) else raw;
-        if (l.small_bytes != m.snapBytes() or m.rings.len != layers.len) return error.SpillLayoutMismatch;
+        if (l.small_bytes != m.targetSnapBytes() or m.rings.len != layers.len) return error.SpillLayoutMismatch;
         const dv: SpillDev = .{ .m = @constCast(m) };
         for (l.blockPlanes()) |p| if (dv.blockPlane(p) == 0) return error.SpillLayoutMismatch;
         for (l.smallPlanes()) |p| {
@@ -1053,6 +1111,7 @@ pub const Model = struct {
     /// (spill.checkReplayRebuilds' rule, here as the pool records it), so the first draft reads no unwritten row.
     pub fn spillCheckResumed(m: *const Model, slot: usize, len: usize) !void {
         if (slot >= m.streams) return error.BadSlot;
+        if (m.dfly) |*dr| if (dr.target.pos[slot] != @as(i64, @intCast(len)) - 1) return error.DraftNotRebuilt;
         if (m.dpool) |*p| if (p.absorbed[slot] != len) return error.DraftNotRebuilt;
     }
 
@@ -1224,6 +1283,7 @@ pub const Model = struct {
         m.view = try m.caches.view(&m.eng, slot, base);
         for (m.rings, m.ring_view) |r, *v| v.* = r + slot * m.eng.ringBytes();
         m.fill_slot = slot;
+        if (m.dfly) |*dr| dr.target.bind(slot, base);
     }
 
     /// TF_DS_KV_SHARD: the filling prompt's view (fillBegin's, at `base`) with its borrowed twins (`on`; `local`: this
@@ -1244,6 +1304,10 @@ pub const Model = struct {
         if (e.tq) |t| if (t.trace) |tr| tr.begin(.prompt); // tfq3.Trace: a new pass
         const c = e.c;
         const ch = &m.ch;
+        ch.dfly_idx = if (m.dfly) |*dr| if (replay == 0 or start + n == replay + c.window)
+            dr.target.indices(m.fill_slot)
+        else
+            0 else 0;
         // an image position's id is negative in the sequence (its n-grams dead for Engram): its embedding's id is the
         // image token's, which its span row then replaces
         const image_id: i64 = if (c.image_token) |t| t else 0;
@@ -1344,6 +1408,11 @@ pub const Model = struct {
             prompt.endLayer(ch);
         }
         try prompt.head(e, ch);
+        if (ch.dfly_idx != 0) {
+            const target = &m.dfly.?.target;
+            try dfly2.copy(e, target.hiddenRow(m.fill_slot), ch.head_x, c.hidden * 2);
+            target.pos[m.fill_slot] = @intCast(start + n - 1);
+        }
         if (pt) |t| try t.mark(m.stream, .head);
         if (m.dr) |*dr| {
             // its taps (the tap layers side by side) into the slot's drafter rings
@@ -1375,6 +1444,7 @@ pub const Model = struct {
         const e = &m.eng;
         if (m.prof) try m.stream.synchronize(); // (the GPU idle, so the issue time shows whether the host keeps it fed)
         const t0 = m.now();
+        if (m.dfly) |*dr| try dr.target.beforeVerify(e, &m.rd, rows.slots orelse return error.BadRound);
         try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.request_cap, null, if (m.graphs) |*g| g else null);
         if (m.prof) {
             m.t_enqueue = m.now() - t0;
@@ -1394,6 +1464,7 @@ pub const Model = struct {
                 m.clk_rounds += 1;
             }
         }
+        if (m.dfly) |*dr| try dr.target.verified(rows, absorb);
         const t1 = m.now();
         if (m.dr) |*dr| {
             const wins = rows.windows orelse return error.BadRound;
@@ -1466,6 +1537,10 @@ pub const Model = struct {
     /// The drafter's batched pass for N streams: each one's pending token at position q0 in its slot (its rings hold
     /// its positions below q0), `steps` drafts each (the drafter's drafts and confidences on the host).
     pub fn pass(m: *Model, tokens: []const i64, q0: []const i64, slots: []const i64, steps: usize) !void {
+        if (m.dfly) |*dr| {
+            for (q0) |q| if (q < 1 or q > m.request_cap) return error.BadDraftPass;
+            return dr.pass(&m.eng, &m.ch, &m.rd, &m.caches, m.rings, tokens, q0, slots, steps);
+        }
         if (m.dr == null) return error.NoDrafter;
         const dr = &m.dr.?;
         const pool = &m.dpool.?;

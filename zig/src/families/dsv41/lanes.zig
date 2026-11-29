@@ -17,6 +17,7 @@ const std = @import("std");
 const lanes = @import("lanes");
 const model = @import("model.zig");
 const round = @import("round.zig");
+const dfly2 = @import("dfly2.zig");
 const draft = @import("draft.zig");
 const sampling = @import("sampling.zig");
 const link = @import("link.zig");
@@ -62,7 +63,7 @@ pub var logits_sha = false;
 pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, rank_wire = 10, fill_resume = 12 };
 
 comptime {
-    std.debug.assert(@intFromEnum(Kind.rank_wire) == @import("rank_wire.zig").lanes_kind);
+    std.debug.assert(@backingInt(Kind.rank_wire) == @import("rank_wire.zig").lanes_kind);
 }
 
 /// A frame being written.
@@ -527,10 +528,10 @@ pub const Lanes = struct {
             .mtp = drafting,
             .speculate = drafting,
             .speculate_early = false,
-            .drafts = if (self.m.dr) |dr| @intCast(dr.n) else 1,
+            .drafts = if (self.m.dfly != null) dfly2.steps_max else if (self.m.dr) |dr| @intCast(dr.n) else 1,
             .window_costs = self.wc[0..],
-            .mtp_step_ms = draft.draft_ms,
-            .solo_head_overhead_ms = if (drafting and self.solo_overhead) draft.draft_ms else null, // opt-in: the Python engine's fixed draft allowance
+            .mtp_step_ms = self.m.draft_ms,
+            .solo_head_overhead_ms = if (drafting and self.solo_overhead) self.m.draft_ms else null, // opt-in: the Python engine's fixed draft allowance
             .draft_cal = self.draft_cal,
             .cal_log = self.cal_log,
             .copy_proposals = !(drafting and self.no_copies), // opt-in: the draft head proposes; the Python engine makes no copies either
@@ -539,7 +540,7 @@ pub const Lanes = struct {
             .batch_rows = @intCast(self.m.eng.round_rows),
             .max_streams = @intCast(self.m.streams),
             .shared_costs = self.sc[0..self.m.eng.round_rows],
-            .draft_probabilities = drafting,
+            .draft_probabilities = self.m.dr != null,
             .draft_streams = drafting,
         };
     }
@@ -1149,8 +1150,8 @@ pub const Lanes = struct {
         const self = of(ptr);
         const m = self.m;
         const gpa = self.gpa;
-        if (m.dr == null) return error.NoDraftHead;
-        const block = m.dr.?.n;
+        if (!m.drafting()) return error.NoDraftHead;
+        const block = if (m.dfly != null) dfly2.steps_max else m.dr.?.n;
         var tokens: [max_streams]i64 = undefined;
         var q0: [max_streams]i64 = undefined;
         var slots: [max_streams]i64 = undefined;
@@ -1166,6 +1167,7 @@ pub const Lanes = struct {
             if (n == max_streams) return error.TooManyStreams;
             if (r.position != r.stream.cache_len + 1) return error.PositionMismatch;
             const token: u32 = if (r.rows == null) self.value(r.first orelse return error.NoFirstToken) else (if (r.follow.len > 0) r.follow[r.follow.len - 1] else return error.NoFollowToken);
+            if (m.dfly) |*dr| dr.target.base[l.slot] = l.base;
             tokens[n] = token;
             q0[n] = @intCast(r.position - 1);
             slots[n] = @intCast(l.slot);
@@ -1192,11 +1194,10 @@ pub const Lanes = struct {
             p.passes += 1;
             p.pass_streams += n;
         }
-        const d = &m.dr.?;
         for (asked[0..n], depths[0..n], 0..) |l, k, i| {
             for (0..k) |j| {
-                l.held[j] = @intCast(d.drafts[i][j]);
-                l.confs[j] = d.confs[i][j];
+                l.held[j] = @intCast(if (m.dfly) |*d| d.drafts[i][j] else m.dr.?.drafts[i][j]);
+                if (m.dr) |*d| l.confs[j] = d.confs[i][j];
             }
             l.nheld = k;
         }
@@ -1207,6 +1208,7 @@ pub const Lanes = struct {
     /// the earlier drafts survived, and the prefix survivals' sum is the expected kept drafts; draft.chooseK).
     fn probabilitiesFn(ptr: *anyopaque, s: *lanes.Stream, out: []f64) anyerror!bool {
         const self = of(ptr);
+        if (self.m.dfly != null) return false;
         const l = self.streams.getPtr(s) orelse return false;
         if (out.len > l.nheld) return false;
         if (self.fix_k) |k| {
@@ -1378,6 +1380,7 @@ pub const Lanes = struct {
         errdefer self.gpa.destroy(sn);
         sn.* = .{ .id = self.next_snap, .at = at, .base = base, .end = base + (if (roomy != null) want else at), .buf = try cuda.DeviceBuffer.alloc(self.m.ctx.d, self.m.snapBytes()), .loading = true };
         errdefer sn.buf.free();
+        try self.m.initDiskSnap(sn.buf.ptr);
         try self.snaps.append(self.gpa, sn);
         self.next_snap += 1;
         return .{ .saved = sn, .id = sn.id, .base = base, .buf = sn.buf.ptr };
@@ -1401,6 +1404,7 @@ pub const Lanes = struct {
         errdefer self.gpa.destroy(sn);
         sn.* = .{ .id = id, .at = at, .base = r.base, .end = r.base + r.size, .part = part, .buf = try cuda.DeviceBuffer.alloc(self.m.ctx.d, self.m.snapBytes()), .loading = true };
         errdefer sn.buf.free();
+        try self.m.initDiskSnap(sn.buf.ptr);
         try self.snaps.append(self.gpa, sn);
         self.next_snap += 1;
         return .{ .saved = sn, .id = sn.id, .base = sn.base, .buf = sn.buf.ptr, .gen = gen, .size = r.size };
@@ -1618,7 +1622,9 @@ const FollowKept = struct {
         const f = of(p);
         if (f.kept.contains(id) or f.loading.contains(id)) return error.SnapshotExists;
         try f.loading.ensureUnusedCapacity(f.gpa, 1);
-        const b = try cuda.DeviceBuffer.alloc(f.m.ctx.d, f.m.snapBytes());
+        var b = try cuda.DeviceBuffer.alloc(f.m.ctx.d, f.m.snapBytes());
+        errdefer b.free();
+        try f.m.initDiskSnap(b.ptr);
         f.loading.putAssumeCapacity(id, b);
         return b.ptr;
     }
@@ -1949,6 +1955,10 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
                     q0[i] = try r.int(i64);
                     slots[i] = try r.int(i64);
                 }
+                if (m.dfly) |*dr| if (kvf) |f| {
+                    const planner = &(f.planner orelse return error.NoKvShard);
+                    for (planner.lives.items) |live| dr.target.base[live.slot] = live.base;
+                };
                 m.pass(tokens[0..n], q0[0..n], slots[0..n], steps) catch |err| try roundRefused(err);
             },
             .fill_images => {
@@ -2183,8 +2193,8 @@ test "a restore's destination is held back from placement, never a victim and ne
     loading.restored = true;
     try std.testing.expect(ln.usable(&loading, 8 * c));
     // with the tier off nothing spill-related runs: the frame kinds before it keep their values
-    try std.testing.expectEqual(@as(u8, 9), @intFromEnum(Kind.done));
-    try std.testing.expectEqual(@as(u8, 10), @intFromEnum(Kind.rank_wire));
+    try std.testing.expectEqual(@as(u8, 9), @backingInt(Kind.done));
+    try std.testing.expectEqual(@as(u8, 10), @backingInt(Kind.rank_wire));
     try std.testing.expect(std.enums.fromInt(Kind, 11) == null); // (round 2's spill notes are rank_wire ops now)
     try std.testing.expect(ln.spill == null);
 }
@@ -2391,6 +2401,7 @@ test "TF_DS_KV_SHARD lanes: a round's windows reach the follower with part and g
     const gpa = std.testing.allocator;
     var m: Model = undefined;
     m.dr = null;
+    m.dfly = null;
     var ln = testLanes(&m);
     defer ln.snaps.deinit(gpa);
     defer ln.streams.deinit(gpa);
@@ -2688,7 +2699,7 @@ test "spill + shard: an owner-sharded reserve lands only on the follower planner
     const hold: kv_lanes.WireOp = .{ .hold = .{ .id = 77, .part = 1, .base = 40 * c, .size = 8 * c, .gen = gen } };
     try kf.shardOps(h, .{ .owner_epoch = 2, .index = 0, .last = true, .ops = &.{hold} });
     // a spill side not yet agreed (no store): what passes the hold check reaches it and is refused there
-    const shapes = [_]spill_tier_state.LayerShape{ .{ .ratio = 1, .kv = true, .idx = true } };
+    const shapes = [_]spill_tier_state.LayerShape{.{ .ratio = 1, .kv = true, .idx = true }};
     const raw = try spill_tier_state.StateLayout.init(&shapes, .{ .block_tokens = c, .window = 8, .ring_extra = 4, .raw_rows = 4, .head_dim = 64, .index_head_dim = 64 }, .owner_sharded);
     const layout = try raw.withParts(32 * c);
     const sf = try MiniSpill.create(gpa, std.testing.io, 1, miniFx(1), null, .{ .dev = .{}, .layout = layout, .gens = try spill_tier_state.Generations.init(gpa, cfg.cap, c), .settings = .{ .dir = "/nonexistent", .gib = 1 }, .max_tokens = @intCast(32 * c), .staging = &.{}, .events = &.{} });

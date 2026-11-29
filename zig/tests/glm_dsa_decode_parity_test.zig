@@ -585,3 +585,7 @@ test "glm_dsa Metal decode: DFlash2 4-pass Q8, seq GU, vec32 LM-Q8, and MMA atte
         try std.testing.expect(@abs(@as(f32, ao_h[(r * 8) * 128]) * 32.0 - ref_d0) < 3e-3);
     }
 }
+
+comptime {
+    _ = @import("glm_dsa_sp_prefill_parity_test.zig");
+}

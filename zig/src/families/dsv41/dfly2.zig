@@ -307,6 +307,38 @@ const DFlyPassGraphs = struct {
     }
 };
 
+const Projection = enum(usize) {
+    gate,
+    up,
+    query,
+    key,
+    block_gate,
+
+    fn width(p: Projection) usize {
+        return switch (p) {
+            .gate, .up => 2560,
+            .query => 1280,
+            .key => hd,
+            .block_gate => heads,
+        };
+    }
+
+    fn matrix(p: Projection, w: *const weights.DFlyWeights) u64 {
+        return switch (p) {
+            .gate => w.gate_proj,
+            .up => w.up_proj,
+            .query => w.attention.q_in,
+            .key => w.attention.kv_in,
+            .block_gate => w.block_gate,
+        };
+    }
+
+    fn firstSlot(p: Projection) usize {
+        return @intFromBool(p != .key);
+    }
+};
+const projections = std.enums.values(Projection);
+
 pub const Drafter = struct {
     cfg: C,
     w: weights.DFlyWeights,
@@ -329,8 +361,7 @@ pub const Drafter = struct {
     gate: u64,
     up: u64,
     gu: u64,
-    wo_in: u64,
-    wo_group: u64,
+    pre_h: [projections.len]u64,
     keys: u64,
     cache: u64,
     gate_logits: u64,
@@ -382,6 +413,10 @@ pub const Drafter = struct {
         const unit: [hidden]u16 = @splat(0x3f80);
         try prompt.upload(e, ones, &unit, h_bytes);
         const width = @max(inter * r, 2560 * slots);
+        var pre_h: [projections.len]u64 = @splat(0);
+        if (w.prebatch) {
+            for (projections) |p| pre_h[@backingInt(p)] = try a.take((block - p.firstSlot()) * slots * p.width() * 4);
+        }
         var host_inputs = try cuda.HostBuffer.alloc(e.d, @typeInfo(Coord).@"enum".field_names.len * r * 8);
         errdefer host_inputs.free();
         @memset(host_inputs.bytes, 0);
@@ -408,8 +443,7 @@ pub const Drafter = struct {
             .up = try a.take(width * 2),
             .gu = try a.take(width * 4),
             .act = try a.take(@max(r * cfg.draft_top_k * inter, width) * 2),
-            .wo_in = try a.take(r * 4096 * 2),
-            .wo_group = try a.take(r * 1024 * 2),
+            .pre_h = pre_h,
             .keys = try a.take(r * hd * 2),
             .cache = try a.take(slots * block * hd * 2),
             .gate_logits = try a.take(slots * heads * 2),
@@ -515,26 +549,20 @@ pub const Drafter = struct {
         return comp;
     }
 
-    fn query(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, w: weights.DFlyAttention, x: u64, width: usize, pos: u64, rows: usize) !void {
-        try e.blas.linearBf16(x, w.q_in, ch.qa, rows, width, 1280);
+    fn finishQuery(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, w: weights.DFlyAttention, pos: u64, rows: usize) !void {
         try e.exact.rmsNorm(e.s, ch.qa, 1280, w.q_norm, ch.qr, 1280, rows, 1280, dr.cfg.eps);
         try e.blas.linearBf16(ch.qr, w.wq_b, ch.q, rows, 1280, heads * hd);
         try norm.ropeHeads(e.t, ch.q, e.compressed.cos, e.compressed.sin, pos, 64, false, rows, heads, hd);
     }
 
-    fn key(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, w: weights.DFlyAttention, x: u64, width: usize, pos: u64, rows: usize) !void {
-        try e.blas.linearBf16(x, w.kv_in, ch.y, rows, width, hd);
+    fn finishKey(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, w: weights.DFlyAttention, pos: u64, rows: usize) !void {
         try e.exact.rmsNorm(e.s, ch.y, hd, w.kv_norm, dr.keys, hd, rows, hd, dr.cfg.eps);
         try norm.ropeHeads(e.t, dr.keys, e.compressed.cos, e.compressed.sin, pos, 64, false, rows, 1, hd);
     }
 
-    fn projectOut(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, w: weights.DFlyAttention, pos: u64, rows: usize) !void {
+    fn projectOut(e: *const Engine, ch: *const prompt.Chunk, w: weights.DFlyAttention, pos: u64, rows: usize) !void {
         try norm.ropeHeads(e.t, ch.o, e.compressed.cos, e.compressed.sin, pos, 64, true, rows, heads, hd);
-        for (0..4) |g| {
-            try e.ops.copyRows(e.s, ch.o + g * 4096 * 2, heads * hd * 2, dr.wo_in, 4096 * 2, 4096 * 2, rows);
-            try e.blas.linearBf16(dr.wo_in, w.wo_a + g * 1024 * 4096 * 2, dr.wo_group, rows, 4096, 1024);
-            try e.ops.copyRows(e.s, dr.wo_group, 1024 * 2, ch.u + g * 1024 * 2, 4096 * 2, 1024 * 2, rows);
-        }
+        try e.blas.linearBf16StridedBatched(ch.o, w.wo_a, ch.u, rows, 4096, 1024, 4);
         try e.blas.linearBf16ToF32(ch.u, w.wo_b, ch.pa, rows, 4096, hidden);
     }
 
@@ -577,12 +605,14 @@ pub const Drafter = struct {
         var pre = ch.pre;
         for (dr.w.layers, 0..) |w, j| {
             try dr.mixes(e, ch, w.hc_attn, pre, w.attn_norm, ch.pre_a, rows);
-            try dr.query(e, ch, w.attn, ch.x, hidden, dr.coord(.rope), rows);
-            try dr.key(e, ch, w.attn, ch.x, hidden, dr.coord(.rope), rows);
+            try e.blas.linearBf16(ch.x, w.attn.q_in, ch.qa, rows, hidden, 1280);
+            try dr.finishQuery(e, ch, w.attn, dr.coord(.rope), rows);
+            try e.blas.linearBf16(ch.x, w.attn.kv_in, ch.y, rows, hidden, hd);
+            try dr.finishKey(e, ch, w.attn, dr.coord(.rope), rows);
             comp = try dr.context(e, cs, j, n);
             try attn.sparseAttnParts(e.t, dr.attentionArgs(e, ch, rings[C.layers[j]], comp, w.attn.sink, rows));
             try mx.run(dr.k.reduce, e.s, rows, heads, 128, 0, .{ dr.parts.pm, dr.parts.pl, dr.parts.po, ch.q, dr.keys, w.attn.sink, ch.o, @as(i32, splits) });
-            try dr.projectOut(e, ch, w.attn, dr.coord(.rope), rows);
+            try projectOut(e, ch, w.attn, dr.coord(.rope), rows);
             try e.gatherF32(ch.pa, ch.ga, rows * hidden);
             try basic.hcPost(e.t, ch.ga, ch.h, ch.post, ch.comb, ch.h, 2, rows, hidden);
             try dr.mixes(e, ch, w.hc_ffn, ch.pre_a, w.ffn_norm, ch.pre_f, rows);
@@ -600,6 +630,30 @@ pub const Drafter = struct {
         return comp;
     }
 
+    /// Transpose only the requested slots to [slot,stream,hidden]. Each serial
+    /// embedding GEMM consumes a contiguous batch of FP32 hidden partials.
+    fn precomputeHidden(dr: *Drafter, e: *const Engine, n: usize, steps: usize) !void {
+        // RMS reduction geometry depends on the row count. Preserve the serial
+        // geometry while writing the normalized hidden rows in step-major order.
+        for (0..steps + 1) |slot| {
+            try dr.dflashNorm(e, dr.pred + slot * h_bytes, block * hidden, dr.w.hidden_norm, dr.embedding + slot * n * h_bytes, hidden, n);
+        }
+        for (projections) |p| {
+            const first = p.firstSlot();
+            const rows = n * (steps + 1 - first);
+            try e.blas.linearBf16ToF32(dr.embedding + first * n * h_bytes, p.matrix(&dr.w), dr.pre_h[@backingInt(p)], rows, hidden, p.width());
+        }
+    }
+
+    fn correctionLinear(dr: *Drafter, e: *const Engine, p: Projection, out: u64, n: usize, slot: usize) !void {
+        const cols = p.width();
+        const w = p.matrix(&dr.w);
+        if (!dr.w.prebatch) return e.blas.linearBf16(dr.inputs, w, out, n, 2 * hidden, cols);
+        const partial = dr.pre_h[@backingInt(p)] + (slot - p.firstSlot()) * n * cols * 4;
+        try e.blas.linearBf16AccF32(dr.inputs, w + cols * h_bytes, partial, n, hidden, cols, 1);
+        try e.ops.toBf16(e.s, partial, out, n * cols);
+    }
+
     fn correction(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, ring: u64, comp: attn.Comp, n: usize, steps: usize) !void {
         const w = dr.w;
         // Convert repeated per-block metadata to one context row per stream.
@@ -611,22 +665,27 @@ pub const Drafter = struct {
         a.pos = ch.vis;
         a.wbase = ch.groups;
         a.cbase = ch.gpos;
+        if (w.prebatch) try dr.precomputeHidden(e, n, steps);
         for (0..steps + 1) |slot| {
             const pos = dr.coord(.step);
             try e.ops.copyRows(e.s, dr.coord(.rope) + slot * 8, block * 8, pos, 8, 8, n);
             try e.ops.gatherRows(e.s, e.w.embed, e.c.vocab, dr.prev, dr.embedding, h_bytes, n, ch.invalid);
             const predicted = dr.pred + slot * h_bytes;
-            try dr.normalizedPair(e, predicted, block * hidden, w.hidden_norm, dr.embedding, hidden, w.embed_norm, n);
-            try dr.key(e, ch, w.attention, dr.inputs, 2 * hidden, pos, n);
+            if (w.prebatch) {
+                try dr.dflashNorm(e, dr.embedding, hidden, w.embed_norm, dr.inputs, hidden, n);
+            } else try dr.normalizedPair(e, predicted, block * hidden, w.hidden_norm, dr.embedding, hidden, w.embed_norm, n);
+            try dr.correctionLinear(e, .key, ch.y, n, slot);
+            try dr.finishKey(e, ch, w.attention, pos, n);
             try e.ops.copyRows(e.s, dr.keys, hd * 2, dr.cache + slot * hd * 2, block * hd * 2, hd * 2, n);
             if (slot == 0) continue;
-            try dr.query(e, ch, w.attention, dr.inputs, 2 * hidden, pos, n);
+            try dr.correctionLinear(e, .query, ch.qa, n, slot);
+            try dr.finishQuery(e, ch, w.attention, pos, n);
             try attn.sparseAttn(e.t, a);
-            try e.blas.linearBf16(dr.inputs, w.block_gate, dr.gate_logits, n, 2 * hidden, heads);
+            try dr.correctionLinear(e, .block_gate, dr.gate_logits, n, slot);
             try mx.run(dr.k.gated, e.s, n, heads, 128, 0, .{ ch.q, dr.cache, ch.o, dr.alive, w.block_rel_bias, w.block_sink, dr.gate_logits, w.block_gate_bias, ch.o, @as(i32, block), @as(i32, @intCast(slot)), @as(i32, 0) });
-            try dr.projectOut(e, ch, w.attention, pos, n);
-            try e.blas.linearBf16(dr.inputs, w.gate_proj, dr.gate, n, 2 * hidden, 2560);
-            try e.blas.linearBf16(dr.inputs, w.up_proj, dr.up, n, 2 * hidden, 2560);
+            try projectOut(e, ch, w.attention, pos, n);
+            try dr.correctionLinear(e, .gate, dr.gate, n, slot);
+            try dr.correctionLinear(e, .up, dr.up, n, slot);
             try dr.activate(e, n, 2560, false);
             try e.blas.linearBf16ToF32(dr.act, w.down_proj, ch.pm, n, 2560, hidden);
             try e.blas.addF32(ch.pm, ch.pa, n * hidden);
@@ -818,7 +877,8 @@ fn replayFixture(m: *@import("model.zig").Model, f: Fixture, b: usize, length: u
     const kk: usize = if (length > 128) picks else 0;
     const idx = try f.read("indices", "int64", &.{ 3, b, kk });
     const stride = std.mem.alignForward(usize, length, 2048);
-    const slots = [_]i64{ 0, 1, 2, 3 };
+    // Reuse each (batch,steps) graph with new physical slot mappings.
+    const slots: [4]i64 = if (length > 2048) .{ 3, 2, 1, 0 } else .{ 0, 1, 2, 3 };
     // Mix owners in the B=4 cases, using distinct extents on each rank.
     const rs = 128 + prompt.ring_extra;
     var row_ids = try f.a.alloc(i64, length);
@@ -831,16 +891,17 @@ fn replayFixture(m: *@import("model.zig").Model, f: Fixture, b: usize, length: u
         if (q < 1 or q > length or q != length - s or anchors[s] < 0 or anchors[s] >= e.c.vocab) return error.BadFixture;
         const base = if (e.kv) |kv| (s % 2) * kv.sh.part + (s / 2) * stride else s * stride;
         if (base + length > m.pool_cap) return error.BadFixture;
-        dr.target.bind(s, base);
-        dr.target.pos[s] = q - 1;
-        try prompt.upload(e, dr.target.hiddenRow(s), hs[s * h_bytes ..].ptr, h_bytes);
+        const slot: usize = @intCast(slots[s]);
+        dr.target.bind(slot, base);
+        dr.target.pos[slot] = q - 1;
+        try prompt.upload(e, dr.target.hiddenRow(slot), hs[s * h_bytes ..].ptr, h_bytes);
         for (C.layers, 0..) |layer, j| {
-            const ix = dr.target.indices(s) + j * idx_bytes;
+            const ix = dr.target.indices(slot) + j * idx_bytes;
             try prompt.fill(e, ix, 0xff, idx_bytes);
             if (kk != 0) try prompt.upload(e, ix, idx[(j * b + s) * kk * 8 ..].ptr, kk * 8);
             for (0..win) |t| {
-                const slot = fixtureRingSlot(@intCast(q), win, t) orelse continue;
-                const at = (s * rs + slot) * hd * 2;
+                const ring_row = fixtureRingSlot(@intCast(q), win, t) orelse continue;
+                const at = (slot * rs + ring_row) * hd * 2;
                 try prompt.upload(e, m.rings[layer] + at, ring[((j * b + s) * win + t) * hd * 2 ..].ptr, hd * 2);
             }
         }
@@ -867,6 +928,8 @@ fn replayFixture(m: *@import("model.zig").Model, f: Fixture, b: usize, length: u
         const eager_probs = dr.confs;
         if (graphs) {
             dr.use_graphs = true;
+            @memset(dr.host_result.bytes, 0xa5);
+            try prompt.fill(e, dr.result, 0xa5, b * steps * 12);
             try m.pass(anchors, pos, slots[0..b], steps);
         }
         var hits: usize = 0;

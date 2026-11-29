@@ -1036,6 +1036,9 @@ pub const DFlyLayer = struct {
     experts: @import("mxfp4.zig").Packed,
 };
 pub const DFlyWeights = struct {
+    // On device, correction input projections are [out,2*hidden] or two
+    // contiguous [out,hidden] matrices. The other projections are unchanged.
+    prebatch: bool,
     layers: [3]DFlyLayer,
     final_norm: u64,
     enorm: u64,
@@ -1062,7 +1065,10 @@ const DFlyLoader = struct {
     staging: []u8,
     prefix: []const u8,
 
-    fn tensor(l: DFlyLoader, suffix: []const u8, dtype: st.DType, shape: []const usize) !u64 {
+    split_file: bool,
+    prebatch: bool,
+
+    fn view(l: DFlyLoader, suffix: []const u8, dtype: st.DType, shape: []const usize) !st.Tensor {
         var name_buf: [160]u8 = undefined;
         const name = try std.fmt.bufPrint(&name_buf, "{s}{s}", .{ l.prefix, suffix });
         const t = l.file.get(name) orelse {
@@ -1073,6 +1079,11 @@ const DFlyLoader = struct {
             std.log.err("DFly2 weight {s} expected {s} {any}, found {s} {any}", .{ name, @tagName(dtype), shape, @tagName(t.dtype), t.shape[0..t.rank] });
             return error.BadDFlyTensor;
         }
+        return t;
+    }
+
+    fn tensor(l: DFlyLoader, suffix: []const u8, dtype: st.DType, shape: []const usize) !u64 {
+        const t = try l.view(suffix, dtype, shape);
         const owner = l.owner orelse return 0;
         var b = try cuda.DeviceBuffer.alloc(l.driver.?, t.bytes.len);
         errdefer b.free();
@@ -1090,13 +1101,43 @@ const DFlyLoader = struct {
         return b.ptr;
     }
 
+    fn projection(l: DFlyLoader, comptime name: []const u8, rows: usize) !u64 {
+        const half_bytes = 5120 * 2;
+        if (!l.prebatch and !l.split_file) return l.tensor(name, .bf16, &.{ rows, 10240 });
+        var halves: [2][]const u8 = undefined;
+        if (l.split_file) {
+            halves[0] = (try l.view(name ++ ".wh", .bf16, &.{ rows, 5120 })).bytes;
+            halves[1] = (try l.view(name ++ ".we", .bf16, &.{ rows, 5120 })).bytes;
+        } else {
+            const fused = (try l.view(name, .bf16, &.{ rows, 10240 })).bytes;
+            halves = .{ fused, fused[half_bytes..] };
+        }
+        const owner = l.owner orelse return 0;
+        var b = try cuda.DeviceBuffer.alloc(l.driver.?, rows * half_bytes * 2);
+        errdefer b.free();
+        const src_stride: usize = if (l.split_file) half_bytes else 2 * half_bytes;
+        var first: usize = 0;
+        while (first < rows) {
+            const count = @min(rows - first, l.staging.len / (2 * half_bytes));
+            const bytes = count * half_bytes;
+            stageProjection(l.staging[0 .. 2 * bytes], halves, first, count, half_bytes, src_stride, l.prebatch);
+            if (l.prebatch) {
+                try b.upload(first * half_bytes, l.staging[0..bytes]);
+                try b.upload((rows + first) * half_bytes, l.staging[bytes..][0..bytes]);
+            } else try b.upload(first * 2 * half_bytes, l.staging[0 .. 2 * bytes]);
+            first += count;
+        }
+        try owner.buffers.append(owner.gpa, b);
+        owner.bytes += b.len;
+        return b.ptr;
+    }
+
     fn attention(l: DFlyLoader, corr: bool) !DFlyAttention {
-        const width: usize = if (corr) 10240 else 5120;
         return .{
-            .q_in = try l.tensor(if (corr) "q_in.weight" else "wq_a.weight", .bf16, &.{ 1280, width }),
+            .q_in = if (corr) try l.projection("q_in.weight", 1280) else try l.tensor("wq_a.weight", .bf16, &.{ 1280, 5120 }),
             .q_norm = try l.tensor("q_norm.weight", .bf16, &.{1280}),
             .wq_b = try l.tensor("wq_b.weight", .bf16, &.{ 16384, 1280 }),
-            .kv_in = try l.tensor(if (corr) "kv_in.weight" else "wkv.weight", .bf16, &.{ 512, width }),
+            .kv_in = if (corr) try l.projection("kv_in.weight", 512) else try l.tensor("wkv.weight", .bf16, &.{ 512, 5120 }),
             .kv_norm = try l.tensor("kv_norm.weight", .bf16, &.{512}),
             .wo_a = try l.tensor("wo_a.weight", .bf16, &.{ 4096, 4096 }),
             .wo_b = try l.tensor("wo_b.weight", .bf16, &.{ 5120, 4096 }),
@@ -1109,15 +1150,15 @@ const DFlyLoader = struct {
     }
 };
 
-pub fn loadDFly(owner: *Weights, d: *const cuda.Driver, io: std.Io, path: []const u8, rank: u32) !DFlyWeights {
-    return readDFly(owner.gpa, io, path, rank, owner, d);
+pub fn loadDFly(owner: *Weights, d: *const cuda.Driver, io: std.Io, path: []const u8, rank: u32, prebatch: bool) !DFlyWeights {
+    return readDFly(owner.gpa, io, path, rank, owner, d, prebatch);
 }
 
 pub fn checkDFly(gpa: std.mem.Allocator, io: std.Io, path: []const u8, rank: u32) !void {
-    _ = try readDFly(gpa, io, path, rank, null, null);
+    _ = try readDFly(gpa, io, path, rank, null, null, false);
 }
 
-fn readDFly(gpa: std.mem.Allocator, io: std.Io, path: []const u8, rank: u32, owner: ?*Weights, d: ?*const cuda.Driver) !DFlyWeights {
+fn readDFly(gpa: std.mem.Allocator, io: std.Io, path: []const u8, rank: u32, owner: ?*Weights, d: ?*const cuda.Driver, prebatch: bool) !DFlyWeights {
     var file = try st.File.open(gpa, io, path);
     defer file.close(io);
     const Header = struct { __metadata__: struct { model: []const u8, tp_rank: []const u8, tp_size: []const u8, split_wh_we: []const u8 } };
@@ -1125,12 +1166,14 @@ fn readDFly(gpa: std.mem.Allocator, io: std.Io, path: []const u8, rank: u32, own
     defer header.deinit();
     const meta = header.value.__metadata__;
     if (rank >= 2 or !std.mem.eql(u8, meta.tp_rank, if (rank == 0) "0" else "1") or
-        !std.mem.eql(u8, meta.tp_size, "2") or !std.mem.eql(u8, meta.model, "DFly2-B6") or
-        !std.mem.eql(u8, meta.split_wh_we, "false")) return error.BadDFlyShard;
+        !std.mem.eql(u8, meta.tp_size, "2") or !std.mem.eql(u8, meta.model, "DFly2-B6")) return error.BadDFlyShard;
+    const split_file = std.mem.eql(u8, meta.split_wh_we, "true");
+    if (!split_file and !std.mem.eql(u8, meta.split_wh_we, "false")) return error.BadDFlyShard;
     const staging = try std.heap.page_allocator.alloc(u8, if (owner != null) 8 << 20 else 0);
     defer std.heap.page_allocator.free(staging);
-    const l: DFlyLoader = .{ .staging = staging, .file = &file, .owner = owner, .driver = d, .prefix = "model." };
+    const l: DFlyLoader = .{ .staging = staging, .file = &file, .owner = owner, .driver = d, .prefix = "model.", .prebatch = prebatch, .split_file = split_file };
     var w: DFlyWeights = undefined;
+    w.prebatch = prebatch;
     for (&w.layers, 0..) |*layer, j| {
         var buf: [64]u8 = undefined;
         var p = l;
@@ -1167,14 +1210,35 @@ fn readDFly(gpa: std.mem.Allocator, io: std.Io, path: []const u8, rank: u32, own
     p.prefix = "model.hidden_correction.";
     w.hidden_norm = try p.tensor("hidden_norm.weight", .bf16, &.{5120});
     w.embed_norm = try p.tensor("embed_norm.weight", .bf16, &.{5120});
-    w.gate_proj = try p.tensor("gate_proj.weight", .bf16, &.{ 2560, 10240 });
-    w.up_proj = try p.tensor("up_proj.weight", .bf16, &.{ 2560, 10240 });
+    w.gate_proj = try p.projection("gate_proj.weight", 2560);
+    w.up_proj = try p.projection("up_proj.weight", 2560);
     w.down_proj = try p.tensor("down_proj.weight", .bf16, &.{ 5120, 2560 });
     p.prefix = "model.hidden_correction.attention.";
     w.attention = try p.attention(true);
-    w.block_gate = try p.tensor("block_gate.weight", .bf16, &.{ 32, 10240 });
+    w.block_gate = try p.projection("block_gate.weight", 32);
     w.block_gate_bias = try p.tensor("block_gate_bias", .f32, &.{ 32, 16 });
     w.block_rel_bias = try p.tensor("block_rel_bias", .f32, &.{ 32, 16 });
     w.block_sink = try p.tensor("block_sink", .f32, &.{32});
     return w;
+}
+
+fn stageProjection(dst: []u8, halves: [2][]const u8, first: usize, count: usize, half_bytes: usize, src_stride: usize, split: bool) void {
+    for (halves, 0..) |src, half| {
+        for (0..count) |i| {
+            const at = if (split) half * count + i else 2 * i + half;
+            @memcpy(dst[at * half_bytes ..][0..half_bytes], src[(first + i) * src_stride ..][0..half_bytes]);
+        }
+    }
+}
+
+test "correction shards split and interleave across staging chunk boundaries" {
+    const fused = "aAbBcC";
+    const halves: [2][]const u8 = .{ "abc", "ABC" };
+    var dst: [4]u8 = undefined;
+    for ([_]bool{ false, true }) |split| {
+        stageProjection(&dst, .{ fused, fused[1..] }, 1, 2, 1, 2, split);
+        try std.testing.expectEqualStrings(if (split) "bcBC" else "bBcC", &dst);
+        stageProjection(&dst, halves, 1, 2, 1, 1, split);
+        try std.testing.expectEqualStrings(if (split) "bcBC" else "bBcC", &dst);
+    }
 }

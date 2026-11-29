@@ -23,6 +23,7 @@ pub const Api = struct {
     cublasSetMathMode: *const fn (Handle, c_int) callconv(.c) S,
     cublasSaxpy_v2: *const fn (Handle, c_int, *const f32, D, c_int, D, c_int) callconv(.c) S,
     cublasSgemm_v2: *const fn (Handle, Op, Op, c_int, c_int, c_int, *const f32, D, c_int, D, c_int, *const f32, D, c_int) callconv(.c) S,
+    cublasGemmStridedBatchedEx: ?*const fn (Handle, Op, Op, c_int, c_int, c_int, *const anyopaque, D, c_int, c_int, i64, D, c_int, c_int, i64, *const anyopaque, D, c_int, c_int, i64, c_int, c_int, c_int) callconv(.c) S,
     cublasGemmEx: *const fn (Handle, Op, Op, c_int, c_int, c_int, *const anyopaque, D, c_int, c_int, D, c_int, c_int, *const anyopaque, D, c_int, c_int, c_int, c_int) callconv(.c) S,
 };
 
@@ -41,7 +42,10 @@ pub const Blas = struct {
         var api: Api = undefined;
         const info = @typeInfo(Api).@"struct";
         inline for (info.field_names, info.field_types) |name, T| {
-            @field(api, name) = lib.lookup(T, name) orelse return error.MissingSymbol;
+            @field(api, name) = if (@typeInfo(T) == .optional)
+                lib.lookup(@typeInfo(T).optional.child, name)
+            else
+                lib.lookup(T, name) orelse return error.MissingSymbol;
         }
         var b: Blas = .{ .lib = lib, .api = api };
         try b.check(api.cublasCreate_v2(&b.handle));
@@ -74,6 +78,16 @@ pub const Blas = struct {
         try b.check(b.api.cublasGemmEx(b.handle, .t, .n, @intCast(n), @intCast(rows), @intCast(k), &one, w, bf16_type, @intCast(k), x, bf16_type, @intCast(k), &zero, out, bf16_type, @intCast(n), 68, 99));
     }
 
+    /// Each row holds all groups contiguously. W is [groups,n,k], X is
+    /// [rows,groups,k] and C is [rows,groups,n]. All strides count elements.
+    pub fn linearBf16StridedBatched(b: *const Blas, x: u64, w: u64, out: u64, rows: usize, k: usize, n: usize, groups: usize) Error!void {
+        const one: f32 = 1;
+        const zero: f32 = 0;
+        const bf16: c_int = 14;
+        const gemm = b.api.cublasGemmStridedBatchedEx orelse return error.MissingSymbol;
+        try b.check(gemm(b.handle, .t, .n, @intCast(n), @intCast(rows), @intCast(k), &one, w, bf16, @intCast(k), @intCast(n * k), x, bf16, @intCast(groups * k), @intCast(k), &zero, out, bf16, @intCast(groups * n), @intCast(n), @intCast(groups), 68, 99));
+    }
+
     pub fn addF32(b: *const Blas, x: u64, y: u64, count: usize) Error!void {
         const one: f32 = 1;
         try b.check(b.api.cublasSaxpy_v2(b.handle, @intCast(count), &one, x, 1, y, 1));
@@ -81,11 +95,14 @@ pub const Blas = struct {
 
     /// TP2 partial, with the accumulator written directly to fp32 before the rank sum.
     pub fn linearBf16ToF32(b: *const Blas, x: u64, w: u64, out: u64, rows: usize, k: usize, n: usize) Error!void {
+        return b.linearBf16AccF32(x, w, out, rows, k, n, 0);
+    }
+
+    pub fn linearBf16AccF32(b: *const Blas, x: u64, w: u64, out: u64, rows: usize, k: usize, n: usize, beta: f32) Error!void {
         const one: f32 = 1;
-        const zero: f32 = 0;
         const bf16_type: c_int = 14;
         const f32_type: c_int = 0;
-        try b.check(b.api.cublasGemmEx(b.handle, .t, .n, @intCast(n), @intCast(rows), @intCast(k), &one, w, bf16_type, @intCast(k), x, bf16_type, @intCast(k), &zero, out, f32_type, @intCast(n), 68, 99));
+        try b.check(b.api.cublasGemmEx(b.handle, .t, .n, @intCast(n), @intCast(rows), @intCast(k), &one, w, bf16_type, @intCast(k), x, bf16_type, @intCast(k), &beta, out, f32_type, @intCast(n), 68, 99));
     }
 
     /// Row-major out fp32 [rows, n] = alpha * x fp16 [rows, k] @ w fp16 [n, k]^T via TensorOp (CUDA_R_16F -> CUDA_R_32F).

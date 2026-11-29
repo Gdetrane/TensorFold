@@ -404,11 +404,11 @@ const Projection = enum(usize) {
         };
     }
 
-    fn matrix(p: Projection, w: *const weights.DFlyWeights) u64 {
+    fn matrix(p: Projection, w: *const weights.DFlyWeights) weights.DenseWeight {
         return switch (p) {
             .gate => w.gate_proj,
             .up => w.up_proj,
-            .block_gate => w.block_gate,
+            .block_gate => .{ .bf16 = w.block_gate },
         };
     }
 };
@@ -506,8 +506,8 @@ pub const Drafter = struct {
     conf_b: f64 = 0,
     probe: ?Probe = null,
 
-    pub fn init(gpa: std.mem.Allocator, e: *const Engine, a: *prompt.Arena, cfg: C, w: weights.DFlyWeights, slots: usize, early_exit_p: f64, moe_image: []const u8, attn_image: []const u8) !Drafter {
-        var k = try mx.Kernels.load(e.d, moe_image, attn_image);
+    pub fn init(gpa: std.mem.Allocator, e: *const Engine, a: *prompt.Arena, cfg: C, w: weights.DFlyWeights, slots: usize, early_exit_p: f64, moe_image: []const u8, attn_image: []const u8, w8_image: ?[]const u8) !Drafter {
+        var k = try mx.Kernels.load(e.d, moe_image, attn_image, w8_image);
         errdefer k.unload();
         var log: [2048]u8 = undefined;
         var glue = cuda.Module.loadPtx(e.d, glue_ptx, &log) catch |err| {
@@ -678,9 +678,38 @@ pub const Drafter = struct {
         return comp;
     }
 
+    fn linearDense(dr: *const Drafter, s: cuda.Stream, blas: *const Blas, x: u64, w: weights.DenseWeight, out: u64, rows: usize, k: usize, n: usize, out_f32: bool) !void {
+        switch (w) {
+            .bf16 => |ptr| if (out_f32) try blas.linearBf16ToF32(x, ptr, out, rows, k, n) else try blas.linearBf16(x, ptr, out, rows, k, n),
+            .w8a16 => |q| try dr.k.w8a16.?.project(.linear, s, x, q, 0, out, rows, k, n, out_f32),
+        }
+    }
+
+    /// BF16 GEMM writes the embedding partial in FP32 and leaves the addition
+    /// to siluMul. W8A16 folds the hidden partial into its BF16 epilogue.
+    fn linearDenseAdd(dr: *const Drafter, s: cuda.Stream, blas: *const Blas, x: u64, w: weights.DenseWeight, pre_h: u64, out: u64, rows: usize, k: usize, n: usize) !u64 {
+        switch (w) {
+            .bf16 => |ptr| {
+                try blas.linearBf16ToF32(x, ptr, out, rows, k, n);
+                return pre_h;
+            },
+            .w8a16 => |q| {
+                try dr.k.w8a16.?.project(.linear_add, s, x, q, pre_h, out, rows, k, n, false);
+                return 0;
+            },
+        }
+    }
+
+    fn woAStrided(dr: *const Drafter, s: cuda.Stream, blas: *const Blas, x: u64, w: weights.DenseWeight, out: u64, rows: usize) !void {
+        switch (w) {
+            .bf16 => |ptr| try blas.linearBf16StridedBatched(x, ptr, out, rows, 4096, 1024, 4),
+            .w8a16 => |q| try dr.k.w8a16.?.project(.wo_a, s, x, q, 0, out, rows, 4096, 1024, false),
+        }
+    }
+
     fn finishQuery(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, w: weights.DFlyAttention, pos: u64, rows: usize) !void {
         try e.exact.rmsNorm(e.s, ch.qa, 1280, w.q_norm, ch.qr, 1280, rows, 1280, dr.cfg.eps);
-        try e.blas.linearBf16(ch.qr, w.wq_b, ch.q, rows, 1280, heads * hd);
+        try dr.linearDense(e.s, e.blas, ch.qr, w.wq_b, ch.q, rows, 1280, heads * hd, false);
         try norm.ropeHeads(e.t, ch.q, e.compressed.cos, e.compressed.sin, pos, 64, false, rows, heads, hd);
     }
 
@@ -689,17 +718,17 @@ pub const Drafter = struct {
         try norm.ropeHeads(e.t, dr.keys, e.compressed.cos, e.compressed.sin, pos, 64, false, rows, 1, hd);
     }
 
-    fn projectOut(e: *const Engine, ch: *const prompt.Chunk, w: weights.DFlyAttention, pos: u64, rows: usize) !void {
+    fn projectOut(dr: *const Drafter, e: *const Engine, ch: *const prompt.Chunk, w: weights.DFlyAttention, pos: u64, rows: usize) !void {
         try norm.ropeHeads(e.t, ch.o, e.compressed.cos, e.compressed.sin, pos, 64, true, rows, heads, hd);
-        try e.blas.linearBf16StridedBatched(ch.o, w.wo_a, ch.u, rows, 4096, 1024, 4);
-        try e.blas.linearBf16ToF32(ch.u, w.wo_b, ch.pa, rows, 4096, hidden);
+        try dr.woAStrided(e.s, e.blas, ch.o, w.wo_a, ch.u, rows);
+        try dr.linearDense(e.s, e.blas, ch.u, w.wo_b, ch.pa, rows, 4096, hidden, true);
     }
 
-    fn sharedExpert(dr: *Drafter, s: cuda.Stream, blas: *const Blas, ch: *const prompt.Chunk, w: weights.DFlyLayer, rows: usize) !void {
-        try blas.linearBf16(ch.x, w.shared_gate, dr.gate, rows, hidden, inter);
-        try blas.linearBf16(ch.x, w.shared_up, dr.up, rows, hidden, inter);
+    fn sharedExpert(dr: *Drafter, s: cuda.Stream, blas: *const Blas, x: u64, out: u64, w: weights.DFlySharedExpert, rows: usize) !void {
+        try dr.linearDense(s, blas, x, w.gate, dr.gate, rows, hidden, inter, false);
+        try dr.linearDense(s, blas, x, w.up, dr.up, rows, hidden, inter, false);
         try dr.k.siluMul(s, dr.gate, dr.up, 0, 0, dr.shared_act, rows, inter, true);
-        try blas.linearBf16ToF32(dr.shared_act, w.shared_down, ch.pa, rows, inter, hidden);
+        try dr.linearDense(s, blas, dr.shared_act, w.down, out, rows, inter, hidden, true);
     }
 
     fn moe(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, j: usize, n: usize) !void {
@@ -711,7 +740,7 @@ pub const Drafter = struct {
         if (side) |sd| {
             try sd.sync.fork.record(e.s);
             try sd.sync.s.wait(sd.sync.fork);
-            try dr.sharedExpert(sd.sync.s, &sd.blas, ch, w, rows);
+            try dr.sharedExpert(sd.sync.s, &sd.blas, ch.x, ch.pa, w.shared_expert, rows);
             try sd.sync.join.record(sd.sync.s);
         }
         try e.blas.linearBf16ToF32(ch.x, w.router, ch.logits, rows, hidden, 128);
@@ -722,7 +751,7 @@ pub const Drafter = struct {
             try mx.run(dr.k.route, e.s, n, 1, 128, 0, .{ dr.vl_logits, w.bias_vl, dr.vl_ids, dr.vl_weights, @as(u32, @intCast(k)) });
             try mx.run(dr.image_routes, e.s, n, 1, 32, 0, .{ dr.coord(.images), dr.vl_ids, dr.vl_weights, ch.pick, ch.wts, @as(u32, @intCast(k + 1)) });
         }
-        if (side == null) try dr.sharedExpert(e.s, e.blas, ch, w, rows);
+        if (side == null) try dr.sharedExpert(e.s, e.blas, ch.x, ch.pa, w.shared_expert, rows);
         if (grouped) {
             try dr.k.expertsGrouped(e.s, w.experts, rows, ch.x, ch.pick, ch.wts, @intCast(k), @intCast(k + 1), dr.act, dr.moe_work, dr.moe_partial, ch.pa, ch.pm, if (side) |sd| sd.sync.join else null);
         } else {
@@ -744,14 +773,14 @@ pub const Drafter = struct {
         var pre = ch.pre;
         for (dr.w.layers, 0..) |w, j| {
             try dr.mixes(e, ch, w.hc_attn, pre, w.attn_norm, ch.pre_a, rows);
-            try e.blas.linearBf16(ch.x, w.attn.q_in, ch.qa, rows, hidden, 1280);
+            try dr.linearDense(e.s, e.blas, ch.x, w.attn.q_in, ch.qa, rows, hidden, 1280, false);
             try dr.finishQuery(e, ch, w.attn, dr.coord(.rope), rows);
-            try e.blas.linearBf16(ch.x, w.attn.kv_in, ch.y, rows, hidden, hd);
+            try dr.linearDense(e.s, e.blas, ch.x, w.attn.kv_in, ch.y, rows, hidden, hd, false);
             try dr.finishKey(e, ch, w.attn, dr.coord(.rope), rows);
             const comp = try dr.context(e, cs, j, n);
             try attn.sparseAttnParts(e.t, dr.attentionArgs(e, ch, rings[C.layers[j]], comp, w.attn.sink, rows));
             try mx.run(dr.k.reduce, e.s, rows, heads, 128, 0, .{ dr.parts.pm, dr.parts.pl, dr.parts.po, ch.q, dr.keys, w.attn.sink, ch.o, @as(i32, splits) });
-            try projectOut(e, ch, w.attn, dr.coord(.rope), rows);
+            try dr.projectOut(e, ch, w.attn, dr.coord(.rope), rows);
             try e.gatherF32(ch.pa, ch.ga, rows * hidden);
             try basic.hcPost(e.t, ch.ga, ch.h, ch.post, ch.comb, ch.h, 2, rows, hidden);
             try dr.mixes(e, ch, w.hc_ffn, ch.pre_a, w.ffn_norm, ch.pre_f, rows);
@@ -777,7 +806,7 @@ pub const Drafter = struct {
             try dr.dflashNorm(e, dr.pred + slot * h_bytes, block * hidden, dr.w.hidden_norm, dr.normalized_h + slot * n * h_bytes, hidden, n);
         }
         for (split_projections) |p| {
-            try e.blas.linearBf16ToF32(dr.normalized_h + n * h_bytes, p.matrix(&dr.w), dr.pre_h[@backingInt(p)], n * steps, hidden, p.width());
+            try dr.linearDense(e.s, e.blas, dr.normalized_h + n * h_bytes, p.matrix(&dr.w), dr.pre_h[@backingInt(p)], n * steps, hidden, p.width(), true);
         }
     }
 
@@ -813,7 +842,7 @@ pub const Drafter = struct {
             try dr.dflashNorm(e, dr.embedding, hidden, w.embed_norm, dr.embedding, hidden, n);
             try e.ops.copyRows(e.s, dr.embedding, h_bytes, dr.inputs + h_bytes, 2 * h_bytes, h_bytes, n);
         } else try dr.normalizedPair(e, predicted, block * hidden, w.hidden_norm, dr.embedding, hidden, w.embed_norm, n);
-        try e.blas.linearBf16(dr.inputs, w.attention.kv_in, ch.y, n, 2 * hidden, hd);
+        try dr.linearDense(e.s, e.blas, dr.inputs, w.attention.kv_in, ch.y, n, 2 * hidden, hd, false);
         try dr.finishKey(e, ch, w.attention, pos, n);
         try e.ops.copyRows(e.s, dr.keys, hd * 2, dr.cache + slot * hd * 2, block * hd * 2, hd * 2, n);
         if (slot == 0) return;
@@ -823,7 +852,7 @@ pub const Drafter = struct {
         a.pos = ch.vis;
         a.wbase = ch.groups;
         a.cbase = ch.gpos;
-        try e.blas.linearBf16(dr.inputs, w.attention.q_in, ch.qa, n, 2 * hidden, 1280);
+        try dr.linearDense(e.s, e.blas, dr.inputs, w.attention.q_in, ch.qa, n, 2 * hidden, 1280, false);
         try dr.finishQuery(e, ch, w.attention, pos, n);
         try attn.sparseAttn(e.t, a);
         if (w.prebatch) {
@@ -832,18 +861,17 @@ pub const Drafter = struct {
             try e.ops.toBf16(e.s, gate_logits, dr.gate_logits, n * heads);
         } else try e.blas.linearBf16(dr.inputs, w.block_gate, dr.gate_logits, n, 2 * hidden, heads);
         try mx.run(dr.k.gated, e.s, n, heads, 128, 0, .{ ch.q, dr.cache, ch.o, dr.alive, w.block_rel_bias, w.block_sink, dr.gate_logits, w.block_gate_bias, ch.o, @as(i32, block), @as(i32, @intCast(slot)), @as(i32, 0) });
-        try projectOut(e, ch, w.attention, pos, n);
+        try dr.projectOut(e, ch, w.attention, pos, n);
         if (w.prebatch) {
-            const off = 2560 * h_bytes;
-            try e.blas.linearBf16ToF32(dr.embedding, w.gate_proj + off, dr.gate, n, hidden, 2560);
-            try e.blas.linearBf16ToF32(dr.embedding, w.up_proj + off, dr.up, n, hidden, 2560);
-            try dr.k.siluMul(e.s, dr.gate, dr.up, dr.partial(.gate, slot, n), dr.partial(.up, slot, n), dr.act, n, 2560, false);
+            const gate_h = try dr.linearDenseAdd(e.s, e.blas, dr.embedding, w.gate_proj.embeddingHalf(2560, hidden), dr.partial(.gate, slot, n), dr.gate, n, hidden, 2560);
+            const up_h = try dr.linearDenseAdd(e.s, e.blas, dr.embedding, w.up_proj.embeddingHalf(2560, hidden), dr.partial(.up, slot, n), dr.up, n, hidden, 2560);
+            try dr.k.siluMul(e.s, dr.gate, dr.up, gate_h, up_h, dr.act, n, 2560, false);
         } else {
-            try e.blas.linearBf16(dr.inputs, w.gate_proj, dr.gate, n, 2 * hidden, 2560);
-            try e.blas.linearBf16(dr.inputs, w.up_proj, dr.up, n, 2 * hidden, 2560);
+            try dr.linearDense(e.s, e.blas, dr.inputs, w.gate_proj, dr.gate, n, 2 * hidden, 2560, false);
+            try dr.linearDense(e.s, e.blas, dr.inputs, w.up_proj, dr.up, n, 2 * hidden, 2560, false);
             try dr.k.siluMul(e.s, dr.gate, dr.up, 0, 0, dr.act, n, 2560, false);
         }
-        try e.blas.linearBf16ToF32(dr.act, w.down_proj, ch.pm, n, 2560, hidden);
+        try dr.linearDense(e.s, e.blas, dr.act, w.down_proj, ch.pm, n, 2560, hidden, true);
         try e.blas.addF32(ch.pm, ch.pa, n * hidden);
         try e.gatherF32(ch.pa, ch.ga, n * hidden);
         try e.ops.add2Bf16(e.s, ch.ga, ch.ga + n * hidden * 4, ch.x, n * hidden);
@@ -1387,7 +1415,7 @@ fn checkKernels(init: std.process.Init, root: []const u8, moe_path: []const u8, 
     defer s.deinit();
     var pool = try prompt.Arena.init(&d, 64 << 20);
     defer pool.deinit();
-    var kernels = try mx.Kernels.load(&d, try std.Io.Dir.cwd().readFileAllocOptions(init.io, moe_path, a, .limited(1 << 26), .@"16", null), try std.Io.Dir.cwd().readFileAllocOptions(init.io, attention_path, a, .limited(1 << 26), .@"16", null));
+    var kernels = try mx.Kernels.load(&d, try std.Io.Dir.cwd().readFileAllocOptions(init.io, moe_path, a, .limited(1 << 26), .@"16", null), try std.Io.Dir.cwd().readFileAllocOptions(init.io, attention_path, a, .limited(1 << 26), .@"16", null), null);
     defer kernels.unload();
     var c: Component = .{ .f = try Fixture.open(a, init.io, try std.fs.path.join(a, &.{ root, "mxfp4_moe_fixture" })), .pool = &pool, .stream = s };
     try checkGraphPieces(1, &c, &kernels);

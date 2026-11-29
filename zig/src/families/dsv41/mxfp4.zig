@@ -5,14 +5,49 @@ const cuda = @import("cuda");
 pub const Packed = struct { gu_codes: u64, gu_scales: u64, down_codes: u64, down_scales: u64 };
 
 pub fn run(f: cuda.Function, stream: cuda.Stream, x: usize, y: usize, threads: u32, shared: usize, params: anytype) !void {
+    return runGrid(f, stream, .{ .x = @intCast(x), .y = @intCast(y) }, threads, shared, params);
+}
+
+fn runGrid(f: cuda.Function, stream: cuda.Stream, grid: cuda.launch.Dim3, threads: u32, shared: usize, params: anytype) !void {
     var args: cuda.Args = .{};
     inline for (params) |arg| args.add(arg);
-    try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(x), .y = @intCast(y) }, .block = .{ .x = threads }, .shared = @intCast(shared) }, stream, &args);
+    try cuda.launch.launch(f, .{ .grid = grid, .block = .{ .x = threads }, .shared = @intCast(shared) }, stream, &args);
 }
+
+pub const W8A16 = struct { qweight: u64, scale: u64, group_size: u32 };
+
+pub const W8A16Kernels = struct {
+    module: cuda.Module,
+    linear: cuda.Function,
+    linear_add: cuda.Function,
+    wo_a: cuda.Function,
+
+    pub fn load(driver: *const cuda.Driver, image: []const u8) !W8A16Kernels {
+        var module = try cuda.Module.load(driver, image);
+        errdefer module.unload();
+        return .{
+            .module = module,
+            .linear = try module.function("tf_w8a16_linear_kernel"),
+            .linear_add = try module.function("tf_w8a16_linear_add_kernel"),
+            .wo_a = try module.function("tf_w8a16_wo_a_strided_kernel"),
+        };
+    }
+
+    pub fn project(k: *const W8A16Kernels, comptime op: enum { linear, linear_add, wo_a }, s: cuda.Stream, x: u64, w: W8A16, pre_h: u64, out: u64, rows: usize, width: usize, n: usize, out_f32: bool) !void {
+        const grid: cuda.launch.Dim3 = .{ .x = @intCast((n + 15) / 16), .y = @intCast((rows + 3) / 4), .z = if (op == .wo_a) 4 else 1 };
+        const pointers = .{ x, w.qweight, w.scale };
+        const shape = .{ out, @as(i32, @intCast(width)), @as(i32, @intCast(n)), @as(i32, @intCast(rows)), @as(i32, @intCast(w.group_size)) };
+        const format = .{@as(i32, @intFromBool(out_f32))};
+        if (op == .linear_add) {
+            try runGrid(k.linear_add, s, grid, 256, 0, pointers ++ .{pre_h} ++ shape ++ .{@as(i32, @intCast(n))} ++ format);
+        } else try runGrid(if (op == .wo_a) k.wo_a else k.linear, s, grid, 256, 0, pointers ++ shape ++ format);
+    }
+};
 
 pub const Kernels = struct {
     moe: cuda.Module,
     attention: cuda.Module,
+    w8a16: ?W8A16Kernels,
     gu: cuda.Function,
     down: cuda.Function,
     group_pairs: cuda.Function,
@@ -28,7 +63,7 @@ pub const Kernels = struct {
     silu_mul_add: cuda.Function,
     dflash_norm: cuda.Function,
 
-    pub fn load(driver: *const cuda.Driver, moe_image: []const u8, attention_image: []const u8) !Kernels {
+    pub fn load(driver: *const cuda.Driver, moe_image: []const u8, attention_image: []const u8, w8_image: ?[]const u8) !Kernels {
         var moe = try cuda.Module.load(driver, moe_image);
         errdefer moe.unload();
         var attn = try cuda.Module.load(driver, attention_image);
@@ -50,10 +85,12 @@ pub const Kernels = struct {
             .top1 = try attn.function("tf_dfly_argmax_lse_kernel"),
             .silu_mul_add = try attn.function("tf_dfly_silu_mul_add_kernel"),
             .dflash_norm = try attn.function("tf_dfly_dflash_rmsnorm_kernel"),
+            .w8a16 = if (w8_image) |image| try W8A16Kernels.load(driver, image) else null,
         };
     }
 
     pub fn unload(k: *Kernels) void {
+        if (k.w8a16) |*w| w.module.unload();
         k.attention.unload();
         k.moe.unload();
     }

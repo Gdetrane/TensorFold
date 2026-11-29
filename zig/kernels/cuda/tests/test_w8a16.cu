@@ -27,6 +27,27 @@ template<class T> struct Buffer {
 };
 
 enum Op { Linear, Add, Grouped };
+
+constexpr bool conflict_free_tile() {
+    for (int warp = 0; warp < 8; ++warp) {
+        for (int pair = 0; pair < 8; ++pair) {
+            uint32_t store_banks = 0, load_banks = 0;
+            for (int lane = 0; lane < 32; ++lane) {
+                int tid = warp * 32 + lane;
+                int dst = w8a16::activation_word(tid / 64, (tid % 2) * 4, (tid % 64) / 2)
+                        + (pair % 4) * 32;
+                int src = w8a16::activation_word(warp / 2, pair, lane);
+                if (dst >= 1024 || src >= 1024) return false;
+                store_banks |= 1u << (dst % 32);
+                load_banks |= 1u << (src % 32);
+            }
+            if (store_banks != UINT32_MAX || load_banks != UINT32_MAX) return false;
+        }
+    }
+    return true;
+}
+static_assert(conflict_free_tile(), "each BF16 pair load/store must visit all 32 banks");
+
 void launch(Op op, const __nv_bfloat16* x, const int8_t* w, const float* s, const float* pre,
             void* y, int k, int n, int m, int group, int stride, bool fp32) {
     dim3 grid((n + 15) / 16, (m + 3) / 4, op == Grouped ? 4 : 1);
@@ -40,7 +61,7 @@ void launch(Op op, const __nv_bfloat16* x, const int8_t* w, const float* s, cons
 
 // Dyadic inputs keep every partial representable in FP32. Non-dyadic scales
 // exercise rounding against an independent host FP64 dot.
-void correctness(Op op, int group, bool dyadic, int stride, int k = 640) {
+void correctness(Op op, int group, bool dyadic, int stride, int k = 640, bool null_pre = false) {
     constexpr int n = 19, rows = 24;
     const int groups = op == Grouped ? 4 : 1, ns = group ? k/group : 1;
     std::mt19937 rng(230621);
@@ -64,14 +85,14 @@ void correctness(Op op, int group, bool dyadic, int stride, int k = 640) {
         for (int c=0; c<k; ++c)
             sum += double(__bfloat162float(x[(r*groups+g)*k+c])) * w[channel*k+c]
                 * s[channel*ns+(group ? c/group : 0)];
-        if (op == Add) sum += pre[r*stride+j];
+        if (op == Add && !null_pre) sum += pre[r*stride+j];
         reference[(r*groups+g)*n+j] = sum;
     }
     std::vector<float> fp32_solo(reference.size());
     for (bool fp32 : {true,false}) {
         size_t width = fp32 ? 4 : 2;
         for (int r=0; r<rows; ++r)
-            launch(op, dx.p+r*groups*k, dw.p, ds.p, dp.p+r*stride,
+            launch(op, dx.p+r*groups*k, dw.p, ds.p, null_pre ? nullptr : dp.p+r*stride,
                    (char*)solo.p+r*groups*n*width, k, n, 1, group, stride, fp32);
         std::vector<unsigned char> one(reference.size()*width);
         CUDA(cudaMemcpy(one.data(), solo.p, one.size(), cudaMemcpyDeviceToHost));
@@ -105,7 +126,7 @@ void correctness(Op op, int group, bool dyadic, int stride, int k = 640) {
             }
         }
         for (int m=1; m<=rows; ++m) {
-            launch(op, dx.p, dw.p, ds.p, dp.p, out.p, k, n, m, group, stride, fp32);
+            launch(op, dx.p, dw.p, ds.p, null_pre ? nullptr : dp.p, out.p, k, n, m, group, stride, fp32);
             std::vector<unsigned char> actual(m*groups*n*width);
             CUDA(cudaMemcpy(actual.data(), out.p, actual.size(), cudaMemcpyDeviceToHost));
             if (std::memcmp(one.data(), actual.data(), actual.size())) {
@@ -258,6 +279,7 @@ int main(int argc, char** argv) {
         correctness(op, g, exact, 22);
         if (!g) correctness(op, g, exact, 22, 519);
         if (op == Add) correctness(op, g, exact, 0);
+        if (op == Add) correctness(op, g, exact, 22, 640, true);
     }
     std::puts("PASS FP64 oracle (dyadic exact, FP32 max_abs <= 1e-4, cos >= .999999), BF16 rounding, "
               "and bitwise solo/batch M=1..24, all three scales and kernels");

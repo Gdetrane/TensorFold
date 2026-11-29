@@ -33,6 +33,25 @@ static void exact(const __nv_bfloat16* a, const __nv_bfloat16* b, int count) {
     }
 }
 
+static void slot_norm(std::mt19937& rng) {
+    constexpr int count = 4 * slots * hidden;
+    Buffer<__nv_bfloat16> pred(count), gain(hidden), old(count), got(count);
+    for (int i = 0; i < count; ++i) pred.p[i] = __float2bfloat16_rn((int(rng()%1025)-512) / 271.f);
+    for (int i = 0; i < hidden; ++i) gain.p[i] = __float2bfloat16_rn((1+rng()%257) / 181.f);
+    for (int n = 1; n <= 4; ++n) for (int depth = 2; depth <= slots; ++depth) {
+        int lanes = n == 1 ? 512 : n == 4 ? 128 : 256;
+        check(cudaMemset(old.p, 0xff, count*2));
+        check(cudaMemset(got.p, 0xff, count*2));
+        for (int slot = 0; slot < depth; ++slot)
+            tf_dfly_dflash_rmsnorm_kernel<<<n,lanes>>>(pred.p + slot*hidden, gain.p,
+                old.p + slot*n*hidden, hidden, slots*hidden, hidden, 1e-20f, 0);
+        tf_dfly_dflash_slot_norm_kernel<<<dim3(n,depth),lanes>>>(
+            pred.p, gain.p, got.p, hidden, slots*hidden, 1e-20f);
+        exact(old.p, got.p, count);
+    }
+    std::puts("slot-major norm: 20 stream/depth shapes and output guards BF16 exact");
+}
+
 static void epilogue(std::mt19937& rng) {
     const int count = 4 * hidden;
     Buffer<float> a(count), b(count);
@@ -145,6 +164,7 @@ static void survival(std::mt19937& rng) {
 
 int main() {
     std::mt19937 rng(23);
+    slot_norm(rng);
     survival(rng);
     epilogue(rng);
     for (int width : {512, 1280}) {

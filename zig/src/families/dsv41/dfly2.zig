@@ -614,6 +614,7 @@ pub const Drafter = struct {
     up: u64,
     shared_act: u64,
     normalized_h: u64,
+    slot_norm: ?cuda.Function = null,
     pre_h: [split_projections.len]u64,
     keys: u64,
     cache: u64,
@@ -691,6 +692,13 @@ pub const Drafter = struct {
             .ones = ones,
             .clip = try glue.function("clip_picks"),
             .choose = try glue.function("choose_token"),
+            .slot_norm = blk: {
+                var handle: cuda.abi.Function = null;
+                const rc = e.d.api.cuModuleGetFunction(&handle, k.attention.handle, "tf_dfly_dflash_slot_norm_kernel");
+                if (rc == cuda.abi.error_not_found) break :blk null;
+                try e.d.check(rc, "tf_dfly_dflash_slot_norm_kernel");
+                break :blk .{ .d = e.d, .handle = handle };
+            },
             .qkv_prebatch = if (w.prebatch and w.attention.q_in == .w8a16 and w.attention.kv_in == .w8a16) .{
                 .kernel = try k.attention.function("tf_dfly_correction_w8_half_kernel"),
                 .q_lanes = try a.take(steps_max * slots * 1280 * 32 * 4),
@@ -868,9 +876,9 @@ pub const Drafter = struct {
         try norm.ropeHeads(e.t, ch.q, e.compressed.cos, e.compressed.sin, pos, 64, false, rows, heads, hd);
     }
 
-    fn finishKey(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, w: weights.DFlyAttention, pos: u64, rows: usize) !void {
-        try e.exact.rmsNorm(e.s, ch.y, hd, w.kv_norm, dr.keys, hd, rows, hd, dr.cfg.eps);
-        try norm.ropeHeads(e.t, dr.keys, e.compressed.cos, e.compressed.sin, pos, 64, false, rows, 1, hd);
+    fn finishKey(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, w: weights.DFlyAttention, pos: u64, rows: usize, keys: u64) !void {
+        try e.exact.rmsNorm(e.s, ch.y, hd, w.kv_norm, keys, hd, rows, hd, dr.cfg.eps);
+        try norm.ropeHeads(e.t, keys, e.compressed.cos, e.compressed.sin, pos, 64, false, rows, 1, hd);
     }
 
     fn projectOut(dr: *const Drafter, e: *const Engine, ch: *const prompt.Chunk, w: weights.DFlyAttention, pos: u64, rows: usize) !void {
@@ -879,10 +887,22 @@ pub const Drafter = struct {
         try dr.linearDense(e.s, e.blas, ch.u, w.wo_b, ch.pa, rows, 4096, hidden, true);
     }
 
+    fn gateUpSilu(dr: *const Drafter, s: cuda.Stream, blas: *const Blas, x: u64, gate: weights.DenseWeight, up: weights.DenseWeight, gate_h: u64, up_h: u64, out: u64, rows: usize, k: usize, n: usize, bounded: bool) !void {
+        if (gate == .w8a16 and up == .w8a16 and
+            try dr.k.w8a16.?.gateUpSilu(s, x, gate.w8a16, up.w8a16, gate_h, up_h, out, rows, k, n, bounded)) return;
+        if (gate_h != 0) {
+            const g = try dr.linearDenseAdd(s, blas, x, gate, gate_h, dr.gate, rows, k, n);
+            const u = try dr.linearDenseAdd(s, blas, x, up, up_h, dr.up, rows, k, n);
+            try dr.k.siluMul(s, dr.gate, dr.up, g, u, out, rows, n, bounded);
+        } else {
+            try dr.linearDense(s, blas, x, gate, dr.gate, rows, k, n, false);
+            try dr.linearDense(s, blas, x, up, dr.up, rows, k, n, false);
+            try dr.k.siluMul(s, dr.gate, dr.up, 0, 0, out, rows, n, bounded);
+        }
+    }
+
     fn sharedExpert(dr: *Drafter, s: cuda.Stream, blas: *const Blas, x: u64, out: u64, w: weights.DFlySharedExpert, rows: usize) !void {
-        try dr.linearDense(s, blas, x, w.gate, dr.gate, rows, hidden, inter, false);
-        try dr.linearDense(s, blas, x, w.up, dr.up, rows, hidden, inter, false);
-        try dr.k.siluMul(s, dr.gate, dr.up, 0, 0, dr.shared_act, rows, inter, true);
+        try dr.gateUpSilu(s, blas, x, w.gate, w.up, 0, 0, dr.shared_act, rows, hidden, inter, true);
         try dr.linearDense(s, blas, dr.shared_act, w.down, out, rows, inter, hidden, true);
     }
 
@@ -931,7 +951,7 @@ pub const Drafter = struct {
             try dr.linearDense(e.s, e.blas, ch.x, w.attn.q_in, ch.qa, rows, hidden, 1280, false);
             try dr.finishQuery(e, ch, w.attn, dr.coord(.rope), rows);
             try dr.linearDense(e.s, e.blas, ch.x, w.attn.kv_in, ch.y, rows, hidden, hd, false);
-            try dr.finishKey(e, ch, w.attn, dr.coord(.rope), rows);
+            try dr.finishKey(e, ch, w.attn, dr.coord(.rope), rows, dr.keys);
             const comp = try dr.context(e, cs, j, n);
             try attn.sparseAttnParts(e.t, dr.attentionArgs(e, ch, rings[C.layers[j]], comp, w.attn.sink, rows));
             try mx.run(dr.k.reduce, e.s, rows, heads, 128, 0, .{ dr.parts.pm, dr.parts.pl, dr.parts.po, ch.q, dr.keys, w.attn.sink, ch.o, @as(i32, splits) });
@@ -954,15 +974,23 @@ pub const Drafter = struct {
 
     /// Transpose only the requested slots to [slot,stream,hidden]. Each serial
     /// embedding GEMM consumes a contiguous batch of FP32 hidden partials.
-    fn precomputeHidden(dr: *Drafter, e: *const Engine, n: usize, steps: usize) !void {
-        // RMS reduction geometry depends on the row count. Preserve the serial
-        // geometry while writing the normalized hidden rows in step-major order.
-        for (0..steps + 1) |slot| {
+    fn precomputeHidden(dr: *Drafter, e: *const Engine, n: usize, steps: usize, side: ?Side) !void {
+        if (dr.slot_norm) |kernel| {
+            const lanes = @import("exact.zig").rmsLanes(hidden, n);
+            try mx.run(kernel, e.s, n, steps + 1, @intCast(lanes), 0, .{ dr.pred, dr.w.hidden_norm, dr.normalized_h, @as(i32, hidden), @as(i32, block * hidden), dr.cfg.eps });
+        } else for (0..steps + 1) |slot| {
             try dr.dflashNorm(e, dr.pred + slot * h_bytes, block * hidden, dr.w.hidden_norm, dr.normalized_h + slot * n * h_bytes, hidden, n);
         }
-        for (split_projections) |p| {
-            try dr.linearDense(e.s, e.blas, dr.normalized_h + n * h_bytes, p.matrix(&dr.w), dr.pre_h[@backingInt(p)], n * steps, hidden, p.width(), true);
+        if (side) |sd| {
+            try sd.sync.fork.record(e.s);
+            try sd.sync.s.wait(sd.sync.fork);
         }
+        const stream = if (side) |sd| sd.sync.s else e.s;
+        const blas = if (side) |*sd| &sd.blas else e.blas;
+        for (split_projections) |p| {
+            try dr.linearDense(stream, blas, dr.normalized_h + n * h_bytes, p.matrix(&dr.w), dr.pre_h[@backingInt(p)], n * steps, hidden, p.width(), true);
+        }
+        if (side) |sd| try sd.sync.join.record(sd.sync.s);
         if (dr.qkv_prebatch) |qk| {
             try qk.project(e.s, dr.normalized_h, dr.w.attention.kv_in, qk.kv_lanes, 0, n * (steps + 1), hd);
             try qk.project(e.s, dr.normalized_h + n * h_bytes, dr.w.attention.q_in, qk.q_lanes, 0, n * steps, 1280);
@@ -981,24 +1009,23 @@ pub const Drafter = struct {
         if (timed) try dr.markFixed(e.s, .backbone_start);
         try dr.backbone(e, ch, cs, rings, n);
         if (timed) try dr.markFixed(e.s, .backbone_end);
+        const side = if (dr.w.prebatch and dr.step_overlap) dr.side else null;
+        if (dr.w.prebatch) try dr.precomputeHidden(e, n, steps, side);
         try e.ops.copyRows(e.s, dr.coord(.last), block * 8, ch.vis, 8, 8, n);
         try e.ops.copyRows(e.s, dr.coord(.ring), block * 8, ch.groups, 8, 8, n);
         try e.ops.copyRows(e.s, dr.coord(if (e.kv != null) .fetch_base else .comp), block * 8, ch.gpos, 8, 8, n);
-        if (dr.w.prebatch) try dr.precomputeHidden(e, n, steps);
         try dr.step(timed, e, ch, cs, rings[36], n, 0, steps, .whole);
+        // Slot zero only fills the key cache. Join before a correction or a graph boundary.
+        if (side) |sd| try e.s.wait(sd.sync.join);
         if (timed) try dr.markFixed(e.s, .seed_end);
     }
 
     fn stepMlp(dr: *const Drafter, s: cuda.Stream, blas: *const Blas, out: u64, n: usize, slot: usize) !void {
         const w = dr.w;
         if (w.prebatch) {
-            const gate_h = try dr.linearDenseAdd(s, blas, dr.embedding, w.gate_proj.embeddingHalf(2560, hidden), dr.partial(.gate, slot, n), dr.gate, n, hidden, 2560);
-            const up_h = try dr.linearDenseAdd(s, blas, dr.embedding, w.up_proj.embeddingHalf(2560, hidden), dr.partial(.up, slot, n), dr.up, n, hidden, 2560);
-            try dr.k.siluMul(s, dr.gate, dr.up, gate_h, up_h, dr.act, n, 2560, false);
+            try dr.gateUpSilu(s, blas, dr.embedding, w.gate_proj.embeddingHalf(2560, hidden), w.up_proj.embeddingHalf(2560, hidden), dr.partial(.gate, slot, n), dr.partial(.up, slot, n), dr.act, n, hidden, 2560, false);
         } else {
-            try dr.linearDense(s, blas, dr.inputs, w.gate_proj, dr.gate, n, 2 * hidden, 2560, false);
-            try dr.linearDense(s, blas, dr.inputs, w.up_proj, dr.up, n, 2 * hidden, 2560, false);
-            try dr.k.siluMul(s, dr.gate, dr.up, 0, 0, dr.act, n, 2560, false);
+            try dr.gateUpSilu(s, blas, dr.inputs, w.gate_proj, w.up_proj, 0, 0, dr.act, n, 2 * hidden, 2560, false);
         }
         try dr.linearDense(s, blas, dr.act, w.down_proj, out, n, 2560, hidden, true);
     }
@@ -1027,8 +1054,9 @@ pub const Drafter = struct {
         if (dr.qkv_prebatch) |qk| {
             try qk.project(e.s, dr.embedding, w.attention.kv_in, qk.kv_lanes + slot * n * hd * 32 * 4, ch.y, n, hd);
         } else try dr.linearDense(e.s, e.blas, dr.inputs, w.attention.kv_in, ch.y, n, 2 * hidden, hd, false);
-        try dr.finishKey(e, ch, w.attention, pos, n);
-        try e.ops.copyRows(e.s, dr.keys, hd * 2, dr.cache + slot * hd * 2, block * hd * 2, hd * 2, n);
+        const cache_slot = dr.cache + slot * hd * 2;
+        try dr.finishKey(e, ch, w.attention, pos, n, if (n == 1) cache_slot else dr.keys);
+        if (n > 1) try e.ops.copyRows(e.s, dr.keys, hd * 2, cache_slot, block * hd * 2, hd * 2, n);
         if (slot == 0) return;
         const comp: attn.Comp = .{ .fp4 = if (e.kv != null) .{ .codes = dr.fc, .scales = dr.fs } else .{ .codes = cs.comp_codes[20], .scales = cs.comp_scales[20] } };
         var a = dr.attentionArgs(e, ch, ring, comp, w.attention.sink, n);

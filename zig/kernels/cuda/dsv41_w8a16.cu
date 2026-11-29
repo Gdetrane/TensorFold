@@ -375,3 +375,172 @@ tf_w8a16_wo_a_strided_tc_kernel(const __nv_bfloat16* x, const int8_t* w, const f
     w8a16::tc<false, 4, w8a16::NativeMma>(x, w, scale, nullptr, out, k, n, rows, 0, out_f32);
 }
 #endif
+
+namespace w8a16 {
+// Keep all three BF16 rounding points of the separate projections and silu_mul.
+__device__ __forceinline__ void store_swiglu(float g, float u, const float* gate_h,
+        const float* up_h, __nv_bfloat16* out, int i, int bounded) {
+    if (gate_h) g = __fadd_rn(g, gate_h[i]);
+    if (up_h) u = __fadd_rn(u, up_h[i]);
+    g = __bfloat162float(__float2bfloat16_rn(g));
+    u = __bfloat162float(__float2bfloat16_rn(u));
+    if (bounded) {
+        if (g > 10.f) g = 10.f;
+        if (u > 10.f) u = 10.f;
+        if (u < -10.f) u = -10.f;
+    }
+    float silu = g / (1.f + expf(-g));
+    out[i] = __float2bfloat16_rn(__bfloat162float(__float2bfloat16_rn(silu)) * u);
+}
+
+// A warp owns both projections of one channel. Aligned packets of 16 INT8s
+// and the 512-element subtotal boundaries match project()'s lane assignment.
+template<int M>
+__device__ __forceinline__ void gate_up(const __nv_bfloat16* x, const int8_t* wg,
+        const float* sg, const int8_t* wu, const float* su, const float* gate_h,
+        const float* up_h, __nv_bfloat16* out, int k, int n, int rows, int group, int bounded,
+        uint32_t* act) {
+    const int lane = threadIdx.x % 32, c = blockIdx.x * warps + threadIdx.x / 32;
+    const int first = blockIdx.y * M;
+    const int shift = group == 32 ? 5 : 7, scales = group ? k >> shift : 1;
+    float gates[M] = {}, ups[M] = {};
+    for (int base = 0; base < k; base += tile) {
+#pragma unroll
+        for (int offset = 0; offset < M; offset += 4) {
+            int m = offset + threadIdx.x / 64;
+            if (m < M) stage_row<1>(x, first, 0, k, rows, base, act, m);
+        }
+        __syncthreads();
+        int col = base + lane * 16;
+        if (c < n && col < k) {
+            size_t at = size_t(c) * k + col;
+            uint4 g = __ldcs(reinterpret_cast<const uint4*>(wg + at));
+            uint4 u = __ldcs(reinterpret_cast<const uint4*>(wu + at));
+            float dg[M] = {}, du[M] = {};
+#pragma unroll
+            for (int p = 0; p < 8; ++p) {
+                uint32_t gw = (p < 2 ? g.x : p < 4 ? g.y : p < 6 ? g.z : g.w) >> (16 * (p % 2));
+                uint32_t uw = (p < 2 ? u.x : p < 4 ? u.y : p < 6 ? u.z : u.w) >> (16 * (p % 2));
+#pragma unroll
+                for (int m = 0; m < M; ++m) {
+                    uint32_t pair = act[activation_word(m, p, lane)];
+                    float a = __bfloat162float(__ushort_as_bfloat16(uint16_t(pair)));
+                    float b = __bfloat162float(__ushort_as_bfloat16(uint16_t(pair >> 16)));
+                    dg[m] = fmaf(float(int8_t(gw >> 8)), b, fmaf(float(int8_t(gw)), a, dg[m]));
+                    du[m] = fmaf(float(int8_t(uw >> 8)), b, fmaf(float(int8_t(uw)), a, du[m]));
+                }
+            }
+            int scale = c * scales + (group ? col >> shift : 0);
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                gates[m] = fmaf(dg[m], sg[scale], gates[m]);
+                ups[m] = fmaf(du[m], su[scale], ups[m]);
+            }
+        }
+        __syncthreads();
+    }
+    if (c >= n) return;
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+        float g = gates[m], u = ups[m];
+#pragma unroll
+        for (int d = 16; d; d >>= 1) {
+            g += __shfl_down_sync(~0u, g, d);
+            u += __shfl_down_sync(~0u, u, d);
+        }
+        if (lane == 0 && first + m < rows)
+            store_swiglu(g, u, gate_h, up_h, out, (first + m) * n + c, bounded);
+    }
+}
+
+// Use the same ordered eight MMA instructions per G128 as tc_project. A
+// 16-row tile suffices even for M=24: no partial sum crosses a row tile.
+template<class Mma>
+__device__ __forceinline__ void tc_gate_up(const __nv_bfloat16* x, const int8_t* wg,
+        const float* sg, const int8_t* wu, const float* su, const float* gate_h,
+        const float* up_h, __nv_bfloat16* out, int k, int n, int rows, int bounded) {
+    __shared__ __align__(16) uint32_t act[16 * 64], weights[2][tc_cols * 32];
+    int lane = threadIdx.x % 32, t = lane % 4, quad = lane / 4;
+    int first = blockIdx.y * 16, first_col = blockIdx.x * tc_cols;
+    int warp_col = (threadIdx.x / 32) * 8, col = first_col + warp_col + 2*t;
+    float total[2][4] = {};
+    for (int base = 0; base < k; base += 128) {
+#pragma unroll
+        for (int i = threadIdx.x; i < 256; i += tc_threads) {
+            int r = i / 16, p = i % 16;
+            bool valid = first + r < rows;
+            const auto* src = valid ? x + size_t(first+r)*k + base + p*8 : x;
+            __pipeline_memcpy_async(act + tc_word(r,p*4,64), src, 16, valid ? 0 : 16);
+            int c = i / 8, packet = i % 8;
+            valid = first_col + c < n;
+            size_t at = valid ? size_t(first_col+c)*k + base + packet*16 : 0;
+            int dst = tc_word(c,packet*4,32);
+            __pipeline_memcpy_async(weights[0]+dst, wg+at, 16, valid ? 0 : 16);
+            __pipeline_memcpy_async(weights[1]+dst, wu+at, 16, valid ? 0 : 16);
+        }
+        __pipeline_commit();
+        __pipeline_wait_prior(0);
+        __syncthreads();
+        float acc[2][4] = {};
+#pragma unroll 4
+        for (int step = 0; step < 8; ++step) {
+            auto a = tc_a(act, 0, step, lane);
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                uint2 b = {tc_b_pair(weights[h], warp_col+quad, step, t, 0),
+                           tc_b_pair(weights[h], warp_col+quad, step, t, 1)};
+                Mma::apply(acc[h], a, b);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            if (col+j < n) {
+                int i = (col+j) * (k/128) + base/128;
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    float scale = h ? su[i] : sg[i];
+                    total[h][j] = fmaf(acc[h][j], scale, total[h][j]);
+                    total[h][j+2] = fmaf(acc[h][j+2], scale, total[h][j+2]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int r = first + quad + (i/2)*8, c = col + i%2;
+        if (r < rows && c < n)
+            store_swiglu(total[0][i], total[1][i], gate_h, up_h, out, r*n+c, bounded);
+    }
+}
+} // namespace w8a16
+
+extern "C" __global__ void __launch_bounds__(256)
+tf_w8a16_gate_up_silu_kernel(const __nv_bfloat16* x, const int8_t* wg, const float* sg,
+        const int8_t* wu, const float* su, const float* gate_h, const float* up_h,
+        __nv_bfloat16* out, int k, int n, int rows, int group, int bounded) {
+    __shared__ __align__(16) uint32_t act[4 * w8a16::tile / 2];
+    if (rows == 1)
+        w8a16::gate_up<1>(x,wg,sg,wu,su,gate_h,up_h,out,k,n,rows,group,bounded,act);
+    else if (rows == 2)
+        w8a16::gate_up<2>(x,wg,sg,wu,su,gate_h,up_h,out,k,n,rows,group,bounded,act);
+    else
+        w8a16::gate_up<4>(x,wg,sg,wu,su,gate_h,up_h,out,k,n,rows,group,bounded,act);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+tf_w8a16_gate_up_silu_wide_kernel(const __nv_bfloat16* x, const int8_t* wg, const float* sg,
+        const int8_t* wu, const float* su, const float* gate_h, const float* up_h,
+        __nv_bfloat16* out, int k, int n, int rows, int group, int bounded) {
+    __shared__ __align__(16) uint32_t act[6 * w8a16::tile / 2];
+    w8a16::gate_up<6>(x,wg,sg,wu,su,gate_h,up_h,out,k,n,rows,group,bounded,act);
+}
+
+#if __CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__)
+extern "C" __global__ void __launch_bounds__(128)
+tf_w8a16_gate_up_silu_tc_kernel(const __nv_bfloat16* x, const int8_t* wg, const float* sg,
+        const int8_t* wu, const float* su, const float* gate_h, const float* up_h,
+        __nv_bfloat16* out, int k, int n, int rows, int, int bounded) {
+    w8a16::tc_gate_up<w8a16::NativeMma>(x,wg,sg,wu,su,gate_h,up_h,out,k,n,rows,bounded);
+}
+#endif

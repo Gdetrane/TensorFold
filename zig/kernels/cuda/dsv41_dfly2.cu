@@ -370,8 +370,7 @@ tf_dfly_silu_mul_add_kernel(const void* gate_we,const void* up_we,const float* g
     else static_cast<__nv_bfloat16*>(out)[i]=__float2bfloat16_rn(__bfloat162float(__float2bfloat16_rn(silu))*u);
 }
 
-extern "C" __global__ void __launch_bounds__(512)
-tf_dfly_dflash_rmsnorm_kernel(const __nv_bfloat16* x,const __nv_bfloat16* gain,__nv_bfloat16* out,
+static __device__ __forceinline__ void dflash_rmsnorm(const __nv_bfloat16* x,const __nv_bfloat16* gain,__nv_bfloat16* out,
                               int32_t width,int32_t ldx,int32_t ldo,float eps,int32_t unit_offset) {
     int lane=threadIdx.x;
     const auto* row=x+size_t(blockIdx.x)*ldx;
@@ -408,6 +407,21 @@ tf_dfly_dflash_rmsnorm_kernel(const __nv_bfloat16* x,const __nv_bfloat16* gain,_
         if (unit_offset) w=__bfloat162float(__float2bfloat16_rn(1.f+w));
         out[size_t(blockIdx.x)*ldo+c]=__float2bfloat16_rn(unit*w);
     }
+}
+
+extern "C" __global__ void __launch_bounds__(512)
+tf_dfly_dflash_rmsnorm_kernel(const __nv_bfloat16* x,const __nv_bfloat16* gain,__nv_bfloat16* out,
+                              int32_t width,int32_t ldx,int32_t ldo,float eps,int32_t unit_offset) {
+    dflash_rmsnorm(x, gain, out, width, ldx, ldo, eps, unit_offset);
+}
+
+// grid=(streams,requested slots). gridDim.x and the lane tree stay identical
+// to the per-slot call. Read stream-major, write compact slot-major rows.
+extern "C" __global__ void __launch_bounds__(512)
+tf_dfly_dflash_slot_norm_kernel(const __nv_bfloat16* x, const __nv_bfloat16* gain,
+        __nv_bfloat16* out, int width, int ldx, float eps) {
+    dflash_rmsnorm(x + size_t(blockIdx.y) * width, gain,
+                  out + size_t(blockIdx.y) * gridDim.x * width, width, ldx, width, eps, 0);
 }
 
 // Resume the existing 10240-column W8 dot at its 5120-column tile boundary.

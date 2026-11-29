@@ -21,6 +21,7 @@ pub const W8A16Kernels = struct {
     linear: Entry,
     linear_add: Entry,
     wo_a: Entry,
+    gate_up_silu: Entry,
 
     const Entry = struct {
         d: *const cuda.Driver,
@@ -61,7 +62,30 @@ pub const W8A16Kernels = struct {
             .linear = try Entry.load(module, "tf_w8a16_linear"),
             .linear_add = try Entry.load(module, "tf_w8a16_linear_add"),
             .wo_a = try Entry.load(module, "tf_w8a16_wo_a_strided"),
+            .gate_up_silu = .{
+                .d = driver,
+                .handle = try Entry.optional(module, "tf_w8a16_gate_up_silu_kernel"),
+                .wide = try Entry.optional(module, "tf_w8a16_gate_up_silu_wide_kernel"),
+                .tc = try Entry.optional(module, "tf_w8a16_gate_up_silu_tc_kernel"),
+            },
         };
+    }
+
+    /// Return false when the separate projections are needed for this image or layout.
+    pub fn gateUpSilu(k: *const W8A16Kernels, s: cuda.Stream, x: u64, gate: W8A16, up: W8A16, gate_h: u64, up_h: u64, out: u64, rows: usize, width: usize, n: usize, bounded: bool) !bool {
+        if (gate.group_size != up.group_size or width % 16 != 0 or (gate.qweight | up.qweight) % 16 != 0) return false;
+        const projection = if (gate_h != 0) k.linear_add else k.linear;
+        // Match project's reduction for the backbone. MMA and SIMT can round differently.
+        const tc = rows >= 12 and gate.group_size == 128 and width % 128 == 0 and x % 16 == 0 and projection.tc != null;
+        const entry = k.gate_up_silu;
+        const handle = (if (tc) entry.tc else if (rows > 4) entry.wide else entry.handle) orelse return false;
+        const m: usize = if (tc) 16 else if (rows > 4) 6 else 4;
+        const cols: usize = if (tc) 32 else 8;
+        try run(.{ .d = entry.d, .handle = handle }, s, (n + cols - 1) / cols, (rows + m - 1) / m, if (tc) 128 else 256, 0, .{
+            x,                         gate.qweight,          gate.scale,               up.qweight,                          up.scale,                        gate_h, up_h, out,
+            @as(i32, @intCast(width)), @as(i32, @intCast(n)), @as(i32, @intCast(rows)), @as(i32, @intCast(gate.group_size)), @as(i32, @intFromBool(bounded)),
+        });
+        return true;
     }
 
     pub fn project(k: *const W8A16Kernels, comptime op: enum { linear, linear_add, wo_a }, s: cuda.Stream, x: u64, w: W8A16, pre_h: u64, out: u64, rows: usize, width: usize, n: usize, out_f32: bool) !void {

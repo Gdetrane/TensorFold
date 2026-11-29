@@ -1,6 +1,7 @@
 // Pass --bench previous.cubin to compare an independently built baseline on the same inputs.
 // nvcc -O3 --ftz=false -D__CUDA_NO_BFLOAT16_CONVERSIONS__ -arch=sm_75 test_w8a16.cu -lcublas -o /tmp/test_w8a16
 #include "../dsv41_w8a16.cu"
+#include "../dsv41_dfly2.cu"
 #include <cublas_v2.h>
 #include <algorithm>
 #include <array>
@@ -535,7 +536,104 @@ void benchmark(cublasHandle_t blas, cudaLibrary_t previous, Shape shape, double 
     }
 }
 
+__global__ void fragment_gate_up(const __nv_bfloat16* x, const int8_t* wg, const float* sg,
+        const int8_t* wu, const float* su, const float* gh, const float* uh,
+        __nv_bfloat16* out, int k, int n, int rows, int, int bounded) {
+    w8a16::tc_gate_up<FragmentMma>(x,wg,sg,wu,su,gh,uh,out,k,n,rows,bounded);
+}
+
+void gate_up_case(int k, int n, int rows, int group, bool bench, bool tc = false, bool model = false) {
+    std::mt19937 rng(121);
+    std::vector<__nv_bfloat16> x(rows*k);
+    std::vector<int8_t> weights(2*n*k);
+    std::vector<float> scales(2*n*(group ? k/group : 1)), pre(2*n*rows);
+    for (auto& v : x) v = __float2bfloat16_rn((int(rng()%513)-256)/137.f);
+    for (auto& v : weights) v = int(rng()%256)-128;
+    for (auto& v : scales) v = (1+rng()%127)/8271.f;
+    for (auto& v : pre) v = (int(rng()%257)-128)/37.f;
+    Buffer<__nv_bfloat16> dx(x), g(rows*n), u(rows*n), act((rows+1)*n);
+    Buffer<int8_t> dw(weights);
+    Buffer<float> ds(scales), dp(pre);
+    const auto* wg = dw.p; const auto* wu = dw.p + n*k;
+    const auto* sg = ds.p; const auto* su = ds.p + scales.size()/2;
+    for (bool residual : {false,true}) for (bool bounded : {false,true}) {
+        if (bench && (residual != (n == 2560) || bounded == residual)) continue;
+        auto launch_pair = [&](bool fused, int r, int m) {
+            const float* gh = residual ? dp.p + r*n : nullptr;
+            const float* uh = residual ? dp.p + rows*n + r*n : nullptr;
+            auto* dest = act.p + r*n;
+            if (fused) {
+                auto kernel = m > 4 ? tf_w8a16_gate_up_silu_wide_kernel : tf_w8a16_gate_up_silu_kernel;
+                if (tc) {
+                    kernel = fragment_gate_up;
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+                    if constexpr (built_with_mma()) if (!model) kernel = tf_w8a16_gate_up_silu_tc_kernel;
+#endif
+                }
+                int cols = tc ? 32 : 8, tile = tc ? 16 : m > 4 ? 6 : 4;
+                kernel<<<dim3((n+cols-1)/cols,(m+tile-1)/tile),tc ? 128 : 256>>>(
+                    dx.p+r*k,wg,sg,wu,su,gh,uh,dest,k,n,m,group,bounded);
+            } else {
+                auto project = [&](const int8_t* w, const float* s, const float* h, __nv_bfloat16* y) {
+                    if (tc) launch_tc(residual ? Add : Linear, dx.p+r*k,w,s,h,y,k,n,m,n,false,model);
+                    else launch_scalar(residual ? Add : Linear, dx.p+r*k,w,s,h,y,k,n,m,group,n,false);
+                };
+                project(wg,sg,gh,g.p); project(wu,su,uh,u.p);
+                tf_dfly_silu_mul_add_kernel<<<dim3((n+255)/256,m),256>>>(g.p,u.p,nullptr,nullptr,dest,n,0,bounded,0);
+            }
+        };
+        std::vector<uint16_t> expected(rows*n), got((rows+1)*n);
+        launch_pair(false,0,rows);
+        CUDA(cudaMemcpy(expected.data(),act.p,expected.size()*2,cudaMemcpyDeviceToHost));
+        // Poison before both launches: missing stores, missing rows and writes past the tail all fail.
+        for (bool solo : {false,true}) {
+            CUDA(cudaMemset(act.p,0xff,got.size()*2));
+            if (solo) for (int r=0;r<rows;++r) launch_pair(true,r,1);
+            else launch_pair(true,0,rows);
+            CUDA(cudaMemcpy(got.data(),act.p,got.size()*2,cudaMemcpyDeviceToHost));
+            if (!std::equal(expected.begin(),expected.end(),got.begin()) ||
+                !std::all_of(got.begin()+rows*n,got.end(),[](uint16_t v){ return v==0xffff; })) {
+                std::fprintf(stderr,"gate/up mismatch M=%d N=%d G=%d res=%d bounded=%d tc=%d solo=%d\n",
+                             rows,n,group,residual,bounded,tc,solo);
+                std::exit(1);
+            }
+        }
+        if (bench) {
+            const auto start = std::chrono::steady_clock::now();
+            do {
+                for (int i = 0; i < 10; ++i) {
+                    launch_pair(false,0,rows);
+                    launch_pair(true,0,rows);
+                }
+                CUDA(cudaDeviceSynchronize());
+            } while (std::chrono::steady_clock::now() - start < std::chrono::milliseconds(500));
+            auto ms = median_ms([&](int impl) { launch_pair(impl!=0,0,rows); },false);
+            std::printf("gate/up K=%d N=%d M=%d unfused_us=%.3f fused_us=%.3f\n",k,n,rows,ms[0]*1000,ms[1]*1000);
+        }
+    }
+}
+
+void check_gate_up() {
+    for (int group : {0,32,128}) for (int m : {1,2,3,4,5,6,12,24})
+        gate_up_case(640,35,m,group,false);
+    for (int n : {1152,2560}) for (int group : {32,128}) for (int m : {1,2,4})
+        gate_up_case(5120,n,m,group,false);
+    for (int m : {12,16,24,33}) {
+        gate_up_case(640,35,m,128,false,true,true);
+        if (native_mma()) gate_up_case(640,35,m,128,false,true,false);
+    }
+    std::puts("PASS gate/up vs separate projections and SiLU, BF16 bitwise exact, solo/batch and output guards");
+}
+
 int main(int argc, char** argv) {
+    if (argc == 2 && !std::strcmp(argv[1], "--gate-bench")) {
+        for (int n : {2560,1152}) for (int m : {1,4}) gate_up_case(5120,n,m,128,true);
+        return 0;
+    }
+    if (argc == 2 && !std::strcmp(argv[1], "--gate-check")) {
+        check_gate_up();
+        return 0;
+    }
     if ((argc == 5 || argc == 6) && (!std::strcmp(argv[1], "--projection") || !std::strcmp(argv[1], "--projection-model"))) {
         projection(std::atoi(argv[2]), std::atoi(argv[3]), std::atoi(argv[4]), argc == 6 ? std::atoi(argv[5]) : 4,
                    !std::strcmp(argv[1], "--projection-model"));
@@ -559,6 +657,7 @@ int main(int argc, char** argv) {
     }
     std::puts("PASS FP64 oracle (dyadic exact, FP32 max_abs <= 1e-4, cos >= .999999), BF16 rounding, "
               "and bitwise solo/batch M=1..30, all three scales and kernels");
+    check_gate_up();
     check_fragments();
     for (bool model : {true,false}) {
         if (!model && !native_mma()) continue;

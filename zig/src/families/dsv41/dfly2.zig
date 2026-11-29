@@ -262,7 +262,20 @@ pub const Probe = struct {
 };
 
 const DFlyPassGraphs = struct {
-    const Key = struct { streams: u32, steps: u32, segment: u8, shard_mode: u8 };
+    const Key = struct {
+        streams: u32,
+        steps: u32,
+        segment: u8,
+        shard_mode: u8,
+
+        fn forPass(n: usize, steps: usize, slot: ?usize, shard_mode: u8, prebatch: bool) Key {
+            // Whole-pass readback and W_h prebatch depend on requested depth.
+            // A segmented step always writes one column, independent of depth.
+            const depth = if (slot == null or (slot.? == 0 and prebatch)) steps else 0;
+            return .{ .streams = @intCast(n), .steps = @intCast(depth), .segment = @intCast(slot orelse block), .shard_mode = shard_mode };
+        }
+    };
+    const Use = enum { hit, miss };
     gpa: std.mem.Allocator,
     map: std.AutoHashMapUnmanaged(Key, cuda.graph.Exec) = .empty,
 
@@ -272,8 +285,11 @@ const DFlyPassGraphs = struct {
         g.map.deinit(g.gpa);
     }
 
-    fn run(g: *DFlyPassGraphs, stream: cuda.Stream, key: Key, comptime emit: anytype, args: anytype) !void {
-        if (g.map.getPtr(key)) |exec| return exec.launchOn(stream);
+    fn run(g: *DFlyPassGraphs, stream: cuda.Stream, key: Key, comptime emit: anytype, args: anytype) !Use {
+        if (g.map.getPtr(key)) |exec| {
+            try exec.launchOn(stream);
+            return .hit;
+        }
         try g.map.ensureUnusedCapacity(g.gpa, 1);
         try cuda.graph.beginCapture(stream, .thread_local);
         @call(.auto, emit, args) catch |err| {
@@ -289,6 +305,90 @@ const DFlyPassGraphs = struct {
         errdefer exec.deinit();
         try exec.launchOn(stream);
         g.map.putAssumeCapacity(key, exec);
+        return .miss;
+    }
+};
+
+// External record nodes emit fresh timestamps on every CUDA graph launch.
+// Normal records suffice for eager work and the event before the first launch.
+const Profile = struct {
+    const Fixed = enum(usize) { total_start, backbone_start, backbone_end, seed_end, readback_end };
+    const Phase = enum(usize) { correction, head, end };
+    const fixed_count = std.enums.values(Fixed).len;
+    const phase_count = std.enums.values(Phase).len;
+    const Record = *const fn (cuda.abi.Event, cuda.abi.Stream, c_uint) callconv(.c) cuda.abi.Result;
+    record_external: Record,
+    events: [fixed_count + steps_max * phase_count]cuda.Event,
+    rounds: u64 = 0,
+    window: struct {
+        backbone_ms: f64 = 0,
+        correction_ms: f64 = 0,
+        head_ms: f64 = 0,
+        total_ms: f64 = 0,
+        hits: usize = 0,
+        misses: usize = 0,
+        exits: usize = 0,
+        steps: usize = 0,
+    } = .{},
+
+    fn init(d: *const cuda.Driver) !Profile {
+        var lib = d.lib;
+        var p: Profile = .{ .record_external = lib.lookup(Record, "cuEventRecordWithFlags") orelse return error.MissingSymbol, .events = undefined };
+        var count: usize = 0;
+        errdefer for (p.events[0..count]) |*ev| ev.deinit();
+        for (&p.events) |*ev| {
+            ev.* = try cuda.Event.init(d, true);
+            count += 1;
+        }
+        return p;
+    }
+
+    fn deinit(p: *Profile) void {
+        for (&p.events) |*ev| ev.deinit();
+    }
+
+    fn fixed(p: *const Profile, point: Fixed) cuda.Event {
+        return p.events[@backingInt(point)];
+    }
+
+    fn stepEvent(p: *const Profile, slot: usize, phase: Phase) cuda.Event {
+        return p.events[fixed_count + (slot - 1) * phase_count + @backingInt(phase)];
+    }
+
+    fn mark(p: *const Profile, s: cuda.Stream, ev: cuda.Event, capturing: bool) !void {
+        if (!capturing) return ev.record(s);
+        try s.d.check(p.record_external(ev.handle, s.handle, 1), "cuEventRecordWithFlags(EXTERNAL)");
+    }
+
+    fn graph(p: *Profile, use: DFlyPassGraphs.Use) void {
+        switch (use) {
+            .hit => p.window.hits += 1,
+            .miss => p.window.misses += 1,
+        }
+    }
+
+    fn finish(p: *Profile, ran: usize, requested: usize, segmented: bool) !void {
+        // The caller has already synchronized for the token readback. The total
+        // includes gaps between launches. Stage sums cover only the recorded work.
+        const elapsed = cuda.Event.elapsedMs;
+        const w = &p.window;
+        w.backbone_ms += try elapsed(p.fixed(.backbone_start), p.fixed(.backbone_end));
+        w.correction_ms += try elapsed(p.fixed(.backbone_end), p.fixed(.seed_end));
+        for (1..ran + 1) |slot| {
+            w.correction_ms += try elapsed(p.stepEvent(slot, .correction), p.stepEvent(slot, .head));
+            w.head_ms += try elapsed(p.stepEvent(slot, .head), p.stepEvent(slot, .end));
+        }
+        const end = if (segmented) p.stepEvent(ran, .end) else p.fixed(.readback_end);
+        w.total_ms += try elapsed(p.fixed(.total_start), end);
+        w.steps += ran;
+        w.exits += @intFromBool(ran < requested);
+        p.rounds += 1;
+        if (p.rounds % 50 == 0) {
+            std.log.info("dfly2 profile rounds={d} window=50 backbone_ms={d:.3} correction_steps_ms={d:.3} lm_head_top1_gather_ms={d:.3} total_draft_ms={d:.3} graph_hits={d} graph_misses={d} early_exits={d} avg_steps_run={d:.2}", .{
+                p.rounds, w.backbone_ms / 50, w.correction_ms / 50, w.head_ms / 50, w.total_ms / 50, w.hits, w.misses, w.exits, @as(f64, @floatFromInt(w.steps)) / 50,
+            });
+            w.* = .{};
+        }
     }
 };
 
@@ -369,6 +469,7 @@ pub const Drafter = struct {
     vl_weights: u64,
     image_routes: cuda.Function,
     graphs: DFlyPassGraphs,
+    profile: ?Profile = null,
     use_graphs: bool = true,
     grouped_moe: bool = true,
     slots: usize,
@@ -462,6 +563,10 @@ pub const Drafter = struct {
         };
     }
 
+    pub fn enableProfile(dr: *Drafter, d: *const cuda.Driver) !void {
+        dr.profile = try Profile.init(d);
+    }
+
     pub fn enableSide(dr: *Drafter, e: *const Engine, arena: *prompt.Arena) !void {
         var sync = try @import("tfq3.zig").Side.init(e.d);
         errdefer sync.deinit();
@@ -470,6 +575,7 @@ pub const Drafter = struct {
 
     pub fn deinit(dr: *Drafter) void {
         dr.graphs.deinit();
+        if (dr.profile) |*p| p.deinit();
         if (dr.cal_file) |log| log.file.close(log.io);
         if (dr.side) |*side| {
             side.blas.close();
@@ -656,21 +762,25 @@ pub const Drafter = struct {
         return dr.pre_h[@backingInt(p)] + (slot - 1) * n * p.width() * 4;
     }
 
-    fn seed(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, cs: *const prompt.Caches, rings: []const u64, n: usize, steps: usize) !void {
+    fn seed(dr: *Drafter, comptime timed: bool, e: *const Engine, ch: *const prompt.Chunk, cs: *const prompt.Caches, rings: []const u64, n: usize, steps: usize) !void {
         try prompt.fill(e, ch.wlo, 0, 8);
         try prompt.fill(e, dr.alive, 1, n);
         try e.ops.copyRows(e.s, dr.coord(.ids), block * 8, dr.prev, 8, 8, n);
         try dr.fusion(e, ch, n);
+        if (timed) try dr.markFixed(e.s, .backbone_start);
         try dr.backbone(e, ch, cs, rings, n);
+        if (timed) try dr.markFixed(e.s, .backbone_end);
         try e.ops.copyRows(e.s, dr.coord(.last), block * 8, ch.vis, 8, 8, n);
         try e.ops.copyRows(e.s, dr.coord(.ring), block * 8, ch.groups, 8, 8, n);
         try e.ops.copyRows(e.s, dr.coord(if (e.kv != null) .fetch_base else .comp), block * 8, ch.gpos, 8, 8, n);
         if (dr.w.prebatch) try dr.precomputeHidden(e, n, steps);
-        try dr.step(e, ch, cs, rings[36], n, 0, steps, false);
+        try dr.step(timed, e, ch, cs, rings[36], n, 0, steps, false);
+        if (timed) try dr.markFixed(e.s, .seed_end);
     }
 
-    fn step(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, cs: *const prompt.Caches, ring: u64, n: usize, slot: usize, steps: usize, segmented: bool) !void {
+    fn step(dr: *Drafter, comptime timed: bool, e: *const Engine, ch: *const prompt.Chunk, cs: *const prompt.Caches, ring: u64, n: usize, slot: usize, steps: usize, segmented: bool) !void {
         const w = dr.w;
+        if (timed and slot != 0) try dr.markStep(e.s, slot, .correction);
         const pos = dr.coord(.step);
         try e.ops.copyRows(e.s, dr.coord(.rope) + slot * 8, block * 8, pos, 8, 8, n);
         try e.ops.gatherRows(e.s, e.w.embed, e.c.vocab, dr.prev, dr.embedding, h_bytes, n, ch.invalid);
@@ -717,6 +827,7 @@ pub const Drafter = struct {
         try e.ops.copyRows(e.s, predicted, block * h_bytes, dr.embedding, h_bytes, h_bytes, n);
         try mx.run(dr.add, e.s, (n * hidden + 255) / 256, 1, 256, 0, .{ ch.x, dr.embedding, @as(u64, n * hidden) });
         try Probe.check(dr.probe, .correction, slot - 1, ch.x, n * h_bytes);
+        if (timed) try dr.markStep(e.s, slot, .head);
         const vocab = e.w.head.n;
         try prompt.grouped(e, ch, n, &.{e.w.head}, &.{ch.x}, &.{hidden}, &.{dr.logits}, &.{vocab}, &.{.f32});
         try mx.run(dr.k.top1, e.s, n, 1, 256, 0, .{ dr.logits, dr.best, @as(i32, @intCast(vocab)), @as(i32, @intCast(e.comm.rank)) });
@@ -725,28 +836,40 @@ pub const Drafter = struct {
         const k = if (segmented) 0 else slot - 1;
         const out = if (segmented) dr.step_result else dr.result;
         try mx.run(dr.choose, e.s, 1, 1, 32, 0, .{ dr.gathered, dr.prev, out + k * 8, out + n * stride * 8 + k * 4, @as(u32, @intCast(stride)), @as(u32, @intCast(n)) });
+        if (timed) try dr.markStep(e.s, slot, .end);
+    }
+
+    fn markFixed(dr: *const Drafter, s: cuda.Stream, point: Profile.Fixed) !void {
+        const p = &dr.profile.?;
+        try p.mark(s, p.fixed(point), dr.use_graphs and dr.probe == null);
+    }
+
+    fn markStep(dr: *const Drafter, s: cuda.Stream, slot: usize, phase: Profile.Phase) !void {
+        const p = &dr.profile.?;
+        try p.mark(s, p.stepEvent(slot, phase), dr.use_graphs and dr.probe == null);
     }
 
     // null captures the original entire pass with one readback. Slot zero captures
     // only the backbone and anchor key. Each other graph returns one column to both ranks.
-    fn body(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, cs: *const prompt.Caches, rings: []const u64, n: usize, steps: usize, slot: ?usize) !void {
-        if (slot == null or slot.? == 0) try dr.seed(e, ch, cs, rings, n, steps);
+    fn body(dr: *Drafter, comptime timed: bool, e: *const Engine, ch: *const prompt.Chunk, cs: *const prompt.Caches, rings: []const u64, n: usize, steps: usize, slot: ?usize) !void {
+        if (slot == null or slot.? == 0) try dr.seed(timed, e, ch, cs, rings, n, steps);
         if (slot) |j| {
             if (j == 0) return;
-            try dr.step(e, ch, cs, rings[36], n, j, steps, true);
+            try dr.step(timed, e, ch, cs, rings[36], n, j, steps, true);
             return; // choose_token wrote the mapped host buffer directly.
         }
-        for (1..steps + 1) |j| try dr.step(e, ch, cs, rings[36], n, j, steps, false);
+        for (1..steps + 1) |j| try dr.step(timed, e, ch, cs, rings[36], n, j, steps, false);
         try Probe.check(dr.probe, .tokens, 0, dr.result, n * steps * 8);
         try e.d.check(e.d.api.cuMemcpyDtoHAsync_v2(dr.host_result.bytes.ptr, dr.result, n * steps * 12, e.s.handle), "cuMemcpyDtoHAsync");
+        if (timed) try dr.markFixed(e.s, .readback_end);
     }
 
-    fn launchPass(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, cs: *const prompt.Caches, rings: []const u64, n: usize, steps: usize, slot: ?usize) !void {
+    fn launchPass(dr: *Drafter, comptime timed: bool, e: *const Engine, ch: *const prompt.Chunk, cs: *const prompt.Caches, rings: []const u64, n: usize, steps: usize, slot: ?usize) !void {
         if (dr.use_graphs and dr.probe == null) {
-            const key: DFlyPassGraphs.Key = .{ .streams = @intCast(n), .steps = @intCast(steps), .segment = @intCast(slot orelse block), .shard_mode = if (e.kv) |kv| @backingInt(kv.mode) else 0 };
-            return dr.graphs.run(e.s, key, body, .{ dr, e, ch, cs, rings, n, steps, slot });
-        }
-        try dr.body(e, ch, cs, rings, n, steps, slot);
+            const key = DFlyPassGraphs.Key.forPass(n, steps, slot, if (e.kv) |kv| @backingInt(kv.mode) else 0, dr.w.prebatch);
+            const use = try dr.graphs.run(e.s, key, body, .{ dr, timed, e, ch, cs, rings, n, steps, slot });
+            if (timed) dr.profile.?.graph(use);
+        } else try dr.body(timed, e, ch, cs, rings, n, steps, slot);
     }
 
     fn saveToken(dr: *Drafter, i: usize, k: usize, token: i64, raw: f32) void {
@@ -756,8 +879,14 @@ pub const Drafter = struct {
     }
 
     pub fn pass(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, rd: *const round.Round, cs: *const prompt.Caches, rings: []const u64, tokens: []const i64, q0: []const i64, slots: []const i64, steps: usize, allow_exit: bool) !void {
+        if (dr.profile != null) return dr.execute(true, e, ch, rd, cs, rings, tokens, q0, slots, steps, allow_exit);
+        return dr.execute(false, e, ch, rd, cs, rings, tokens, q0, slots, steps, allow_exit);
+    }
+
+    fn execute(dr: *Drafter, comptime timed: bool, e: *const Engine, ch: *const prompt.Chunk, rd: *const round.Round, cs: *const prompt.Caches, rings: []const u64, tokens: []const i64, q0: []const i64, slots: []const i64, steps: usize, allow_exit: bool) !void {
         const n = slots.len;
         if (n == 0 or n > dr.slots or q0.len != n or tokens.len != n or steps == 0 or steps > steps_max) return error.BadDraftPass;
+        if (timed) try dr.profile.?.fixed(.total_start).record(e.s);
         for (slots, q0, tokens) |s, q, t| {
             if (s < 0 or s >= dr.slots or t < 0 or t >= e.c.vocab) return error.BadDraftPass;
             try dr.target.resolve(e, rd, @intCast(s), q);
@@ -768,21 +897,26 @@ pub const Drafter = struct {
         }
         try dr.prepare(e, tokens, q0, slots);
         const host = dr.host_result.bytes;
-        if (dr.early_exit_p > 0 and allow_exit) {
-            try dr.launchPass(e, ch, cs, rings, n, steps, 0);
+        var ran = steps;
+        const segmented = dr.early_exit_p > 0 and allow_exit;
+        if (segmented) {
+            try dr.launchPass(timed, e, ch, cs, rings, n, steps, 0);
             var survival: [draft.max_streams]f64 = @splat(1);
             @memset(dr.counts[0..n], 0);
             for (0..n) |i| @memset(&dr.confs[i], 0);
             for (0..steps) |k| {
-                try dr.launchPass(e, ch, cs, rings, n, steps, k + 1);
+                try dr.launchPass(timed, e, ch, cs, rings, n, steps, k + 1);
                 try e.s.synchronize();
                 if (e.ring) |ring_comm| if (ring_comm.failure() != null) return error.RingFailed;
                 const ids = std.mem.bytesAsSlice(i64, host[0 .. n * 8]);
                 const probs = std.mem.bytesAsSlice(f32, host[n * 8 ..][0 .. n * 4]);
-                if (dr.recordStep(survival[0..n], ids, probs, k)) break;
+                if (dr.recordStep(survival[0..n], ids, probs, k)) {
+                    if (timed) ran = k + 1;
+                    break;
+                }
             }
         } else {
-            try dr.launchPass(e, ch, cs, rings, n, steps, null);
+            try dr.launchPass(timed, e, ch, cs, rings, n, steps, null);
             try e.s.synchronize();
             const count = n * steps;
             const ids = std.mem.bytesAsSlice(i64, host[0 .. count * 8]);
@@ -793,6 +927,7 @@ pub const Drafter = struct {
             @memset(dr.counts[0..n], steps);
             for (0..n) |i| for (0..steps) |k| dr.saveToken(i, k, ids[i * steps + k], probs[i * steps + k]);
         }
+        if (timed) try dr.profile.?.finish(ran, steps, segmented);
     }
 
     // Rank order is fixed by gatherF32. Only raw gathered p_1 controls collectives.
@@ -1101,8 +1236,7 @@ const Component = struct {
 
 // The workstation has one GPU. Exercise the graph cache, branch/join and
 // the mapped TP2 decision readback locally using rank-ordered Top1 records.
-fn checkGraphPieces(c: *Component, kernels: *const mx.Kernels) !void {
-    const rows = 4;
+fn checkGraphPieces(comptime rows: usize, c: *Component, kernels: *const mx.Kernels) !void {
     const d = c.pool.d;
     var sync = try @import("tfq3.zig").Side.init(d);
     defer sync.deinit();
@@ -1118,40 +1252,106 @@ fn checkGraphPieces(c: *Component, kernels: *const mx.Kernels) !void {
     var glue = try cuda.Module.loadPtx(d, glue_ptx, &jit_log);
     defer glue.unload();
     const choose = try glue.function("choose_token");
-    const Emit = struct {
-        fn pieces(s: cuda.Stream, side: @import("tfq3.zig").Side, k: *const mx.Kernels, choice: cuda.Function, x: u64, norm_out: u64, act_out: u64, records: u64, tokens: u64, out: u64) !void {
-            try side.fork.record(s);
-            try side.s.wait(side.fork);
-            try k.dflashNorm(side.s, x, x, norm_out, rows, hidden, hidden, hidden, 1e-20);
-            try side.join.record(side.s);
-            // The same FP32 rows act as both halves of both projections.
-            try k.siluMul(s, x, x, x, x, act_out, rows, hidden, false);
-            try s.wait(side.join);
-            try mx.run(choice, s, 1, 1, 32, 0, .{ records, tokens, out, out + rows * 8, @as(u32, 1), @as(u32, rows) });
-        }
-    };
+    // Feed deterministic TP2 records to the real choose kernel. Both physical
+    // ranks obtain p1 ~= 0.3033, so a 0.15 threshold crosses on the second step.
+    var dr: Drafter = undefined;
+    dr.early_exit_p = 0.15;
+    dr.conf_a = 1;
+    dr.conf_b = 0;
+    dr.probe = null;
+    dr.cal_file = null;
+    try dr.enableProfile(d);
+    defer dr.profile.?.deinit();
     var graphs: DFlyPassGraphs = .{ .gpa = c.f.a };
     defer graphs.deinit();
-    const args = .{ c.stream, sync, kernels, choose, data, normalized, activated, gathered, prev, host };
-    // 0x3f803f80 is two BF16 ones as well as an FP32 value near one.
-    try d.check(d.api.cuMemsetD32Async(data, 0x3f803f80, rows * hidden, c.stream.handle), "cuMemsetD32Async");
+
+    const Emit = struct {
+        s: cuda.Stream,
+        side: @import("tfq3.zig").Side,
+        k: *const mx.Kernels,
+        choose: cuda.Function,
+        x: u64,
+        norm: u64,
+        act: u64,
+        gathered: u64,
+        prev: u64,
+        out: u64,
+
+        fn pieces(t: @This(), dr_: *Drafter, steps: usize, slot: ?usize) !void {
+            if (slot == null or slot.? == 0) {
+                try dr_.markFixed(t.s, .backbone_start);
+                try t.s.d.check(t.s.d.api.cuMemsetD32Async(t.x, 0x3f803f80, rows * hidden, t.s.handle), "cuMemsetD32Async");
+                try dr_.markFixed(t.s, .backbone_end);
+                try t.s.d.check(t.s.d.api.cuMemsetD8Async(t.prev, 0, rows * 8, t.s.handle), "cuMemsetD8Async");
+                try dr_.markFixed(t.s, .seed_end);
+                if (slot != null) return;
+            }
+            for ((slot orelse 1)..(slot orelse steps) + 1) |j| {
+                try dr_.markStep(t.s, j, .correction);
+                try t.side.fork.record(t.s);
+                try t.side.s.wait(t.side.fork);
+                try t.k.dflashNorm(t.side.s, t.x, t.x, t.norm, rows, hidden, hidden, hidden, 1e-20);
+                try t.side.join.record(t.side.s);
+                try t.k.siluMul(t.s, t.x, t.x, t.x, t.x, t.act, rows, hidden, false);
+                try t.s.wait(t.side.join);
+                try dr_.markStep(t.s, j, .head);
+                try mx.run(t.choose, t.s, 1, 1, 32, 0, .{ t.gathered, t.prev, t.out, t.out + rows * 8, @as(u32, 1), @as(u32, rows) });
+                try dr_.markStep(t.s, j, .end);
+            }
+            if (slot == null) try dr_.markFixed(t.s, .readback_end);
+        }
+
+        fn launch(t: @This(), dr_: *Drafter, cache: *DFlyPassGraphs, steps: usize, slot: ?usize) !void {
+            if (!dr_.use_graphs) return t.pieces(dr_, steps, slot);
+            dr_.profile.?.graph(try cache.run(t.s, DFlyPassGraphs.Key.forPass(rows, steps, slot, 0, true), pieces, .{ t, dr_, steps, slot }));
+        }
+    };
+    const t: Emit = .{ .s = c.stream, .side = sync, .k = kernels, .choose = choose, .x = data, .norm = normalized, .act = activated, .gathered = gathered, .prev = prev, .out = host };
     var records: [2][rows]extern struct { max: f32, id: i32, lse: f32, reserved: u32 } = undefined;
-    for (0..3) |trial| {
+    const p = &dr.profile.?;
+    for (0..50) |trial| {
         for (&records, 0..) |*rank_records, rank| for (rank_records, 0..) |*record, i| {
-            record.* = .{ .max = if (rank == (trial + i) % 2) 0 else -1, .id = @intCast(rank * 100 + i), .lse = 0, .reserved = 0 };
+            record.* = .{ .max = if (rank == (trial + i) % 2) 0 else -1, .id = @intCast(rank * 100 + i), .lse = 0.5, .reserved = 0 };
         };
         try d.check(d.api.cuMemcpyHtoDAsync_v2(gathered, &records, @sizeOf(@TypeOf(records)), c.stream.handle), "cuMemcpyHtoDAsync");
         @memset(mapped.bytes, 0xa5);
-        if (trial == 0) try @call(.auto, Emit.pieces, args) else try graphs.run(c.stream, .{ .streams = rows, .steps = 1, .segment = 1, .shard_mode = 0 }, Emit.pieces, args);
-        try c.stream.synchronize();
+        dr.use_graphs = trial != 0;
+        const segmented = trial >= 3;
+        const steps: usize = if (segmented and trial % 2 == 0) 4 else 5;
         const tokens = mapped.slice(i64)[0..rows];
         const probs = std.mem.bytesAsSlice(f32, mapped.bytes[rows * 8 ..][0 .. rows * 4]);
-        for (tokens, probs, 0..) |token, prob, i| if (token != (trial + i) % 2 * 100 + i or prob != 0.5) return error.DFlyDecisionMismatch;
+        try p.fixed(.total_start).record(c.stream);
+        var ran = steps;
+        if (segmented) {
+            var survival: [rows]f64 = @splat(1);
+            try t.launch(&dr, &graphs, steps, 0);
+            for (0..steps) |k| {
+                try t.launch(&dr, &graphs, steps, k + 1);
+                try c.stream.synchronize();
+                if (dr.recordStep(&survival, tokens, probs, k)) {
+                    ran = k + 1;
+                    break;
+                }
+            }
+            if (ran != 2 or !std.mem.allEqual(usize, dr.counts[0..rows], 2)) return error.DFlyDecisionMismatch;
+        } else {
+            try t.launch(&dr, &graphs, steps, null);
+            try c.stream.synchronize();
+        }
+        for (tokens, probs, 0..) |token, prob, i| if (token != (trial + i) % 2 * 100 + i or !(prob > 0.3032 and prob < 0.3034)) return error.DFlyDecisionMismatch;
         const bf16 = std.mem.bytesAsSlice(u16, mapped.bytes[rows * 12 ..]);
         if (!std.mem.allEqual(u16, bf16[0 .. rows * hidden], 0x3f80) or
             !std.mem.allEqual(u16, bf16[rows * hidden ..], 0x4061)) return error.DFlyEpilogueMismatch;
+        // A cached graph must overwrite the timestamps *after* this launch's start.
+        for ([_]cuda.Event{ p.fixed(.backbone_start), p.fixed(.backbone_end), p.fixed(.seed_end), p.stepEvent(ran, .end) }) |ev| {
+            if (try cuda.Event.elapsedMs(p.fixed(.total_start), ev) < 0) return error.StaleDFlyProfile;
+        }
+        try p.finish(ran, steps, segmented);
+        if (trial == 48 and (p.window.hits != 135 or p.window.misses != 5 or p.window.exits != 46 or p.window.steps != 107 or
+            !(p.window.backbone_ms > 0 and p.window.correction_ms > 0 and p.window.head_ms > 0 and p.window.total_ms > 0))) return error.BadDFlyProfile;
     }
-    std.debug.print("DFly2 B=4 fused epilogues, side stream and TP2 decision records: eager/capture/replay exact\n", .{});
+    if (p.rounds != 50 or p.window.steps != 0 or graphs.map.count() != 5) return error.BadDFlyProfile;
+    std.debug.print("DFly2 B={d} fused epilogues, side stream, profiled eager/capture/replay exact; segmented exit at 2 steps, 138 hits/5 misses in 50 rounds\n", .{rows});
 }
 
 fn checkKernels(init: std.process.Init, root: []const u8, moe_path: []const u8, attention_path: []const u8) !bool {
@@ -1167,7 +1367,8 @@ fn checkKernels(init: std.process.Init, root: []const u8, moe_path: []const u8, 
     var kernels = try mx.Kernels.load(&d, try std.Io.Dir.cwd().readFileAllocOptions(init.io, moe_path, a, .limited(1 << 26), .@"16", null), try std.Io.Dir.cwd().readFileAllocOptions(init.io, attention_path, a, .limited(1 << 26), .@"16", null));
     defer kernels.unload();
     var c: Component = .{ .f = try Fixture.open(a, init.io, try std.fs.path.join(a, &.{ root, "mxfp4_moe_fixture" })), .pool = &pool, .stream = s };
-    try checkGraphPieces(&c, &kernels);
+    try checkGraphPieces(1, &c, &kernels);
+    try checkGraphPieces(4, &c, &kernels);
     const w: mx.Packed = .{
         .gu_codes = try c.device("gate_up_codes", "uint8", &.{ 4, inter, 20, 2, 128 }),
         .gu_scales = try c.device("gate_up_scales", "uint8", &.{ 4, inter, 20, 2, 8 }),
@@ -1285,6 +1486,18 @@ test "fixture cosine rejects a changed direction and nonfinite inputs" {
     try std.testing.expect(same.pass() and same.max_abs == 0);
     try std.testing.expect(!(try compareBf16(bytes, std.mem.asBytes(&[_]u16{ 0xbf80, 0x3f80 }))).pass());
     try std.testing.expect(!(try compareBf16(bytes, std.mem.asBytes(&[_]u16{ 0x7fc0, 0x3f80 }))).pass());
+}
+
+test "graph keys reuse only identical DFly2 launch shapes" {
+    const key = DFlyPassGraphs.Key.forPass;
+    try std.testing.expectEqual(key(4, 2, 1, 0, true), key(4, 5, 1, 0, true));
+    try std.testing.expectEqual(key(4, 2, 0, 0, false), key(4, 5, 0, 0, false));
+    const whole = key(4, 5, null, 0, true);
+    for ([_]DFlyPassGraphs.Key{ key(1, 5, null, 0, true), key(4, 4, null, 0, true), key(4, 5, 0, 0, true), key(4, 5, null, 1, true) }) |other| {
+        try std.testing.expect(!std.meta.eql(whole, other));
+    }
+    try std.testing.expect(!std.meta.eql(key(4, 2, 0, 0, true), key(4, 5, 0, 0, true)));
+    try std.testing.expect(!std.meta.eql(key(4, 5, 1, 0, true), key(4, 5, 2, 0, true)));
 }
 
 test "gathered TP2 confidence yields identical reached prefixes for singleton and shared verify" {

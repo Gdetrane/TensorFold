@@ -1,0 +1,802 @@
+// nvcc -O3 -std=c++17 -arch=sm_75 test_dfly2_kernels.cu -o /tmp/test_dfly2
+// /tmp/test_dfly2                        # deterministic FP64 oracles, graph replay
+// /tmp/test_dfly2 --fixtures DIR          # Track A dump_fixtures.py output root
+// Build with -arch=sm_121a for GB10. --bench [N] times all eight kernels on device
+// at production TP2 shapes, default N=1; N=1..16. Run on a drained candidate.
+#include "../dsv41_mxfp4_moe.cu"
+#include "../dsv41_dfly2.cu"
+#include <cuda_runtime.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <cstdlib>
+#include <limits>
+#include <random>
+#include <string>
+#include <vector>
+
+using B = __nv_bfloat16;
+template <class T> using Vec = std::vector<T>;
+static cudaStream_t stream;
+static int passed, failed;
+static std::mt19937 rng(513);
+
+static void check(cudaError_t err, const char* op, int line) {
+    if (err != cudaSuccess) {
+        std::fprintf(stderr, "line %d: %s: %s\n", line, op, cudaGetErrorString(err));
+        std::exit(1);
+    }
+}
+#define CU(expr) check((expr), #expr, __LINE__)
+static void require(bool ok, const std::string& label) {
+    if (ok)
+        ++passed;
+    else {
+        ++failed;
+        std::fprintf(stderr, "FAIL %s\n", label.c_str());
+    }
+}
+
+template <class T> struct Device {
+    T* p;
+    size_t n;
+    explicit Device(size_t count) : n(count) { CU(cudaMalloc(&p, n * sizeof(T))); }
+    explicit Device(const Vec<T>& v) : Device(v.size()) { write(v); }
+    void write(const Vec<T>& v) {
+        if (v.size() != n)
+            std::abort();
+        CU(cudaMemcpy(p, v.data(), n * sizeof(T), cudaMemcpyHostToDevice));
+    }
+    Vec<T> read() const {
+        Vec<T> v(n);
+        CU(cudaMemcpy(v.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost));
+        return v;
+    }
+    ~Device() { CU(cudaFree(p)); }
+    Device(const Device&) = delete;
+};
+
+template <class Launch> static void replay(Launch launch) {
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    CU(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    launch();
+    CU(cudaGetLastError());
+    CU(cudaStreamEndCapture(stream, &graph));
+    CU(cudaGraphInstantiate(&exec, graph, 0));
+    CU(cudaGraphLaunch(exec, stream));
+    CU(cudaStreamSynchronize(stream));
+    CU(cudaGraphExecDestroy(exec));
+    CU(cudaGraphDestroy(graph));
+}
+
+static float uniform(float magnitude) {
+    return std::uniform_real_distribution<float>(-magnitude, magnitude)(rng);
+}
+static Vec<B> bf_random(int n, float magnitude) {
+    Vec<B> v(n);
+    for (auto& x : v)
+        x = __float2bfloat16_rn(uniform(magnitude));
+    return v;
+}
+static double bf_round(double x) { return __bfloat162float(__double2bfloat16(x)); }
+
+template <class T> static double max_diff(const Vec<T>& actual, const Vec<double>& expected) {
+    if (actual.size() != expected.size())
+        std::abort();
+    double err = 0;
+    for (size_t i = 0; i < expected.size(); ++i) {
+        double diff = std::abs(double(actual[i]) - expected[i]);
+        if (!std::isfinite(diff))
+            return INFINITY;
+        err = std::max(err, diff);
+    }
+    return err;
+}
+template <class T>
+static void compare(const std::string& label, const Vec<T>& actual, const Vec<double>& expected, double limit) {
+    double err = max_diff(actual, expected), xy = 0, xx = 0, yy = 0;
+    for (size_t i = 0; i < actual.size(); ++i) {
+        double a = double(actual[i]), b = expected[i];
+        xx += a * a;
+        xy += a * b;
+        yy += b * b;
+    }
+    std::printf("%-33s n=%zu max_abs=%.9g cosine=%.12f\n", label.c_str(), actual.size(), err,
+                xy / std::sqrt(xx * yy));
+    if (!(err < limit)) {
+        int shown = 0;
+        for (size_t i = 0; i < expected.size() && shown < 4; ++i)
+            if (std::abs(double(actual[i]) - expected[i]) >= limit) {
+                std::printf("  index=%zu got=%.12g ref=%.12g\n", i, double(actual[i]), expected[i]);
+                ++shown;
+            }
+    }
+    require(err < limit, label);
+}
+static void negative(const char* label, double err) {
+    std::printf("control %-25s max_abs=%.9g\n", label, err);
+    require(std::isfinite(err) && err > .01, label);
+}
+
+// Generate logical matrices and their independent FP64 weights before serializing
+// the individual K stripes. Dense reference matvecs never index the striped image.
+struct Pack {
+    int rows, k, projections;
+    Vec<uint8_t> code, scale;
+    Vec<double> weights;
+    Pack(int rows, int k, int projections, int exponent)
+        : rows(rows), k(k), projections(projections), weights(size_t(rows) * k * projections) {
+        constexpr double lut[] = {0, .5, 1, 1.5, 2, 3, 4, 6};
+        for (int r = 0; r < rows; ++r)
+            for (int start = 0; start < k; start += 256)
+                for (int p = 0; p < projections; ++p)
+                    for (int c = start; c < std::min(start + 256, k); c += 32) {
+                        uint8_t s = exponent + rng() % 4;
+                        scale.push_back(s);
+                        for (int j = 0; j < 32; j += 2) {
+                            int even = rng() % 16, odd = rng() % 16;
+                            code.push_back(even | (odd << 4));
+                            double* dst = &weights[(size_t(r) * projections + p) * k + c + j];
+                            dst[0] = std::ldexp(lut[even % 8], s - 127) * (even & 8 ? -1 : 1);
+                            dst[1] = std::ldexp(lut[odd % 8], s - 127) * (odd & 8 ? -1 : 1);
+                        }
+                    }
+    }
+    double dot(int row, int proj, const B* x) const {
+        const double* w = &weights[(size_t(row) * projections + proj) * k];
+        double sum = 0;
+        for (int c = 0; c < k; ++c)
+            sum += double(x[c]) * w[c];
+        return sum;
+    }
+};
+
+static void test_linear() {
+    constexpr int k = 1152, n = 19, m = 32;
+    Pack w(n, k, 1, 120);
+    auto x = bf_random(m * k, 1);
+    Device<B> dx(x), bf(m * n);
+    Device<uint8_t> codes(w.code), scales(w.scale);
+    Device<float> fp(m * n);
+    Vec<double> ref(m * n), rounded(m * n);
+    for (int r = 0; r < m; ++r)
+        for (int o = 0; o < n; ++o) {
+            ref[r * n + o] = w.dot(o, 0, &x[r * k]);
+            rounded[r * n + o] = bf_round(ref[r * n + o]);
+        }
+    auto run = [&](void* out, int f32) {
+        replay([&] {
+            tf_mxfp4_linear_kernel<<<dim3((n + 7) / 8, m), 256, k / 32 * 68, stream>>>(dx.p, codes.p, scales.p,
+                                                                                       out, k, n, f32);
+        });
+    };
+    run(fp.p, 1);
+    compare("linear FP32", fp.read(), ref, 1e-4);
+    run(bf.p, 0);
+    compare("linear BF16", bf.read(), rounded, 1e-2);
+    auto flipped = w.code;
+    for (auto& b : flipped)
+        b = (b >> 4) | (b << 4);
+    codes.write(flipped);
+    run(fp.p, 1);
+    negative("swapped nibbles", max_diff(fp.read(), ref));
+    codes.write(w.code);
+    auto wrong = w.scale;
+    for (auto& s : wrong)
+        ++s;
+    scales.write(wrong);
+    run(fp.p, 1);
+    negative("wrong E8M0 bias", max_diff(fp.read(), ref));
+
+    // One term, exactly +1 * +1. Check the entire special-scale result bitwise.
+    Vec<B> one(32, B(0.f));
+    one[0] = B(1.f);
+    Vec<uint8_t> tiny(3 * 16, 0);
+    tiny[0] = tiny[16] = tiny[32] = 2;
+    Device<B> a(one);
+    Device<uint8_t> c(tiny), s(Vec<uint8_t>{0, 254, 255});
+    Device<float> dst(3);
+    replay([&] { tf_mxfp4_linear_kernel<<<1, 256, 68, stream>>>(a.p, c.p, s.p, dst.p, 32, 3, 1); });
+    auto got = dst.read();
+    require(got[0] == std::ldexp(1.f, -127) && got[1] == std::ldexp(1.f, 127) && std::isnan(got[2]),
+            "E8M0 0,254,255");
+    // Track A's first checkpoint byte is 0x93 with scale 0x79. Select each nibble in turn.
+    Vec<B> selectors(2 * 32, B(0.f));
+    selectors[0] = selectors[32 + 1] = B(1.f);
+    Vec<uint8_t> first_group(16, 0);
+    first_group[0] = 0x93;
+    Device<B> inputs(selectors);
+    Device<uint8_t> packed(first_group), exponent(Vec<uint8_t>{0x79});
+    Device<float> decoded(2);
+    replay([&] {
+        tf_mxfp4_linear_kernel<<<dim3(1, 2), 256, 68, stream>>>(inputs.p, packed.p, exponent.p, decoded.p,
+                                                               32, 1, 1);
+    });
+    require(decoded.read() == Vec<float>{0.0234375f, -0.0078125f}, "checkpoint E2M1 pair 0x93 at scale 0x79");
+    // 32 x 2^127 activations, weight 6 x 2^-127. Applying the tiny group scale
+    // after an ordinary FP32 dot would already have overflowed the accumulator.
+    a.write(Vec<B>(32, B(0x1p127f)));
+    c.write(Vec<uint8_t>(3 * 16, 0x77));
+    replay([&] { tf_mxfp4_linear_kernel<<<1, 256, 68, stream>>>(a.p, c.p, s.p, dst.p, 32, 3, 1); });
+    require(dst.read()[0] == 192.f, "E8M0 minimum scale with large finite activations");
+}
+
+// Exercise the launch ABI used by B2, including the extra shared-expert column.
+static void test_route() {
+    constexpr int rows = 6, ne = 128, k = 3, stride = k + 1;
+    Vec<float> logits(rows * ne), bias(ne, -8.f);
+    for (int e : {1, 33, 65, 97, 127})
+        bias[e] = 4.f;
+    for (int e = 0; e < ne; ++e) {
+        logits[e] = 0.f;                             // cross-warp bias ties
+        logits[ne + e] = (e % 7) - 3.f;              // biased winners, unequal raw scores
+        logits[2 * ne + e] = e == 126 ? 10000.f : -500.f;
+        logits[3 * ne + e] = -200.f;                  // all raw FP32 scores underflow
+        logits[4 * ne + e] = -90.f + e % 3;           // exercise the 1e-20 denominator term
+        logits[5 * ne + e] = (e % 2) ? 21.f : 19.f;
+    }
+    Vec<int32_t> ids_ref(rows * stride, ne);
+    Vec<double> w_ref(rows * stride, 1.);
+    for (int r = 0; r < rows; ++r) {
+        Vec<int> ids(ne);
+        Vec<float> raw(ne);
+        for (int e = 0; e < ne; ++e) {
+            ids[e] = e;
+            double x = logits[r * ne + e];
+            raw[e] = std::sqrt(float(x > 20. ? x : std::log1p(std::exp(x))));
+        }
+        std::stable_sort(ids.begin(), ids.end(), [&](int a, int b) { return raw[a] + bias[a] > raw[b] + bias[b]; });
+        float total = raw[ids[0]] + raw[ids[1]] + raw[ids[2]];
+        for (int j = 0; j < k; ++j) {
+            ids_ref[r * stride + j] = ids[j];
+            w_ref[r * stride + j] = bf_round(raw[ids[j]] / (total + 1e-20f) * 1.5f);
+        }
+    }
+    Device<float> x(logits), b(bias), w(rows * stride);
+    Device<int32_t> ids(rows * stride);
+    replay([&] { tf_dfly_route_kernel<<<rows, 128, 0, stream>>>(x.p, b.p, ids.p, w.p, k); });
+    require(ids.read() == ids_ref, "router exact expert IDs and shared column");
+    compare("router unbiased weights", w.read(), w_ref, 1e-4);
+}
+
+static void test_moe(int rows, int topk) {
+    constexpr int d = 512, inter = 96, experts = 7;
+    const int stride = topk + 1;
+    Pack gu(experts * inter, d, 2, 123), down(experts * d, inter, 1, 119);
+    auto x = bf_random(rows * d, 1.f);
+    auto shared = bf_random(rows * d, .25f);
+    Vec<float> shared32(shared.size());
+    for (auto& v : shared32)
+        v = uniform(.5f);
+    Vec<float> router_logits(rows * 128, -100.f);
+    Vec<float> chosen(topk);
+    float total = 0.f;
+    for (int j = 0; j < topk; ++j) {
+        chosen[j] = std::sqrt(std::log1p(std::exp(float(topk - j))));
+        total += chosen[j];
+    }
+    Vec<double> act_ref(rows * topk * inter), out_ref(rows * d, 0);
+    Vec<B> act_bf(act_ref.size());
+    int clamped_gate = 0, clamped_up = 0;
+    for (int r = 0; r < rows; ++r)
+        for (int j = 0; j < topk; ++j) {
+            int e = (r * 3 + j * 2) % experts, pair = r * topk + j;
+            router_logits[r * 128 + e] = float(topk - j);
+            double weight = bf_round(chosen[j] / (total + 1e-20f) * 1.5f);
+            for (int o = 0; o < inter; ++o) {
+                double g = gu.dot(e * inter + o, 0, &x[r * d]), u = gu.dot(e * inter + o, 1, &x[r * d]);
+                clamped_gate += g > 10;
+                clamped_up += std::abs(u) > 10;
+                g = std::min(g, 10.);
+                u = std::clamp(u, -10., 10.);
+                // FP64 matvec oracle, with the declared FP32 projection and elementwise rounding.
+                float silu = float(g) / (1.f + std::exp(-float(g)));
+                double a = bf_round(silu * float(u));
+                act_ref[pair * inter + o] = a;
+                act_bf[pair * inter + o] = B(float(a));
+            }
+            for (int o = 0; o < d; ++o)
+                out_ref[r * d + o] += weight * down.dot(e * d + o, 0, &act_bf[pair * inter]);
+        }
+    require(clamped_gate && clamped_up, "MoE inputs exercise both clamps");
+    Device<B> dx(x), act(act_ref.size()), ds(shared);
+    Device<uint8_t> gu_c(gu.code), gu_s(gu.scale), down_c(down.code), down_s(down.scale);
+    Device<int32_t> ids(rows * stride);
+    Device<float> routes(rows * stride), ds32(shared32), out(out_ref.size());
+    Device<float> logits(router_logits), bias(Vec<float>(128, 0.f));
+    replay([&] {
+        tf_dfly_route_kernel<<<rows, 128, 0, stream>>>(logits.p, bias.p, ids.p, routes.p, topk);
+        tf_mxfp4_moe_gate_up_kernel<<<dim3((inter + 7) / 8, rows * topk), 256, 68 * d / 32, stream>>>(
+            dx.p, gu_c.p, gu_s.p, ids.p, act.p, d, inter, topk, stride);
+    });
+    std::string suffix = " R" + std::to_string(rows) + " k" + std::to_string(topk);
+    compare("MoE gate/up" + suffix, act.read(), act_ref, 1e-2);
+    for (int mode = 0; mode < 3; ++mode) {
+        const void* add = mode == 0 ? nullptr : mode == 1 ? (void*)ds.p : (void*)ds32.p;
+        replay([&] {
+            tf_mxfp4_moe_down_kernel<<<dim3((d + 7) / 8, rows), 256, 68 * inter / 32, stream>>>(
+                act.p, down_c.p, down_s.p, ids.p, routes.p, add, out.p, d, inter, topk, stride, mode == 2);
+        });
+        auto ref = out_ref;
+        for (size_t i = 0; i < ref.size(); ++i)
+            ref[i] += mode == 0 ? 0.f : mode == 1 ? float(shared[i]) : shared32[i];
+        compare("MoE down " + std::to_string(mode) + suffix, out.read(), ref, 1e-4);
+    }
+}
+
+static double score(const B* q, const B* key) {
+    double dot = 0;
+    for (int d = 0; d < 512; ++d)
+        dot += double(q[d]) * double(key[d]);
+    return dot / std::sqrt(512.);
+}
+
+static void test_reduce() {
+    constexpr int n = 4, rows = n * 6, splits = 8, context = 13;
+    auto q = bf_random(rows * 32 * 512, 1.f), block = bf_random(n * 6 * 512, 1.f);
+    auto ctx = bf_random(n * context * 512, 1.f);
+    Vec<float> sink(32);
+    for (int h = 0; h < 32; ++h)
+        sink[h] = h == 31 ? 150.f : uniform(1);
+    Vec<float> pm(rows * 32 * splits, -1e30f), pl(pm.size(), 0), po(pm.size() * 512, 0);
+    Vec<double> ref(q.size());
+    for (int r = 0; r < rows; ++r)
+        for (int h = 0; h < 32; ++h) {
+            int batch = r / 6, base = (r * 32 + h) * 512;
+            // First stream has only the block. Last split always empty.
+            int nc = batch == 0 ? 0 : context;
+            Vec<const B*> keys;
+            for (int j = 0; j < nc; ++j)
+                keys.push_back(&ctx[(batch * context + j) * 512]);
+            for (int j = 0; j < 6; ++j)
+                keys.push_back(&block[(batch * 6 + j) * 512]);
+            Vec<double> logits;
+            for (auto key : keys)
+                logits.push_back(score(&q[base], key));
+            double peak = std::max(double(sink[h]), *std::max_element(logits.begin(), logits.end()));
+            double denom = std::exp(sink[h] - peak);
+            for (size_t j = 0; j < keys.size(); ++j) {
+                double w = std::exp(logits[j] - peak);
+                denom += w;
+                for (int d = 0; d < 512; ++d)
+                    ref[base + d] += w * double(keys[j][d]);
+            }
+            for (int d = 0; d < 512; ++d)
+                ref[base + d] = bf_round(ref[base + d] / denom);
+            for (int j = 0; j < nc; ++j) {
+                int s = j % (splits - 1);
+                int i = (((r * 2 + h / 16) * splits + s) * 16 + h % 16);
+                pm[i] = std::max(pm[i], float(logits[j]));
+            }
+            for (int j = 0; j < nc; ++j) {
+                int i = (((r * 2 + h / 16) * splits + j % (splits - 1)) * 16 + h % 16);
+                float w = std::exp(logits[j] - pm[i]);
+                pl[i] += w;
+                for (int d = 0; d < 512; ++d)
+                    po[i * 512 + d] += w * float(keys[j][d]);
+            }
+        }
+    Device<float> dm(pm), dl(pl), dp(po), ds(sink);
+    Device<B> dq(q), dk(block), out(q.size());
+    replay([&] {
+        tf_dfly_reduce_with_block_kernel<<<dim3(rows, 32), 128, 0, stream>>>(dm.p, dl.p, dp.p, dq.p, dk.p, ds.p,
+                                                                             out.p, splits);
+    });
+    compare("split-K + 6 + sink", out.read(), ref, 1e-2);
+}
+
+static void test_gated() {
+    constexpr int n = 3, slots = 6;
+    auto q = bf_random(n * 32 * 512, 1.f), cache = bf_random(n * slots * 512, 1.f);
+    auto ctx = bf_random(q.size(), .5f), gates = bf_random(n * 32, 1.f);
+    Vec<float> gates32(n * 32), rel(32 * 16), bias(32 * 16), sink(32);
+    for (auto& g : gates32)
+        g = uniform(1.f);
+    for (auto& b : rel)
+        b = uniform(2.f);
+    for (auto& b : bias)
+        b = uniform(1.f);
+    for (auto& s : sink)
+        s = uniform(2.f);
+    Vec<uint8_t> alive = {1, 0, 1};
+    std::fill_n(ctx.begin() + 32 * 512, 32 * 512, B(NAN)); // a dead context must be ignored
+    Device<B> dq(q), dk(cache), dc(ctx), dg(gates), out(q.size());
+    Device<float> dr(rel), db(bias), ds(sink), dg32(gates32);
+    Device<uint8_t> da(alive);
+    for (int slot = 0; slot <= 5; ++slot)
+        for (int f32 = 0; f32 < 2; ++f32) {
+            Vec<double> ref(q.size()), sigmoid_ref(q.size());
+            for (int r = 0; r < n; ++r)
+                for (int h = 0; h < 32; ++h) {
+                    int base = (r * 32 + h) * 512;
+                    double w[6], peak = sink[h];
+                    for (int j = 0; j <= slot; ++j) {
+                        w[j] = score(&q[base], &cache[(r * slots + j) * 512]) + rel[h * 16 + slot - j];
+                        peak = std::max(peak, w[j]);
+                    }
+                    double total = std::exp(sink[h] - peak);
+                    for (int j = 0; j <= slot; ++j) {
+                        w[j] = std::exp(w[j] - peak);
+                        total += w[j];
+                    }
+                    double g =
+                        (f32 ? gates32[r * 32 + h] : float(gates[r * 32 + h])) + double(bias[h * 16 + slot]);
+                    for (int d = 0; d < 512; ++d) {
+                        double raw = 0;
+                        for (int j = 0; j <= slot; ++j)
+                            raw += w[j] * double(cache[(r * slots + j) * 512 + d]);
+                        raw /= total;
+                        double c = alive[r] ? double(ctx[base + d]) : 0.;
+                        ref[base + d] = bf_round(c + std::tanh(g) * raw);
+                        sigmoid_ref[base + d] = bf_round(c + raw / (1 + std::exp(-g)));
+                    }
+                }
+            auto launch = [&] {
+                tf_dfly_gated_block_attn_kernel<<<dim3(n, 32), 128, 0, stream>>>(
+                    dq.p, dk.p, dc.p, da.p, dr.p, ds.p, f32 ? (void*)dg32.p : (void*)dg.p, db.p, out.p, slots,
+                    slot, f32);
+            };
+            replay(launch);
+            auto result = out.read();
+            compare("gated slot " + std::to_string(slot) + (f32 ? " FP32" : " BF16"), result, ref, 1e-2);
+            if (slot == 4 && f32) {
+                auto wrong = rel;
+                for (auto& b : wrong)
+                    b = -b;
+                dr.write(wrong);
+                replay(launch);
+                negative("flipped block_rel_bias", max_diff(out.read(), ref));
+                dr.write(rel);
+                negative("sigmoid gate", max_diff(result, sigmoid_ref));
+            }
+        }
+}
+
+static void test_mtp() {
+    constexpr int n = 3, d = 5120;
+    auto e = bf_random(n * 6 * d, 1.f), f = bf_random(n * d, 1.f), g = bf_random(d, 1.f);
+    Vec<double> ref(e.begin(), e.end());
+    for (int r = 0; r < n; ++r)
+        for (int i = 0; i < d; ++i)
+            ref[r * 6 * d + i] = bf_round(ref[r * 6 * d + i] + bf_round(double(g[i]) * double(f[r * d + i])));
+    Device<B> de(e), df(f), dg(g);
+    replay(
+        [&] { tf_dfly_mtp_slot0_kernel<<<dim3((d + 255) / 256, n), 256, 0, stream>>>(de.p, df.p, dg.p, d); });
+    compare("MTP (all six slots)", de.read(), ref, 1e-2);
+}
+
+static void test_argmax() {
+    constexpr int n = 5, vocab = 64640;
+    Vec<float> x(n * vocab);
+    for (auto& v : x)
+        v = uniform(12.f);
+    x[31] = x[16400] = 24.f;
+    x[2 * vocab - 1] = 96.f;
+    std::fill(x.begin() + 2 * vocab, x.begin() + 3 * vocab, -INFINITY);
+    x[3 * vocab + 201] = x[4 * vocab - 1] = INFINITY;
+    x[4 * vocab + 8] = x[4 * vocab + 891] = NAN;
+    Device<float> dx(x);
+    Device<DFlyTop1> out(n);
+    for (int rank = 0; rank < 2; ++rank) {
+        replay([&] { tf_dfly_argmax_lse_kernel<<<n, 256, 0, stream>>>(dx.p, out.p, vocab, rank); });
+        auto result = out.read();
+        Vec<double> ref;
+        Vec<float> actual;
+        for (int r = 0; r < n; ++r) {
+            auto start = x.begin() + r * vocab;
+            auto best = std::max_element(start, start + vocab);
+            auto got = result[r];
+            if (r == 4) {
+                require(std::isnan(got.maximum) && std::isnan(got.lse) && got.global_id == rank * vocab + 8 &&
+                            got.reserved == 0,
+                        "first NaN, rank offset");
+                continue;
+            }
+            require(got.maximum == *best && got.global_id == rank * vocab + (best - start) && got.reserved == 0,
+                    "TP2 maximum, first global ID, padding");
+            if (std::isinf(*best)) {
+                require(got.lse == *best, "masked/infinite LSE");
+                continue;
+            }
+            double z = 0;
+            for (int i = 0; i < vocab; ++i)
+                z += std::exp(double(start[i]) - *best);
+            ref.push_back(*best + std::log(z));
+            actual.push_back(got.lse);
+        }
+        compare("argmax LSE rank " + std::to_string(rank), actual, ref, 1e-4);
+    }
+}
+
+// Read the little-endian, contiguous files produced by Track A's dump_fixtures.py.
+// Each load checks the shape and element width against the published fixture schema.
+template <class T> static Vec<T> load(const std::string& path, size_t count) {
+    std::ifstream file(path + ".bin", std::ios::binary | std::ios::ate);
+    if (!file || file.tellg() != std::streamoff(count * sizeof(T))) {
+        std::fprintf(stderr, "invalid fixture size or missing file: %s.bin\n", path.c_str());
+        std::exit(1);
+    }
+    Vec<T> v(count);
+    file.seekg(0);
+    if (!file.read(reinterpret_cast<char*>(v.data()), v.size() * sizeof(T)))
+        std::exit(1);
+    return v;
+}
+template <class T> static Vec<double> as_double(const Vec<T>& v) { return Vec<double>(v.begin(), v.end()); }
+
+// Decode the real bank once so a plain CPU FP64 dot can distinguish differences in
+// the upstream BLAS reduction from an indexing or arithmetic error in the kernels.
+static Vec<float> unpack(const Vec<uint8_t>& codes, const Vec<uint8_t>& scales, int k, int planes, int plane) {
+    constexpr float mag[] = {0, .5, 1, 1.5, 2, 3, 4, 6};
+    Vec<float> w(codes.size() * 2 / planes);
+    for (size_t row = 0; row < w.size() / k; ++row) {
+        for (int g = 0; g < k / 32; ++g) {
+            size_t ig = row * (k / 32) * planes + g;
+            if (planes == 2)
+                ig += (g / 8) * 8 + plane * 8;
+            double factor = scales[ig] == 255 ? NAN : std::ldexp(1., int(scales[ig]) - 127);
+            for (int j = 0; j < 32; ++j) {
+                int nib = (codes[16 * ig + j / 2] >> ((j % 2) * 4)) & 15;
+                w[row * k + 32 * g + j] = factor * (nib & 8 ? -mag[nib & 7] : mag[nib & 7]);
+            }
+        }
+    }
+    return w;
+}
+static float project(const double* x, const float* w, int k) {
+    double value = 0;
+    for (int i = 0; i < k; ++i)
+        value += x[i] * w[i];
+    return float(value);
+}
+static void test_fixtures(const std::string& root) {
+    const std::string moe = root + "/mxfp4_moe_fixture/", attn = root + "/dfly2_attn_fixture/";
+    constexpr int d = 5120, inter = 1152, k = 3, matrix = 4 * d * inter;
+    Device<uint8_t> gu(load<uint8_t>(moe + "gate_up_codes", matrix)),
+        gs(load<uint8_t>(moe + "gate_up_scales", matrix / 16)),
+        down(load<uint8_t>(moe + "down_codes", matrix / 2)),
+        ds(load<uint8_t>(moe + "down_scales", matrix / 32));
+    auto w1 = unpack(gu.read(), gs.read(), d, 2, 0), w3 = unpack(gu.read(), gs.read(), d, 2, 1);
+    auto w2 = unpack(down.read(), ds.read(), inter, 1, 0);
+    for (int r : {6, 24}) {
+        std::string prefix = moe + "R" + std::to_string(r) + "_";
+        Device<B> x(load<B>(prefix + "x", r * d)), act(r * k * inter);
+        Device<int32_t> ids(load<int32_t>(prefix + "pick", r * k));
+        Device<float> route(load<float>(prefix + "route", r * k)), out(r * d);
+        replay([&] {
+            tf_mxfp4_moe_gate_up_kernel<<<dim3(inter / 8, r * k), 256, 68 * d / 32, stream>>>(
+                x.p, gu.p, gs.p, ids.p, act.p, d, inter, k, k);
+            tf_mxfp4_moe_down_kernel<<<dim3(d / 8, r), 256, 68 * inter / 32, stream>>>(
+                act.p, down.p, ds.p, ids.p, route.p, nullptr, out.p, d, inter, k, k, 0);
+        });
+        compare("PyTorch gate/up R" + std::to_string(r), act.read(),
+                as_double(load<B>(prefix + "gate_up_bf16", act.n)), 1e-2);
+        auto published_down = as_double(load<float>(prefix + "down_fp32", out.n));
+        compare("PyTorch chained down R" + std::to_string(r), out.read(), published_down, 1e-4);
+        auto batched_act = act.read();
+        auto batched_down = out.read();
+        replay([&] {
+            for (int row = 0; row < r; ++row) {
+                tf_mxfp4_moe_gate_up_kernel<<<dim3(inter / 8, k), 256, 68 * d / 32, stream>>>(
+                    x.p + row * d, gu.p, gs.p, ids.p + row * k, act.p + row * k * inter, d, inter, k, k);
+                tf_mxfp4_moe_down_kernel<<<dim3(d / 8, 1), 256, 68 * inter / 32, stream>>>(
+                    act.p + row * k * inter, down.p, ds.p, ids.p + row * k, route.p + row * k, nullptr,
+                    out.p + row * d, d, inter, k, k, 0);
+            }
+        });
+        bool identical = std::memcmp(batched_act.data(), act.read().data(), act.n * sizeof(B)) == 0 &&
+                         std::memcmp(batched_down.data(), out.read().data(), out.n * sizeof(float)) == 0;
+        std::printf("MoE batched vs solo R%d: %s\n", r, identical ? "bit identical" : "different");
+        require(identical, "MoE batch invariance");
+        auto input = as_double(x.read());
+        auto picks = ids.read();
+        auto prob = route.read();
+        Vec<double> ref_act(act.n), ref_down(out.n);
+        for (int pair = 0; pair < r * k; ++pair) {
+            int e = picks[pair], row = pair / k;
+            double* a = &ref_act[pair * inter];
+            for (int o = 0; o < inter; ++o) {
+                size_t off = (e * inter + o) * d;
+                float gate = std::min(project(&input[row * d], &w1[off], d), 10.f);
+                float up = std::clamp(project(&input[row * d], &w3[off], d), -10.f, 10.f);
+                a[o] = bf_round((gate / (1.f + std::exp(-gate))) * up);
+            }
+            for (int o = 0; o < d; ++o)
+                ref_down[row * d + o] += double(prob[pair]) * project(a, &w2[(e * d + o) * inter], inter);
+        }
+        compare("FP64 gate/up R" + std::to_string(r), act.read(), ref_act, 1e-2);
+        compare("FP64 chained down R" + std::to_string(r), out.read(), ref_down, 1e-4);
+        std::printf("FP64 vs published down R%d: max_abs=%.12g\n", r, max_diff(ref_down, published_down));
+        act.write(load<B>(prefix + "gate_up_bf16", act.n));
+        replay([&] {
+            tf_mxfp4_moe_down_kernel<<<dim3(d / 8, r), 256, 68 * inter / 32, stream>>>(
+                act.p, down.p, ds.p, ids.p, route.p, nullptr, out.p, d, inter, k, k, 0);
+        });
+        compare("PyTorch standalone down R" + std::to_string(r), out.read(), published_down, 1e-4);
+    }
+    // Track C dense mode uses the same byte layout as one down matrix.
+    // The 32 real activation rows include values close to BF16 midpoints.
+    auto dense_x = load<B>(moe + "R24_gate_up_bf16", 24 * k * inter);
+    dense_x.resize(32 * inter);
+    Device<B> dense_in(dense_x), dense_out(32 * d);
+    auto full_x = as_double(dense_x);
+    Vec<double> dense_ref(dense_out.n);
+    for (int row = 0; row < 32; ++row)
+        for (int o = 0; o < d; ++o)
+            dense_ref[row * d + o] = bf_round(project(&full_x[row * inter], &w2[o * inter], inter));
+    replay([&] {
+        tf_mxfp4_linear_kernel<<<dim3(d / 8, 32), 256, 68 * inter / 32, stream>>>(dense_in.p, down.p, ds.p,
+                                                                                  dense_out.p, inter, d, 0);
+    });
+    compare("FP64 linear BF16 real weights", dense_out.read(), dense_ref, 1e-2);
+    constexpr int parts = 6 * 32 * 8;
+    Device<float> pm(load<float>(attn + "pm", parts)), pl(load<float>(attn + "pl", parts)),
+        po(load<float>(attn + "po", parts * 512)), sink(load<float>(attn + "attn_sink", 32));
+    Device<B> q(load<B>(attn + "q", 6 * 32 * 512)), keys(load<B>(attn + "kv_blk", 6 * 512)), merged(q.n);
+    replay([&] {
+        tf_dfly_reduce_with_block_kernel<<<dim3(6, 32), 128, 0, stream>>>(pm.p, pl.p, po.p, q.p, keys.p, sink.p,
+                                                                          merged.p, 8);
+    });
+    compare("PyTorch 128+512+6+sink", merged.read(), as_double(load<B>(attn + "merged", q.n)), 1e-2);
+    Device<uint8_t> alive(load<uint8_t>(attn + "alive", 2));
+    Device<B> cache(load<B>(attn + "cache", 2 * 6 * 512));
+    Device<float> rel(load<float>(attn + "rel_bias", 32 * 16)), bs(load<float>(attn + "block_sink", 32)),
+        bias(load<float>(attn + "gate_bias", 32 * 16));
+    for (int proposal = 0; proposal < 5; ++proposal) {
+        const int slot_s = proposal + 1;
+        std::string prefix = attn + "k" + std::to_string(proposal) + "_";
+        Device<B> query(load<B>(prefix + "q", 2 * 32 * 512)), ctx(load<B>(prefix + "ctx", query.n)),
+            logits(load<B>(prefix + "gate_logits", 2 * 32)), out(query.n);
+        auto launch = [&] {
+            tf_dfly_gated_block_attn_kernel<<<dim3(2, 32), 128, 0, stream>>>(
+                query.p, cache.p, ctx.p, alive.p, rel.p, bs.p, logits.p, bias.p, out.p, 6, slot_s, 0);
+        };
+        auto expected = as_double(load<B>(prefix + "out", query.n));
+        replay(launch);
+        compare("PyTorch gated slot " + std::to_string(slot_s), out.read(), expected, 1e-2);
+        if (slot_s == 5) {
+            auto masked = rel.read();
+            for (int h = 0; h < 32; ++h)
+                masked[h * 16 + slot_s] = -INFINITY; // j=0 is the only key at this distance.
+            rel.write(masked);
+            replay(launch);
+            negative("omitted anchor at slot 5", max_diff(out.read(), expected));
+        }
+    }
+}
+
+// Time actual launches after warmup. Events use the same ordered stream as the kernel.
+// Report per-kernel latency only; isolated timings have no speculative-decoding score.
+template <class Kernel, class Launch>
+static void time_kernel(const char* label, Kernel kernel, int threads, size_t smem, Launch launch) {
+    int blocks_per_sm;
+    CU(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, kernel, threads, smem));
+    cudaEvent_t begin, end;
+    CU(cudaEventCreate(&begin));
+    CU(cudaEventCreate(&end));
+    for (int i = 0; i < 3; ++i)
+        launch();
+    Vec<float> times;
+    for (int i = 0; i < 21; ++i) {
+        CU(cudaEventRecord(begin, stream));
+        launch();
+        CU(cudaGetLastError());
+        CU(cudaEventRecord(end, stream));
+        CU(cudaEventSynchronize(end));
+        float ms;
+        CU(cudaEventElapsedTime(&ms, begin, end));
+        times.push_back(ms * 1000);
+    }
+    std::sort(times.begin(), times.end());
+    std::printf("%-20s resident_warps_per_SM=%d median_us=%.3f\n", label, blocks_per_sm * threads / 32,
+                times[times.size() / 2]);
+    CU(cudaEventDestroy(begin));
+    CU(cudaEventDestroy(end));
+}
+template <class T> static void fill(Device<T>& b, int byte) {
+    CU(cudaMemsetAsync(b.p, byte, b.n * sizeof(T), stream));
+}
+// High-entropy weight sectors. Repeat a 1 MiB slab so initialization uses little host RAM.
+static void bench_bytes(Device<uint8_t>& bank, uint8_t low, uint8_t mask) {
+    Vec<uint8_t> slab(1 << 20);
+    for (auto& v : slab)
+        v = low + (rng() & mask);
+    for (size_t pos = 0; pos < bank.n; pos += slab.size())
+        CU(cudaMemcpy(bank.p + pos, slab.data(), std::min(slab.size(), bank.n - pos), cudaMemcpyHostToDevice));
+}
+static void bench(int n) {
+    constexpr int d = 5120, inter = 1152, topk = 3, experts = 128, vocab = 64640, splits = 8;
+    int r = n * 6;
+    size_t matrix = size_t(experts) * d * inter;
+    Device<uint8_t> gu(matrix), gs(matrix / 16), down(matrix / 2), ds(matrix / 32);
+    Device<B> x(r * d), act(r * topk * inter);
+    Device<float> out(r * d);
+    constexpr int stride = topk + 1;
+    Vec<float> scores(r * experts);
+    for (auto& v : scores)
+        v = uniform(2.f);
+    Device<float> router_logits(scores), router_bias(Vec<float>(experts, 0.f)), weights(r * stride);
+    Device<int32_t> ids(r * stride);
+    bench_bytes(gu, 0, 255);
+    bench_bytes(gs, 117, 7);
+    bench_bytes(down, 0, 255);
+    bench_bytes(ds, 117, 7);
+    x.write(bf_random(r * d, 1));
+    time_kernel("route", tf_dfly_route_kernel, 128, 0, [&] {
+        tf_dfly_route_kernel<<<r, 128, 0, stream>>>(router_logits.p, router_bias.p, ids.p, weights.p, topk);
+    });
+    time_kernel("gate_up", tf_mxfp4_moe_gate_up_kernel, 256, 68 * d / 32, [&] {
+        tf_mxfp4_moe_gate_up_kernel<<<dim3(inter / 8, r * topk), 256, 68 * d / 32, stream>>>(
+            x.p, gu.p, gs.p, ids.p, act.p, d, inter, topk, stride);
+    });
+    time_kernel("down", tf_mxfp4_moe_down_kernel, 256, 68 * inter / 32, [&] {
+        tf_mxfp4_moe_down_kernel<<<dim3(d / 8, r), 256, 68 * inter / 32, stream>>>(
+            act.p, down.p, ds.p, ids.p, weights.p, nullptr, out.p, d, inter, topk, stride, 0);
+    });
+    // TP2 hidden-correction down projection, BF16[N,2560] x MXFP4[5120,2560].
+    time_kernel("linear", tf_mxfp4_linear_kernel, 256, 68 * 2560 / 32, [&] {
+        tf_mxfp4_linear_kernel<<<dim3(d / 8, n), 256, 68 * 2560 / 32, stream>>>(x.p, down.p, ds.p, out.p, 2560,
+                                                                                d, 1);
+    });
+    Device<B> q(r * 32 * 512), kv(r * 512), read(r * 32 * 512), corrected(n * 32 * 512);
+    Device<float> pm(r * 32 * splits), pl(pm.n), po(pm.n * 512), bias(32 * 16), sink(32), gate(n * 32);
+    Device<uint8_t> alive(n);
+    fill(q, 0x3c);
+    fill(kv, 0x3c);
+    fill(pm, 0);
+    fill(pl, 0x3c);
+    fill(po, 0x3c);
+    fill(bias, 0);
+    fill(sink, 0);
+    fill(gate, 0x3c);
+    fill(alive, 1);
+    time_kernel("reduce_with_block", tf_dfly_reduce_with_block_kernel, 128, 0, [&] {
+        tf_dfly_reduce_with_block_kernel<<<dim3(r, 32), 128, 0, stream>>>(pm.p, pl.p, po.p, q.p, kv.p, sink.p,
+                                                                          read.p, splits);
+    });
+    time_kernel("gated_block", tf_dfly_gated_block_attn_kernel, 128, 0, [&] {
+        tf_dfly_gated_block_attn_kernel<<<dim3(n, 32), 128, 0, stream>>>(
+            q.p, kv.p, read.p, alive.p, bias.p, sink.p, gate.p, bias.p, corrected.p, 6, 5, 1);
+    });
+    time_kernel("mtp_slot0", tf_dfly_mtp_slot0_kernel, 256, 0,
+                [&] { tf_dfly_mtp_slot0_kernel<<<dim3(d / 256, n), 256, 0, stream>>>(x.p, q.p, read.p, d); });
+    Device<float> logits(n * vocab);
+    Device<DFlyTop1> records(n);
+    fill(logits, 0x3c);
+    time_kernel("argmax_lse", tf_dfly_argmax_lse_kernel, 256, 0,
+                [&] { tf_dfly_argmax_lse_kernel<<<n, 256, 0, stream>>>(logits.p, records.p, vocab, 0); });
+}
+
+int main(int argc, char** argv) {
+    cudaDeviceProp prop;
+    CU(cudaGetDeviceProperties(&prop, 0));
+    std::printf("GPU %s sm_%d%d\n", prop.name, prop.major, prop.minor);
+    CU(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    if (argc >= 2 && std::string(argv[1]) == "--bench") {
+        int n = argc == 3 ? std::atoi(argv[2]) : 1;
+        if (argc > 3 || n < 1 || n > 16)
+            return 2;
+        std::printf("microbench streams=%d rows=%d topk=3 experts=128\n", n, 6 * n);
+        bench(n);
+    } else if (argc == 3 && std::string(argv[1]) == "--fixtures") {
+        test_fixtures(argv[2]);
+        std::printf("%d fixture checks passed, %d failed\n", passed, failed);
+    } else if (argc == 1) {
+        test_linear();
+        test_route();
+        test_moe(6, 3);
+        test_moe(24, 6);
+        test_moe(96, 3);
+        test_reduce();
+        test_gated();
+        test_mtp();
+        test_argmax();
+        std::printf("%d checks passed, %d failed\n", passed, failed);
+    } else
+        return 2;
+    CU(cudaStreamDestroy(stream));
+    return failed ? 1 : 0;
+}

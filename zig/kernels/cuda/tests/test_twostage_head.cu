@@ -1,6 +1,9 @@
 // nvcc -O3 --ftz=false -arch=sm_75 -D__CUDA_NO_BFLOAT16_CONVERSIONS__ test_twostage_head.cu
+// Use -DDFLY_HEAD_BENCH_BLOCKS=48 for the alternate grid. Each grid needs its own
+// FP64 gold records: the top two rows of each CTA determine the rescore pool and LSE.
 #include "../dsv41_twostage_head.cu"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -52,6 +55,9 @@ template <class T> struct Buffer {
     }
 };
 
+constexpr auto scan_kernel = std::array{tf_dfly_head_stage1_m1, tf_dfly_head_stage1_m2,
+                                        tf_dfly_head_stage1_m3, tf_dfly_head_stage1_m4};
+
 struct Head {
     int n, bits, k, base;
     bool w8;
@@ -67,8 +73,7 @@ struct Head {
           high(bits == 3 ? n * hidden / 64 : 0), scale(n * hidden / (bits == 3 ? 32 : 64)),
           fine(size_t(n) * hidden * (w8 ? 1 : 2)), rescale(w8 ? n * hidden / 128 : 0) {}
     void launch(const __nv_bfloat16 *x, int m, cudaStream_t s) {
-        tf_dfly_head_stage1_kernel<<<blocks, 256, m *(pair_words + 32 + tile) * 4, s>>>(
-            x, low.p, high.p, scale.p, partial.p, n, bits, m);
+        scan_kernel[m - 1]<<<blocks, 256, 0, s>>>(x, low.p, high.p, scale.p, partial.p, n, bits);
         tf_dfly_head_rescore_top1_kernel<<<m, 256, 0, s>>>(x, fine.p, rescale.p, partial.p, out.p, base, k);
         CHECK(cudaGetLastError());
     }
@@ -223,14 +228,19 @@ __global__ void read_floor(const uint4 *data, uint32_t *sink, int n) {
     sink[blockIdx.x * blockDim.x + threadIdx.x] = sum;
 }
 
-void timing(Head &h, const __nv_bfloat16 *x, cudaStream_t s) {
+float read_floor_us(cudaStream_t s) {
     constexpr int bytes = 248217600;
     Buffer<uint4> src(bytes / 16);
     Buffer<uint32_t> sink(1024 * 256);
     CHECK(cudaMemset(src.p, 73, bytes));
     float floor = median_us([&] { read_floor<<<1024, 256, 0, s>>>(src.p, sink.p, bytes / 16); }, s);
     printf("EXL3 %d-byte read floor %.2f us %.2f GB/s\n", bytes, floor, bytes / (1000.f * floor));
-    for (int m : {1, 4}) {
+    return floor;
+}
+
+void check_graph(Head &h, const __nv_bfloat16 *x, cudaStream_t s, bool benchmark) {
+    float floor = benchmark ? read_floor_us(s) : 0.f;
+    for (int m = 1; m <= 4; ++m) {
         h.launch(x, m, s);
         CHECK(cudaStreamSynchronize(s));
         auto eager = h.out.get();
@@ -239,19 +249,28 @@ void timing(Head &h, const __nv_bfloat16 *x, cudaStream_t s) {
         CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal));
         h.launch(x, m, s);
         CHECK(cudaStreamEndCapture(s, &graph));
+        size_t nodes;
+        CHECK(cudaGraphGetNodes(graph, nullptr, &nodes));
+        require(nodes == 2, "expected scan and rescore graph nodes");
         CHECK(cudaGraphInstantiate(&exec, graph, 0));
-        float us = median_us([&] { CHECK(cudaGraphLaunch(exec, s)); }, s);
+        CHECK(cudaMemsetAsync(h.out.p, 0xff, m * sizeof(Top1), s));
+        CHECK(cudaGraphLaunch(exec, s));
+        CHECK(cudaStreamSynchronize(s));
         auto replay = h.out.get();
         require(memcmp(eager.data(), replay.data(), m * sizeof(Top1)) == 0, "graph replay differs");
         int active = 0, stage2 = 0;
-        CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active, tf_dfly_head_stage1_kernel, 256,
-                                                            m * (pair_words + 32 + tile) * 4));
+        CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active, scan_kernel[m - 1], 256, 0));
         CHECK(
             cudaOccupancyMaxActiveBlocksPerMultiprocessor(&stage2, tf_dfly_head_rescore_top1_kernel, 256, 0));
-        double traffic = 16 * h.low.count + 8 * h.high.count + 2 * h.scale.count +
-                         double(m * h.k * hidden) * (h.w8 ? 1. + 4. / 128 : 2.);
-        printf("bits=%d K=%d %s M=%d %.2f us %.2f GB/s %.2fx read floor blocks/SM=%d,%d\n", h.bits, h.k,
-               h.w8 ? "w8" : "bf16", m, us, traffic / (1000 * us), us / floor, active, stage2);
+        require(active >= 2, "scan residency below two CTAs per SM");
+        if (benchmark && (m == 1 || m == 4)) {
+            float us = median_us([&] { CHECK(cudaGraphLaunch(exec, s)); }, s);
+            double traffic = 16 * h.low.count + 8 * h.high.count + 2 * h.scale.count +
+                             double(m * h.k * hidden) * (h.w8 ? 1. + 4. / 128 : 2.);
+            printf("CTAs=%d bits=%d K=%d %s M=%d %.2f us %.2f GB/s %.2fx read floor blocks/SM=%d,%d\n",
+                   blocks, h.bits, h.k, h.w8 ? "w8" : "bf16", m, us, traffic / (1000 * us), us / floor,
+                   active, stage2);
+        }
         CHECK(cudaGraphExecDestroy(exec));
         CHECK(cudaGraphDestroy(graph));
     }
@@ -267,8 +286,9 @@ int main(int argc, char **argv) {
                 for (int k : {16, 32, 64})
                     synthetic(bits, w8, k, k == 16, s, errors);
     } else {
-        require(argc == 9 && std::string(argv[1]) == "--real",
-                "--real head_rankN.safetensors rank bits K w8|bf16 hidden.bf16 rankN.gold");
+        require((argc == 9 || (argc == 10 && std::string(argv[9]) == "--check-only")) &&
+                    std::string(argv[1]) == "--real",
+                "--real head_rankN.safetensors rank bits K w8|bf16 hidden.bf16 rankN.gold [--check-only]");
         constexpr int n = 64640, m = 60;
         Head h(n, atoi(argv[4]), atoi(argv[5]), atoi(argv[3]) * n, std::string(argv[6]) == "w8");
         std::ifstream shard(argv[2], std::ios::binary), hidden_file(argv[7], std::ios::binary),
@@ -289,7 +309,7 @@ int main(int argc, char **argv) {
                 "gold file");
         for (int i = 0; i < m; i += 4)
             check_batch(h, dx.p + i * hidden, refs.data() + i, 4, errors, s);
-        timing(h, dx.p, s);
+        check_graph(h, dx.p, s, argc == 9);
     }
     errors.report();
     CHECK(cudaStreamDestroy(s));

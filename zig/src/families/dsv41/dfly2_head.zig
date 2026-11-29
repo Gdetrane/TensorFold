@@ -8,11 +8,11 @@ const run = @import("mxfp4.zig").run;
 
 const hidden = 5120;
 const vocab = 64640;
-const blocks = 64;
+const blocks = 96;
 
 pub const Head = struct {
     module: cuda.Module,
-    scan: cuda.Function,
+    scan: [4]cuda.Function,
     rescore_fn: cuda.Function,
     low: u64,
     high: u64,
@@ -61,7 +61,12 @@ pub const Head = struct {
         const digest = std.hash.Wyhash.hash(0, meta.pair_id);
         return .{
             .module = module,
-            .scan = try module.function("tf_dfly_head_stage1_kernel"),
+            .scan = .{
+                try module.function("tf_dfly_head_stage1_m1"),
+                try module.function("tf_dfly_head_stage1_m2"),
+                try module.function("tf_dfly_head_stage1_m3"),
+                try module.function("tf_dfly_head_stage1_m4"),
+            },
             .rescore_fn = try module.function("tf_dfly_head_rescore_top1_kernel"),
             .low = try l.tensor("low", .u8, hidden / 4),
             .high = if (bits == 3) try l.tensor("high", .u8, hidden / 8) else 0,
@@ -72,7 +77,7 @@ pub const Head = struct {
             .base = @intCast(rank * vocab),
             .bits = bits,
             .k = k,
-            .digest = std.hash.Wyhash.hash(digest, &.{ @intCast(bits), @intCast(k), @intFromBool(w8) }),
+            .digest = std.hash.Wyhash.hash(digest, &.{ @intCast(bits), @intCast(k), @intFromBool(w8), blocks }),
         };
     }
 
@@ -81,7 +86,7 @@ pub const Head = struct {
         while (first < n) : (first += 4) {
             const m: usize = @min(4, n - first);
             const input = x + first * hidden * 2;
-            try run(h.scan, s, blocks, 1, 256, m * (512 + 32 + 1024) * 4, .{ input, h.low, h.high, h.scale, h.partial, @as(i32, vocab), h.bits, @as(i32, @intCast(m)) });
+            try run(h.scan[m - 1], s, blocks, 1, 256, 0, .{ input, h.low, h.high, h.scale, h.partial, @as(i32, vocab), h.bits });
             try run(h.rescore_fn, s, m, 1, 256, 0, .{ input, h.fine, h.fine_scale, h.partial, out_top1 + first * 16, h.base, h.k });
         }
     }

@@ -478,6 +478,7 @@ pub const Drafter = struct {
     cfg: C,
     w: weights.DFlyWeights,
     k: mx.Kernels,
+    fast_head: ?@import("dfly2_head.zig").Head = null,
     glue: cuda.Module,
     gain: cuda.Function,
     ones: u64,
@@ -630,6 +631,7 @@ pub const Drafter = struct {
 
     pub fn deinit(dr: *Drafter) void {
         dr.graphs.deinit();
+        if (dr.fast_head) |*h| h.module.unload();
         if (dr.profile) |*p| p.deinit();
         if (dr.calibration_log) |log| log.close();
         if (dr.side) |*side| {
@@ -912,9 +914,13 @@ pub const Drafter = struct {
         try mx.run(dr.add, e.s, (n * hidden + 255) / 256, 1, 256, 0, .{ ch.x, dr.embedding, @as(u64, n * hidden) });
         try Probe.check(dr.probe, .correction, slot - 1, ch.x, n * h_bytes);
         if (timed) try dr.markStep(e.s, slot, .head);
-        const vocab = e.w.head.n;
-        try prompt.grouped(e, ch, n, &.{e.w.head}, &.{ch.x}, &.{hidden}, &.{dr.logits}, &.{vocab}, &.{.f32});
-        try mx.run(dr.k.top1, e.s, n, 1, 256, 0, .{ dr.logits, dr.best, @as(i32, @intCast(vocab)), @as(i32, @intCast(e.comm.rank)) });
+        if (dr.fast_head) |*head| {
+            try head.evalTop1(e.s, ch.x, n, dr.best);
+        } else {
+            const vocab = e.w.head.n;
+            try prompt.grouped(e, ch, n, &.{e.w.head}, &.{ch.x}, &.{hidden}, &.{dr.logits}, &.{vocab}, &.{.f32});
+            try mx.run(dr.k.top1, e.s, n, 1, 256, 0, .{ dr.logits, dr.best, @as(i32, @intCast(vocab)), @as(i32, @intCast(e.comm.rank)) });
+        }
         try e.gatherF32(dr.best, dr.gathered, n * 4);
         const stride = if (segmented) 1 else steps;
         const k = if (segmented) 0 else slot - 1;

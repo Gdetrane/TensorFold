@@ -319,6 +319,14 @@ pub const Model = struct {
         var tq_got: tfq3.Loaded = .{};
         m.w = try weights.loadWith(gpa, d, .{ .cache = .{ .file = m.cache_file, .index = &m.ix, .io = io } }, c.*, sp, m.draft_kind == .dspark, tq_cfg, &tq_got);
         errdefer m.w.deinit();
+        const FastHead = @import("dfly2_head.zig").Head;
+        var fast_head: ?FastHead = null;
+        errdefer if (fast_head) |*h| h.module.unload();
+        if (sidecar != null and try envSwitch("TF_DS_DFLY2_FAST_HEAD", false)) {
+            const image = try readDFlyFatbin(a, io, dfly_dir, o.kit_dir, "dsv41_twostage_head.fatbin");
+            fast_head = try FastHead.load(&m.w, d, io, dfly_dir, o.rank, image);
+            m.dfly_digest = std.hash.Wyhash.hash(m.dfly_digest, std.mem.asBytes(&fast_head.?.digest));
+        }
         errdefer if (m.tq_tables) |*b| b.free();
         errdefer if (m.tq_k) |*k| k.unload();
         if (tq_cfg) |tc| {
@@ -523,6 +531,8 @@ pub const Model = struct {
             const w = try weights.loadDFly(&dfly_shard.?, &m.w, d, dfly_prebatch);
             const w8_image = if (dfly_shard.?.quant_w8a16 != .none) try readDFlyFatbin(a, io, dfly_dir, o.kit_dir, "dsv41_w8a16.fatbin") else null;
             m.dfly = try dfly2.Drafter.init(gpa, &m.eng, &m.arena, cfg, w, o.streams, early_exit, try readDFlyFatbin(a, io, dfly_dir, o.kit_dir, "dsv41_mxfp4_moe.fatbin"), try readDFlyFatbin(a, io, dfly_dir, o.kit_dir, "dsv41_dfly2.fatbin"), w8_image);
+            m.dfly.?.fast_head = fast_head;
+            fast_head = null;
             m.dfly.?.use_graphs = dfly_graphs;
             m.dfly.?.grouped_moe = grouped_moe;
             if (o.rank == 0 and try envSwitch("TF_DS_DFLY2_PROFILE", false)) try m.dfly.?.enableProfile(d);
@@ -533,7 +543,7 @@ pub const Model = struct {
             m.dfly.?.confidence = try envSwitch("TF_DS_DFLY2_CONF", true);
             m.dfly.?.conf_a = try envFloat("TF_DS_DFLY2_CONF_A", 1);
             m.dfly.?.conf_b = try envFloat("TF_DS_DFLY2_CONF_B", 0);
-            std.log.info("dfly2: rank {d} loaded from {s} (block_size={d}, top_k={d}, fixed_ms={d:.2}, step_ms={d:.2}, confidence={}, graphs={}, grouped_moe={s}, quant_w8a16={s}, prebatch={}, early_exit_mode={s}, early_exit_p={d}, early_exit_p_x4={d}, side={}, profile={}, digest={x:0>16})", .{ o.rank, dfly_dir, DFlyConfig.block_size, cfg.draft_top_k, m.draft_fixed_ms, m.draft_ms, m.dfly.?.confidence, dfly_graphs, @tagName(grouped_moe), @tagName(dfly_shard.?.quant_w8a16), dfly_prebatch, @tagName(early_exit.mode), early_exit.solo_p, early_exit.batch_p, dfly_side, m.dfly.?.profile != null, m.dfly_digest });
+            std.log.info("dfly2: rank {d} loaded from {s} (block_size={d}, top_k={d}, fixed_ms={d:.2}, step_ms={d:.2}, confidence={}, graphs={}, grouped_moe={s}, quant_w8a16={s}, prebatch={}, early_exit_mode={s}, early_exit_p={d}, early_exit_p_x4={d}, fast_head={}, side={}, profile={}, digest={x:0>16})", .{ o.rank, dfly_dir, DFlyConfig.block_size, cfg.draft_top_k, m.draft_fixed_ms, m.draft_ms, m.dfly.?.confidence, dfly_graphs, @tagName(grouped_moe), @tagName(dfly_shard.?.quant_w8a16), dfly_prebatch, @tagName(early_exit.mode), early_exit.solo_p, early_exit.batch_p, m.dfly.?.fast_head != null, dfly_side, m.dfly.?.profile != null, m.dfly_digest });
         }
         if (m.draft_kind == .dspark) {
             m.dpool = try draft.Pool.init(&m.eng, &m.arena, m.streams);

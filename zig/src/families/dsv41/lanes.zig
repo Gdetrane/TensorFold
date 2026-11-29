@@ -406,6 +406,8 @@ const Lane = struct {
     held: [draft.max_block]u32 = undefined,
     confs: [draft.max_block]f32 = undefined,
     nheld: usize = 0,
+    prompt_hash: u64 = 0,
+    raw_probs: [dfly2.steps_max]f32 = undefined,
 };
 
 extern "c" fn exp(x: f64) f64;
@@ -965,6 +967,9 @@ pub const Lanes = struct {
         // the rows this stream writes are no other kept state's
         if (parted == null) self.staleOver(if (kept != null and !moved) base + kept.?.at else base, base + size, kept);
         try self.streams.put(gpa, s, .{ .slot = slot, .base = base, .end = base + size, .id = if (parted) |pp| pp.id else 0, .part = if (parted) |pp| pp.part else 0, .gen = if (parted) |pp| pp.gen else 0 });
+        if (m.dfly) |*dr| if (dr.cal_file != null) {
+            self.streams.getPtr(s).?.prompt_hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(ids));
+        };
         self.used[slot] = true;
         errdefer {
             _ = self.streams.remove(s);
@@ -1129,6 +1134,21 @@ pub const Lanes = struct {
             @memcpy(o.drafts[w.held..][0..w.tokens.len], w.tokens);
             l.nheld = 0;
         }
+        if (m.dfly) |*dr| if (dr.cal_file) |*log| {
+            log.rounds += 1;
+            for (windows, out) |w, o| {
+                if (w.held == 0) continue;
+                const l = self.streams.getPtr(w.stream).?;
+                var buf: [1024]u8 = undefined;
+                const bytes = try dfly2.CalibrationLog.decisions(&buf, log.rounds, l.prompt_hash, l.raw_probs[0..w.held], o.drafts[0..w.held], o.sampled[0..w.held]);
+                log.file.writeStreamingAll(log.io, bytes) catch |err| {
+                    std.log.err("DFly2 calibration write failed ({s}); logging stopped", .{@errorName(err)});
+                    log.file.close(log.io);
+                    dr.cal_file = null;
+                    break;
+                };
+            }
+        };
     }
 
     /// verifyFn's windows as both ranks build them (each stream's Lane: slot, extent, part, generation; its pending
@@ -1215,6 +1235,9 @@ pub const Lanes = struct {
         }
         for (asked[0..n], depths[0..n], 0..) |l, requested, i| {
             const k = if (m.dfly) |*dr| @min(requested, dr.counts[i]) else requested;
+            if (m.dfly) |*dr| if (dr.cal_file != null) {
+                @memcpy(l.raw_probs[0..k], dr.raw_probs[i][0..k]);
+            };
             for (0..k) |j| {
                 l.held[j] = @intCast(if (m.dfly) |*d| d.drafts[i][j] else m.dr.?.drafts[i][j]);
                 l.confs[j] = if (m.dfly) |*d| d.confs[i][j] else m.dr.?.confs[i][j];

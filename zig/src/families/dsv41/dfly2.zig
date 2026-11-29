@@ -376,6 +376,8 @@ pub const Drafter = struct {
     confs: [draft.max_streams][steps_max]f32 = undefined,
     early_exit_p: f64 = 0,
     counts: [draft.max_streams]usize = undefined,
+    cal_file: ?CalibrationLog = null,
+    raw_probs: [draft.max_streams][steps_max]f32 = undefined,
     confidence: bool = true,
     conf_a: f64 = 1,
     conf_b: f64 = 0,
@@ -468,6 +470,7 @@ pub const Drafter = struct {
 
     pub fn deinit(dr: *Drafter) void {
         dr.graphs.deinit();
+        if (dr.cal_file) |log| log.file.close(log.io);
         if (dr.side) |*side| {
             side.blas.close();
             side.sync.deinit();
@@ -784,6 +787,9 @@ pub const Drafter = struct {
             const count = n * steps;
             const ids = std.mem.bytesAsSlice(i64, host[0 .. count * 8]);
             const probs = std.mem.bytesAsSlice(f32, host[count * 8 ..][0 .. count * 4]);
+            if (dr.cal_file != null) for (0..n) |i| {
+                @memcpy(dr.raw_probs[i][0..steps], probs[i * steps ..][0..steps]);
+            };
             @memset(dr.counts[0..n], steps);
             for (0..n) |i| for (0..steps) |k| dr.saveToken(i, k, ids[i * steps + k], probs[i * steps + k]);
         }
@@ -791,6 +797,9 @@ pub const Drafter = struct {
 
     // Rank order is fixed by gatherF32. Only raw gathered p_1 controls collectives.
     fn recordStep(dr: *Drafter, survival: []f64, ids: []align(1) const i64, probs: []align(1) const f32, k: usize) bool {
+        if (dr.cal_file != null) for (probs, 0..) |raw, i| {
+            dr.raw_probs[i][k] = raw;
+        };
         var done = true;
         for (survival, ids, probs, 0..) |*p, token, raw, i| {
             if (p.* < dr.early_exit_p) continue;
@@ -800,6 +809,30 @@ pub const Drafter = struct {
             done = done and p.* < dr.early_exit_p;
         }
         return done;
+    }
+};
+
+pub const CalibrationLog = struct {
+    io: std.Io,
+    file: std.Io.File,
+    rounds: u64 = 0,
+
+    pub fn open(io: std.Io, path: [*:0]const u8) !CalibrationLog {
+        const fd = std.c.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true }, @as(c_uint, 0o600));
+        if (fd < 0) return error.OpenCalibrationLog;
+        return .{ .io = io, .file = .{ .handle = fd, .flags = .{ .nonblocking = false } } };
+    }
+
+    // A later label is conditional on all earlier proposals matching. A pruned
+    // suffix and the suffix after the first rejection have no observed labels.
+    pub fn decisions(buf: []u8, round_id: u64, prompt_id: u64, raw: []const f32, drafts: []const u32, sampled: []const u32) ![]const u8 {
+        var out: std.Io.Writer = .fixed(buf);
+        for (raw, drafts, sampled, 0..) |p, token, target, k| {
+            const accepted = token == target;
+            try out.print("{{\"round\":{d},\"prompt_id\":\"{x:0>16}\",\"k\":{d},\"p_1\":{d},\"accepted\":{d}}}\n", .{ round_id, prompt_id, k, p, @intFromBool(accepted) });
+            if (!accepted) break;
+        }
+        return out.buffered();
     }
 };
 
@@ -1262,6 +1295,7 @@ test "gathered TP2 confidence yields identical reached prefixes for singleton an
     const tokens = [_]i64{ 10, 11, 12, 13 };
     for (&ranks, 0..) |*dr, rank| {
         dr.early_exit_p = 0.25;
+        dr.cal_file = null;
         dr.conf_a = 1;
         dr.conf_b = @floatFromInt(rank); // a local Platt setting cannot influence a collective
         dr.confs = @splat(@splat(0));
@@ -1293,4 +1327,15 @@ test "gathered TP2 confidence yields identical reached prefixes for singleton an
         for (path[1..], 0..) |r, j| try std.testing.expectEqual(target[j], drafts[r]);
         try std.testing.expectEqual(target[@min(depth, 2)], target[path[path.len - 1]]);
     }
+}
+
+test "calibration emits raw conditional labels only through the first verified rejection" {
+    var buf: [1024]u8 = undefined;
+    const bytes = try CalibrationLog.decisions(&buf, 7, 123, &.{ 0.5, 0.25, 0.75 }, &.{ 10, 20, 30 }, &.{ 10, 21, 30 });
+    try std.testing.expectEqualStrings(
+        "{\"round\":7,\"prompt_id\":\"000000000000007b\",\"k\":0,\"p_1\":0.5,\"accepted\":1}\n" ++
+            "{\"round\":7,\"prompt_id\":\"000000000000007b\",\"k\":1,\"p_1\":0.25,\"accepted\":0}\n",
+        bytes,
+    );
+    try std.testing.expectEqualStrings("", try CalibrationLog.decisions(&buf, 8, 123, &.{}, &.{}, &.{}));
 }

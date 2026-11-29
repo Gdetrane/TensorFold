@@ -517,6 +517,9 @@ pub const Model = struct {
             m.dfly.?.use_graphs = dfly_graphs;
             m.dfly.?.grouped_moe = grouped_moe;
             if (dfly_side) try m.dfly.?.enableSide(&m.eng, &m.arena);
+            if (o.rank == 0) if (std.c.getenv("TF_DS_DFLY2_CAL_LOG")) |log_path| {
+                m.dfly.?.cal_file = try dfly2.CalibrationLog.open(io, log_path);
+            };
             m.dfly.?.confidence = try envSwitch("TF_DS_DFLY2_CONF", true);
             m.dfly.?.conf_a = try envFloat("TF_DS_DFLY2_CONF_A", 1);
             m.dfly.?.conf_b = try envFloat("TF_DS_DFLY2_CONF_B", 0);

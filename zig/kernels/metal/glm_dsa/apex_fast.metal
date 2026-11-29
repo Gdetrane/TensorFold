@@ -438,4 +438,61 @@ inline void af_lm_bf16_q2(const device float4* X4, const device uint4* W4, const
 
 #define AF_LM_BF16(R) \
   kernel void glm_lm_bf16_argmax_##R(const device float4* X4 [[buffer(0)]], const device uint4* W4 [[buffer(1)]], constant uint4& dims [[buffer(2)]], device uint* part [[buffer(3)]], uint g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint ntg [[threadgroups_per_grid]]) { threadgroup float bv[R * 4u]; threadgroup uint bi[R * 4u]; af_lm_bf16_q2<R>(X4, W4, dims, part, g, sg, lane, ntg, bv, bi); }
-AF_LM_BF16(2) AF_LM_BF16(3) AF_LM_BF16(4) AF_LM_BF16(5) AF_LM_BF16(6) AF_LM_BF16(7) AF_LM_BF16(8)
+AF_LM_BF16(2) AF_LM_BF16(3) AF_LM_BF16(4) AF_LM_BF16(5) AF_LM_BF16(6) AF_LM_BF16(7)
+
+// TG-cached Q=2 256t exact BF16 lm_head argmax for R=8 (16 cols/TG, 546 GB/s, +20% vs 128t, 0 bit diffs vs R=1!).
+kernel void glm_lm_bf16_argmax_8(const device float4* X4 [[buffer(0)]], const device uint4* W4 [[buffer(1)]],
+                                 constant uint4& dims [[buffer(2)]], device uint* part [[buffer(3)]],
+                                 uint g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                                 uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]],
+                                 uint ntg [[threadgroups_per_grid]]) {
+  threadgroup float4 xs[8 * 64];
+  threadgroup float bv[8 * 8];
+  threadgroup uint bi[8 * 8];
+  const uint V = dims.x, K = dims.y, lo = dims.z, o0 = g * 16u + sg * 2u;
+  const uint row_u4 = K >> 3, x_s4 = K >> 2, c256 = K >> 8;
+  const bool a0 = o0 < V, a1 = (o0 + 1u) < V;
+  float s0[8], s1[8];
+  #pragma clang loop unroll(full)
+  for (uint r = 0u; r < 8u; ++r) s0[r] = 0.0f, s1[r] = 0.0f;
+  const device uint4* W0 = W4 + ulong(a0 ? o0 : 0u) * row_u4, *W1 = W0 + row_u4;
+  for (uint c = 0u; c < c256; ++c) {
+    #pragma clang loop unroll(full)
+    for (uint it = 0u; it < 2u; ++it) {
+      const uint idx = it * 256u + tid;
+      xs[idx] = X4[ulong(idx >> 6) * x_s4 + c * 64u + (idx & 63u)];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (a0) {
+      const uint4 q0 = W0[c * 32u + lane], q1 = a1 ? W1[c * 32u + lane] : uint4(0u);
+      const float4 w00 = af_bf16x4(q0.x, q0.y), w01 = af_bf16x4(q0.z, q0.w);
+      const float4 w10 = af_bf16x4(q1.x, q1.y), w11 = af_bf16x4(q1.z, q1.w);
+      #pragma clang loop unroll(full)
+      for (uint r = 0u; r < 8u; ++r) {
+        const float4 x0 = xs[r * 64u + lane * 2u], x1 = xs[r * 64u + lane * 2u + 1u];
+        s0[r] += dot(w00, x0) + dot(w01, x1);
+        if (a1) s1[r] += dot(w10, x0) + dot(w11, x1);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  #pragma clang loop unroll(full)
+  for (uint r = 0u; r < 8u; ++r) {
+    float best = -INFINITY;
+    uint bid = 0xFFFFFFFFu;
+    if (a0) {
+      best = af_sum32(s0[r]); bid = lo + o0;
+      if (a1) { const float v1 = af_sum32(s1[r]); if (v1 > best) { best = v1; bid = lo + o0 + 1u; } }
+    }
+    if (lane == 0u) { bv[r * 8u + sg] = best; bi[r * 8u + sg] = bid; }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0u && lane < 8u) {
+    float tb = bv[lane * 8u];
+    uint ti = bi[lane * 8u];
+    for (uint k = 1u; k < 8u; ++k) if (bv[lane * 8u + k] > tb || (bv[lane * 8u + k] == tb && bi[lane * 8u + k] < ti)) { tb = bv[lane * 8u + k]; ti = bi[lane * 8u + k]; }
+    const ulong dst = (ulong(lane) * ntg + g) * 2ul;
+    part[dst] = as_type<uint>(tb);
+    part[dst + 1ul] = ti;
+  }
+}

@@ -438,7 +438,7 @@ pub fn lmBf16Argmax(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, w: Ref, 
     inline for (.{ x, w }, 0..) |rf, i| bind(e, i, rf);
     e.setValue(dims, 2);
     bind(e, 3, part);
-    const th: usize = if (r <= 8) 128 else 256;
+    const th: usize = if (r <= 7) 128 else 256;
     e.dispatchGroups(.{ .width = n_tgs }, .{ .width = th });
 }
 

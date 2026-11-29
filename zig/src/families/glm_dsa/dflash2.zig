@@ -269,7 +269,7 @@ pub const Drafter = struct {
             e.dispatchGroups(.{ .width = N / 2 }, .{ .width = 256 });
             return;
         }
-        if (in_mode == 2 and (N % 16 == 0) and (K % 512 == 0)) {
+        if (in_mode == 2 and (rows & 0xF) == block_size and (rows & 0x100) == 0 and (N % 16 == 0) and (K % 512 == 0)) {
             e.setPipeline(d.pipes.q8_gemv_q2_xh);
             e.setBuffer(x_ref.buf, x_ref.off, 0);
             e.setBuffer(q.w, 0, 1);
@@ -278,7 +278,7 @@ pub const Drafter = struct {
             e.setBuffer(out.buf, out.off, 4);
             const pb = pack_base orelse out;
             e.setBuffer(pb.buf, pb.off, 5);
-            e.dispatchGroups(.{ .width = N / 16 }, .{ .width = 256 });
+            e.dispatchGroups(.{ .width = N / 16 }, .{ .width = 128 });
             return;
         }
         e.setPipeline(d.pipes.q8_gemv);
@@ -462,7 +462,7 @@ pub const Drafter = struct {
             inline for (.{ d.q_bf16, sl.k[i], sl.v[i] }, 0..) |b, k| e.setBuffer(b, 0, k);
             e.setValue(aa, 3);
             inline for (.{ d.pm, d.pl, d.po, d.meta }, 4..) |b, k| e.setBuffer(b, 0, k);
-            e.dispatchGroups(.{ .width = d.kv_loc, .height = n, .depth = n_splits }, .{ .width = 32 * gqa });
+            e.dispatchGroups(.{ .width = d.kv_loc, .height = 1, .depth = n_splits }, .{ .width = 32 * gqa });
             e.barrier();
             e.setPipeline(d.pipes.merge);
             inline for (.{ d.pm, d.pl, d.po }, 0..) |b, k| e.setBuffer(b, 0, k);
@@ -502,19 +502,22 @@ pub const Drafter = struct {
         }
 
         const x1: Ref = .{ .buf = d.x, .off = @as(usize, h) * 4 };
+        const xh1: Ref = .{ .buf = d.x, .off = @as(usize, n) * h * 4 + @as(usize, h) * 2 };
         const v_loc = m.vocab.part[1] - m.vocab.part[0];
         const use_q4 = m.vocab.lm_q4_w != null and m.vocab.lm_q4_s != null and (h % 64 == 0);
-        const n_tgs = if (use_q4) (v_loc + 63) / 64 else (v_loc + 31) / 32;
+        const use_q8_vec = use_q4 and m.vocab.lm_is_q8 and (h % 512 == 0);
+        const n_tgs = if (use_q4 and !use_q8_vec) (v_loc + 63) / 64 else (v_loc + 31) / 32;
         const la: LmArgs = .{ .vocab_loc = v_loc, .K = h, .vocab_lo = m.vocab.part[0], .rows = draft_tokens, .n_tgs = n_tgs };
         if (use_q4) {
-            e.setPipeline(if (m.vocab.lm_is_q8) d.pipes.lm_q8_topk else d.pipes.lm_q4_topk);
-            e.setBuffer(x1.buf, x1.off, 0);
+            e.setPipeline(if (use_q8_vec) d.pipes.lm_q8_topk else d.pipes.lm_q4_topk);
+            const xin = if (use_q8_vec) xh1 else x1;
+            e.setBuffer(xin.buf, xin.off, 0);
             e.setBuffer(m.vocab.lm_q4_w.?, 0, 1);
             e.setBuffer(m.vocab.lm_q4_s.?, 0, 2);
             e.setValue(la, 3);
             e.setBuffer(d.tv, 0, 4);
             e.setBuffer(d.ti, 0, 5);
-            e.dispatchGroups(.{ .width = n_tgs }, .{ .width = 128 });
+            e.dispatchGroups(.{ .width = n_tgs }, .{ .width = if (use_q8_vec) 256 else 128 });
         } else {
             const lm_ref = m.vocab.k.at(m.vocab.lm_bf16_off);
             e.setPipeline(d.pipes.lm_topk);

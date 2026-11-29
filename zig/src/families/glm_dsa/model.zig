@@ -284,7 +284,7 @@ pub const Model = struct {
             const fused_bf16 = !fused_q4 and v.is_bf16 and v.lm_bf16_off != 0 and rows >= 1 and rows <= 16 and (m.c.hidden % 512 == 0);
             if (fused_q4 or fused_bf16) {
                 const pk = m.pair.reservePick(rows, fused_q4);
-                const n_tgs: u32 = if (!fused_q4 and rows >= 2 and rows <= 8) (n + 7) / 8 else (n + 15) / 16;
+                const n_tgs: u32 = if (!fused_q4 and rows >= 2 and rows <= 7) (n + 7) / 8 else (n + 15) / 16;
                 if (fused_q4) {
                     kn.fast.lmDraftArgmax(&m.K.k.fast_p, e, x, .{ .buf = v.lm_q4_w.? }, .{ .buf = v.lm_q4_s.? }, .{ n, m.c.hidden, v.part[0], rows }, .{ .buf = m.logits }, n_tgs, v.lm_is_q8, gate);
                 } else {
@@ -364,7 +364,7 @@ pub const Model = struct {
             .{ (loc + 7) / 8, gpu.slots, 1, 0 },
             .{ (hid + 15) / 16, 1, 1, 0 },
             .{ (n_voc + 15) / 16, 1, 1, 0 },
-            .{ if (last_pos >= 4096) last_pos / 128 + 1 else last_pos / 32 + 1, 1, 1, 0 },
+            .{ if (last_pos >= 2048) last_pos / 128 + 1 else last_pos / 32 + 1, 1, 1, 0 },
             att_grid,
             .{ nh * 16, 1, 1, 0 },
             .{ 8, nh, 1, 0 },

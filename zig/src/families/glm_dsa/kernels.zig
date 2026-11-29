@@ -414,7 +414,7 @@ pub fn indexKey(p: *const Pipelines, e: mtl.ComputeEncoder, proj: Ref, w: Ref, b
 
 pub fn indexScoresBlock(p: *const Pipelines, e: mtl.ComputeEncoder, q: Ref, proj: Ref, cache: Ref, rows: Ref, a: IndexArgs, score: Ref, inv: Ref, last_pos: u32, gate: ?mtl.Buffer) void {
     const prompt_mode = (a.pad0 != 0) and (a.rows >= 2);
-    const dec_128 = !prompt_mode and last_pos >= 4096;
+    const dec_128 = !prompt_mode and last_pos >= 2048;
     e.setPipeline(if (prompt_mode) p.index_scores_prompt else if (dec_128) p.index_scores_dec_128 else p.index_scores_block);
     inline for (.{ q, proj, cache, rows }, 0..) |r, i| bind(e, i, r);
     e.setValue(a, 4);

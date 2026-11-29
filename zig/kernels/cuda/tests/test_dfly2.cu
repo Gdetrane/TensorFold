@@ -6,6 +6,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <vector>
+#include <cmath>
 
 static void check(cudaError_t status) {
     if (status != cudaSuccess) {
@@ -97,8 +99,53 @@ static void qkv(std::mt19937& rng, int width, int groupsize, int n) {
     std::printf("W8 width=%d group=%d n=%d vs full and solo: %d BF16 elements exact\n", width, groupsize, n, rows * width);
 }
 
+
+// Exercise the same normal-value domain as five choose_token probabilities,
+// including an addend far below one ULP and both parities of halfway ties.
+__global__ void survival_math(const uint64_t* a, const uint64_t* b, const float* p,
+                              uint64_t* product, uint64_t* sum) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    product[i] = dfly::survival_product(a[i], p[i]);
+    sum[i] = dfly::survival_sum(a[i], b[i]);
+}
+
+static uint64_t bits(double d) {
+    uint64_t u;
+    std::memcpy(&u, &d, sizeof(u));
+    return u;
+}
+
+static void survival(std::mt19937& rng) {
+    constexpr int size = 65536;
+    Buffer<uint64_t> a(size), b(size), product(size), sum(size);
+    Buffer<float> prob(size);
+    std::vector<double> left(size), right(size);
+    std::uniform_real_distribution<float> fraction(0.5f, 1.f);
+    std::uniform_real_distribution<double> mantissa(0.5, 1.);
+    for (int i = 0; i < size; ++i) {
+        left[i] = std::ldexp(mantissa(rng), -int(rng() % 81));
+        right[i] = std::ldexp(mantissa(rng), -int(rng() % 81));
+        if (i % 5 == 0) right[i] = std::ldexp(1., std::ilogb(left[i]) - 53);
+        if (i % 7 == 0) right[i] = left[i];
+        if (i % 11 == 0) right[i] = 0;
+        a.p[i] = bits(left[i]);
+        b.p[i] = bits(right[i]);
+        prob.p[i] = std::ldexp(fraction(rng), -int(rng() % 19));
+    }
+    survival_math<<<size / 128, 128>>>(a.p, b.p, prob.p, product.p, sum.p);
+    check(cudaDeviceSynchronize());
+    for (int i = 0; i < size; ++i) {
+        if (product.p[i] != bits(left[i] * prob.p[i]) || sum.p[i] != bits(left[i] + right[i])) {
+            std::fprintf(stderr, "binary64 survival mismatch at %d\n", i);
+            std::exit(1);
+        }
+    }
+    std::puts("65536 products and 65536 ordered sums bit-exact against host binary64");
+}
+
 int main() {
     std::mt19937 rng(23);
+    survival(rng);
     epilogue(rng);
     for (int width : {512, 1280}) {
         for (int group : {0, 32, 128}) qkv(rng, width, group, 4);

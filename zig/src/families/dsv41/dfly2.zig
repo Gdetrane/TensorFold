@@ -261,12 +261,92 @@ pub const Probe = struct {
     }
 };
 
+// Optional driver entry points stay out of the mandatory CUDA loader. Capture
+// each IF body directly into its CUDA-owned graph (conditional graphs cannot be cloned).
+pub const ConditionalGraph = struct {
+    const abi = cuda.abi;
+    const Node = abi.GraphNode;
+    const Params = extern struct {
+        kind: c_int = 13, // CU_GRAPH_NODE_TYPE_CONDITIONAL
+        reserved0: [3]u32 = @splat(0),
+        handle: u64,
+        if_type: c_uint = 0,
+        size: c_uint = 1,
+        bodies: ?[*]abi.Graph = null,
+        ctx: abi.Context,
+        padding: [25]u64 = @splat(0),
+        reserved2: u64 = 0,
+    };
+    comptime {
+        std.debug.assert(@sizeOf(Params) == 256 and @offsetOf(Params, "ctx") == 40);
+    }
+    create: *const fn (*u64, abi.Graph, abi.Context, c_uint, c_uint) callconv(.c) abi.Result,
+    add: *const fn (*Node, abi.Graph, [*]const Node, ?*anyopaque, usize, *Params) callconv(.c) abi.Result,
+    begin: *const fn (abi.Stream, abi.Graph, ?[*]const Node, ?*anyopaque, usize, abi.CaptureMode) callconv(.c) abi.Result,
+    info: *const fn (abi.Stream, *abi.CaptureStatus, ?*u64, ?*abi.Graph, *[*]const Node, *usize) callconv(.c) abi.Result,
+    ctx: abi.Context,
+
+    pub fn detect(ctx: *const cuda.Context) !?ConditionalGraph {
+        var lib = ctx.d.lib;
+        var api: ConditionalGraph = .{ .ctx = ctx.handle, .create = undefined, .add = undefined, .begin = undefined, .info = undefined };
+        inline for (.{ "create", "add", "begin", "info" }, .{ "cuGraphConditionalHandleCreate", "cuGraphAddNode_v2", "cuStreamBeginCaptureToGraph", "cuStreamGetCaptureInfo_v2" }) |field, symbol| {
+            @field(api, field) = lib.lookup(@TypeOf(@field(api, field)), symbol) orelse return null;
+        }
+        var graph = try cuda.graph.Graph.init(ctx.d);
+        defer graph.deinit();
+        var h: u64 = undefined;
+        const rc = api.create(&h, graph.handle, ctx.handle, 0, 1);
+        if (rc == 801) return null; // CUDA_ERROR_NOT_SUPPORTED on this device
+        try ctx.d.check(rc, "cuGraphConditionalHandleCreate");
+        return api;
+    }
+
+    fn instantiate(api: ConditionalGraph, s: cuda.Stream, steps: usize, comptime emit: anytype, args: anytype) !cuda.graph.Exec {
+        var root = try cuda.graph.Graph.init(s.d);
+        defer root.deinit();
+        var body = root.handle;
+        for (0..steps) |k| {
+            // Nest the next IF under this step. Its decision always executes
+            // before the IF is reached, including on a replay after a short pass.
+            const more = k + 1 < steps;
+            var next: u64 = 0;
+            if (more) try s.d.check(api.create(&next, body, api.ctx, 0, 0), "cuGraphConditionalHandleCreate");
+            var tail: Node = null;
+            try s.d.check(api.begin(s.handle, body, null, null, 0, .thread_local), "cuStreamBeginCaptureToGraph");
+            {
+                errdefer _ = cuda.graph.endCapture(s) catch {};
+                try @call(.auto, emit, args ++ .{ k, next });
+                if (more) {
+                    // The decision kernel is the joined stream's sole frontier.
+                    var deps: [*]const Node = undefined;
+                    var count: usize = 0;
+                    var status: abi.CaptureStatus = .none;
+                    try s.d.check(api.info(s.handle, &status, null, null, &deps, &count), "cuStreamGetCaptureInfo");
+                    if (count != 1) return error.InvalidDFlyGraph;
+                    tail = deps[0];
+                }
+            }
+            _ = try cuda.graph.endCapture(s); // root owns all captured nodes
+            if (more) {
+                var p: Params = .{ .handle = next, .ctx = api.ctx };
+                var node: Node = null;
+                try s.d.check(api.add(&node, body, &.{tail}, null, 1, &p), "cuGraphAddNode(IF)");
+                body = p.bodies.?[0];
+            }
+        }
+        return root.instantiate();
+    }
+};
+
+const PassMode = enum { whole, segmented, conditional };
+
 const DFlyPassGraphs = struct {
     const Key = struct {
         streams: u32,
         steps: u32,
         segment: u8,
         shard_mode: u8,
+        threshold_bits: u64 = 0,
 
         fn forPass(n: usize, steps: usize, slot: ?usize, shard_mode: u8, prebatch: bool) Key {
             // Whole-pass readback and W_h prebatch depend on requested depth.
@@ -329,6 +409,7 @@ const Profile = struct {
         misses: usize = 0,
         exits: usize = 0,
         steps: usize = 0,
+        phase_rounds: usize = 0,
     } = .{},
 
     fn init(d: *const cuda.Driver) !Profile {
@@ -367,25 +448,29 @@ const Profile = struct {
         }
     }
 
-    fn finish(p: *Profile, ran: usize, requested: usize, segmented: bool) !void {
+    fn finish(p: *Profile, ran: usize, requested: usize, mode: PassMode) !void {
         // The caller has already synchronized for the token readback. The total
         // includes gaps between launches. Stage sums cover only the recorded work.
         const elapsed = cuda.Event.elapsedMs;
         const w = &p.window;
-        w.backbone_ms += try elapsed(p.fixed(.backbone_start), p.fixed(.backbone_end));
-        w.correction_ms += try elapsed(p.fixed(.backbone_end), p.fixed(.seed_end));
-        for (1..ran + 1) |slot| {
-            w.correction_ms += try elapsed(p.stepEvent(slot, .correction), p.stepEvent(slot, .head));
-            w.head_ms += try elapsed(p.stepEvent(slot, .head), p.stepEvent(slot, .end));
+        if (mode != .conditional) {
+            w.phase_rounds += 1;
+            w.backbone_ms += try elapsed(p.fixed(.backbone_start), p.fixed(.backbone_end));
+            w.correction_ms += try elapsed(p.fixed(.backbone_end), p.fixed(.seed_end));
+            for (1..ran + 1) |slot| {
+                w.correction_ms += try elapsed(p.stepEvent(slot, .correction), p.stepEvent(slot, .head));
+                w.head_ms += try elapsed(p.stepEvent(slot, .head), p.stepEvent(slot, .end));
+            }
         }
-        const end = if (segmented) p.stepEvent(ran, .end) else p.fixed(.readback_end);
+        const end = if (mode == .segmented) p.stepEvent(ran, .end) else p.fixed(.readback_end);
         w.total_ms += try elapsed(p.fixed(.total_start), end);
         w.steps += ran;
         w.exits += @intFromBool(ran < requested);
         p.rounds += 1;
         if (p.rounds % 50 == 0) {
-            std.log.info("dfly2 profile rounds={d} window=50 backbone_ms={d:.3} correction_steps_ms={d:.3} lm_head_top1_gather_ms={d:.3} total_draft_ms={d:.3} graph_hits={d} graph_misses={d} early_exits={d} avg_steps_run={d:.2}", .{
-                p.rounds, w.backbone_ms / 50, w.correction_ms / 50, w.head_ms / 50, w.total_ms / 50, w.hits, w.misses, w.exits, @as(f64, @floatFromInt(w.steps)) / 50,
+            const phase_n: f64 = if (w.phase_rounds > 0) @floatFromInt(w.phase_rounds) else std.math.nan(f64);
+            std.log.info("dfly2 profile rounds={d} window=50 backbone_ms={d:.3} correction_steps_ms={d:.3} lm_head_top1_gather_ms={d:.3} total_draft_ms={d:.3} graph_hits={d} graph_misses={d} early_exits={d} avg_steps_run={d:.2} phase_rounds={d}", .{
+                p.rounds, w.backbone_ms / phase_n, w.correction_ms / phase_n, w.head_ms / phase_n, w.total_ms / 50, w.hits, w.misses, w.exits, @as(f64, @floatFromInt(w.steps)) / 50, w.phase_rounds,
             });
             w.* = .{};
         }
@@ -478,6 +563,18 @@ pub const EarlyExit = struct {
         return if (streams == 1) exit.solo_p else exit.batch_p;
     }
 
+    // Least binary64 sum for which the host's rounded (sum / n) >= p.
+    // Multiplying p by n alone can put an exact boundary one ULP off.
+    fn cutoff(exit: EarlyExit, n: usize) u64 {
+        const p = exit.threshold(n);
+        if (exit.mode == .max or n == 1) return @bitCast(p);
+        const rows: f64 = @floatFromInt(n);
+        var bits: u64 = @bitCast(p * rows);
+        while (@as(f64, @bitCast(bits)) / rows < p) bits += 1;
+        while (bits > 0 and @as(f64, @bitCast(bits - 1)) / rows >= p) bits -= 1;
+        return bits;
+    }
+
     pub fn digest(exit: EarlyExit, seed: u64) u64 {
         var h = std.hash.Wyhash.init(seed);
         h.update(@tagName(exit.mode));
@@ -498,6 +595,9 @@ pub const Drafter = struct {
     side: ?Side = null,
     clip: cuda.Function,
     choose: cuda.Function,
+    conditional: ?ConditionalGraph = null,
+    decision: ?cuda.Function = null,
+    survival: u64,
     step_overlap: bool = true,
     max_steps_x4: usize = steps_max,
     qkv_prebatch: ?QkvPrebatch,
@@ -580,7 +680,7 @@ pub const Drafter = struct {
         var host_inputs = try cuda.HostBuffer.alloc(e.d, @typeInfo(Coord).@"enum".field_names.len * r * 8);
         errdefer host_inputs.free();
         @memset(host_inputs.bytes, 0);
-        var host_result = if (early_exit.enabled()) try cuda.HostBuffer.allocMapped(e.d, slots * steps_max * 12) else try cuda.HostBuffer.alloc(e.d, slots * steps_max * 12);
+        var host_result = if (early_exit.enabled()) try cuda.HostBuffer.allocMapped(e.d, slots * steps_max * 12 + (slots + 1) * 4) else try cuda.HostBuffer.alloc(e.d, slots * steps_max * 12);
         errdefer host_result.free();
         return .{
             .cfg = cfg,
@@ -616,6 +716,7 @@ pub const Drafter = struct {
             .logits = try a.take(slots * e.w.head.n * 4),
             .best = try a.take(slots * 16),
             .gathered = try a.take(slots * 2 * 16),
+            .survival = if (early_exit.enabled()) try a.take(slots * 8) else 0,
             .result = try a.take(slots * steps_max * 12),
             .positions = try a.take(host_inputs.bytes.len),
             .host_inputs = host_inputs,
@@ -884,7 +985,7 @@ pub const Drafter = struct {
         try e.ops.copyRows(e.s, dr.coord(.ring), block * 8, ch.groups, 8, 8, n);
         try e.ops.copyRows(e.s, dr.coord(if (e.kv != null) .fetch_base else .comp), block * 8, ch.gpos, 8, 8, n);
         if (dr.w.prebatch) try dr.precomputeHidden(e, n, steps);
-        try dr.step(timed, e, ch, cs, rings[36], n, 0, steps, false);
+        try dr.step(timed, e, ch, cs, rings[36], n, 0, steps, .whole);
         if (timed) try dr.markFixed(e.s, .seed_end);
     }
 
@@ -902,7 +1003,7 @@ pub const Drafter = struct {
         try dr.linearDense(s, blas, dr.act, w.down_proj, out, n, 2560, hidden, true);
     }
 
-    fn step(dr: *Drafter, comptime timed: bool, e: *const Engine, ch: *const prompt.Chunk, cs: *const prompt.Caches, ring: u64, n: usize, slot: usize, steps: usize, segmented: bool) !void {
+    fn step(dr: *Drafter, comptime timed: bool, e: *const Engine, ch: *const prompt.Chunk, cs: *const prompt.Caches, ring: u64, n: usize, slot: usize, steps: usize, output: PassMode) !void {
         const w = dr.w;
         if (timed and slot != 0) try dr.markStep(e.s, slot, .correction);
         const pos = dr.coord(.step);
@@ -961,9 +1062,9 @@ pub const Drafter = struct {
             try mx.run(dr.k.top1, e.s, n, 1, 256, 0, .{ dr.logits, dr.best, @as(i32, @intCast(vocab)), @as(i32, @intCast(e.comm.rank)) });
         }
         try e.gatherF32(dr.best, dr.gathered, n * 4);
-        const stride = if (segmented) 1 else steps;
-        const k = if (segmented) 0 else slot - 1;
-        const out = if (segmented) dr.step_result else dr.result;
+        const stride = if (output == .whole) steps else 1;
+        const k = if (output == .whole) slot - 1 else 0;
+        const out = if (output == .segmented) dr.step_result else dr.result;
         try mx.run(dr.choose, e.s, 1, 1, 32, 0, .{ dr.gathered, dr.prev, out + k * 8, out + n * stride * 8 + k * 4, @as(u32, @intCast(stride)), @as(u32, @intCast(n)) });
         if (timed) try dr.markStep(e.s, slot, .end);
     }
@@ -984,10 +1085,10 @@ pub const Drafter = struct {
         if (slot == null or slot.? == 0) try dr.seed(timed, e, ch, cs, rings, n, steps);
         if (slot) |j| {
             if (j == 0) return;
-            try dr.step(timed, e, ch, cs, rings[36], n, j, steps, true);
+            try dr.step(timed, e, ch, cs, rings[36], n, j, steps, .segmented);
             return; // choose_token wrote the mapped host buffer directly.
         }
-        for (1..steps + 1) |j| try dr.step(timed, e, ch, cs, rings[36], n, j, steps, false);
+        for (1..steps + 1) |j| try dr.step(timed, e, ch, cs, rings[36], n, j, steps, .whole);
         try Probe.check(dr.probe, .tokens, 0, dr.result, n * steps * 8);
         try e.d.check(e.d.api.cuMemcpyDtoHAsync_v2(dr.host_result.bytes.ptr, dr.result, n * steps * 12, e.s.handle), "cuMemcpyDtoHAsync");
         if (timed) try dr.markFixed(e.s, .readback_end);
@@ -999,6 +1100,56 @@ pub const Drafter = struct {
             const use = try dr.graphs.run(e.s, key, body, .{ dr, timed, e, ch, cs, rings, n, steps, slot });
             if (timed) dr.profile.?.graph(use);
         } else try dr.body(timed, e, ch, cs, rings, n, steps, slot);
+    }
+
+    fn decide(dr: *const Drafter, s: cuda.Stream, n: usize, steps: usize, k: usize, next: u64) !void {
+        const exit = dr.early_exit;
+        try mx.run(dr.decision.?, s, 1, 1, 32, 0, .{
+            dr.result,                             dr.survival,    dr.step_result,                            @as(i32, @intCast(n)), @as(i32, @intCast(steps)), @as(i32, @intCast(k)),
+            @as(u64, @bitCast(exit.threshold(n))), exit.cutoff(n), @as(i32, @intFromBool(exit.mode != .max)), next,
+        });
+    }
+
+    fn conditionalStep(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, cs: *const prompt.Caches, rings: []const u64, n: usize, steps: usize, k: usize, next: u64) !void {
+        if (k == 0) try dr.seed(false, e, ch, cs, rings, n, steps);
+        try dr.step(false, e, ch, cs, rings[36], n, k + 1, steps, .conditional);
+        try dr.decide(e.s, n, steps, k, next);
+    }
+
+    fn launchConditional(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, cs: *const prompt.Caches, rings: []const u64, n: usize, steps: usize) !DFlyPassGraphs.Use {
+        var key = DFlyPassGraphs.Key.forPass(n, steps, null, if (e.kv) |kv| @backingInt(kv.mode) else 0, dr.w.prebatch);
+        key.segment = if (dr.early_exit.mode == .max) block + 1 else block + 2;
+        key.threshold_bits = @bitCast(dr.early_exit.threshold(n));
+        if (dr.graphs.map.getPtr(key)) |exec| {
+            try exec.launchOn(e.s);
+            return .hit;
+        }
+        try dr.graphs.map.ensureUnusedCapacity(dr.graphs.gpa, 1);
+        var exec = try dr.conditional.?.instantiate(e.s, steps, conditionalStep, .{ dr, e, ch, cs, rings, n, steps });
+        errdefer exec.deinit();
+        try exec.launchOn(e.s);
+        dr.graphs.map.putAssumeCapacity(key, exec);
+        return .miss;
+    }
+
+    fn readConditional(dr: *Drafter, n: usize, steps: usize) !usize {
+        const host = dr.host_result.bytes;
+        const cells = n * steps;
+        const ids = std.mem.bytesAsSlice(i64, host[0 .. cells * 8]);
+        const probs = std.mem.bytesAsSlice(f32, host[cells * 8 .. cells * 12]);
+        const counts = std.mem.bytesAsSlice(u32, host[cells * 12 ..][0 .. (n + 1) * 4]);
+        const ran = counts[n];
+        if (ran == 0 or ran > steps) return error.DFlyDecisionMismatch;
+        for (0..n) |i| {
+            const depth = counts[i];
+            if (depth == 0 or depth > ran) return error.DFlyDecisionMismatch;
+            dr.counts[i] = depth;
+            @memset(&dr.confs[i], 0);
+            const raw = probs[i * steps ..][0..ran];
+            if (dr.calibration_log != null) @memcpy(dr.raw_probs[i][0..ran], raw);
+            for (0..depth) |k| dr.saveToken(i, k, ids[i * steps + k], raw[k]);
+        }
+        return ran;
     }
 
     fn saveToken(dr: *Drafter, i: usize, k: usize, token: i64, raw: f32) void {
@@ -1027,8 +1178,26 @@ pub const Drafter = struct {
         try dr.prepare(e, tokens, q0, slots);
         const host = dr.host_result.bytes;
         var ran = steps;
-        const segmented = allow_exit and dr.early_exit.threshold(n) > 0;
-        if (segmented) {
+        // Each conditional body contains two gathers. The RDMA transport uses
+        // device kernels. Inter-node NCCL can also capture host proxy callbacks,
+        // which CUDA disallows inside an IF body.
+        const mode: PassMode = if (!allow_exit or dr.early_exit.threshold(n) == 0)
+            .whole
+        else if (dr.conditional != null and dr.use_graphs and dr.probe == null and
+            e.ring != null and n * hidden * 4 <= e.ring.?.s.max_bytes)
+            .conditional
+        else
+            .segmented;
+        if (mode == .conditional) {
+            const use = try dr.launchConditional(e, ch, cs, rings, n, steps);
+            if (timed) {
+                dr.profile.?.graph(use);
+                try dr.profile.?.fixed(.readback_end).record(e.s);
+            }
+            try e.s.synchronize();
+            if (e.ring.?.failure() != null) return error.RingFailed;
+            ran = try dr.readConditional(n, steps);
+        } else if (mode == .segmented) {
             try dr.launchPass(timed, e, ch, cs, rings, n, steps, 0);
             var survival: [draft.max_streams]f64 = @splat(1);
             @memset(dr.counts[0..n], 0);
@@ -1056,7 +1225,7 @@ pub const Drafter = struct {
             @memset(dr.counts[0..n], steps);
             for (0..n) |i| for (0..steps) |k| dr.saveToken(i, k, ids[i * steps + k], probs[i * steps + k]);
         }
-        if (timed) try dr.profile.?.finish(ran, steps, segmented);
+        if (timed) try dr.profile.?.finish(ran, steps, mode);
     }
 
     // Rank order is fixed by gatherF32. Only raw gathered p_1 controls collectives.
@@ -1330,10 +1499,28 @@ fn replayFixture(m: *@import("model.zig").Model, f: Fixture, b: usize, length: u
             }
         }
         if (dr.early_exit.threshold(b) > 0) {
-            for ([_]bool{ false, graphs }) |capture_graph| {
-                dr.use_graphs = capture_graph;
+            const conditional = dr.conditional;
+            defer dr.conditional = conditional;
+            const log = dr.calibration_log;
+            defer dr.calibration_log = log;
+            dr.calibration_log = .{ .io = m.io, .file = null };
+            var reference_counts: @TypeOf(dr.counts) = undefined;
+            var reference_raw: @TypeOf(dr.raw_probs) = undefined;
+            for ([_]enum { eager, segmented, conditional }{ .eager, .segmented, .conditional }) |mode| {
+                if (mode != .eager and !graphs) continue;
+                if (mode == .conditional and conditional == null) continue;
+                dr.use_graphs = mode != .eager;
+                dr.conditional = if (mode == .conditional) conditional else null;
+                dr.raw_probs = @splat(@splat(-1));
                 @memset(dr.host_result.bytes, 0xa5);
                 try m.pass(anchors, pos, slots[0..b], steps, true);
+                if (mode == .eager) {
+                    @memcpy(reference_counts[0..b], dr.counts[0..b]);
+                    @memcpy(reference_raw[0..b], dr.raw_probs[0..b]);
+                } else {
+                    identical = identical and std.mem.eql(usize, reference_counts[0..b], dr.counts[0..b]) and
+                        std.mem.eql(u8, std.mem.sliceAsBytes(reference_raw[0..b]), std.mem.sliceAsBytes(dr.raw_probs[0..b]));
+                }
                 for (0..b) |i| {
                     const reached = dr.counts[i];
                     identical = identical and reached > 0 and reached <= steps and
@@ -1350,6 +1537,9 @@ fn replayFixture(m: *@import("model.zig").Model, f: Fixture, b: usize, length: u
         // Compare equal work on a TP2 fixture. Both modes reuse their cached graphs.
         const exit = dr.early_exit;
         defer dr.early_exit = exit;
+        const conditional = dr.conditional;
+        defer dr.conditional = conditional;
+        dr.conditional = null;
         dr.early_exit = try EarlyExit.init(@tagName(exit.mode), std.math.floatMin(f64), std.math.floatMin(f64));
         dr.use_graphs = true;
         var times: [2][5]u64 = undefined;
@@ -1505,7 +1695,7 @@ fn checkGraphPieces(comptime rows: usize, c: *Component, kernels: *const mx.Kern
         for ([_]cuda.Event{ p.fixed(.backbone_start), p.fixed(.backbone_end), p.fixed(.seed_end), p.stepEvent(ran, .end) }) |ev| {
             if (try cuda.Event.elapsedMs(p.fixed(.total_start), ev) < 0) return error.StaleDFlyProfile;
         }
-        try p.finish(ran, steps, segmented);
+        try p.finish(ran, steps, if (segmented) .segmented else .whole);
         if (trial == 48 and (p.window.hits != 135 or p.window.misses != 5 or p.window.exits != 46 or p.window.steps != 107 or
             !(p.window.backbone_ms > 0 and p.window.correction_ms > 0 and p.window.head_ms > 0 and p.window.total_ms > 0))) return error.BadDFlyProfile;
     }
@@ -1736,14 +1926,212 @@ fn checkW8A16(init: std.process.Init, shard_path: []const u8, fixtures: []const 
     return !c.failed;
 }
 
+// RTX control-path replay: inputs are the two rank-ordered Top1 records per
+// row and step. Both paths use the serving choose kernel and readback methods.
+const ConditionalProbe = struct {
+    s: cuda.Stream,
+    n: usize,
+    dr: *Drafter,
+    const Top1 = extern struct { maximum: f32, id: i32, lse: f32, reserved: u32 = 0 };
+
+    fn seed(p: ConditionalProbe) !void {
+        try p.s.d.check(p.s.d.api.cuMemsetD8Async(p.dr.prev, 0, p.n * 8, p.s.handle), "cuMemsetD8Async");
+    }
+
+    fn choose(p: ConditionalProbe, k: usize, out: u64) !void {
+        try mx.run(p.dr.choose, p.s, 1, 1, 32, 0, .{ p.dr.gathered + k * 2 * p.n * @sizeOf(Top1), p.dr.prev, out, out + p.n * 8, @as(u32, 1), @as(u32, @intCast(p.n)) });
+    }
+
+    fn segmented(p: ConditionalProbe, slot: usize) !void {
+        if (slot == 0) return p.seed();
+        try p.choose(slot - 1, p.dr.step_result);
+    }
+
+    fn deviceStep(p: ConditionalProbe, k: usize, next: u64) !void {
+        if (k == 0) try p.seed();
+        try p.choose(k, p.dr.result);
+        try p.dr.decide(p.s, p.n, steps_max, k, next);
+    }
+
+    fn run(p: ConditionalProbe, exec: cuda.graph.Exec, gpu: bool) !usize {
+        const dr = p.dr;
+        if (gpu) {
+            try exec.launchOn(p.s);
+            try p.s.synchronize();
+            return dr.readConditional(p.n, steps_max);
+        }
+        var survival: [4]f64 = @splat(1);
+        const bytes = dr.host_result.bytes;
+        const ids = std.mem.bytesAsSlice(i64, bytes[0 .. p.n * 8]);
+        const probs = std.mem.bytesAsSlice(f32, bytes[p.n * 8 ..][0 .. p.n * 4]);
+        for (0..steps_max + 1) |slot| {
+            _ = try dr.graphs.run(p.s, .forPass(p.n, steps_max, slot, 0, true), segmented, .{ p, slot });
+            if (slot == 0) continue;
+            try p.s.synchronize();
+            if (dr.recordStep(survival[0..p.n], ids, probs, slot - 1)) return slot;
+        }
+        return steps_max;
+    }
+
+    fn check(p: ConditionalProbe, io: std.Io, input: ?[]const Top1) !void {
+        const dr = p.dr;
+        var exec = try dr.conditional.?.instantiate(p.s, steps_max, deviceStep, .{p});
+        defer exec.deinit();
+        // Replay long -> short -> long with unchanged handles, including closed
+        // prefixes and nonidentity Platt calibration in a still-running batch.
+        for ([_]usize{ 5, 1, 3, 2, 4, 5 }, 0..) |stop, trial| {
+            var synthetic: [steps_max * 2 * 4]Top1 = undefined;
+            const records = input orelse synthetic[0 .. steps_max * 2 * p.n];
+            if (input == null) for (0..steps_max) |k| {
+                for (0..p.n) |i| {
+                    const weak = k + 1 >= stop or (p.n == 4 and i == 0);
+                    const left = (k + trial + i) % 2;
+                    for (0..2) |rank| synthetic[(2 * k + rank) * p.n + i] = .{
+                        .maximum = if (rank == left) 0 else -20,
+                        .id = @intCast(1000 * rank + 10 * k + i),
+                        .lse = if (rank != left) -19 else if (weak) 4 else 0.01,
+                    };
+                }
+            };
+            try p.s.d.check(p.s.d.api.cuMemcpyHtoD_v2(dr.gathered, records.ptr, records.len * @sizeOf(Top1)), "cuMemcpyHtoD");
+            var times: [2][31]i96 = undefined;
+            const bench = input == null and (p.n == 1 or p.n == 4) and stop >= 2 and trial != 0 and dr.early_exit.mode == .expected;
+            for (0..(if (bench) @as(usize, 32) else 1)) |pair| {
+                var ids: [2][4][steps_max]i64 = undefined;
+                var confs: [2][4][steps_max]f32 = undefined;
+                var raw: [2][4][steps_max]f32 = undefined;
+                var counts: [2][4]usize = undefined;
+                var ran: [2]usize = undefined;
+                for (0..2) |j| {
+                    const mode = (pair + j) % 2;
+                    dr.drafts = @splat(@splat(-1));
+                    dr.raw_probs = @splat(@splat(-1));
+                    dr.counts = @splat(0);
+                    dr.confs = @splat(@splat(0));
+                    @memset(dr.host_result.bytes, 0xa5);
+                    const start = std.Io.Timestamp.now(io, .awake);
+                    ran[mode] = try p.run(exec, mode == 1);
+                    const end = std.Io.Timestamp.now(io, .awake);
+                    if (pair > 0) times[mode][pair - 1] = end.nanoseconds - start.nanoseconds;
+                    @memcpy(ids[mode][0..p.n], dr.drafts[0..p.n]);
+                    @memcpy(confs[mode][0..p.n], dr.confs[0..p.n]);
+                    @memcpy(raw[mode][0..p.n], dr.raw_probs[0..p.n]);
+                    @memcpy(counts[mode][0..p.n], dr.counts[0..p.n]);
+                    if (mode == 1) for (0..p.n) |i| {
+                        const tail = dr.host_result.bytes[(i * steps_max + ran[mode]) * 8 .. (i + 1) * steps_max * 8];
+                        if (!std.mem.allEqual(u8, tail, 0xa5)) return error.SkippedDFlyStepExecuted;
+                    };
+                }
+                if (ran[0] != ran[1] or (input == null and ran[1] != stop) or
+                    !std.mem.eql(u8, std.mem.sliceAsBytes(ids[0][0..p.n]), std.mem.sliceAsBytes(ids[1][0..p.n])) or
+                    !std.mem.eql(u8, std.mem.sliceAsBytes(confs[0][0..p.n]), std.mem.sliceAsBytes(confs[1][0..p.n])) or
+                    !std.mem.eql(u8, std.mem.sliceAsBytes(raw[0][0..p.n]), std.mem.sliceAsBytes(raw[1][0..p.n])) or
+                    !std.mem.eql(usize, counts[0][0..p.n], counts[1][0..p.n])) return error.DFlyDecisionMismatch;
+            }
+            if (bench) {
+                for (&times) |*samples| std.mem.sort(i96, samples, {}, std.sort.asc(i96));
+                std.debug.print("RTX control path n={d} steps={d} median_ns segmented={d} conditional={d} pairs=31\n", .{ p.n, stop, times[0][15], times[1][15] });
+            }
+            const profile = &dr.profile.?;
+            const previous = profile.window;
+            try profile.fixed(.total_start).record(p.s);
+            try exec.launchOn(p.s);
+            try profile.fixed(.readback_end).record(p.s);
+            try p.s.synchronize();
+            const actual = try dr.readConditional(p.n, steps_max);
+            try profile.finish(actual, steps_max, .conditional);
+            if (profile.rounds % 50 != 0 and (profile.window.total_ms <= previous.total_ms or
+                profile.window.steps != previous.steps + actual or profile.window.phase_rounds != 0))
+                return error.BadDFlyProfile;
+            if (input != null) break;
+        }
+    }
+};
+
+fn checkConditional(init: std.process.Init, image: []const u8, files: []const [:0]const u8) !void {
+    const a = init.arena.allocator();
+    var d = try cuda.Driver.open();
+    defer d.close();
+    var ctx = try cuda.Context.init(&d, 0);
+    defer ctx.deinit();
+    var s = try cuda.Stream.init(&d, true);
+    defer s.deinit();
+    var module = try cuda.Module.load(&d, try std.Io.Dir.cwd().readFileAllocOptions(init.io, image, a, .limited(1 << 26), .@"16", null));
+    defer module.unload();
+    var log: [2048]u8 = undefined;
+    var glue = try cuda.Module.loadPtx(&d, glue_ptx, &log);
+    defer glue.unload();
+    var pool = try prompt.Arena.init(&d, 1 << 20);
+    defer pool.deinit();
+    var dr: Drafter = undefined;
+    dr.conditional = try ConditionalGraph.detect(&ctx) orelse return error.ConditionalGraphsUnavailable;
+    dr.decision = try module.function("tf_dfly_early_exit_kernel");
+    dr.choose = try glue.function("choose_token");
+    dr.prev = try pool.take(4 * 8);
+    dr.result = try pool.take(4 * 12);
+    dr.survival = try pool.take(4 * 8);
+    dr.gathered = try pool.take(steps_max * 2 * 4 * @sizeOf(ConditionalProbe.Top1));
+    dr.host_result = try cuda.HostBuffer.allocMapped(&d, 4 * steps_max * 12 + 5 * 4);
+    defer dr.host_result.free();
+    dr.step_result = try dr.host_result.device();
+    dr.graphs = .{ .gpa = a };
+    defer dr.graphs.deinit();
+    try dr.enableProfile(&d);
+    defer dr.profile.?.deinit();
+    dr.conf_a = 1.25;
+    dr.conf_b = -0.2;
+    dr.calibration_log = .{ .io = init.io, .file = null }; // enable raw readback
+    for ([_]EarlyExit.Mode{ .expected, .max }) |mode| {
+        dr.early_exit = .{ .mode = mode, .solo_p = 0.25, .batch_p = 0.25 };
+        for (1..5) |n| try (ConditionalProbe{ .s = s, .n = n, .dr = &dr }).check(init.io, null);
+        for (files) |path| {
+            const bytes = try std.Io.Dir.cwd().readFileAllocOptions(init.io, path, a, .limited(2 * 4 * steps_max * 16 + 1), .@"8", null);
+            if (bytes.len == 0 or bytes.len % (2 * steps_max * 16) != 0) return error.BadFixtureShape;
+            const p: ConditionalProbe = .{ .s = s, .n = bytes.len / (2 * steps_max * 16), .dr = &dr };
+            for ([_]f64{ 0.25, 1e-32 }) |threshold| {
+                dr.early_exit = .{ .mode = mode, .solo_p = threshold, .batch_p = threshold };
+                try p.check(init.io, std.mem.bytesAsSlice(ConditionalProbe.Top1, bytes));
+            }
+            const records = std.mem.bytesAsSlice(ConditionalProbe.Top1, bytes);
+            var max_abs: f64 = 0;
+            var dot: f64 = 0;
+            var norm_ref: f64 = 0;
+            var norm_got: f64 = 0;
+            for (0..p.n) |i| for (0..steps_max) |k| {
+                const left = records[2 * k * p.n + i];
+                const right = records[(2 * k + 1) * p.n + i];
+                const winner = if (right.maximum > left.maximum) right else left;
+                if (dr.drafts[i][k] != winner.id) return error.DFlyDecisionMismatch;
+                const peak: f64 = @max(left.lse, right.lse);
+                const ref = std.math.clamp(@exp(@as(f64, winner.maximum) - peak) /
+                    (@exp(@as(f64, left.lse) - peak) + @exp(@as(f64, right.lse) - peak)), 1e-6, 1 - 1e-6);
+                const got: f64 = dr.raw_probs[i][k];
+                max_abs = @max(max_abs, @abs(got - ref));
+                dot += ref * got;
+                norm_ref += ref * ref;
+                norm_got += got * got;
+            };
+            if (max_abs > 1e-6) return error.DFlyDecisionMismatch;
+            std.debug.print("top1={d}/{d} raw p vs binary64 max_abs={e} cosine={d:.16} ", .{ p.n * steps_max, p.n * steps_max, max_abs, dot / @sqrt(norm_ref * norm_got) });
+            std.debug.print("conditional vs segmented exact: {s} mode={s}\n", .{ path, @tagName(mode) });
+        }
+    }
+    std.debug.print("conditional vs segmented dynamic replay exact, n=1..4, stop=1..5, max/expected\n", .{});
+}
+
 pub fn fixtureMain(init: std.process.Init) !u8 {
     // Track A exercises empty, padded and full sparse lists.
     const cases = [_][2]usize{ .{ 1, 47 }, .{ 4, 47 }, .{ 2, 300 }, .{ 1, 2113 }, .{ 4, 2113 } };
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
+    if (args.len >= 3 and std.mem.eql(u8, args[1], "conditional")) {
+        try checkConditional(init, args[2], args[3..]);
+        return 0;
+    }
     if (args.len == 5 and std.mem.eql(u8, args[1], "kernels")) return if (try checkKernels(init, args[2], args[3], args[4])) 0 else 1;
     if ((args.len == 5 or args.len == 6) and std.mem.eql(u8, args[1], "w8a16")) return if (try checkW8A16(init, args[2], args[3], args[4], if (args.len == 6) args[5] else null)) 0 else 1;
     const usage = "tf-dsv41-dfly2-check w8a16 RANK0_SHARD FIXTURES W8A16_IMAGE [PROJECTION_ORACLE]\n" ++
+        "tf-dsv41-dfly2-check conditional DFLY2_IMAGE [TRACK_A_TOP1_RECORDS ...]\n" ++
         "tf-dsv41-dfly2-check kernels FIXTURES MXFP4_IMAGE DFLY2_IMAGE\n" ++
         "tf-dsv41-dfly2-check check CONFIG TP2_DIR FIXTURES\n" ++
         "tf-dsv41-dfly2-check replay FIXTURES TARGET_DIR TARGET_RANK_CACHE KIT_DIR RANK MASTER_IP PORT\n" ++
@@ -1774,6 +2162,7 @@ pub fn fixtureMain(init: std.process.Init) !u8 {
     }
     const engram_dir = init.environ_map.get("TF_DS_ENGRAM") orelse return error.NoEngramTables;
     const token_map = init.environ_map.get("TF_DS_TOKEN_MAP") orelse return error.NoTokenMap;
+    const rdma_devices = init.environ_map.get("TF_RDMA_DEVICES") orelse "";
     var driver = try cuda.Driver.open();
     defer driver.close();
     var ctx = try cuda.Context.init(&driver, 0);
@@ -1787,6 +2176,7 @@ pub fn fixtureMain(init: std.process.Init) !u8 {
         .aot_dir = init.environ_map.get("TENSORFOLD_CUDA_KERNELS"),
         .engram_dir = engram_dir,
         .token_map = token_map,
+        .rdma_devices = if (rdma_devices.len != 0) rdma_devices else null,
         .rank = try std.fmt.parseInt(u32, args[6], 10),
         .world = 2,
         .master = try @import("link.zig").parseIp(args[7]),
@@ -1996,4 +2386,16 @@ test "calibration stderr is borrowed and path logs append JSONL" {
     const got = try tmp.dir.readFileAlloc(io, "cal.jsonl", a, .limited(100));
     defer a.free(got);
     try std.testing.expectEqualStrings(line ++ line, got);
+}
+
+test "conditional sum cutoff matches rounded segmented mean at adjacent binary64 values" {
+    for ([_]f64{ std.math.floatTrueMin(f64), 1e-32, 0.14, 0.25, 0.83, 1.0 }) |threshold| {
+        const exit = try EarlyExit.init("expected", threshold, threshold);
+        for (1..draft.max_streams + 1) |n| {
+            const cutoff = exit.cutoff(n);
+            const rows: f64 = @floatFromInt(n);
+            try std.testing.expect(@as(f64, @bitCast(cutoff)) / rows >= threshold);
+            try std.testing.expect(@as(f64, @bitCast(cutoff - 1)) / rows < threshold);
+        }
+    }
 }

@@ -494,7 +494,8 @@ pub const Model = struct {
         if (sidecar) |cfg| {
             const path = try std.fs.path.join(a, &.{ dfly_dir, try std.fmt.allocPrint(a, "rank{d}.safetensors", .{o.rank}) });
             const w = try weights.loadDFly(&m.w, d, io, path, o.rank);
-            m.dfly = try dfly2.Drafter.init(&m.eng, &m.arena, cfg, w, o.streams, try readKit(a, io, o.kit_dir, "dsv41_mxfp4_moe.fatbin"), try readKit(a, io, o.kit_dir, "dsv41_dfly2.fatbin"));
+            m.dfly = try dfly2.Drafter.init(&m.eng, &m.arena, cfg, w, o.streams, try readDFlyFatbin(a, io, dfly_dir, o.kit_dir, "dsv41_mxfp4_moe.fatbin"), try readDFlyFatbin(a, io, dfly_dir, o.kit_dir, "dsv41_dfly2.fatbin"));
+            std.log.info("dfly2: rank {d} loaded from {s} (block_size={d}, top_k={d}, draft_ms={d:.2}, digest={x:0>16})", .{ o.rank, dfly_dir, DFlyConfig.block_size, cfg.draft_top_k, m.draft_ms, m.dfly_digest });
         }
         if (m.draft_kind == .dspark) {
             m.dpool = try draft.Pool.init(&m.eng, &m.arena, m.streams);
@@ -736,6 +737,13 @@ pub const Model = struct {
 
     fn readKit(a: std.mem.Allocator, io: std.Io, kit: []const u8, name: []const u8) ![]const u8 {
         return std.Io.Dir.cwd().readFileAllocOptions(io, try std.fs.path.join(a, &.{ kit, "cubins", name }), a, .limited(1 << 28), .@"16", null);
+    }
+
+    fn readDFlyFatbin(a: std.mem.Allocator, io: std.Io, dfly_dir: []const u8, kit: []const u8, name: []const u8) ![]const u8 {
+        return std.Io.Dir.cwd().readFileAllocOptions(io, try std.fs.path.join(a, &.{ dfly_dir, name }), a, .limited(1 << 28), .@"16", null) catch |err| switch (err) {
+            error.FileNotFound => readKit(a, io, kit, name),
+            else => err,
+        };
     }
 
     /// The link to the other rank (rank 0's to rank 1, rank 1's to rank 0).

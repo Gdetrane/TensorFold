@@ -4,13 +4,13 @@ import ctypes
 import hashlib
 import json
 import math
-from pathlib import Path
 import tempfile
+from pathlib import Path
 
 import torch
 import torch.nn.functional as F
-
 from dfly2_ref import BF, Weights, attention, draft_round, gated_read, mxfp4, swiglu
+from hc_mxfp4 import quantize_bf16, weight_key
 from inspect_checkpoint import DEFAULT_MODEL
 
 SCRATCH = Path("/home/giorgio/.gemini/antigravity-cli/brain/61570494-2c4c-473f-9ec5-f410d33ecbaf/scratch/dfly2")
@@ -75,6 +75,26 @@ def load_fixture(directory):
 def gate_stripes(w1, w3, stripe):
     """[row,Kbytes] x 2 -> [row,Kbytes/stripe,2,stripe] (B1 gate/up ABI)."""
     return torch.stack([x.reshape(x.size(0), -1, stripe) for x in (w1, w3)], dim=2)
+
+
+def hc_linear_fixture(w, root):
+    key = weight_key("gate_proj")
+    weight = w[key][:8]
+    n, k = weight.shape
+    codes, scales = quantize_bf16(raw_bytes(weight), weight.shape)
+    codes = torch.frombuffer(codes, dtype=torch.uint8).view(n, k // 2)
+    scales = torch.frombuffer(scales, dtype=torch.uint8).view(n, k // 32)
+    decoded = mxfp4(codes, scales)
+    x = torch.randn(4, k, generator=torch.Generator().manual_seed(SEED)).to(BF)
+    expected = F.linear(x.double(), decoded.double())
+    tensors = {"codes": codes, "scales": scales, "x": x,
+               "out_f32": expected.float(), "out_bf16": expected.to(BF)}
+    for tag, xx, ww in zip(("wh", "we"), x.chunk(2, 1), decoded.chunk(2, 1)):
+        tensors[tag + "_out_f32"] = F.linear(xx.double(), ww.double()).float()
+    write_fixture(root / "hc_linear_fixture", tensors, weight=key, rank=0, first_row=0,
+                  k=k, n=n, weight_max_abs=float((decoded - weight).abs().max()),
+                  weight_cosine=float(F.cosine_similarity(weight.flatten().double(),
+                                                          decoded.flatten().double(), dim=0)))
 
 
 def moe_fixture(w, root):
@@ -220,11 +240,13 @@ if __name__ == "__main__":
     parser.add_argument("--model", type=Path, default=DEFAULT_MODEL)
     parser.add_argument("--target", type=Path, default=TARGET)
     parser.add_argument("--out", type=Path, default=SCRATCH / "fixtures")
-    parser.add_argument("--kind", choices=("all", "moe", "attn", "e2e"), default="all")
+    parser.add_argument("--kind", choices=("all", "moe", "attn", "e2e", "hc-linear"), default="all")
     args = parser.parse_args()
     torch.set_num_threads(6)
     with torch.inference_mode():
         model = Weights.draft(args.model)
+        if args.kind in ("hc-linear", "all"):
+            hc_linear_fixture(model, args.out)
         if args.kind in ("moe", "all"):
             moe_fixture(model, args.out)
         if args.kind in ("attn", "all"):

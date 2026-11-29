@@ -1154,28 +1154,48 @@ const DFlyLoader = struct {
     }
 };
 
-pub fn loadDFly(owner: *Weights, d: *const cuda.Driver, io: std.Io, path: []const u8, rank: u32, prebatch: bool) !DFlyWeights {
-    return readDFly(owner.gpa, io, path, rank, owner, d, prebatch);
-}
+pub const DFlyShard = struct {
+    file: st.File,
+    split_wh_we: bool,
 
-pub fn checkDFly(gpa: std.mem.Allocator, io: std.Io, path: []const u8, rank: u32) !void {
-    _ = try readDFly(gpa, io, path, rank, null, null, false);
-}
+    pub fn open(gpa: std.mem.Allocator, io: std.Io, path: []const u8, rank: u32) !DFlyShard {
+        var file = try st.File.open(gpa, io, path);
+        errdefer file.close(io);
+        return .{ .split_wh_we = try splitLayout(gpa, file.map.memory[8..file.data], rank), .file = file };
+    }
+};
 
-fn readDFly(gpa: std.mem.Allocator, io: std.Io, path: []const u8, rank: u32, owner: ?*Weights, d: ?*const cuda.Driver, prebatch: bool) !DFlyWeights {
-    var file = try st.File.open(gpa, io, path);
-    defer file.close(io);
+fn splitLayout(gpa: std.mem.Allocator, json: []const u8, rank: u32) !bool {
     const Header = struct { __metadata__: struct { model: []const u8, tp_rank: []const u8, tp_size: []const u8, split_wh_we: []const u8 } };
-    var header = try std.json.parseFromSlice(Header, gpa, file.map.memory[8..file.data], .{ .ignore_unknown_fields = true });
+    var header = try std.json.parseFromSlice(Header, gpa, json, .{ .ignore_unknown_fields = true });
     defer header.deinit();
     const meta = header.value.__metadata__;
     if (rank >= 2 or !std.mem.eql(u8, meta.tp_rank, if (rank == 0) "0" else "1") or
         !std.mem.eql(u8, meta.tp_size, "2") or !std.mem.eql(u8, meta.model, "DFly2-B6")) return error.BadDFlyShard;
     const split_file = std.mem.eql(u8, meta.split_wh_we, "true");
     if (!split_file and !std.mem.eql(u8, meta.split_wh_we, "false")) return error.BadDFlyShard;
+    return split_file;
+}
+
+test "prebatch default comes from the validated rank shard header" {
+    const prefix = "{\"__metadata__\":{\"model\":\"DFly2-B6\",\"tp_rank\":\"1\",\"tp_size\":\"2\",\"split_wh_we\":";
+    const split = prefix ++ "\"true\"}}";
+    try std.testing.expect(try splitLayout(std.testing.allocator, split, 1));
+    try std.testing.expect(!try splitLayout(std.testing.allocator, prefix ++ "\"false\"}}", 1));
+    try std.testing.expectError(error.BadDFlyShard, splitLayout(std.testing.allocator, split, 0));
+    try std.testing.expectError(error.BadDFlyShard, splitLayout(std.testing.allocator, prefix ++ "\"1\"}}", 1));
+}
+
+pub fn checkDFly(gpa: std.mem.Allocator, io: std.Io, path: []const u8, rank: u32) !void {
+    var shard = try DFlyShard.open(gpa, io, path, rank);
+    defer shard.file.close(io);
+    _ = try loadDFly(&shard, null, null, false);
+}
+
+pub fn loadDFly(shard: *const DFlyShard, owner: ?*Weights, d: ?*const cuda.Driver, prebatch: bool) !DFlyWeights {
     const staging = try std.heap.page_allocator.alloc(u8, if (owner != null) 8 << 20 else 0);
     defer std.heap.page_allocator.free(staging);
-    const l: DFlyLoader = .{ .staging = staging, .file = &file, .owner = owner, .driver = d, .prefix = "model.", .prebatch = prebatch, .split_file = split_file };
+    const l: DFlyLoader = .{ .staging = staging, .file = &shard.file, .owner = owner, .driver = d, .prefix = "model.", .prebatch = prebatch, .split_file = shard.split_wh_we };
     var w: DFlyWeights = undefined;
     w.prebatch = prebatch;
     for (&w.layers, 0..) |*layer, j| {

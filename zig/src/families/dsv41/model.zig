@@ -234,6 +234,8 @@ pub const Model = struct {
         m.draft_fixed_ms = 0;
         var sidecar: ?DFlyConfig = null;
         var dfly_graphs = false;
+        var dfly_shard: ?weights.DFlyShard = null;
+        defer if (dfly_shard) |*sidecar_shard| sidecar_shard.file.close(io);
         var dfly_prebatch = false;
         var early_exit_p: f64 = 0;
         var dfly_side = false;
@@ -249,8 +251,9 @@ pub const Model = struct {
             sidecar = try DFlyConfig.parse(gpa, json);
             m.dfly_digest = std.hash.Wyhash.hash(@backingInt(DraftKind.dfly2), json);
             dfly_graphs = try envSwitch("TF_DS_DFLY2_GRAPHS", true);
-            // Split GEMMs can change BF16 rounding and the greedy draft. Opt in to compare.
-            dfly_prebatch = try envSwitch("TF_DS_DFLY2_PREBATCH", false);
+            const shard_path = try std.fs.path.join(a, &.{ dfly_dir, try std.fmt.allocPrint(a, "rank{d}.safetensors", .{o.rank}) });
+            dfly_shard = try weights.DFlyShard.open(gpa, io, shard_path, o.rank);
+            dfly_prebatch = try envSwitch("TF_DS_DFLY2_PREBATCH", dfly_shard.?.split_wh_we);
             early_exit_p = try envFloat("TF_DS_DFLY2_EARLY_EXIT_P", 0);
             if (early_exit_p < 0 or early_exit_p > 1) return error.BadDFlySetting;
             grouped_moe = try envSwitch("TF_DS_DFLY2_GROUPED_MOE", true);
@@ -511,8 +514,7 @@ pub const Model = struct {
         if (o.prefetch) try m.rd.usePrefetch(&m.eng);
         errdefer if (m.dfly) |*dr| dr.deinit();
         if (sidecar) |cfg| {
-            const path = try std.fs.path.join(a, &.{ dfly_dir, try std.fmt.allocPrint(a, "rank{d}.safetensors", .{o.rank}) });
-            const w = try weights.loadDFly(&m.w, d, io, path, o.rank, dfly_prebatch);
+            const w = try weights.loadDFly(&dfly_shard.?, &m.w, d, dfly_prebatch);
             m.dfly = try dfly2.Drafter.init(gpa, &m.eng, &m.arena, cfg, w, o.streams, early_exit_p, try readDFlyFatbin(a, io, dfly_dir, o.kit_dir, "dsv41_mxfp4_moe.fatbin"), try readDFlyFatbin(a, io, dfly_dir, o.kit_dir, "dsv41_dfly2.fatbin"));
             m.dfly.?.use_graphs = dfly_graphs;
             m.dfly.?.grouped_moe = grouped_moe;

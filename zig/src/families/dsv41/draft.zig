@@ -34,7 +34,8 @@ pub const max_streams = 16; // the most streams any stream setting (Model.stream
 pub const default_streams = 4;
 /// A pass's rows at most: every stream's block (four streams: 20). Past kernels.decode_rows() (16 rows: four streams) the MoE gate is a
 /// cuBLAS matmul with the plain routing and the attention one split (its pick list padded to 16 columns of -1).
-pub const max_rows = max_streams * 5; // every stream of the pool, a five-row block each
+pub const max_rows = max_streams * max_block;
+const dspark_rows = max_streams * 5;
 /// kernels.decode_rows(): the row-invariant decode kernels' rows at most.
 /// sparse_attn's pick list of a single-split call: padded with -1 to a multiple of 16 entries.
 const pick_pad = 16;
@@ -160,8 +161,8 @@ pub const Drafter = struct {
     topk: usize,
     slots_moe: usize, // the MoE's slots a row: top-k routed and the shared expert
     taps_w: usize, // the taps' row width: taps * D
-    // the pass's index rows (int64, max_rows a row: ids, positions, window positions, ring bases, zeros, -1), bidx
-    // [max_rows, n] (each row's stream's block rows; a single-split pass's padded to 16 columns of -1), wlo int64 [1] =
+    // the pass's index rows (int64, dspark_rows a row: ids, positions, window positions, ring bases, zeros, -1), bidx
+    // [dspark_rows, n] (each row's stream's block rows; a single-split pass's padded to 16 columns of -1), wlo int64 [1] =
     // 0 (Model._zero)
     rows: u64,
     bidx: u64,
@@ -211,12 +212,12 @@ pub const Drafter = struct {
     mg: u64, // fp32 [world, max_streams, 4]: a step's gathered bests
     out: u64, // int64 [max_streams, n + 1]: each stream's last token, then its drafts
     // the confidence head
-    embs: u64, // bf16 [max_rows, rank]: the Markov embedding rows of the tokens each step read
-    xcf: u64, // fp32 [max_rows, D]
-    ef: u64, // fp32 [max_rows, rank]
-    conf_in: u64, // fp32 [max_rows, D + rank]
+    embs: u64, // bf16 [dspark_rows, rank]: the Markov embedding rows of the tokens each step read
+    xcf: u64, // fp32 [dspark_rows, D]
+    ef: u64, // fp32 [dspark_rows, rank]
+    conf_in: u64, // fp32 [dspark_rows, D + rank]
     confw: u64, // fp32 [D + rank]: the head's weight widened (conf.float())
-    conf: u64, // fp32 [max_rows]
+    conf: u64, // fp32 [dspark_rows]
     // absorbs: the taps rows (one item's or the items' cat), main_proj's rows, main_x, each stage's wkv rows, the
     // keys' normed rows (kv_norm_rope's out, not read), positions and ring rows
     at: u64,
@@ -234,7 +235,7 @@ pub const Drafter = struct {
     drafts: [max_streams][max_block]i64 = undefined,
     confs: [max_streams][max_block]f32 = undefined,
 
-    /// Every buffer for passes of up to max_rows rows and absorbs of up to a ring of rows; the Markov loop's cached
+    /// Every buffer for passes of up to dspark_rows rows and absorbs of up to a ring of rows; the Markov loop's cached
     /// bias rows (Markov.fill, at load as served) for rank s.rank of s.world.
     pub fn init(e: *const Engine, a: *prompt.Arena, sp: plan.Split) !Drafter {
         const c = e.c;
@@ -243,7 +244,7 @@ pub const Drafter = struct {
         const d = c.hidden;
         const hc = c.hc;
         const hd = c.head_dim;
-        const R = max_rows;
+        const R = dspark_rows;
         const b0 = ds.blocks[0];
         const hl = b0.wq_b.n / hd; // the blocks' heads (TP2's on a 2D node too: TP2 inside the pair)
         var dr: Drafter = undefined;
@@ -359,7 +360,7 @@ pub const Drafter = struct {
     }
 
     fn row(dr: *const Drafter, i: usize) u64 {
-        return dr.rows + i * max_rows * 8;
+        return dr.rows + i * dspark_rows * 8;
     }
 
     /// Drafter.absorb into slot `slot`'s view: the target's taps rows of positions start .. start + n - 1 (bf16
@@ -439,22 +440,22 @@ pub const Drafter = struct {
         const N = tokens.len;
         const n = dr.n;
         const R = N * n;
-        if (N == 0 or N > max_streams or R > max_rows or q0.len != N or slots.len != N) return notPorted(@src());
+        if (N == 0 or N > max_streams or R > dspark_rows or q0.len != N or slots.len != N) return notPorted(@src());
         if (steps == 0 or steps > n) return error.BadDraftPass;
         // _body's index rows: ids [token, noise ...], positions q0 + j, window positions q0 - 1, ring bases
-        var hv: [6 * max_rows]i64 = @splat(0);
-        var hb: [max_rows * pick_pad]i64 = @splat(-1);
+        var hv: [6 * dspark_rows]i64 = @splat(0);
+        var hb: [dspark_rows * pick_pad]i64 = @splat(-1);
         const bw: usize = if (R > tri.decode_rows) pick_pad else n; // the pick list's columns
         for (0..N) |i| {
             if (slots[i] < 0 or slots[i] >= pool.slots) return error.BadSlot;
             for (0..n) |j| {
                 const r = i * n + j;
-                hv[0 * max_rows + r] = if (j == 0) tokens[i] else dr.noise;
-                hv[1 * max_rows + r] = q0[i] + @as(i64, @intCast(j));
-                hv[2 * max_rows + r] = q0[i] - 1;
-                hv[3 * max_rows + r] = slots[i] * @as(i64, @intCast(pool.ring));
-                hv[4 * max_rows + r] = 0;
-                hv[5 * max_rows + r] = -1;
+                hv[0 * dspark_rows + r] = if (j == 0) tokens[i] else dr.noise;
+                hv[1 * dspark_rows + r] = q0[i] + @as(i64, @intCast(j));
+                hv[2 * dspark_rows + r] = q0[i] - 1;
+                hv[3 * dspark_rows + r] = slots[i] * @as(i64, @intCast(pool.ring));
+                hv[4 * dspark_rows + r] = 0;
+                hv[5 * dspark_rows + r] = -1;
                 for (0..n) |k| hb[r * bw + k] = @intCast(i * n + k);
             }
         }

@@ -21,6 +21,7 @@ pub const Api = struct {
     cublasSetStream_v2: *const fn (Handle, cuda.abi.Stream) callconv(.c) S,
     cublasSetWorkspace_v2: *const fn (Handle, D, usize) callconv(.c) S,
     cublasSetMathMode: *const fn (Handle, c_int) callconv(.c) S,
+    cublasSaxpy_v2: *const fn (Handle, c_int, *const f32, D, c_int, D, c_int) callconv(.c) S,
     cublasSgemm_v2: *const fn (Handle, Op, Op, c_int, c_int, c_int, *const f32, D, c_int, D, c_int, *const f32, D, c_int) callconv(.c) S,
     cublasGemmEx: *const fn (Handle, Op, Op, c_int, c_int, c_int, *const anyopaque, D, c_int, c_int, D, c_int, c_int, *const anyopaque, D, c_int, c_int, c_int, c_int) callconv(.c) S,
 };
@@ -71,6 +72,20 @@ pub const Blas = struct {
         const zero: f32 = 0;
         const bf16_type: c_int = 14; // CUDA_R_16BF
         try b.check(b.api.cublasGemmEx(b.handle, .t, .n, @intCast(n), @intCast(rows), @intCast(k), &one, w, bf16_type, @intCast(k), x, bf16_type, @intCast(k), &zero, out, bf16_type, @intCast(n), 68, 99));
+    }
+
+    pub fn addF32(b: *const Blas, x: u64, y: u64, count: usize) Error!void {
+        const one: f32 = 1;
+        try b.check(b.api.cublasSaxpy_v2(b.handle, @intCast(count), &one, x, 1, y, 1));
+    }
+
+    /// TP2 partial, with the accumulator written directly to fp32 before the rank sum.
+    pub fn linearBf16ToF32(b: *const Blas, x: u64, w: u64, out: u64, rows: usize, k: usize, n: usize) Error!void {
+        const one: f32 = 1;
+        const zero: f32 = 0;
+        const bf16_type: c_int = 14;
+        const f32_type: c_int = 0;
+        try b.check(b.api.cublasGemmEx(b.handle, .t, .n, @intCast(n), @intCast(rows), @intCast(k), &one, w, bf16_type, @intCast(k), x, bf16_type, @intCast(k), &zero, out, f32_type, @intCast(n), 68, 99));
     }
 
     /// Row-major out fp32 [rows, n] = alpha * x fp16 [rows, k] @ w fp16 [n, k]^T via TensorOp (CUDA_R_16F -> CUDA_R_32F).

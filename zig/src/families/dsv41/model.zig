@@ -524,7 +524,7 @@ pub const Model = struct {
             if (o.rank == 0 and try envSwitch("TF_DS_DFLY2_PROFILE", false)) try m.dfly.?.enableProfile(d);
             if (dfly_side) try m.dfly.?.enableSide(&m.eng, &m.arena);
             if (o.rank == 0) if (std.c.getenv("TF_DS_DFLY2_CAL_LOG")) |log_path| {
-                m.dfly.?.cal_file = try dfly2.CalibrationLog.open(io, log_path);
+                m.dfly.?.calibration_log = try dfly2.CalibrationLog.open(io, log_path);
             };
             m.dfly.?.confidence = try envSwitch("TF_DS_DFLY2_CONF", true);
             m.dfly.?.conf_a = try envFloat("TF_DS_DFLY2_CONF_A", 1);

@@ -532,7 +532,7 @@ pub const Drafter = struct {
     confs: [draft.max_streams][steps_max]f32 = undefined,
     early_exit: EarlyExit = .{},
     counts: [draft.max_streams]usize = undefined,
-    cal_file: ?CalibrationLog = null,
+    calibration_log: ?CalibrationLog = null,
     raw_probs: [draft.max_streams][steps_max]f32 = undefined,
     confidence: bool = true,
     conf_a: f64 = 1,
@@ -631,7 +631,7 @@ pub const Drafter = struct {
     pub fn deinit(dr: *Drafter) void {
         dr.graphs.deinit();
         if (dr.profile) |*p| p.deinit();
-        if (dr.cal_file) |log| log.file.close(log.io);
+        if (dr.calibration_log) |log| log.close();
         if (dr.side) |*side| {
             side.blas.close();
             side.sync.deinit();
@@ -1005,7 +1005,7 @@ pub const Drafter = struct {
             const count = n * steps;
             const ids = std.mem.bytesAsSlice(i64, host[0 .. count * 8]);
             const probs = std.mem.bytesAsSlice(f32, host[count * 8 ..][0 .. count * 4]);
-            if (dr.cal_file != null) for (0..n) |i| {
+            if (dr.calibration_log != null) for (0..n) |i| {
                 @memcpy(dr.raw_probs[i][0..steps], probs[i * steps ..][0..steps]);
             };
             @memset(dr.counts[0..n], steps);
@@ -1016,7 +1016,7 @@ pub const Drafter = struct {
 
     // Rank order is fixed by gatherF32. Only raw gathered p_1 controls collectives.
     fn recordStep(dr: *Drafter, survival: []f64, ids: []align(1) const i64, probs: []align(1) const f32, k: usize) bool {
-        if (dr.cal_file != null) for (probs, 0..) |raw, i| {
+        if (dr.calibration_log != null) for (probs, 0..) |raw, i| {
             dr.raw_probs[i][k] = raw;
         };
         const threshold = dr.early_exit.threshold(survival.len);
@@ -1041,13 +1041,23 @@ pub const Drafter = struct {
 
 pub const CalibrationLog = struct {
     io: std.Io,
-    file: std.Io.File,
+    file: ?std.Io.File, // null writes the same JSONL to the rank's stderr
     rounds: u64 = 0,
 
     pub fn open(io: std.Io, path: [*:0]const u8) !CalibrationLog {
+        if (std.mem.eql(u8, std.mem.span(path), "stderr")) return .{ .io = io, .file = null };
         const fd = std.c.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true }, @as(c_uint, 0o600));
         if (fd < 0) return error.OpenCalibrationLog;
         return .{ .io = io, .file = .{ .handle = fd, .flags = .{ .nonblocking = false } } };
+    }
+
+    pub fn write(log: CalibrationLog, bytes: []const u8) !void {
+        const dest = log.file orelse std.Io.File.stderr();
+        try dest.writeStreamingAll(log.io, bytes);
+    }
+
+    pub fn close(log: CalibrationLog) void {
+        if (log.file) |file| file.close(log.io);
     }
 
     // A later label is conditional on all earlier proposals matching. A pruned
@@ -1351,7 +1361,7 @@ fn checkGraphPieces(comptime rows: usize, c: *Component, kernels: *const mx.Kern
     dr.conf_a = 1;
     dr.conf_b = 0;
     dr.probe = null;
-    dr.cal_file = null;
+    dr.calibration_log = null;
     try dr.enableProfile(d);
     defer dr.profile.?.deinit();
     var graphs: DFlyPassGraphs = .{ .gpa = c.f.a };
@@ -1821,7 +1831,7 @@ test "TP2 exit rules preserve exact target prefixes when batch and solo draft le
         const tokens = [_]i64{ 10, 11, 12, 13 };
         for (&ranks, 0..) |*dr, rank| {
             dr.early_exit = .{ .mode = mode, .solo_p = 0.25, .batch_p = 0.25 };
-            dr.cal_file = null;
+            dr.calibration_log = null;
             dr.conf_a = 1;
             dr.conf_b = @floatFromInt(rank); // a local Platt setting cannot influence a collective
             dr.confs = @splat(@splat(0));
@@ -1882,7 +1892,7 @@ test "expected and mean stop TP2 together on the full batch survival" {
         var survival: [2][4]f64 = @splat(@splat(1));
         for (&ranks, 0..) |*dr, rank| {
             dr.early_exit = exit;
-            dr.cal_file = null;
+            dr.calibration_log = null;
             dr.conf_a = 1;
             dr.conf_b = @floatFromInt(rank);
             dr.counts = @splat(0);
@@ -1905,4 +1915,28 @@ test "expected and mean stop TP2 together on the full batch survival" {
     }) |other| try std.testing.expect(default.digest(7) != other.digest(7));
     try std.testing.expectError(error.BadDFlySetting, EarlyExit.init("median", 0, 0));
     try std.testing.expectError(error.BadDFlySetting, EarlyExit.init(null, 0, 1.01));
+}
+
+test "calibration stderr is borrowed and path logs append JSONL" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const stderr = try CalibrationLog.open(io, "stderr");
+    try std.testing.expect(stderr.file == null);
+    stderr.close();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    const path = try std.fmt.allocPrintSentinel(a, "{s}/cal.jsonl", .{dir}, 0);
+    defer a.free(path);
+    const line = "{\"accepted\":1}\n";
+    for (0..2) |_| {
+        const log = try CalibrationLog.open(io, path);
+        defer log.close();
+        try log.write(line);
+    }
+    const got = try tmp.dir.readFileAlloc(io, "cal.jsonl", a, .limited(100));
+    defer a.free(got);
+    try std.testing.expectEqualStrings(line ++ line, got);
 }

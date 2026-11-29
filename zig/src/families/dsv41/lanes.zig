@@ -961,7 +961,7 @@ pub const Lanes = struct {
         // the rows this stream writes are no other kept state's
         if (parted == null) self.staleOver(if (kept != null and !moved) base + kept.?.at else base, base + size, kept);
         try self.streams.put(gpa, s, .{ .slot = slot, .base = base, .end = base + size, .id = if (parted) |pp| pp.id else 0, .part = if (parted) |pp| pp.part else 0, .gen = if (parted) |pp| pp.gen else 0 });
-        if (m.dfly) |*dr| if (dr.cal_file != null) {
+        if (m.dfly) |*dr| if (dr.calibration_log != null) {
             self.streams.getPtr(s).?.prompt_hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(ids));
         };
         self.used[slot] = true;
@@ -1128,17 +1128,17 @@ pub const Lanes = struct {
             @memcpy(o.drafts[w.held..][0..w.tokens.len], w.tokens);
             l.nheld = 0;
         }
-        if (m.dfly) |*dr| if (dr.cal_file) |*log| {
+        if (m.dfly) |*dr| if (dr.calibration_log) |*log| {
             log.rounds += 1;
             for (windows, out) |w, o| {
                 if (w.held == 0) continue;
                 const l = self.streams.getPtr(w.stream).?;
                 var buf: [1024]u8 = undefined;
                 const bytes = try dfly2.CalibrationLog.decisions(&buf, log.rounds, l.prompt_hash, l.raw_probs[0..w.held], o.drafts[0..w.held], o.sampled[0..w.held]);
-                log.file.writeStreamingAll(log.io, bytes) catch |err| {
+                log.write(bytes) catch |err| {
                     std.log.err("DFly2 calibration write failed ({s}); logging stopped", .{@errorName(err)});
-                    log.file.close(log.io);
-                    dr.cal_file = null;
+                    log.close();
+                    dr.calibration_log = null;
                     break;
                 };
             }
@@ -1229,7 +1229,7 @@ pub const Lanes = struct {
         }
         for (asked[0..n], depths[0..n], 0..) |l, requested, i| {
             const k = if (m.dfly) |*dr| @min(requested, dr.counts[i]) else requested;
-            if (m.dfly) |*dr| if (dr.cal_file != null) {
+            if (m.dfly) |*dr| if (dr.calibration_log != null) {
                 @memcpy(l.raw_probs[0..k], dr.raw_probs[i][0..k]);
             };
             for (0..k) |j| {

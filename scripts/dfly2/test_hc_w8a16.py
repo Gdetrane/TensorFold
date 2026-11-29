@@ -1,4 +1,6 @@
 """W8A16 byte format, TP2 layout and reference quantization tests."""
+import csv
+import io
 import json
 import math
 import os
@@ -6,14 +8,13 @@ import struct
 import subprocess
 import tempfile
 import unittest
-from itertools import product
 from pathlib import Path
 from unittest.mock import patch
 
 import torch
 import repack_dfly2 as repacker
 from dump_fixtures import SCRATCH, load_fixture, raw_bytes
-from hc_w8a16 import BACKBONE_KEYS, HC_KEYS, pack_int8, reconstructed
+from hc_w8a16 import BACKBONE_KEYS, FLIP_FIELDS, HC_KEYS, TeacherEmbeddings, pack_int8, paired_decisions, reconstructed
 from inspect_checkpoint import DEFAULT_MODEL, Entry, checkpoint, shard_entries
 
 
@@ -90,20 +91,57 @@ class W8A16Tests(unittest.TestCase):
 
             size = sum(2*math.prod(repacker.local_shape(e.shape, repacker.shard_axis(key)))
                        for key, e in entries.items())
-            with patch.object(repacker, "layout", dense), patch.object(repacker, "RANK_BYTES", size):
+            with (patch.object(repacker, "layout", dense), patch.object(repacker, "RANK_BYTES", size),
+                  patch.object(repacker, "checkpoint", return_value=entries)):
                 for scope in ("none", "hc", "all"):
                     keys = set({"none": (), "hc": HC_KEYS, "all": HC_KEYS + BACKBONE_KEYS}[scope])
                     for group in ((0, 32, 128) if keys else (0,)):
                         truth = {k: reconstructed(source[k], group, False) if k in keys else source[k]
                                  for k in names}
-                        for split, rank in product((False, True), (0, 1)):
-                            path = base / f"{scope}-{group}-{split}-{rank}.safetensors"
-                            repacker.write_rank(path, entries, rank, split, quant_w8a16=scope, group=group)
-                            self.check_rank(path, scope, group, split, rank, keys, truth)
+                        tag = f"g{group}" if group else "row"
+                        mode = f"{scope}_{tag}" if keys else "none"
+                        for split in (False, True):
+                            out = base / f"{mode}-{split}"
+                            repacker.repack(base, out, split_wh_we=split, quant_w8a16=mode)
+                            for rank in (0, 1):
+                                self.check_rank(out / f"rank{rank}.safetensors", scope, group, split, rank, keys, truth)
 
     def test_conflicting_encodings(self):
         with self.assertRaisesRegex(ValueError, "overlapping"):
             repacker.repack(None, None, quant_hc="mxfp4", quant_w8a16="hc")
+        with self.assertRaisesRegex(ValueError, "conflicts"):
+            repacker.repack(None, None, quant_w8a16="hc_g32", group=128)
+        for scope in ("hc", "all"):
+            self.assertEqual(repacker.w8_layout(scope, None), (scope, 128))
+            for group in (0, 32, 128):
+                self.assertEqual(repacker.w8_layout(scope, group), (scope, group))
+
+    def test_teacher_replaces_only_reached_predecessors(self):
+        embedding = torch.arange(100)
+        tokens = torch.tensor([[11, 12, 13, 14, 15], [16, 17, 18, 19, 20]])
+        teacher = TeacherEmbeddings(embedding, tokens)
+        candidate = torch.tensor([[1, 1, 81, 82, 83, 84], [2, 2, 91, 92, 93, 94]])
+        for step in range(5):
+            expected = candidate[:, :1].expand_as(candidate).clone()
+            expected[:, 2:2+step] = tokens[:, :step]
+            self.assertTrue(torch.equal(teacher[candidate], expected))
+
+    def test_flip_margins_include_ties_and_different_histories(self):
+        gold = torch.tensor([[[4., 4., 0.], [5., 3., 1.]]])
+        ar = torch.tensor([[[3., 4., 0.], [1., 2., 4.]]])
+        forced = torch.tensor([[[3., 4., 0.], [5., 3., 1.]]])
+        buffer = io.StringIO()
+        writer = csv.DictWriter(buffer, FLIP_FIELDS, delimiter="\t")
+        writer.writeheader()
+        matched = paired_decisions(writer, "hc_g128", "case", gold, gold.argmax(-1),
+                                   dict(logits=ar, draft_tokens=ar.argmax(-1), teacher_logits=forced))
+        self.assertEqual(matched, 1)
+        rows = list(csv.DictReader(io.StringIO(buffer.getvalue()), delimiter="\t"))
+        self.assertEqual([row["history"] for row in rows], ["autoregressive", "autoregressive", "teacher_forced"])
+        self.assertEqual([row["same_prefix"] for row in rows], ["True", "False", "True"])
+        self.assertEqual([float(row["bf16_top2_margin"]) for row in rows], [0., 2., 0.])
+        self.assertEqual([float(row["bf16_pair_margin"]) for row in rows], [0., 4., 0.])
+        self.assertEqual([float(row["candidate_pair_margin"]) for row in rows], [1., 3., 1.])
 
     @unittest.skipUnless(os.environ.get("W8A16_TEST_BIN"), "set W8A16_TEST_BIN for the real CUDA projection")
     def test_real_cuda_projection(self):

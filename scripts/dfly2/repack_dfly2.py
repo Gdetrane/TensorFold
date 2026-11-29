@@ -15,6 +15,19 @@ SPLIT_PROJECTIONS = ("gate_proj.weight", "up_proj.weight", "attention.q_in.weigh
                      "attention.kv_in.weight", "attention.block_gate.weight")
 CORR = "model.hidden_correction."
 RANK_BYTES = 4_529_862_920
+W8_FORMATS = {f"{scope}_{tag}": (scope, group)
+              for scope in ("hc", "all") for tag, group in (("row", 0), ("g32", 32), ("g128", 128))}
+
+
+def w8_layout(mode, group):
+    if mode in W8_FORMATS:
+        scope, named_group = W8_FORMATS[mode]
+        if group is not None and group != named_group:
+            raise ValueError(f"--quant-w8a16 {mode} conflicts with --w8a16-group {group}")
+        return scope, named_group
+    if mode not in ("none", "hc", "all") or group not in (None, 0, 32, 128):
+        raise ValueError("invalid W8A16 scope or group size")
+    return mode, 128 if group is None else group
 
 
 def shard_axis(key):
@@ -182,9 +195,8 @@ def write_rank(path, entries, rank, split_wh_we, matrices=(), dry_run=False,
 
 
 def repack(model, out, split_wh_we=False, quant_hc="bf16", hc_matrices=None, dry_run=False,
-           quant_w8a16="none", group=128):
-    if quant_w8a16 not in ("none", "hc", "all") or group not in (0, 32, 128):
-        raise ValueError("invalid W8A16 scope or group size")
+           quant_w8a16="none", group=None):
+    quant_w8a16, group = w8_layout(quant_w8a16, group)
     if quant_w8a16 != "none" and quant_hc == "mxfp4":
         raise ValueError("MXFP4 and W8A16 select overlapping correction matrices")
     if quant_hc not in ("bf16", "mxfp4"):
@@ -223,10 +235,10 @@ if __name__ == "__main__":
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--split-wh-we", action="store_true")
     parser.add_argument("--quant-hc", choices=("mxfp4", "bf16"), default="bf16")
-    parser.add_argument("--quant-w8a16", choices=("none", "hc", "all"), default="none",
+    parser.add_argument("--quant-w8a16", choices=("none", "hc", "all", *W8_FORMATS), default="none",
                         help="experimental INT8 dense projections with FP32 scales")
-    parser.add_argument("--w8a16-group", type=int, choices=(0, 32, 128), default=128,
-                        help="INT8 weights per scale (0 uses one scale per original row)")
+    parser.add_argument("--w8a16-group", type=int, choices=(0, 32, 128),
+                        help="group size for hc/all (default 128, 0 uses one scale per original row)")
     parser.add_argument("--hc-matrices", nargs="+", choices=HC, help="select MXFP4 projections (default: all eight)")
     parser.add_argument("--dry-run", action="store_true", help="validate both layouts without writing shards")
     args = parser.parse_args()

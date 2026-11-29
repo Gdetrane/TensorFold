@@ -1,5 +1,6 @@
 """Measure serial draft agreement with F32-scaled INT8 and E4M3 dense weights."""
 import argparse
+import csv
 import json
 import struct
 from bisect import bisect_left, bisect_right
@@ -76,7 +77,25 @@ def reconstructed(matrix, group, fp8, bf16_scale=False):
     return result
 
 
-def replay(weights, target, fx, *, backbone):
+class TeacherEmbeddings:
+    """Look up the anchor and only the BF16 predecessors reached at this step."""
+
+    def __init__(self, embedding, tokens):
+        self.embedding = embedding
+        self.tokens = tokens
+        self.step = 0
+
+    def __getitem__(self, previous):
+        if previous.shape != (self.tokens.shape[0], self.tokens.shape[1] + 1) or self.step >= self.tokens.shape[1]:
+            raise ValueError("unexpected correction embedding lookup")
+        ids = previous[:, :1].expand_as(previous).clone()
+        # Slot 0 and the predecessor for step 0 both contain the anchor.
+        ids[:, 2:2+self.step] = self.tokens[:, :self.step]
+        self.step += 1
+        return self.embedding[ids]
+
+
+def replay(weights, target, fx, *, backbone, paired=False):
     """Only the selected matmuls use F32 dequantized weights and BF16 epilogues."""
     import torch
     import dfly2_ref as ref
@@ -99,25 +118,74 @@ def replay(weights, target, fx, *, backbone):
     with QuantizedMatmul():
         if backbone:
             inputs = (fx[k] for k in ("anchor_ids", "anchor_pos", "prev_hidden", "rings", "plane", "indices"))
-            return ref.draft_round(weights, target, *inputs, logits=True)
-        return ref.correction_round(weights, target, *ref.replay_inputs(weights, target, fx), logits=True)
+            probes, cs, ctx = ref.backbone_round(weights, target, *inputs)
+            args = fx["anchor_ids"], probes["final_norm"], cs, ctx
+        else:
+            args = ref.replay_inputs(weights, target, fx)
+        result = ref.correction_round(weights, target, *args, logits=True)
+        if backbone:
+            result.update(probes)
+        if paired:
+            teacher = TeacherEmbeddings(target["embed.weight"], fx["draft_tokens"])
+            forced_target = {"embed.weight": teacher, "head.weight": target["head.weight"]}
+            forced = ref.correction_round(weights, forced_target, *args, logits=True)
+            if teacher.step != fx["draft_tokens"].size(1):
+                raise ValueError("incomplete teacher-forced replay")
+            result["teacher_logits"] = forced["logits"]
+        return result
 
 
-def sweep(model, target_dir, fixture_root, bf16_scales=False):
+FLIP_FIELDS = ("mode", "case", "stream", "step", "history", "same_prefix", "bf16_id", "candidate_id",
+               "bf16_top2_margin", "candidate_top2_margin", "bf16_pair_margin", "candidate_pair_margin")
+
+
+def paired_decisions(writer, mode, case, gold, reference_ids, result):
+    import torch
+    ar = result["draft_tokens"]
+    forced_logits = result["teacher_logits"]
+    forced = forced_logits.argmax(-1)
+    prefix = torch.ones_like(ar, dtype=torch.bool)
+    prefix[:, 1:] = (ar == reference_ids)[:, :-1].long().cumprod(1).bool()
+    if not torch.equal(result["logits"][prefix], forced_logits[prefix]):
+        raise ValueError(f"{mode} {case}: different logits for identical histories")
+    for history, ids, logits in (("autoregressive", ar, result["logits"]),
+                                 ("teacher_forced", forced, forced_logits)):
+        for stream, step in (ids != reference_ids).nonzero().tolist():
+            a, b = int(reference_ids[stream, step]), int(ids[stream, step])
+            ref, cand = gold[stream, step].double(), logits[stream, step].double()
+            ref_top = ref.topk(2).values
+            cand_top = cand.topk(2).values
+            writer.writerow(dict(mode=mode, case=case, stream=stream, step=step, history=history,
+                                 same_prefix=history == "teacher_forced" or bool(prefix[stream, step]),
+                                 bf16_id=a, candidate_id=b,
+                                 bf16_top2_margin=float(ref_top[0] - ref_top[1]),
+                                 candidate_top2_margin=float(cand_top[0] - cand_top[1]),
+                                 bf16_pair_margin=float(ref[a] - ref[b]),
+                                 candidate_pair_margin=float(cand[b] - cand[a])))
+    return int((forced == reference_ids).sum())
+
+
+def sweep(model, target_dir, fixture_root, bf16_scales=False, flip_file=None):
     import torch
     from dfly2_ref import Weights
     from dump_fixtures import E2E_CASES, load_fixture, target_weights
 
     weights = Weights.draft(model)
     target = target_weights(target_dir)
+    writer = None
+    if flip_file is not None:
+        writer = csv.DictWriter(flip_file, FLIP_FIELDS, delimiter="\t")
+        writer.writeheader()
     cases = []
     for b, length in E2E_CASES:
         fx = load_fixture(fixture_root / f"B{b}_L{length}")
-        gold = replay(weights, target, fx, backbone=True)
+        gold = replay(weights, target, fx, backbone=True, paired=writer is not None)
+        if writer is not None and not torch.equal(gold["teacher_logits"], gold["logits"]):
+            raise ValueError(f"BF16 teacher-forced logits differ for B{b}_L{length}")
         for name in ("final_norm", "draft_tokens"):
             if not torch.equal(gold[name], fx[name]):
                 raise ValueError(f"BF16 oracle differs from stored {name} for B{b}_L{length}")
-        cases.append((fx, gold["logits"].double()))
+        cases.append((f"B{b}_L{length}", fx, gold["logits"].double()))
 
     for fp8, group in ((False, 0), (False, 128), (False, 32), (True, 32)):
         if bf16_scales and (not group or fp8):
@@ -125,11 +193,17 @@ def sweep(model, target_dir, fixture_root, bf16_scales=False):
         changed = {}
         for scope, keys in (("hc_only", HC_KEYS), ("hc_plus_backbone", BACKBONE_KEYS)):
             changed.update((key, reconstructed(weights[key], group, fp8, bf16_scales)) for key in keys)
-            matched = total = 0
+            matched = teacher_matched = total = 0
             worst_cos = 1.
             max_abs = 0.
-            for fx, gold in cases:
-                result = replay(ChainMap(changed, weights), target, fx, backbone=scope == "hc_plus_backbone")
+            mode = ("hc" if scope == "hc_only" else "all") + ("_g" + str(group) if group else "_row")
+            if fp8:
+                mode += "_e4m3"
+            for case, fx, gold in cases:
+                result = replay(ChainMap(changed, weights), target, fx, backbone=scope == "hc_plus_backbone",
+                                paired=writer is not None)
+                if writer is not None:
+                    teacher_matched += paired_decisions(writer, mode, case, gold, fx["draft_tokens"], result)
                 actual = result["logits"].double()
                 matched += int((result["draft_tokens"] == fx["draft_tokens"]).sum())
                 total += fx["draft_tokens"].numel()
@@ -137,7 +211,10 @@ def sweep(model, target_dir, fixture_root, bf16_scales=False):
                 max_abs = max(max_abs, float((actual - gold).abs().max()))
             print(json.dumps(dict(format="e4m3" if fp8 else "int8", scale="bf16" if bf16_scales else "f32",
                                   group=group, scope=scope,
-                                  matched=matched, total=total, worst_cos=worst_cos, max_abs=max_abs)), flush=True)
+                                  matched=matched, total=total, worst_cos=worst_cos, max_abs=max_abs,
+                                  **(dict(mode=mode, teacher_matched=teacher_matched) if writer else {}))), flush=True)
+            if flip_file is not None:
+                flip_file.flush()
 
 
 if __name__ == "__main__":
@@ -148,7 +225,12 @@ if __name__ == "__main__":
     parser.add_argument("--target", type=Path, default=TARGET)
     parser.add_argument("--fixtures", type=Path, default=SCRATCH / "fixtures" / "dfly2_e2e_fixture")
     parser.add_argument("--bf16-scales", action="store_true", help="investigate rounded scales (grouped INT8 only)")
+    parser.add_argument("--flip-report", type=Path, help="compare both histories and write every flipped decision as TSV")
     args = parser.parse_args()
     torch.set_num_threads(6)
     with torch.inference_mode():
-        sweep(args.model, args.target, args.fixtures, args.bf16_scales)
+        if args.flip_report:
+            with args.flip_report.open("x", newline="") as f:
+                sweep(args.model, args.target, args.fixtures, args.bf16_scales, f)
+        else:
+            sweep(args.model, args.target, args.fixtures, args.bf16_scales)

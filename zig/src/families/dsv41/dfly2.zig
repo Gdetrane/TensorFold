@@ -262,7 +262,7 @@ pub const Probe = struct {
 };
 
 const DFlyPassGraphs = struct {
-    const Key = struct { streams: u32, steps: u32, shard_mode: u8 };
+    const Key = struct { streams: u32, steps: u32, segment: u8, shard_mode: u8 };
     gpa: std.mem.Allocator,
     map: std.AutoHashMapUnmanaged(Key, cuda.graph.Exec) = .empty,
 
@@ -272,23 +272,22 @@ const DFlyPassGraphs = struct {
         g.map.deinit(g.gpa);
     }
 
-    fn run(g: *DFlyPassGraphs, dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, cs: *const prompt.Caches, rings: []const u64, n: usize, steps: usize) !void {
-        const key: Key = .{ .streams = @intCast(n), .steps = @intCast(steps), .shard_mode = if (e.kv) |kv| @backingInt(kv.mode) else 0 };
-        if (g.map.getPtr(key)) |exec| return exec.launchOn(e.s);
+    fn run(g: *DFlyPassGraphs, stream: cuda.Stream, key: Key, comptime emit: anytype, args: anytype) !void {
+        if (g.map.getPtr(key)) |exec| return exec.launchOn(stream);
         try g.map.ensureUnusedCapacity(g.gpa, 1);
-        try cuda.graph.beginCapture(e.s, .thread_local);
-        dr.body(e, ch, cs, rings, n, steps) catch |err| {
-            if (cuda.graph.endCapture(e.s)) |captured| {
+        try cuda.graph.beginCapture(stream, .thread_local);
+        @call(.auto, emit, args) catch |err| {
+            if (cuda.graph.endCapture(stream)) |captured| {
                 var graph = captured;
                 graph.deinit();
             } else |_| {}
             return err;
         };
-        var graph = try cuda.graph.endCapture(e.s);
+        var graph = try cuda.graph.endCapture(stream);
         defer graph.deinit();
         var exec = try graph.instantiate();
         errdefer exec.deinit();
-        try exec.launchOn(e.s);
+        try exec.launchOn(stream);
         g.map.putAssumeCapacity(key, exec);
     }
 };
@@ -353,6 +352,7 @@ pub const Drafter = struct {
     best: u64,
     gathered: u64,
     result: u64,
+    step_result: u64, // device alias of the pinned host readback for segmented graphs
     positions: u64,
     prev: u64,
     alive: u64,
@@ -374,12 +374,14 @@ pub const Drafter = struct {
     slots: usize,
     drafts: [draft.max_streams][steps_max]i64 = undefined,
     confs: [draft.max_streams][steps_max]f32 = undefined,
+    early_exit_p: f64 = 0,
+    counts: [draft.max_streams]usize = undefined,
     confidence: bool = true,
     conf_a: f64 = 1,
     conf_b: f64 = 0,
     probe: ?Probe = null,
 
-    pub fn init(gpa: std.mem.Allocator, e: *const Engine, a: *prompt.Arena, cfg: C, w: weights.DFlyWeights, slots: usize, moe_image: []const u8, attn_image: []const u8) !Drafter {
+    pub fn init(gpa: std.mem.Allocator, e: *const Engine, a: *prompt.Arena, cfg: C, w: weights.DFlyWeights, slots: usize, early_exit_p: f64, moe_image: []const u8, attn_image: []const u8) !Drafter {
         var k = try mx.Kernels.load(e.d, moe_image, attn_image);
         errdefer k.unload();
         var log: [2048]u8 = undefined;
@@ -404,7 +406,7 @@ pub const Drafter = struct {
         var host_inputs = try cuda.HostBuffer.alloc(e.d, @typeInfo(Coord).@"enum".field_names.len * r * 8);
         errdefer host_inputs.free();
         @memset(host_inputs.bytes, 0);
-        var host_result = try cuda.HostBuffer.alloc(e.d, slots * steps_max * 12);
+        var host_result = if (early_exit_p > 0) try cuda.HostBuffer.allocMapped(e.d, slots * steps_max * 12) else try cuda.HostBuffer.alloc(e.d, slots * steps_max * 12);
         errdefer host_result.free();
         return .{
             .cfg = cfg,
@@ -440,6 +442,8 @@ pub const Drafter = struct {
             .positions = try a.take(host_inputs.bytes.len),
             .host_inputs = host_inputs,
             .host_result = host_result,
+            .step_result = if (early_exit_p > 0) try host_result.device() else 0,
+            .early_exit_p = early_exit_p,
             .graphs = .{ .gpa = gpa },
             .snapshots = try a.take(slots * snapshot_bytes),
             .vl_logits = try a.take(slots * 128 * 4),
@@ -659,10 +663,10 @@ pub const Drafter = struct {
         try e.ops.copyRows(e.s, dr.coord(.ring), block * 8, ch.groups, 8, 8, n);
         try e.ops.copyRows(e.s, dr.coord(if (e.kv != null) .fetch_base else .comp), block * 8, ch.gpos, 8, 8, n);
         if (dr.w.prebatch) try dr.precomputeHidden(e, n, steps);
-        try dr.step(e, ch, cs, rings[36], n, 0, steps);
+        try dr.step(e, ch, cs, rings[36], n, 0, steps, false);
     }
 
-    fn step(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, cs: *const prompt.Caches, ring: u64, n: usize, slot: usize, steps: usize) !void {
+    fn step(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, cs: *const prompt.Caches, ring: u64, n: usize, slot: usize, steps: usize, segmented: bool) !void {
         const w = dr.w;
         const pos = dr.coord(.step);
         try e.ops.copyRows(e.s, dr.coord(.rope) + slot * 8, block * 8, pos, 8, 8, n);
@@ -714,19 +718,41 @@ pub const Drafter = struct {
         try prompt.grouped(e, ch, n, &.{e.w.head}, &.{ch.x}, &.{hidden}, &.{dr.logits}, &.{vocab}, &.{.f32});
         try mx.run(dr.k.top1, e.s, n, 1, 256, 0, .{ dr.logits, dr.best, @as(i32, @intCast(vocab)), @as(i32, @intCast(e.comm.rank)) });
         try e.gatherF32(dr.best, dr.gathered, n * 4);
-        const k = slot - 1;
-        const out = dr.result;
-        try mx.run(dr.choose, e.s, 1, 1, 32, 0, .{ dr.gathered, dr.prev, out + k * 8, out + n * steps * 8 + k * 4, @as(u32, @intCast(steps)), @as(u32, @intCast(n)) });
+        const stride = if (segmented) 1 else steps;
+        const k = if (segmented) 0 else slot - 1;
+        const out = if (segmented) dr.step_result else dr.result;
+        try mx.run(dr.choose, e.s, 1, 1, 32, 0, .{ dr.gathered, dr.prev, out + k * 8, out + n * stride * 8 + k * 4, @as(u32, @intCast(stride)), @as(u32, @intCast(n)) });
     }
 
-    fn body(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, cs: *const prompt.Caches, rings: []const u64, n: usize, steps: usize) !void {
-        try dr.seed(e, ch, cs, rings, n, steps);
-        for (1..steps + 1) |j| try dr.step(e, ch, cs, rings[36], n, j, steps);
+    // null captures the original entire pass with one readback. Slot zero captures
+    // only the backbone and anchor key. Each other graph returns one column to both ranks.
+    fn body(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, cs: *const prompt.Caches, rings: []const u64, n: usize, steps: usize, slot: ?usize) !void {
+        if (slot == null or slot.? == 0) try dr.seed(e, ch, cs, rings, n, steps);
+        if (slot) |j| {
+            if (j == 0) return;
+            try dr.step(e, ch, cs, rings[36], n, j, steps, true);
+            return; // choose_token wrote the mapped host buffer directly.
+        }
+        for (1..steps + 1) |j| try dr.step(e, ch, cs, rings[36], n, j, steps, false);
         try Probe.check(dr.probe, .tokens, 0, dr.result, n * steps * 8);
         try e.d.check(e.d.api.cuMemcpyDtoHAsync_v2(dr.host_result.bytes.ptr, dr.result, n * steps * 12, e.s.handle), "cuMemcpyDtoHAsync");
     }
 
-    pub fn pass(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, rd: *const round.Round, cs: *const prompt.Caches, rings: []const u64, tokens: []const i64, q0: []const i64, slots: []const i64, steps: usize) !void {
+    fn launchPass(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, cs: *const prompt.Caches, rings: []const u64, n: usize, steps: usize, slot: ?usize) !void {
+        if (dr.use_graphs and dr.probe == null) {
+            const key: DFlyPassGraphs.Key = .{ .streams = @intCast(n), .steps = @intCast(steps), .segment = @intCast(slot orelse block), .shard_mode = if (e.kv) |kv| @backingInt(kv.mode) else 0 };
+            return dr.graphs.run(e.s, key, body, .{ dr, e, ch, cs, rings, n, steps, slot });
+        }
+        try dr.body(e, ch, cs, rings, n, steps, slot);
+    }
+
+    fn saveToken(dr: *Drafter, i: usize, k: usize, token: i64, raw: f32) void {
+        dr.drafts[i][k] = token;
+        const p: f64 = raw;
+        dr.confs[i][k] = @floatCast(if (dr.conf_a == 1 and dr.conf_b == 0) p else 1 / (1 + @exp(-(dr.conf_a * @log(p / (1 - p)) + dr.conf_b))));
+    }
+
+    pub fn pass(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, rd: *const round.Round, cs: *const prompt.Caches, rings: []const u64, tokens: []const i64, q0: []const i64, slots: []const i64, steps: usize, allow_exit: bool) !void {
         const n = slots.len;
         if (n == 0 or n > dr.slots or q0.len != n or tokens.len != n or steps == 0 or steps > steps_max) return error.BadDraftPass;
         for (slots, q0, tokens) |s, q, t| {
@@ -738,21 +764,42 @@ pub const Drafter = struct {
             e.s.synchronize() catch {};
         }
         try dr.prepare(e, tokens, q0, slots);
-        if (dr.use_graphs and dr.probe == null) {
-            try dr.graphs.run(dr, e, ch, cs, rings, n, steps);
-        } else try dr.body(e, ch, cs, rings, n, steps);
-        try e.s.synchronize();
         const host = dr.host_result.bytes;
-        const count = n * steps;
-        const ids = std.mem.bytesAsSlice(i64, host[0 .. count * 8]);
-        const probs = std.mem.bytesAsSlice(f32, host[count * 8 ..][0 .. count * 4]);
-        for (0..n) |i| {
-            @memcpy(dr.drafts[i][0..steps], ids[i * steps ..][0..steps]);
+        if (dr.early_exit_p > 0 and allow_exit) {
+            try dr.launchPass(e, ch, cs, rings, n, steps, 0);
+            var survival: [draft.max_streams]f64 = @splat(1);
+            @memset(dr.counts[0..n], 0);
+            for (0..n) |i| @memset(&dr.confs[i], 0);
             for (0..steps) |k| {
-                const p: f64 = probs[i * steps + k];
-                dr.confs[i][k] = @floatCast(if (dr.conf_a == 1 and dr.conf_b == 0) p else 1 / (1 + @exp(-(dr.conf_a * @log(p / (1 - p)) + dr.conf_b))));
+                try dr.launchPass(e, ch, cs, rings, n, steps, k + 1);
+                try e.s.synchronize();
+                if (e.ring) |ring_comm| if (ring_comm.failure() != null) return error.RingFailed;
+                const ids = std.mem.bytesAsSlice(i64, host[0 .. n * 8]);
+                const probs = std.mem.bytesAsSlice(f32, host[n * 8 ..][0 .. n * 4]);
+                if (dr.recordStep(survival[0..n], ids, probs, k)) break;
             }
+        } else {
+            try dr.launchPass(e, ch, cs, rings, n, steps, null);
+            try e.s.synchronize();
+            const count = n * steps;
+            const ids = std.mem.bytesAsSlice(i64, host[0 .. count * 8]);
+            const probs = std.mem.bytesAsSlice(f32, host[count * 8 ..][0 .. count * 4]);
+            @memset(dr.counts[0..n], steps);
+            for (0..n) |i| for (0..steps) |k| dr.saveToken(i, k, ids[i * steps + k], probs[i * steps + k]);
         }
+    }
+
+    // Rank order is fixed by gatherF32. Only raw gathered p_1 controls collectives.
+    fn recordStep(dr: *Drafter, survival: []f64, ids: []align(1) const i64, probs: []align(1) const f32, k: usize) bool {
+        var done = true;
+        for (survival, ids, probs, 0..) |*p, token, raw, i| {
+            if (p.* < dr.early_exit_p) continue;
+            dr.saveToken(i, k, token, raw);
+            dr.counts[i] = k + 1;
+            p.* *= raw;
+            done = done and p.* < dr.early_exit_p;
+        }
+        return done;
     }
 };
 
@@ -929,7 +976,7 @@ fn replayFixture(m: *@import("model.zig").Model, f: Fixture, b: usize, length: u
     var probe: FixtureProbe = .{ .f = f, .e = e, .batch = b };
     dr.probe = .{ .ctx = &probe, .read = FixtureProbe.check };
     defer dr.probe = null;
-    try m.pass(anchors, pos, slots[0..b], steps_max);
+    try m.pass(anchors, pos, slots[0..b], steps_max, false);
     dr.probe = null;
     var passed = !probe.failed and probe.count == 11;
     const gold = std.mem.bytesAsSlice(i64, try f.read("draft_tokens", "int64", &.{ b, steps_max }));
@@ -937,14 +984,14 @@ fn replayFixture(m: *@import("model.zig").Model, f: Fixture, b: usize, length: u
     defer dr.use_graphs = graphs;
     for (1..steps_max + 1) |steps| {
         dr.use_graphs = false;
-        try m.pass(anchors, pos, slots[0..b], steps);
+        try m.pass(anchors, pos, slots[0..b], steps, false);
         const eager_ids = dr.drafts;
         const eager_probs = dr.confs;
         if (graphs) {
             dr.use_graphs = true;
             @memset(dr.host_result.bytes, 0xa5);
             try prompt.fill(e, dr.result, 0xa5, b * steps * 12);
-            try m.pass(anchors, pos, slots[0..b], steps);
+            try m.pass(anchors, pos, slots[0..b], steps, false);
         }
         var hits: usize = 0;
         var identical = true;
@@ -955,8 +1002,40 @@ fn replayFixture(m: *@import("model.zig").Model, f: Fixture, b: usize, length: u
                     @as(u32, @bitCast(dr.confs[i][k])) == @as(u32, @bitCast(eager_probs[i][k]));
             }
         }
+        if (dr.early_exit_p > 0) {
+            for ([_]bool{ false, graphs }) |capture_graph| {
+                dr.use_graphs = capture_graph;
+                @memset(dr.host_result.bytes, 0xa5);
+                try m.pass(anchors, pos, slots[0..b], steps, true);
+                for (0..b) |i| {
+                    const reached = dr.counts[i];
+                    identical = identical and reached > 0 and reached <= steps and
+                        std.mem.eql(i64, dr.drafts[i][0..reached], eager_ids[i][0..reached]) and
+                        std.mem.eql(f32, dr.confs[i][0..reached], eager_probs[i][0..reached]) and
+                        std.mem.allEqual(f32, dr.confs[i][reached..], 0);
+                }
+            }
+        }
         passed = passed and identical and hits == b * steps;
         std.debug.print("rank={d} B={d} L={d} steps={d} graphs={} top1={d}/{d} matches_eager={}\n", .{ m.rank, b, length, steps, graphs, hits, b * steps, identical });
+    }
+    if (graphs and dr.early_exit_p > 0) {
+        // Compare equal work on a TP2 fixture. Both modes reuse their cached graphs.
+        const threshold = dr.early_exit_p;
+        defer dr.early_exit_p = threshold;
+        dr.early_exit_p = std.math.floatMin(f64);
+        dr.use_graphs = true;
+        var times: [2][5]u64 = undefined;
+        for (0..6) |trial| for (0..2) |j| {
+            const mode = (j + trial) % 2;
+            const start = m.now();
+            try m.pass(anchors, pos, slots[0..b], steps_max, mode == 1);
+            if (trial != 0) times[mode][trial - 1] = m.now() - start;
+            for (0..b) |i| passed = passed and dr.counts[i] == steps_max and
+                std.mem.eql(i64, dr.drafts[i][0..steps_max], gold[i * steps_max ..][0..steps_max]);
+        };
+        for (&times) |*samples| std.mem.sort(u64, samples, {}, std.sort.asc(u64));
+        std.debug.print("rank={d} B={d} L={d} five-step fixture median ns whole={d} segmented={d}\n", .{ m.rank, b, length, times[0][2], times[1][2] });
     }
     return passed;
 }
@@ -987,6 +1066,61 @@ const Component = struct {
     }
 };
 
+// The workstation has one GPU. Exercise the graph cache, branch/join and
+// the mapped TP2 decision readback locally using rank-ordered Top1 records.
+fn checkGraphPieces(c: *Component, kernels: *const mx.Kernels) !void {
+    const rows = 4;
+    const d = c.pool.d;
+    var sync = try @import("tfq3.zig").Side.init(d);
+    defer sync.deinit();
+    var mapped = try cuda.HostBuffer.allocMapped(d, rows * (12 + hidden * 4));
+    defer mapped.free();
+    const host = try mapped.device();
+    const normalized = host + rows * 12;
+    const activated = normalized + rows * h_bytes;
+    const data = try c.pool.take(rows * hidden * 4);
+    const gathered = try c.pool.take(2 * rows * 16);
+    const prev = try c.pool.take(rows * 8);
+    var jit_log: [2048]u8 = undefined;
+    var glue = try cuda.Module.loadPtx(d, glue_ptx, &jit_log);
+    defer glue.unload();
+    const choose = try glue.function("choose_token");
+    const Emit = struct {
+        fn pieces(s: cuda.Stream, side: @import("tfq3.zig").Side, k: *const mx.Kernels, choice: cuda.Function, x: u64, norm_out: u64, act_out: u64, records: u64, tokens: u64, out: u64) !void {
+            try side.fork.record(s);
+            try side.s.wait(side.fork);
+            try k.dflashNorm(side.s, x, x, norm_out, rows, hidden, hidden, hidden, 1e-20);
+            try side.join.record(side.s);
+            // The same FP32 rows act as both halves of both projections.
+            try k.siluMul(s, x, x, x, x, act_out, rows, hidden, false);
+            try s.wait(side.join);
+            try mx.run(choice, s, 1, 1, 32, 0, .{ records, tokens, out, out + rows * 8, @as(u32, 1), @as(u32, rows) });
+        }
+    };
+    var graphs: DFlyPassGraphs = .{ .gpa = c.f.a };
+    defer graphs.deinit();
+    const args = .{ c.stream, sync, kernels, choose, data, normalized, activated, gathered, prev, host };
+    // 0x3f803f80 is two BF16 ones as well as an FP32 value near one.
+    try d.check(d.api.cuMemsetD32Async(data, 0x3f803f80, rows * hidden, c.stream.handle), "cuMemsetD32Async");
+    var records: [2][rows]extern struct { max: f32, id: i32, lse: f32, reserved: u32 } = undefined;
+    for (0..3) |trial| {
+        for (&records, 0..) |*rank_records, rank| for (rank_records, 0..) |*record, i| {
+            record.* = .{ .max = if (rank == (trial + i) % 2) 0 else -1, .id = @intCast(rank * 100 + i), .lse = 0, .reserved = 0 };
+        };
+        try d.check(d.api.cuMemcpyHtoDAsync_v2(gathered, &records, @sizeOf(@TypeOf(records)), c.stream.handle), "cuMemcpyHtoDAsync");
+        @memset(mapped.bytes, 0xa5);
+        if (trial == 0) try @call(.auto, Emit.pieces, args) else try graphs.run(c.stream, .{ .streams = rows, .steps = 1, .segment = 1, .shard_mode = 0 }, Emit.pieces, args);
+        try c.stream.synchronize();
+        const tokens = mapped.slice(i64)[0..rows];
+        const probs = std.mem.bytesAsSlice(f32, mapped.bytes[rows * 8 ..][0 .. rows * 4]);
+        for (tokens, probs, 0..) |token, prob, i| if (token != (trial + i) % 2 * 100 + i or prob != 0.5) return error.DFlyDecisionMismatch;
+        const bf16 = std.mem.bytesAsSlice(u16, mapped.bytes[rows * 12 ..]);
+        if (!std.mem.allEqual(u16, bf16[0 .. rows * hidden], 0x3f80) or
+            !std.mem.allEqual(u16, bf16[rows * hidden ..], 0x4061)) return error.DFlyEpilogueMismatch;
+    }
+    std.debug.print("DFly2 B=4 fused epilogues, side stream and TP2 decision records: eager/capture/replay exact\n", .{});
+}
+
 fn checkKernels(init: std.process.Init, root: []const u8, moe_path: []const u8, attention_path: []const u8) !bool {
     const a = init.arena.allocator();
     var d = try cuda.Driver.open();
@@ -1000,6 +1134,7 @@ fn checkKernels(init: std.process.Init, root: []const u8, moe_path: []const u8, 
     var kernels = try mx.Kernels.load(&d, try std.Io.Dir.cwd().readFileAllocOptions(init.io, moe_path, a, .limited(1 << 26), .@"16", null), try std.Io.Dir.cwd().readFileAllocOptions(init.io, attention_path, a, .limited(1 << 26), .@"16", null));
     defer kernels.unload();
     var c: Component = .{ .f = try Fixture.open(a, init.io, try std.fs.path.join(a, &.{ root, "mxfp4_moe_fixture" })), .pool = &pool, .stream = s };
+    try checkGraphPieces(&c, &kernels);
     const w: mx.Packed = .{
         .gu_codes = try c.device("gate_up_codes", "uint8", &.{ 4, inter, 20, 2, 128 }),
         .gu_scales = try c.device("gate_up_scales", "uint8", &.{ 4, inter, 20, 2, 8 }),
@@ -1117,4 +1252,45 @@ test "fixture cosine rejects a changed direction and nonfinite inputs" {
     try std.testing.expect(same.pass() and same.max_abs == 0);
     try std.testing.expect(!(try compareBf16(bytes, std.mem.asBytes(&[_]u16{ 0xbf80, 0x3f80 }))).pass());
     try std.testing.expect(!(try compareBf16(bytes, std.mem.asBytes(&[_]u16{ 0x7fc0, 0x3f80 }))).pass());
+}
+
+test "gathered TP2 confidence yields identical reached prefixes for singleton and shared verify" {
+    // Mix an immediate exit, an exact threshold tie, and two slower streams.
+    const probs = [_][4]f32{ .{ 0.125, 0.25, 0.5, 1 }, .{ 1, 0.5, 0.5, 0.75 }, .{ 1, 1, 0.5, 0.5 }, .{ 1, 1, 1, 0.5 } };
+    var ranks: [2]Drafter = undefined;
+    var survival: [2][4]f64 = @splat(@splat(1));
+    const tokens = [_]i64{ 10, 11, 12, 13 };
+    for (&ranks, 0..) |*dr, rank| {
+        dr.early_exit_p = 0.25;
+        dr.conf_a = 1;
+        dr.conf_b = @floatFromInt(rank); // a local Platt setting cannot influence a collective
+        dr.confs = @splat(@splat(0));
+    }
+    for (probs, 0..) |p, k| {
+        const column: [4]i64 = @splat(tokens[k]);
+        const stop = ranks[0].recordStep(&survival[0], &column, &p, k);
+        try std.testing.expectEqual(stop, ranks[1].recordStep(&survival[1], &column, &p, k));
+        try std.testing.expectEqual(k == probs.len - 1, stop);
+    }
+    try std.testing.expectEqualSlices(usize, &.{ 1, 2, 3, 4 }, ranks[0].counts[0..4]);
+    try std.testing.expectEqualSlices(usize, ranks[0].counts[0..4], ranks[1].counts[0..4]);
+    const accept = @import("lanes").accept;
+    const a = std.testing.allocator;
+    const drafts = [_]u32{ 5, 10, 11, 12, 13 };
+    const target = [_]u32{ 10, 11, 99, 17, 18 };
+    for (ranks[0].counts[0..4], 0..) |depth, i| {
+        var solo = &ranks[1];
+        var reach: [1]f64 = .{1};
+        for (probs, tokens, 0..) |p, token, k| if (solo.recordStep(&reach, &.{token}, p[i..][0..1], k)) break;
+        try std.testing.expectEqual(depth, solo.counts[0]);
+        try std.testing.expectEqualSlices(i64, ranks[0].drafts[i][0..depth], solo.drafts[0][0..depth]);
+        try std.testing.expect(std.mem.allEqual(f32, ranks[0].confs[i][depth..], 0));
+        const parents = try accept.rowParents(a, depth + 1, null);
+        defer a.free(parents);
+        const path = try accept.acceptPath(a, drafts[0 .. depth + 1], parents, target[0 .. depth + 1]);
+        defer a.free(path);
+        // All committed proposals and the target bonus token are an exact prefix of solo target draws.
+        for (path[1..], 0..) |r, j| try std.testing.expectEqual(target[j], drafts[r]);
+        try std.testing.expectEqual(target[@min(depth, 2)], target[path[path.len - 1]]);
+    }
 }

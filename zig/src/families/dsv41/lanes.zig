@@ -504,19 +504,35 @@ pub const Lanes = struct {
     }
 
     pub fn backend(self: *Lanes) be.Backend {
-        return .{ .ptr = self, .vtable = &.{
-            .prefill = prefillFn,
-            .prefill_part = prefillPartFn,
-            .first = firstFn,
-            .queue = queueFn,
-            .read = readFn,
-            .verify = verifyFn,
-            .keep = keepFn,
-            .draft = draftFn,
-            .probabilities = probabilitiesFn,
-            .release = releaseFn,
-        } };
+        return if (self.m.dfly != null and self.m.dfly.?.early_exit_p > 0)
+            .{ .ptr = self, .vtable = &short_drafts }
+        else
+            .{ .ptr = self, .vtable = &vtable };
     }
+
+    const short_drafts = blk: {
+        var vt = vtable;
+        vt.tree = heldCount;
+        break :blk vt;
+    };
+
+    fn heldCount(ptr: *anyopaque, s: *lanes.Stream, _: std.mem.Allocator) anyerror!?lanes.stream.Held {
+        const l = of(ptr).streams.getPtr(s) orelse return error.UnknownStream;
+        return .{ .count = @intCast(l.nheld) };
+    }
+
+    const vtable: be.Backend.VTable = .{
+        .prefill = prefillFn,
+        .prefill_part = prefillPartFn,
+        .first = firstFn,
+        .queue = queueFn,
+        .read = readFn,
+        .verify = verifyFn,
+        .keep = keepFn,
+        .draft = draftFn,
+        .probabilities = probabilitiesFn,
+        .release = releaseFn,
+    };
 
     /// The facts the round loop reads: windows of the pending row and up to the drafter's block, several streams'
     /// windows in one forward of at most 16 rows (four streams), the drafter's chances, the served lane's round ms.
@@ -1175,9 +1191,14 @@ pub const Lanes = struct {
             n += 1;
         }
         if (n == 0) return;
+        // The initial prefill path publishes the requested depth unconditionally.
+        // Later rounds consult heldCount, so only those may publish a shorter prefix.
+        const dynamic = m.dfly != null and m.dfly.?.early_exit_p > 0;
+        const allow_exit = dynamic and requests[0].rows != null;
         if (try self.begin(.pass)) {
             try self.wire.int(gpa, u32, @intCast(n));
             try self.wire.int(gpa, u32, @intCast(steps));
+            if (dynamic) try self.wire.int(gpa, u8, @intFromBool(allow_exit));
             for (0..n) |i| {
                 try self.wire.int(gpa, i64, tokens[i]);
                 try self.wire.int(gpa, i64, q0[i]);
@@ -1186,13 +1207,14 @@ pub const Lanes = struct {
             try self.flush();
         }
         const t0 = m.now();
-        try m.pass(tokens[0..n], q0[0..n], slots[0..n], steps);
+        try m.pass(tokens[0..n], q0[0..n], slots[0..n], steps, allow_exit);
         if (self.prof) |*p| {
             p.pass += m.now() - t0;
             p.passes += 1;
             p.pass_streams += n;
         }
-        for (asked[0..n], depths[0..n], 0..) |l, k, i| {
+        for (asked[0..n], depths[0..n], 0..) |l, requested, i| {
+            const k = if (m.dfly) |*dr| @min(requested, dr.counts[i]) else requested;
             for (0..k) |j| {
                 l.held[j] = @intCast(if (m.dfly) |*d| d.drafts[i][j] else m.dr.?.drafts[i][j]);
                 l.confs[j] = if (m.dfly) |*d| d.confs[i][j] else m.dr.?.confs[i][j];
@@ -1962,6 +1984,7 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
             .pass => {
                 const n = try r.int(u32);
                 const steps = try r.int(u32);
+                const allow_exit = m.dfly != null and m.dfly.?.early_exit_p > 0 and try r.int(u8) != 0;
                 if (n == 0 or n > max_streams) return error.BadFrame;
                 var tokens: [max_streams]i64 = undefined;
                 var q0: [max_streams]i64 = undefined;
@@ -1971,7 +1994,7 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
                     q0[i] = try r.int(i64);
                     slots[i] = try r.int(i64);
                 }
-                m.pass(tokens[0..n], q0[0..n], slots[0..n], steps) catch |err| try roundRefused(err);
+                m.pass(tokens[0..n], q0[0..n], slots[0..n], steps, allow_exit) catch |err| try roundRefused(err);
             },
             .fill_images => {
                 const count = try r.int(u32);

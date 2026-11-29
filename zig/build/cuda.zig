@@ -5,7 +5,7 @@ const std = @import("std");
 /// Each .cu in zig/kernels/cuda (`src`, else `name`) with the flags its Python extension passes in `extra_cuda_cflags`.
 /// opt_in: built and embedded only with -Dport_kernels (a kernel no served path calls yet, not yet through nvcc on a
 /// Spark): without it the fatbin step, -Dfatbins and the dist build neither compile nor need it, and its image is empty.
-const Kernel = struct { name: []const u8, flags: []const []const u8, src: ?[]const u8 = null, arch_specific: bool = false, opt_in: bool = false };
+const Kernel = struct { name: []const u8, flags: []const []const u8, src: ?[]const u8 = null, file: ?std.Build.LazyPath = null, arch_specific: bool = false, opt_in: bool = false };
 
 /// The torch-op replacements' qualification flags (runs/006): no contraction, no flush to zero.
 const torch_ops = &[_][]const u8{ "-O3", "--fmad=false", "--ftz=false" };
@@ -97,6 +97,15 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     } else null;
     var images: [kernels.len]?std.Build.LazyPath = @splat(null);
     const fatbin_step = b.step("fatbins", "Build and install the CUDA kernel fatbins alone");
+    // Sidecar modules are loaded at run time only when the selected drafter is DFly2.
+    const sidecar_src = b.option([]const u8, "dfly2-kernel-dir", "Directory containing the two DFly2 CUDA sources (default zig/kernels/cuda)");
+    const sidecars = b.step("dfly2-fatbins", "Build the two DFly2 TP2 kernel images into cubins/");
+    for ([_][]const u8{ "dsv41_mxfp4_moe", "dsv41_dfly2" }) |name| {
+        const src: ?std.Build.LazyPath = if (sidecar_src) |dir| b.graph.cwdRelativePath(b.pathJoin(&.{ dir, b.fmt("{s}.cu", .{name}) })) else null;
+        const file = if (prebuilt) |dir| b.graph.cwdRelativePath(b.pathJoin(&.{ dir, b.fmt("{s}.fatbin", .{name}) })) else if (nvcc) |tool| fatbin(b, tool, version.?, .{ .name = name, .file = src, .flags = &.{ "--ftz=false", "--ptxas-options=-v" } }, sms) else continue;
+        sidecars.dependOn(&b.addInstallFile(file, b.fmt("cubins/{s}.fatbin", .{name})).step);
+    }
+    if (nvcc == null and prebuilt == null) sidecars.dependOn(&b.addFail("DFly2 fatbins require -Dnvcc or -Dfatbins").step);
     for (kernels, &images) |k, *image| {
         if (k.opt_in and !port_kernels) continue;
         if (prebuilt) |dir| {
@@ -122,6 +131,9 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     const ds_check = b.createModule(.{ .root_source_file = b.path("zig/src/families/dsv41/check_main.zig"), .target = target, .optimize = optimize, .link_libc = true });
     ds_check.addImport("dsv41", engines(b, target, optimize, cuda, mods.lanes, mods.nemotron, mods.core).dsv41);
     b.installArtifact(b.addExecutable(.{ .name = "tf-dsv41-check", .root_module = ds_check }));
+    const dfly_check = b.addExecutable(.{ .name = "tf-dsv41-dfly2-check", .root_module = ds_check.import_table.get("dsv41").? });
+    const install_dfly = b.addInstallArtifact(dfly_check, .{});
+    b.step("dfly2-check", "Build the DFly2 offline TP2 fixture runner").dependOn(&install_dfly.step);
     const ds_load = b.createModule(.{ .root_source_file = b.path("zig/src/families/dsv41/load_main.zig"), .target = target, .optimize = optimize, .link_libc = true });
     ds_load.addImport("dsv41", ds_check.import_table.get("dsv41").?);
     ds_load.addImport("cuda", cuda);
@@ -263,7 +275,7 @@ fn fatbin(b: *std.Build, nvcc: []const u8, version: std.Build.LazyPath, k: Kerne
     _ = run.addDepFileOutputArg2(b.fmt("{s}.d", .{k.name}), .{});
     run.addArg("-o");
     const out = run.addOutputFileArg(b.fmt("{s}.fatbin", .{k.name}));
-    run.addFileArg(b.path(b.fmt("zig/kernels/cuda/{s}.cu", .{k.src orelse k.name})));
+    run.addFileArg(k.file orelse b.path(b.fmt("zig/kernels/cuda/{s}.cu", .{k.src orelse k.name})));
     return out;
 }
 

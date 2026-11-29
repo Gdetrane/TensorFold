@@ -637,3 +637,305 @@ pub const Drafter = struct {
         for (0..n) |i| @memcpy(dr.drafts[i][0..steps], host[i * steps ..][0..steps]);
     }
 };
+
+// Offline fixture runner. Only a fresh, dedicated Model is used for TP2 replay.
+const TensorInfo = struct { file: []const u8, shape: []const usize, dtype: []const u8, nbytes: usize, sha256: []const u8 };
+const Manifest = struct { format: u32, endian: []const u8, tensors: std.json.ArrayHashMap(TensorInfo) };
+const Fixture = struct {
+    a: std.mem.Allocator,
+    io: std.Io,
+    dir: []const u8,
+    meta: Manifest,
+
+    fn open(a: std.mem.Allocator, io: std.Io, dir: []const u8) !Fixture {
+        const json = try std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ dir, "manifest.json" }), a, .limited(1 << 20));
+        const meta = try std.json.parseFromSliceLeaky(Manifest, a, json, .{ .ignore_unknown_fields = true });
+        if (meta.format != 1 or !std.mem.eql(u8, meta.endian, "little")) return error.BadFixture;
+        return .{ .a = a, .io = io, .dir = dir, .meta = meta };
+    }
+    fn read(f: Fixture, name: []const u8, dtype: []const u8, shape: []const usize) ![]align(8) u8 {
+        const info = f.meta.tensors.map.get(name) orelse return error.MissingFixtureTensor;
+        if (!std.mem.eql(usize, info.shape, shape) or !std.mem.eql(u8, info.dtype, dtype)) return error.BadFixtureShape;
+        const width: usize = if (std.mem.eql(u8, dtype, "bfloat16")) 2 else if (std.mem.eql(u8, dtype, "int64")) 8 else if (std.mem.eql(u8, dtype, "uint8")) 1 else if (std.mem.eql(u8, dtype, "int32") or std.mem.eql(u8, dtype, "float32")) 4 else return error.BadFixtureType;
+        var size = width;
+        for (shape) |dim| size = try std.math.mul(usize, size, dim);
+        if (size != info.nbytes or size > 256 << 20 or !std.mem.eql(u8, std.fs.path.basename(info.file), info.file)) return error.BadFixture;
+        const data = try std.Io.Dir.cwd().readFileAllocOptions(f.io, try std.fs.path.join(f.a, &.{ f.dir, info.file }), f.a, .limited(size + 1), .@"8", null);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(data, &digest, .{});
+        if (data.len != size or !std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), info.sha256)) return error.BadFixtureDigest;
+        return data;
+    }
+};
+
+const Comparison = struct {
+    max_abs: f64,
+    cosine: f64,
+    fn pass(c: Comparison) bool {
+        return std.math.isFinite(c.cosine) and c.cosine >= 0.9999;
+    }
+};
+
+fn compareBf16(want: []const u8, got: []const u8) !Comparison {
+    return compareFloats(u16, want, got);
+}
+
+fn compareFloats(comptime T: type, want: []const u8, got: []const u8) !Comparison {
+    if (want.len != got.len or got.len % @sizeOf(T) != 0 or got.len == 0) return error.BadFixtureShape;
+    var xx: f64 = 0;
+    var yy: f64 = 0;
+    var xy: f64 = 0;
+    var largest: f64 = 0;
+    for (std.mem.bytesAsSlice(T, want), std.mem.bytesAsSlice(T, got)) |a, b| {
+        const x: f64 = if (T == u16) @as(f32, @bitCast(@as(u32, a) << 16)) else a;
+        const y: f64 = if (T == u16) @as(f32, @bitCast(@as(u32, b) << 16)) else b;
+        if (!std.math.isFinite(x) or !std.math.isFinite(y)) return .{ .max_abs = std.math.inf(f64), .cosine = std.math.nan(f64) };
+        xx += x * x;
+        yy += y * y;
+        xy += x * y;
+        largest = @max(largest, @abs(x - y));
+    }
+    return .{ .max_abs = largest, .cosine = if (xx == 0 or yy == 0) @floatFromInt(@intFromBool(xx == yy)) else xy / @sqrt(xx * yy) };
+}
+
+const FixtureProbe = struct {
+    f: Fixture,
+    e: *const Engine,
+    batch: usize,
+    failed: bool = false,
+    count: usize = 0,
+
+    fn check(ctx: *anyopaque, point: Point, index: usize, ptr: u64, size: usize) anyerror!void {
+        const p: *FixtureProbe = @ptrCast(@alignCast(ctx));
+        const name = switch (point) {
+            .fusion => "step_inputs",
+            .layer => try std.fmt.allocPrint(p.f.a, "layer_{d}_out", .{index}),
+            .final_norm => "final_norm",
+            .correction => try std.fmt.allocPrint(p.f.a, "corr_step_{d}_out", .{index}),
+            .tokens => "draft_tokens",
+        };
+        const b = p.batch;
+        const shape: []const usize = switch (point) {
+            .fusion, .layer, .final_norm => &.{ b, block, hidden },
+            .correction => &.{ b, hidden },
+            .tokens => &.{ b, steps_max },
+        };
+        const want = try p.f.read(name, if (point == .tokens) "int64" else "bfloat16", shape);
+        if (want.len != size) return error.BadFixtureShape;
+        const got = try p.f.a.alloc(u8, size);
+        try p.e.s.synchronize();
+        try p.e.d.check(p.e.d.api.cuMemcpyDtoH_v2(got.ptr, ptr, size), "cuMemcpyDtoH");
+        if (point == .tokens) {
+            var hits: usize = 0;
+            for (std.mem.bytesAsSlice(i64, got), std.mem.bytesAsSlice(i64, want)) |x, y| hits += @intFromBool(x == y);
+            std.debug.print("rank={d} {s} {s} top1={d}/{d}\n", .{ p.e.comm.rank, p.f.dir, name, hits, size / 8 });
+            p.failed = p.failed or hits != size / 8;
+        } else {
+            var max_abs: f64 = 0;
+            var min_cos: f64 = 1;
+            for (0..size / h_bytes) |r| {
+                const c = try compareBf16(want[r * h_bytes ..][0..h_bytes], got[r * h_bytes ..][0..h_bytes]);
+                max_abs = @max(max_abs, c.max_abs);
+                min_cos = if (std.math.isFinite(c.cosine)) @min(min_cos, c.cosine) else c.cosine;
+                p.failed = p.failed or !c.pass();
+            }
+            std.debug.print("rank={d} {s} {s} max_abs={d:.8} min_row_cosine={d:.9}\n", .{ p.e.comm.rank, p.f.dir, name, max_abs, min_cos });
+        }
+        p.count += 1;
+    }
+};
+
+fn replayFixture(m: *@import("model.zig").Model, f: Fixture, b: usize, length: usize) !bool {
+    const e = &m.eng;
+    const dr = &m.dfly.?;
+    const anchors = std.mem.bytesAsSlice(i64, try f.read("anchor_ids", "int64", &.{b}));
+    const pos = std.mem.bytesAsSlice(i64, try f.read("anchor_pos", "int64", &.{b}));
+    const hs = try f.read("prev_hidden", "bfloat16", &.{ b, hidden });
+    const win = @min(length, 128);
+    const ring = try f.read("rings", "bfloat16", &.{ 3, b, win, hd });
+    const plane = try f.read("plane", "bfloat16", &.{ b, length, hd });
+    const kk: usize = if (length > 128) picks else 0;
+    const idx = try f.read("indices", "int64", &.{ 3, b, kk });
+    const stride = std.mem.alignForward(usize, length, 2048);
+    const slots = [_]i64{ 0, 1, 2, 3 };
+    // Mix owners in the B=4 cases, using distinct extents on each rank.
+    const rs = 128 + prompt.ring_extra;
+    var row_ids = try f.a.alloc(i64, length);
+    var tmp = try cuda.DeviceBuffer.alloc(e.d, length * hd * 2);
+    defer tmp.free();
+    var addresses = try cuda.DeviceBuffer.alloc(e.d, length * 8);
+    defer addresses.free();
+    defer e.s.synchronize() catch {};
+    for (pos, 0..) |q, s| {
+        if (q < 1 or q > length or q != length - s or anchors[s] < 0 or anchors[s] >= e.c.vocab) return error.BadFixture;
+        const base = if (e.kv) |kv| (s % 2) * kv.sh.part + (s / 2) * stride else s * stride;
+        if (base + length > m.pool_cap) return error.BadFixture;
+        dr.target.bind(s, base);
+        dr.target.pos[s] = q - 1;
+        try prompt.upload(e, dr.target.hiddenRow(s), hs[s * h_bytes ..].ptr, h_bytes);
+        for (C.layers, 0..) |layer, j| {
+            const ix = dr.target.indices(s) + j * idx_bytes;
+            try prompt.fill(e, ix, 0xff, idx_bytes);
+            if (kk != 0) try prompt.upload(e, ix, idx[(j * b + s) * kk * 8 ..].ptr, kk * 8);
+            for (0..win) |t| {
+                const p = q - @as(i64, @intCast(win)) + @as(i64, @intCast(t));
+                if (p < 0) continue;
+                const at = (s * rs + @as(usize, @intCast(p)) % rs) * hd * 2;
+                try prompt.upload(e, m.rings[layer] + at, ring[((j * b + s) * win + t) * hd * 2 ..].ptr, hd * 2);
+            }
+        }
+        if (e.kv) |kv| if (kv.sh.owner(base) != m.rank) continue;
+        const local = if (e.kv) |kv| kv.sh.local(base) else base;
+        for (0..length) |p| row_ids[p] = @intCast(local + p);
+        try prompt.upload(e, addresses.ptr, row_ids.ptr, length * 8);
+        try prompt.upload(e, tmp.ptr, plane[s * length * hd * 2 ..].ptr, length * hd * 2);
+        try attn.fp4Store(e.t, tmp.ptr, hd, m.caches.comp_codes[20], m.caches.comp_scales[20], addresses.ptr, length, hd, 16, true);
+    }
+    var probe: FixtureProbe = .{ .f = f, .e = e, .batch = b };
+    dr.probe = .{ .ctx = &probe, .read = FixtureProbe.check };
+    defer dr.probe = null;
+    try m.pass(anchors, pos, slots[0..b], steps_max);
+    return !probe.failed and probe.count == 11;
+}
+
+// Run the same Zig launch bindings against Track A's single-rank fixtures on an sm_75 workstation.
+const Component = struct {
+    f: Fixture,
+    pool: *prompt.Arena,
+    stream: cuda.Stream,
+    failed: bool = false,
+
+    fn device(c: *Component, name: []const u8, dtype: []const u8, shape: []const usize) !u64 {
+        const data = try c.f.read(name, dtype, shape);
+        const ptr = try c.pool.take(data.len);
+        const d = c.pool.d;
+        try d.check(d.api.cuMemcpyHtoD_v2(ptr, data.ptr, data.len), "cuMemcpyHtoD");
+        return ptr;
+    }
+
+    fn check(c: *Component, name: []const u8, dtype: []const u8, shape: []const usize, ptr: u64) !void {
+        const want = try c.f.read(name, dtype, shape);
+        const got = try c.f.a.alignedAlloc(u8, .@"8", want.len);
+        try c.stream.synchronize();
+        try c.pool.d.check(c.pool.d.api.cuMemcpyDtoH_v2(got.ptr, ptr, got.len), "cuMemcpyDtoH");
+        const result = if (std.mem.eql(u8, dtype, "bfloat16")) try compareBf16(want, got) else try compareFloats(f32, want, got);
+        std.debug.print("{s} max_abs={d:.10} cosine={d:.12}\n", .{ name, result.max_abs, result.cosine });
+        c.failed = c.failed or !result.pass();
+    }
+};
+
+fn checkKernels(init: std.process.Init, root: []const u8, moe_path: []const u8, attention_path: []const u8) !bool {
+    const a = init.arena.allocator();
+    var d = try cuda.Driver.open();
+    defer d.close();
+    var ctx = try cuda.Context.init(&d, 0);
+    defer ctx.deinit();
+    var s = try cuda.Stream.init(&d, true);
+    defer s.deinit();
+    var pool = try prompt.Arena.init(&d, 64 << 20);
+    defer pool.deinit();
+    var kernels = try mx.Kernels.load(&d, try std.Io.Dir.cwd().readFileAllocOptions(init.io, moe_path, a, .limited(1 << 26), .@"16", null), try std.Io.Dir.cwd().readFileAllocOptions(init.io, attention_path, a, .limited(1 << 26), .@"16", null));
+    defer kernels.unload();
+    var c: Component = .{ .f = try Fixture.open(a, init.io, try std.fs.path.join(a, &.{ root, "mxfp4_moe_fixture" })), .pool = &pool, .stream = s };
+    const w: mx.Packed = .{
+        .gu_codes = try c.device("gate_up_codes", "uint8", &.{ 4, inter, 20, 2, 128 }),
+        .gu_scales = try c.device("gate_up_scales", "uint8", &.{ 4, inter, 20, 2, 8 }),
+        .down_codes = try c.device("down_codes", "uint8", &.{ 4, hidden, inter / 2 }),
+        .down_scales = try c.device("down_scales", "uint8", &.{ 4, hidden, inter / 32 }),
+    };
+    for ([_]usize{ 6, 24 }) |r| {
+        const x = try c.device(try std.fmt.allocPrint(a, "R{d}_x", .{r}), "bfloat16", &.{ r, hidden });
+        const ids = try c.device(try std.fmt.allocPrint(a, "R{d}_pick", .{r}), "int32", &.{ r, 3 });
+        const prob = try c.device(try std.fmt.allocPrint(a, "R{d}_route", .{r}), "float32", &.{ r, 3 });
+        const act = try pool.take(r * 3 * inter * 2);
+        const out = try pool.take(r * hidden * 4);
+        try kernels.experts(s, w, r, x, ids, prob, 3, 3, act, 0, out);
+        try c.check(try std.fmt.allocPrint(a, "R{d}_gate_up_bf16", .{r}), "bfloat16", &.{ r, 3, inter }, act);
+        try c.check(try std.fmt.allocPrint(a, "R{d}_down_fp32", .{r}), "float32", &.{ r, hidden }, out);
+    }
+    c.f = try Fixture.open(a, init.io, try std.fs.path.join(a, &.{ root, "dfly2_attn_fixture" }));
+    const out = try pool.take(6 * heads * hd * 2);
+    try mx.run(kernels.reduce, s, 6, heads, 128, 0, .{ try c.device("pm", "float32", &.{ 6, 2, 8, 16 }), try c.device("pl", "float32", &.{ 6, 2, 8, 16 }), try c.device("po", "float32", &.{ 6, 2, 8, 16, hd }), try c.device("q", "bfloat16", &.{ 6, heads, hd }), try c.device("kv_blk", "bfloat16", &.{ 1, 6, hd }), try c.device("attn_sink", "float32", &.{heads}), out, @as(i32, 8) });
+    try c.check("merged", "bfloat16", &.{ 6, heads, hd }, out);
+    const keys = try c.device("cache", "bfloat16", &.{ 2, 6, hd });
+    const alive = try c.device("alive", "uint8", &.{2});
+    const rel = try c.device("rel_bias", "float32", &.{ heads, 16 });
+    const sink = try c.device("block_sink", "float32", &.{heads});
+    const bias = try c.device("gate_bias", "float32", &.{ heads, 16 });
+    for (0..steps_max) |i| {
+        const q = try c.device(try std.fmt.allocPrint(a, "k{d}_q", .{i}), "bfloat16", &.{ 2, heads, hd });
+        const read = try c.device(try std.fmt.allocPrint(a, "k{d}_ctx", .{i}), "bfloat16", &.{ 2, heads, hd });
+        const g = try c.device(try std.fmt.allocPrint(a, "k{d}_gate_logits", .{i}), "bfloat16", &.{ 2, heads });
+        try mx.run(kernels.gated, s, 2, heads, 128, 0, .{ q, keys, read, alive, rel, sink, g, bias, out, @as(i32, 6), @as(i32, @intCast(i + 1)), @as(i32, 0) });
+        try c.check(try std.fmt.allocPrint(a, "k{d}_out", .{i}), "bfloat16", &.{ 2, heads, hd }, out);
+    }
+    return !c.failed;
+}
+
+pub fn fixtureMain(init: std.process.Init) !u8 {
+    const a = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(a);
+    if (args.len == 5 and std.mem.eql(u8, args[1], "kernels")) return if (try checkKernels(init, args[2], args[3], args[4])) 0 else 1;
+    const usage = "tf-dsv41-dfly2-check kernels FIXTURES MXFP4_IMAGE DFLY2_IMAGE\n" ++
+        "tf-dsv41-dfly2-check check CONFIG TP2_DIR FIXTURES\n" ++
+        "tf-dsv41-dfly2-check replay FIXTURES TARGET_DIR TARGET_RANK_CACHE KIT_DIR RANK MASTER_IP PORT\n";
+    if (args.len == 5 and std.mem.eql(u8, args[1], "check")) {
+        const json = try std.Io.Dir.cwd().readFileAlloc(init.io, args[2], a, .limited(1 << 20));
+        const cfg = try C.parse(a, json);
+        for (0..2) |rank| try weights.checkDFly(a, init.io, try std.fs.path.join(a, &.{ args[3], try std.fmt.allocPrint(a, "rank{d}.safetensors", .{rank}) }), @intCast(rank));
+        var count: usize = 0;
+        for ([_]usize{ 47, 2113 }) |length| for ([_]usize{ 1, 4 }) |b| {
+            var arena = std.heap.ArenaAllocator.init(init.gpa);
+            defer arena.deinit();
+            const alloc = arena.allocator();
+            const f = try Fixture.open(alloc, init.io, try std.fmt.allocPrint(alloc, "{s}/dfly2_e2e_fixture/B{d}_L{d}", .{ args[4], b, length }));
+            var iter = f.meta.tensors.map.iterator();
+            while (iter.next()) |item| {
+                _ = try f.read(item.key_ptr.*, item.value_ptr.dtype, item.value_ptr.shape);
+                count += 1;
+            }
+        };
+        std.debug.print("DFly2 config top_k={d} eps={e} valid TP2 shards=2 validated fixture tensors={d}\n", .{ cfg.draft_top_k, cfg.eps, count });
+        return 0;
+    }
+    if (args.len != 9 or !std.mem.eql(u8, args[1], "replay")) {
+        std.debug.print("{s}", .{usage});
+        return 2;
+    }
+    var driver = try cuda.Driver.open();
+    defer driver.close();
+    var ctx = try cuda.Context.init(&driver, 0);
+    defer ctx.deinit();
+    const m = try @import("model.zig").Model.open(init.gpa, init.io, &ctx, .{
+        .draft_kind = .dfly2,
+        .model_dir = args[3],
+        .cache_dir = args[4],
+        .kit_dir = args[5],
+        .rank = try std.fmt.parseInt(u32, args[6], 10),
+        .world = 2,
+        .master = try @import("link.zig").parseIp(args[7]),
+        .port = try std.fmt.parseInt(u16, args[8], 10),
+        .pool = 16384,
+        .window = 4096,
+        .streams = 4,
+    });
+    defer m.close();
+    var passed = true;
+    for ([_]usize{ 47, 2113 }) |length| for ([_]usize{ 1, 4 }) |b| {
+        var arena = std.heap.ArenaAllocator.init(init.gpa);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        const f = try Fixture.open(alloc, init.io, try std.fmt.allocPrint(alloc, "{s}/dfly2_e2e_fixture/B{d}_L{d}", .{ args[2], b, length }));
+        if (!try replayFixture(m, f, b, length)) passed = false;
+    };
+    return if (passed) 0 else 1;
+}
+
+test "fixture cosine rejects a changed direction and nonfinite inputs" {
+    const want = [_]u16{ 0x3f80, 0xbf80 };
+    const bytes = std.mem.asBytes(&want);
+    const same = try compareBf16(bytes, bytes);
+    try std.testing.expect(same.pass() and same.max_abs == 0);
+    try std.testing.expect(!(try compareBf16(bytes, std.mem.asBytes(&[_]u16{ 0xbf80, 0x3f80 }))).pass());
+    try std.testing.expect(!(try compareBf16(bytes, std.mem.asBytes(&[_]u16{ 0x7fc0, 0x3f80 }))).pass());
+}

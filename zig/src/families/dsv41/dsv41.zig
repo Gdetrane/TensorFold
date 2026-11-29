@@ -49,6 +49,7 @@ pub const draft2d = @import("draft2d.zig");
 pub const markov_tokens = @import("markov_tokens.zig");
 pub const mxfp4 = @import("mxfp4.zig");
 pub const dfly2 = @import("dfly2.zig");
+pub const main = dfly2.fixtureMain;
 pub const draft = @import("draft.zig");
 pub const sampling = @import("sampling.zig");
 pub const model = @import("model.zig");

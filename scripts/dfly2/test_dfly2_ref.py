@@ -100,5 +100,84 @@ class ReferenceTests(unittest.TestCase):
             print(f"{name} fp32 split max_abs={error:.8g}, prematurely rounded BF16 "
                   f"max_abs={(full_bf-partial_bf).abs().max().item():.8g}")
 
+
+class JoinedWeights:
+    """Decode B1 bank addresses with inverse indexing, independently of the pack writer."""
+    def __init__(self, path):
+        from inspect_checkpoint import shard_entries
+        self.ranks = [Weights(shard_entries(path / f"rank{i}.safetensors")) for i in range(2)]
+
+    def __getitem__(self, name):
+        from repack_dfly2 import shard_axis
+        if ".ffn.experts." in name:
+            base, tail = name.split(".experts.")
+            expert, proj, part = tail.split(".")
+            down = proj == "w2"
+            key = base + ".experts." + ("down." if down else "gate_up.") + part
+            pieces = [rank[key][int(expert)] for rank in self.ranks]
+            if not down:
+                pieces = [x.unflatten(-1, (2, -1))[:, :, int(proj == "w3")].flatten(1) for x in pieces]
+            full = torch.cat(pieces, dim=int(down))
+            return full.view(torch.int8 if part == "weight" else torch.uint8)
+        parts = [(r[name] if name in r.entries else torch.cat((r[name+".wh"], r[name+".we"]), 1))
+                 for r in self.ranks]
+        axis = shard_axis(name)
+        if axis is None:
+            if not torch.equal(*parts):
+                raise ValueError(f"replicas differ: {name}")
+            return parts[0]
+        return torch.cat(parts, dim=axis)
+
+
+class CheckpointReplay(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import os
+        from pathlib import Path
+        from dump_fixtures import SCRATCH
+        cls.fixtures = Path(os.environ.get("DFLY2_FIXTURES", SCRATCH / "fixtures"))
+        path = Path(os.environ.get("DFLY2_TP2", cls.fixtures / "tp2"))
+        if not path.exists():
+            raise unittest.SkipTest("generate the local TP2 pack first")
+        torch.set_num_threads(6)
+        cls.weights = JoinedWeights(path)
+
+    def test_all_2392_tensors_reconstruct(self):
+        source = Weights.draft(DEFAULT_MODEL)
+        self.assertEqual(len(source.entries), 2392)
+        for key in source.entries:
+            actual, expected = self.weights[key], source[key]
+            self.assertEqual(actual.dtype, expected.dtype, key)
+            self.assertTrue(torch.equal(actual.view(torch.uint8), expected.view(torch.uint8)), key)
+
+    def test_all_rounds_reconstruct(self):
+        from dfly2_ref import draft_round
+        from dump_fixtures import TARGET, load_fixture, target_weights
+        target = target_weights(TARGET)
+        for batch in (1, 4):
+            for length in (47, 2113):
+                label = f"B{batch}_L{length}"
+                cell = load_fixture(self.fixtures / "dfly2_e2e_fixture" / label)
+                probes = draft_round(self.weights, target, *(cell[k] for k in (
+                    "anchor_ids", "anchor_pos", "prev_hidden", "rings", "plane", "indices")))
+                for key, actual in probes.items():
+                    self.assertTrue(torch.equal(actual.view(torch.uint8), cell[key].view(torch.uint8)),
+                                    (label, key))
+                print(f"TP2 {label} {len(probes)} probes bit-exact; max_abs=0 cosine=1 "
+                      f"top1={probes['draft_tokens'].numel()}/{batch*5}")
+
+    def test_split_k_merge_fixture(self):
+        from dump_fixtures import load_fixture
+        f = load_fixture(self.fixtures / "dfly2_attn_fixture")
+        m, l, o = (f[k].transpose(2, 3).flatten(1, 2) for k in ("pm", "pl", "po"))
+        logits = (f["q"].float() @ f["kv_blk"][0].float().T) * 512**-.5
+        sink = f["attn_sink"][None, :, None]
+        mx = torch.maximum(torch.maximum(m.amax(-1, keepdim=True), logits.amax(-1, keepdim=True)), sink)
+        alpha, beta = (m - mx).exp(), (logits - mx).exp()
+        total = (alpha * l).sum(-1, keepdim=True) + beta.sum(-1, keepdim=True) + (sink-mx).exp()
+        out = ((alpha[..., None] * o).sum(-2) + beta @ f["kv_blk"][0].float()) / total
+        torch.testing.assert_close(out.to(BF), f["merged"], atol=2e-5, rtol=.008)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -3,6 +3,7 @@ import argparse
 import ctypes
 import hashlib
 import json
+import math
 from pathlib import Path
 import tempfile
 
@@ -52,6 +53,22 @@ def write_fixture(path, tensors, **metadata):
         else:
             tmp.rename(path)
     print(path, flush=True)
+
+
+def load_fixture(directory):
+    manifest = json.loads((directory / "manifest.json").read_text())
+    result = {}
+    for name, info in manifest["tensors"].items():
+        path = directory / info["file"]
+        if path.stat().st_size != info["nbytes"]:
+            raise ValueError(f"wrong file size: {path}")
+        with path.open("rb") as f:
+            if hashlib.file_digest(f, "sha256").hexdigest() != info["sha256"]:
+                raise ValueError(f"wrong digest: {path}")
+        shape = info["shape"]
+        result[name] = torch.from_file(str(path), size=math.prod(shape),
+                                       dtype=getattr(torch, info["dtype"])).reshape(shape)
+    return result
 
 
 def gate_stripes(w1, w3, stripe):

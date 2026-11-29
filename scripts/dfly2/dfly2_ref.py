@@ -15,7 +15,7 @@ from inspect_checkpoint import checkpoint, shard_entries
 BF = torch.bfloat16
 EPS = 1e-20
 MASK_ID = 128799
-DTYPES = {"F32": torch.float32, "BF16": BF, "I8": torch.int8, "F8_E8M0": torch.uint8}
+DTYPES = {"U8": torch.uint8, "F32": torch.float32, "BF16": BF, "I8": torch.int8, "F8_E8M0": torch.uint8}
 
 
 class Weights:

@@ -8,7 +8,7 @@ from pathlib import Path
 import struct
 
 DEFAULT_MODEL = Path("/home/giorgio/work/spark-tfq3-20261125/data/dfly2-b6")
-WIDTH = {"I8": 1, "F8_E8M0": 1, "BF16": 2, "F32": 4}
+WIDTH = {"U8": 1, "I8": 1, "F8_E8M0": 1, "BF16": 2, "F32": 4}
 
 
 @dataclass(frozen=True)

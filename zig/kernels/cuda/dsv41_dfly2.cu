@@ -76,18 +76,51 @@ __device__ __forceinline__ float warp_max(float x) {
     return x;
 }
 
+// A lane owns four adjacent output dimensions. The dot-product lane tree
+// above the value reduction is independent of this output layout.
+struct alignas(8) BFloat4 { __nv_bfloat16 v[4]; };
+
+template <class T, class Element>
+__device__ __forceinline__ T load_four(const Element* src) {
+    if (reinterpret_cast<uintptr_t>(src) % alignof(T) == 0)
+        return *reinterpret_cast<const T*>(src);
+    return {src[0], src[1], src[2], src[3]};
+}
+__device__ __forceinline__ void store_four(__nv_bfloat16* dst, BFloat4 values) {
+    if (reinterpret_cast<uintptr_t>(dst) % alignof(BFloat4) == 0)
+        *reinterpret_cast<BFloat4*>(dst) = values;
+    else
+#pragma unroll
+        for (int i = 0; i < 4; ++i) dst[i] = values.v[i];
+}
+
 // One warp per key, 16 coalesced reads per lane. q is already RoPE-transformed.
 __device__ __forceinline__ void block_logits(const __nv_bfloat16* q, const __nv_bfloat16* keys, int last_slot,
                                              float* logits, const float* rel_bias) {
-    int lane = threadIdx.x % 32;
-    for (int j = threadIdx.x / 32; j <= last_slot; j += 4) {
+    int lane = threadIdx.x % 32, j = threadIdx.x / 32;
+    auto store = [&](int slot, float dot) {
+        float total = warp_sum(dot);
+        if (lane == 0) {
+            constexpr float scale = 0x1.6a09e6p-5f;
+            logits[slot] = rel_bias ? fmaf(total, scale, rel_bias[last_slot - slot]) : total * scale;
+        }
+    };
+    if (j + 4 <= last_slot) {
+        float lo = 0.f, hi = 0.f;
+#pragma unroll
+        for (int d = lane; d < hd; d += 32) {
+            float v = __bfloat162float(q[d]);
+            lo = fmaf(v, __bfloat162float(keys[j * hd + d]), lo);
+            hi = fmaf(v, __bfloat162float(keys[(j + 4) * hd + d]), hi);
+        }
+        store(j, lo);
+        store(j + 4, hi);
+    } else if (j <= last_slot) {
         float dot = 0.f;
 #pragma unroll
         for (int d = lane; d < hd; d += 32)
             dot = fmaf(__bfloat162float(q[d]), __bfloat162float(keys[j * hd + d]), dot);
-        dot = warp_sum(dot) * 0x1.6a09e6p-5f;
-        if (lane == 0)
-            logits[j] = rel_bias ? dot + rel_bias[last_slot - j] : dot;
+        store(j, dot);
     }
     __syncthreads();
 }
@@ -105,21 +138,29 @@ extern "C" __global__ void __launch_bounds__(128)
     if (lane >= 32) return;
 
     unsigned dest = blockIdx.x * (topk + 1) + lane;
+    float ranks[4];
+#pragma unroll
+    for (unsigned j = 0; j < 4; ++j) ranks[j] = ranked[32 * j + lane];
     float total = 0.f, selected = 0.f;
     for (unsigned k = 0; k < topk; ++k) {
-        float best = dfly::warp_max(fmaxf(fmaxf(ranked[lane], ranked[lane + 32]),
-                                         fmaxf(ranked[lane + 64], ranked[lane + 96])));
-        for (unsigned base = 0; base < 128; base += 32) {
-            unsigned hits = __ballot_sync(0xffffffff, ranked[base + lane] == best);
-            if (!hits) continue;
-            unsigned first = __ffs(hits) - 1, id = base + first;
-            if (lane == first) ranked[id] = CUDART_NAN_F; // only this lane accesses ranked[id] after staging
-            total += raw[id];
-            if (lane == k) {
-                pick[dest] = id;
-                selected = raw[id];
+        float best = dfly::warp_max(fmaxf(fmaxf(ranks[0], ranks[1]), fmaxf(ranks[2], ranks[3])));
+        unsigned id = 128;
+#pragma unroll
+        for (unsigned j = 0; j < 4; ++j) {
+            unsigned hits = __ballot_sync(0xffffffff, ranks[j] == best);
+            if (hits) {
+                id = 32 * j + __ffs(hits) - 1;
+                break;
             }
-            break;
+        }
+#pragma unroll
+        for (unsigned j = 0; j < 4; ++j)
+            if (lane + 32 * j == id) ranks[j] = CUDART_NAN_F;
+        float score = raw[id];
+        total += score;
+        if (lane == k) {
+            pick[dest] = id;
+            selected = score;
         }
     }
     if (lane < topk)
@@ -130,15 +171,18 @@ extern "C" __global__ void __launch_bounds__(128)
     }
 }
 
-extern "C" __global__ void __launch_bounds__(128)
+extern "C" __global__ void __maxnreg__(40)
     tf_dfly_reduce_with_block_kernel(const float* pm, const float* pl, const float* po, const __nv_bfloat16* q,
                                      const __nv_bfloat16* kv_blk, const float* sink, __nv_bfloat16* out,
                                      int32_t splits) {
-    int row = blockIdx.x, head = blockIdx.y, lane = threadIdx.x;
+    // Adjacent CTAs traverse the 16 contiguous heads of each split.
+    int task = blockIdx.y * gridDim.x + blockIdx.x;
+    int row = task / 32, head = task % 32, lane = threadIdx.x;
     int qbase = (row * 32 + head) * 512;
     int base = ((row * 2 + head / 16) * splits) * 16 + head % 16;
     const __nv_bfloat16* keys = kv_blk + (row / 6) * 6 * 512;
     __shared__ float block[6], part[32], inv;
+    __shared__ int all_eight_present;
     dfly::block_logits(q + qbase, keys, 5, block, nullptr);
     if (lane < 32) {
         float mass = lane < splits ? pl[base + lane * 16] : 0.f;
@@ -151,23 +195,43 @@ extern "C" __global__ void __launch_bounds__(128)
             part[lane] = a;
         if (lane < 6)
             block[lane] = w;
-        if (lane == 0)
+        unsigned present = __ballot_sync(0xffffffff, a != 0.f);
+        if (lane == 0) {
+            all_eight_present = splits == 8 && (present & 0xffu) == 0xffu;
             inv = 1.f / (total + expf(sink[head] - peak));
+        }
     }
     __syncthreads();
-    for (int d = lane; d < 512; d += 128) {
-        float sum = 0.f;
+    const int d = 4 * lane;
+    float sum[4] = {};
+    const float* values = po + base * 512 + d;
+    auto add = [&](float weight, float4 v) {
+        sum[0] = fmaf(weight, v.x, sum[0]);
+        sum[1] = fmaf(weight, v.y, sum[1]);
+        sum[2] = fmaf(weight, v.z, sum[2]);
+        sum[3] = fmaf(weight, v.w, sum[3]);
+    };
+    if (all_eight_present && reinterpret_cast<uintptr_t>(values) % alignof(float4) == 0) {
+#pragma unroll 4
+        for (int s = 0; s < 8; ++s)
+            add(part[s], *reinterpret_cast<const float4*>(values + s * 16 * 512));
+    } else {
         for (int s = 0; s < splits; ++s)
-            if (part[s] != 0.f)
-                sum = fmaf(part[s], po[(base + s * 16) * 512 + d], sum);
-#pragma unroll
-        for (int j = 0; j < 6; ++j)
-            sum = fmaf(block[j], __bfloat162float(keys[j * 512 + d]), sum);
-        out[qbase + d] = __float2bfloat16_rn(sum * inv);
+            if (part[s] != 0.f) add(part[s], dfly::load_four<float4>(values + s * 16 * 512));
     }
+#pragma unroll
+    for (int j = 0; j < 6; ++j) {
+        auto v = dfly::load_four<dfly::BFloat4>(keys + j * 512 + d);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) sum[i] = fmaf(block[j], __bfloat162float(v.v[i]), sum[i]);
+    }
+    dfly::BFloat4 result;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) result.v[i] = __float2bfloat16_rn(sum[i] * inv);
+    dfly::store_four(out + qbase + d, result);
 }
 
-extern "C" __global__ void __launch_bounds__(128)
+extern "C" __global__ void __maxnreg__(40)
     tf_dfly_gated_block_attn_kernel(const __nv_bfloat16* q, const __nv_bfloat16* cache,
                                     const __nv_bfloat16* ctx_read, const uint8_t* alive, const float* rel_bias,
                                     const float* sink, const void* gate_logits, const float* gate_bias,
@@ -190,13 +254,18 @@ extern "C" __global__ void __launch_bounds__(128)
         }
     }
     __syncthreads();
-    for (int d = lane; d < 512; d += 128) {
-        float raw = 0.f;
-        for (int j = 0; j <= slot_s; ++j)
-            raw = fmaf(weights[j], __bfloat162float(keys[j * 512 + d]), raw);
-        float ctx = alive[row] ? __bfloat162float(ctx_read[h * 512 + d]) : 0.f;
-        out[h * 512 + d] = __float2bfloat16_rn(fmaf(raw, gate, ctx));
+    const int d = 4 * lane;
+    float raw[4] = {};
+    for (int j = 0; j <= slot_s; ++j) {
+        auto v = dfly::load_four<dfly::BFloat4>(keys + j * 512 + d);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) raw[i] = fmaf(weights[j], __bfloat162float(v.v[i]), raw[i]);
     }
+    dfly::BFloat4 ctx = {}, result;
+    if (alive[row]) ctx = dfly::load_four<dfly::BFloat4>(ctx_read + h * 512 + d);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) result.v[i] = __float2bfloat16_rn(fmaf(raw[i], gate, __bfloat162float(ctx.v[i])));
+    dfly::store_four(out + h * 512 + d, result);
 }
 
 extern "C" __global__ void __launch_bounds__(256)
@@ -216,8 +285,16 @@ extern "C" __global__ void __launch_bounds__(256)
     __shared__ float scratch[8], maximum;
     __shared__ int ids[8];
     float m = -CUDART_INF_F;
-    for (int i = t; i < local_vocab; i += 256)
-        m = fmaxf(m, x[i]);
+    int prefix = min(local_vocab, int((-reinterpret_cast<uintptr_t>(x) & 15) / sizeof(float)));
+    if (t < prefix) m = fmaxf(m, x[t]);
+    int vectors = (local_vocab - prefix) / 4;
+    auto packed = reinterpret_cast<const float4*>(x + prefix);
+    for (int i = t; i < vectors; i += 256) {
+        float4 v = packed[i];
+        m = fmaxf(m, fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)));
+    }
+    int tail = prefix + 4 * vectors + t;
+    if (tail < local_vocab) m = fmaxf(m, x[tail]);
     m = dfly::warp_max(m);
     if (lane == 0)
         scratch[warp] = m;
@@ -231,15 +308,21 @@ extern "C" __global__ void __launch_bounds__(256)
     m = maximum;
     float sum = 0.f;
     int id = INT32_MAX;
-    for (int i = t; i < local_vocab; i += 256) {
-        float v = x[i];
-        // Negative IDs order NaNs before numeric maxima (PyTorch argmax).
-        if (isnan(v))
-            id = min(id, i - local_vocab);
-        else if (v == m)
-            id = min(id, i);
-        // Equal infinities contribute one each; preserves LSE for fully masked rows.
-        sum += v == m ? 1.f : expf(v - m);
+    // Only infinite maxima require a special mass for equal infinities.
+    // Preserve the scalar lane assignment and accumulation order of the wire LSE.
+    if (isfinite(m)) {
+        for (int i = t; i < local_vocab; i += 256) {
+            float v = x[i];
+            id = min(id, isnan(v) ? i - local_vocab : v == m ? i : INT32_MAX);
+            // Keep expf's final rounded multiply out of the sum FMA.
+            sum = __fadd_rn(sum, expf(v - m));
+        }
+    } else {
+        for (int i = t; i < local_vocab; i += 256) {
+            float v = x[i];
+            id = min(id, isnan(v) ? i - local_vocab : v == m ? i : INT32_MAX);
+            sum += v == m ? 1.f : 0.f;
+        }
     }
     sum = dfly::warp_sum(sum);
     for (int i = 16; i; i /= 2)

@@ -1049,7 +1049,7 @@ fn seam(gpa: std.mem.Allocator, io: std.Io, a: *const Args) !void {
     const g_out = try gpa.alloc(f32, max_r * D);
     defer gpa.free(g_out);
     const nan: u32 = 0x7fc00000;
-    const min_db: f64 = 5;
+    const min_db: f64 = if (lay.has2Bit()) 3.5 else 5;
 
     for (rows) |r| {
         const window = r < window_rows;

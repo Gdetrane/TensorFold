@@ -241,7 +241,7 @@ pub const Model = struct {
             defer gpa.free(json);
             sidecar = try DFlyConfig.parse(gpa, json);
             m.dfly_digest = std.hash.Wyhash.hash(@backingInt(DraftKind.dfly2), json);
-            m.draft_ms = o.draft_ms orelse if (envOf("TF_DS_DFLY2_DRAFT_MS")) |ms| try std.fmt.parseFloat(f64, ms) else draft.draft_ms;
+            m.draft_ms = o.draft_ms orelse if (envOf("TF_DS_DFLY2_DRAFT_MS")) |ms| try std.fmt.parseFloat(f64, ms) else 12.0;
             if (!std.math.isFinite(m.draft_ms) or m.draft_ms <= 0) return error.BadDraftCost;
         }
         m.tables = null;
@@ -814,6 +814,13 @@ pub const Model = struct {
         }
     }
 
+    /// The saved indices are relative to the stream. Its current placement supplies their extent base.
+    pub fn restoreSnapshot(m: *Model, slot: usize, buf: u64, from: usize, to: usize, at: usize) !void {
+        if (from != to) try m.copyExtent(from, to, at);
+        try m.snapCopy(slot, buf, false);
+        if (m.dfly) |*dr| dr.target.base[slot] = to;
+    }
+
     /// This rank's RDMA rings (TP2's decode gathers, or world 4's three), into `buf`: what a broken pair's abort stops.
     pub fn rdmaRings(m: *Model, buf: *[3]*rdma.Ring) []const *rdma.Ring {
         var n: usize = 0;
@@ -1304,10 +1311,7 @@ pub const Model = struct {
         if (e.tq) |t| if (t.trace) |tr| tr.begin(.prompt); // tfq3.Trace: a new pass
         const c = e.c;
         const ch = &m.ch;
-        ch.dfly_idx = if (m.dfly) |*dr| if (replay == 0 or start + n == replay + c.window)
-            dr.target.indices(m.fill_slot)
-        else
-            0 else 0;
+        ch.dfly_idx = if (m.dfly) |*dr| dr.target.indices(m.fill_slot) else 0;
         // an image position's id is negative in the sequence (its n-grams dead for Engram): its embedding's id is the
         // image token's, which its span row then replaces
         const image_id: i64 = if (c.image_token) |t| t else 0;

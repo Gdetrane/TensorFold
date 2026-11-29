@@ -1024,19 +1024,17 @@ pub const Lanes = struct {
         const replay = len -| m.cfg.window;
         var start: usize = 0;
         if (kept) |sn| {
+            const from = if (parted != null) base else sn.base; // the sharded planner already transferred the rows
             if (try self.begin(.snap_restore)) {
                 try self.wire.int(gpa, u64, sn.id);
                 try self.wire.int(gpa, u32, @intCast(slot));
-                try self.wire.int(gpa, u64, if (parted != null) base else sn.base); // (TF_DS_KV_SHARD: the plan's transfer ran)
+                try self.wire.int(gpa, u64, from);
                 try self.wire.int(gpa, u64, base);
                 try self.wire.int(gpa, u64, sn.at);
                 try self.flush();
             }
-            if (base != sn.base and parted == null) {
-                if (self.spill) |t| t.bump(base, base + sn.at);
-                try m.copyExtent(sn.base, base, sn.at);
-            }
-            try m.snapCopy(slot, sn.buf.ptr, false);
+            if (from != base) if (self.spill) |t| t.bump(base, base + sn.at);
+            try m.restoreSnapshot(slot, sn.buf.ptr, from, base, sn.at);
             start = sn.at;
             s.cached = @intCast(sn.at);
         }
@@ -1675,6 +1673,7 @@ pub fn PairFollowerOf(comptime SF: type) type {
         wf: rank_wire.Follower,
         spill: ?*SF,
         kv: ?*kv_lanes.Follower,
+        dfly_target: ?*dfly2.Target = null,
 
         /// `fx`: this rank's full fingerprint (native.rankExchange; the spill side's own when it has one).
         pub fn create(gpa: std.mem.Allocator, rank: u16, fx: fingerprint.Exchange, spill: ?*SF, kv: ?*kv_lanes.Follower) !*Self {
@@ -1786,7 +1785,15 @@ pub fn PairFollowerOf(comptime SF: type) type {
             return (try p.kf()).shardXfer(h, m);
         }
         pub fn shardFinish(p: *Self, h: H, m: rank_wire.ShardFinish) !void {
-            return (try p.kf()).shardFinish(h, m);
+            const kv = try p.kf();
+            try kv.shardFinish(h, m);
+            const target = p.dfly_target orelse return;
+            if (!m.ok) return;
+            const planner = &kv.planner.?;
+            const live = planner.lives.items[planner.liveIndex(m.stream) orelse return error.UnknownStream];
+            if (live.slot == parts.no_slot) return;
+            if (live.slot >= target.slots) return error.BadSlot;
+            target.base[live.slot] = live.base;
         }
     };
 }
@@ -1863,6 +1870,9 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
     const pair_fx: ?fingerprint.Exchange = fx orelse if (spill) |sd| sd.wf.fx else if (kvf) |k| k.exchange() else null;
     const pf: ?*PairFollower = if (pair_fx) |x| try PairFollower.create(gpa, @intCast(m.rank), x, spill, kvf) else null;
     defer if (pf) |p| gpa.destroy(p);
+    if (pf) |p| if (m.dfly) |*dr| {
+        p.dfly_target = &dr.target;
+    };
     while (true) {
         // with spill writes or restores pending, they progress while rank 0 sends nothing (2 ms polls)
         if (spill) |sd| while (sd.busy() and !try peer.readable(2 * std.time.ns_per_ms)) sd.service(std.time.ns_per_ms);
@@ -1955,10 +1965,6 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
                     q0[i] = try r.int(i64);
                     slots[i] = try r.int(i64);
                 }
-                if (m.dfly) |*dr| if (kvf) |f| {
-                    const planner = &(f.planner orelse return error.NoKvShard);
-                    for (planner.lives.items) |live| dr.target.base[live.slot] = live.base;
-                };
                 m.pass(tokens[0..n], q0[0..n], slots[0..n], steps) catch |err| try roundRefused(err);
             },
             .fill_images => {
@@ -2002,11 +2008,8 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
                 const to: usize = @intCast(try r.int(u64));
                 const at: usize = @intCast(try r.int(u64));
                 const b = kept.get(id) orelse return error.UnknownSnapshot; // rank 0 restores only states both ranks keep
-                if (from != to) {
-                    if (spill) |sd| sd.bump(to, to + at);
-                    m.copyExtent(from, to, at) catch |err| refused(err);
-                }
-                m.snapCopy(s, b.ptr, false) catch |err| refused(err);
+                if (from != to) if (spill) |sd| sd.bump(to, to + at);
+                m.restoreSnapshot(s, b.ptr, from, to, at) catch |err| refused(err);
             },
             .snap_drop => {
                 const id = try r.int(u64);
@@ -2665,6 +2668,80 @@ test "spill + shard: one rank_wire Follower serves both sides over loopback (agr
     try std.testing.expectEqual(@as(?anyerror, null), peer.err);
     try std.testing.expect(peer.spill_opened);
     try std.testing.expectEqualSlices(u8, &k.planner.digest(), &peer.digest);
+}
+
+test "DFly2 follower keeps the restored anchor at its destination and follows committed shard moves" {
+    const gpa = std.testing.allocator;
+    const c = model.chunk_rows;
+    const cfg: parts.Config = .{ .cap = 64 * c, .parts = 2, .carry_bytes = 720 };
+    const slot = 1;
+    const stream = 17;
+    const restored = 2 * c;
+    const moved = cfg.partRows();
+
+    // Use host memory for the CUDA snapshot copies and position readback.
+    const Host = struct {
+        fn copy(dst: u64, src: u64, len: usize, _: cuda.abi.Stream) callconv(.c) cuda.abi.Result {
+            @memcpy(@as([*]u8, @ptrFromInt(dst))[0..len], @as([*]const u8, @ptrFromInt(src))[0..len]);
+            return cuda.abi.success;
+        }
+        fn read(dst: ?*anyopaque, src: u64, len: usize, s: cuda.abi.Stream) callconv(.c) cuda.abi.Result {
+            return copy(@intFromPtr(dst), src, len, s);
+        }
+        fn sync(_: cuda.abi.Stream) callconv(.c) cuda.abi.Result {
+            return cuda.abi.success;
+        }
+    };
+    var driver: cuda.Driver = undefined;
+    driver.api.cuMemcpyDtoDAsync_v2 = Host.copy;
+    driver.api.cuMemcpyDtoHAsync_v2 = Host.read;
+    driver.api.cuStreamSynchronize = Host.sync;
+    const ctx: cuda.Context = .{ .d = &driver, .device = 0, .handle = null };
+    var m: Model = undefined;
+    m.ctx = &ctx;
+    m.stream = .{ .d = &driver, .handle = null };
+    m.cfg.window = 128;
+    m.cfg.head_dim = 512;
+    m.cfg.layers = 0;
+    m.eng.c = &m.cfg;
+    m.eng.w = &m.w;
+    m.w.layers = &.{};
+    m.rings = &.{};
+    m.caches = .{ .cap = cfg.cap };
+    m.dfly = @as(dfly2.Drafter, undefined);
+    var data: [2 * dfly2.snapshot_bytes]u8 = @splat(0);
+    var snap: [dfly2.snapshot_bytes + 8]u8 = @splat(0x2a);
+    std.mem.writeInt(i64, snap[dfly2.snapshot_bytes..], c - 1, .little);
+    const target = &m.dfly.?.target;
+    target.* = .{ .data = @intFromPtr(&data), .slots = 2, .previous = 0 };
+    try std.testing.expectError(error.ExtentOutOfPool, m.restoreSnapshot(slot, @intFromPtr(&snap), 0, cfg.cap, c));
+    try std.testing.expectEqual(0, target.base[slot]);
+    try std.testing.expectEqual(-1, target.pos[slot]);
+    try m.restoreSnapshot(slot, @intFromPtr(&snap), 0, restored, c);
+    try std.testing.expectEqual(restored, target.base[slot]);
+    try std.testing.expectEqual(c - 1, target.pos[slot]);
+    try std.testing.expectEqualSlices(u8, snap[0..dfly2.snapshot_bytes], data[dfly2.snapshot_bytes..]);
+
+    var dev: kv_lanes.FakeDev = .{ .gpa = gpa };
+    defer dev.deinit();
+    const kv = try kv_lanes.Follower.init(gpa, 1, cfg, .{ .twins = false }, dev.dev());
+    defer kv.deinit();
+    const pf = try PairFollower.create(gpa, 1, kv.exchange(), null, kv);
+    defer gpa.destroy(pf);
+    pf.dfly_target = target;
+    const h: rank_wire.Head = .{ .op = .shard_set, .from = 0, .epoch = 1, .txn = 1, .seq = 2 };
+    try pf.shardSet(h, .{ .version = parts.layout_version, .parts = 2, .part_rows = cfg.partRows(), .owner_epoch = 1 });
+    const admit: parts.Op = .{ .admit = .{ .stream = stream, .slot = slot, .part = 0, .base = restored, .size = c, .gen = 1 } };
+    try pf.shardOps(h, .{ .owner_epoch = 2, .index = 0, .last = true, .ops = &.{admit} });
+    for ([_]bool{ false, true }) |ok| {
+        const move: parts.Op = .{ .move = .{ .stream = stream, .gen = 1, .src = restored, .src_part = 0, .dst = moved, .dst_part = 1, .size = c, .rows = c, .hold_gen = kv.planner.?.next_gen, .tick = 0 } };
+        try pf.shardOps(h, .{ .owner_epoch = 3, .index = 0, .last = true, .ops = &.{move} });
+        try std.testing.expectEqual(restored, target.base[slot]);
+        try pf.shardFinish(h, .{ .owner_epoch = 3, .stream = stream, .ok = ok });
+        try std.testing.expectEqual(if (ok) moved else restored, target.base[slot]);
+    }
+    try target.resolve(&m.eng, &m.rd, slot, c);
+    try std.testing.expectEqual(0, target.base[0]);
 }
 
 test "spill + shard: the composite fails closed for a side this rank does not run" {

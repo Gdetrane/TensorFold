@@ -440,11 +440,14 @@ pub const Drafter = struct {
         return comp;
     }
 
-    fn qk(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, w: weights.DFlyAttention, x: u64, width: usize, pos: u64, rows: usize) !void {
+    fn query(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, w: weights.DFlyAttention, x: u64, width: usize, pos: u64, rows: usize) !void {
         try e.blas.linearBf16(x, w.q_in, ch.qa, rows, width, 1280);
         try e.exact.rmsNorm(e.s, ch.qa, 1280, w.q_norm, ch.qr, 1280, rows, 1280, dr.cfg.eps);
         try e.blas.linearBf16(ch.qr, w.wq_b, ch.q, rows, 1280, heads * hd);
         try norm.ropeHeads(e.t, ch.q, e.compressed.cos, e.compressed.sin, pos, 64, false, rows, heads, hd);
+    }
+
+    fn key(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, w: weights.DFlyAttention, x: u64, width: usize, pos: u64, rows: usize) !void {
         try e.blas.linearBf16(x, w.kv_in, ch.y, rows, width, hd);
         try e.exact.rmsNorm(e.s, ch.y, hd, w.kv_norm, dr.keys, hd, rows, hd, dr.cfg.eps);
         try norm.ropeHeads(e.t, dr.keys, e.compressed.cos, e.compressed.sin, pos, 64, false, rows, 1, hd);
@@ -498,7 +501,8 @@ pub const Drafter = struct {
         var pre = ch.pre;
         for (dr.w.layers, 0..) |w, j| {
             try dr.mixes(e, ch, w.hc_attn, pre, w.attn_norm, ch.pre_a, rows);
-            try dr.qk(e, ch, w.attn, ch.x, hidden, dr.coord(.rope), rows);
+            try dr.query(e, ch, w.attn, ch.x, hidden, dr.coord(.rope), rows);
+            try dr.key(e, ch, w.attn, ch.x, hidden, dr.coord(.rope), rows);
             comp = try dr.context(e, cs, j, q0, slots);
             try attn.sparseAttnParts(e.t, dr.attentionArgs(e, ch, rings[C.layers[j]], comp, w.attn.sink, rows));
             try mx.run(dr.k.reduce, e.s, rows, heads, 128, 0, .{ dr.parts.pm, dr.parts.pl, dr.parts.po, ch.q, dr.keys, w.attn.sink, ch.o, @as(i32, splits) });
@@ -537,9 +541,10 @@ pub const Drafter = struct {
             try e.ops.gatherRows(e.s, e.w.embed, e.c.vocab, dr.prev, dr.embedding, h_bytes, n, ch.invalid);
             const predicted = dr.pred + slot * h_bytes;
             try dr.normalizedPair(e, predicted, block * hidden, w.hidden_norm, dr.embedding, hidden, w.embed_norm, n);
-            try dr.qk(e, ch, w.attention, dr.inputs, 2 * hidden, pos, n);
+            try dr.key(e, ch, w.attention, dr.inputs, 2 * hidden, pos, n);
             try e.ops.copyRows(e.s, dr.keys, hd * 2, dr.cache + slot * hd * 2, block * hd * 2, hd * 2, n);
             if (slot == 0) continue;
+            try dr.query(e, ch, w.attention, dr.inputs, 2 * hidden, pos, n);
             try attn.sparseAttn(e.t, a);
             try e.blas.linearBf16(dr.inputs, w.block_gate, dr.gate_logits, n, 2 * hidden, heads);
             try mx.run(dr.k.gated, e.s, n, heads, 128, 0, .{ ch.q, dr.cache, ch.o, dr.alive, w.block_rel_bias, w.block_sink, dr.gate_logits, w.block_gate_bias, ch.o, @as(i32, block), @as(i32, @intCast(slot)), @as(i32, 0) });

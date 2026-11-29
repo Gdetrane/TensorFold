@@ -102,7 +102,13 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     const sidecars = b.step("dfly2-fatbins", "Build the two DFly2 TP2 kernel images into cubins/");
     for ([_][]const u8{ "dsv41_mxfp4_moe", "dsv41_dfly2" }) |name| {
         const src: ?std.Build.LazyPath = if (sidecar_src) |dir| b.graph.cwdRelativePath(b.pathJoin(&.{ dir, b.fmt("{s}.cu", .{name}) })) else null;
-        const file = if (prebuilt) |dir| b.graph.cwdRelativePath(b.pathJoin(&.{ dir, b.fmt("{s}.fatbin", .{name}) })) else if (nvcc) |tool| fatbin(b, tool, version.?, .{ .name = name, .file = src, .flags = &.{ "--ftz=false", "--ptxas-options=-v" } }, sms) else continue;
+        const kernel: Kernel = .{
+            .name = name,
+            .file = src,
+            .flags = &.{ "-O3", "--ftz=false", "--ptxas-options=-v" },
+            .arch_specific = std.mem.eql(u8, name, "dsv41_mxfp4_moe"),
+        };
+        const file = if (prebuilt) |dir| b.graph.cwdRelativePath(b.pathJoin(&.{ dir, b.fmt("{s}.fatbin", .{name}) })) else if (nvcc) |tool| fatbin(b, tool, version.?, kernel, sms) else continue;
         sidecars.dependOn(&b.addInstallFile(file, b.fmt("cubins/{s}.fatbin", .{name})).step);
     }
     if (nvcc == null and prebuilt == null) sidecars.dependOn(&b.addFail("DFly2 fatbins require -Dnvcc or -Dfatbins").step);
@@ -268,9 +274,11 @@ fn fatbin(b: *std.Build, nvcc: []const u8, version: std.Build.LazyPath, k: Kerne
     run.addFileInput(version);
     run.addArgs(&torch_flags);
     run.addArgs(k.flags);
-    const a = if (k.arch_specific) "a" else "";
     var it = std.mem.tokenizeScalar(u8, sms, ',');
-    while (it.next()) |sm| run.addArg(b.fmt("-gencode=arch=compute_{s}{s},code=sm_{s}{s}", .{ sm, a, sm, a }));
+    while (it.next()) |sm| {
+        const a = if (k.arch_specific and std.mem.eql(u8, sm, "121")) "a" else "";
+        run.addArg(b.fmt("-gencode=arch=compute_{s}{s},code=sm_{s}{s}", .{ sm, a, sm, a }));
+    }
     run.addArgs(&.{ "-MD", "-MF" });
     _ = run.addDepFileOutputArg2(b.fmt("{s}.d", .{k.name}), .{});
     run.addArg("-o");

@@ -239,7 +239,7 @@ pub const Model = struct {
         var dfly_prebatch = false;
         var early_exit_p: f64 = 0;
         var dfly_side = false;
-        var grouped_moe = true;
+        var grouped_moe: dfly2.GroupedMoe = .auto;
         var dfly_dir: []const u8 = "";
         m.dfly_digest = 0;
         if (m.draft_kind == .dfly2) {
@@ -256,9 +256,9 @@ pub const Model = struct {
             dfly_prebatch = try envSwitch("TF_DS_DFLY2_PREBATCH", dfly_shard.?.split_wh_we);
             early_exit_p = try envFloat("TF_DS_DFLY2_EARLY_EXIT_P", 0);
             if (early_exit_p < 0 or early_exit_p > 1) return error.BadDFlySetting;
-            grouped_moe = try envSwitch("TF_DS_DFLY2_GROUPED_MOE", true);
-            dfly_side = o.side and grouped_moe and try envSwitch("TF_DS_DFLY2_SIDE", true);
-            m.dfly_digest = std.hash.Wyhash.hash(m.dfly_digest, &.{ @intFromBool(dfly_graphs), @intFromBool(dfly_prebatch), @intFromBool(dfly_side), @intFromBool(grouped_moe) });
+            grouped_moe = try dfly2.GroupedMoe.parse(envOf("TF_DS_DFLY2_GROUPED_MOE"));
+            dfly_side = o.side and grouped_moe.enabled(o.streams * dfly2.block) and try envSwitch("TF_DS_DFLY2_SIDE", true);
+            m.dfly_digest = std.hash.Wyhash.hash(m.dfly_digest, &.{ @intFromBool(dfly_graphs), @intFromBool(dfly_prebatch), @intFromBool(dfly_side), @backingInt(grouped_moe) });
             // Collective counts depend on this exact threshold. Check it in the startup rank agreement.
             m.dfly_digest = std.hash.Wyhash.hash(m.dfly_digest, std.mem.asBytes(&early_exit_p));
             const legacy = o.draft_ms orelse if (envOf("TF_DS_DFLY2_DRAFT_MS")) |v| try std.fmt.parseFloat(f64, v) else null;
@@ -526,7 +526,7 @@ pub const Model = struct {
             m.dfly.?.confidence = try envSwitch("TF_DS_DFLY2_CONF", true);
             m.dfly.?.conf_a = try envFloat("TF_DS_DFLY2_CONF_A", 1);
             m.dfly.?.conf_b = try envFloat("TF_DS_DFLY2_CONF_B", 0);
-            std.log.info("dfly2: rank {d} loaded from {s} (block_size={d}, top_k={d}, fixed_ms={d:.2}, step_ms={d:.2}, confidence={}, graphs={}, grouped_moe={}, prebatch={}, early_exit_p={d}, side={}, profile={}, digest={x:0>16})", .{ o.rank, dfly_dir, DFlyConfig.block_size, cfg.draft_top_k, m.draft_fixed_ms, m.draft_ms, m.dfly.?.confidence, dfly_graphs, m.dfly.?.grouped_moe, dfly_prebatch, early_exit_p, dfly_side, m.dfly.?.profile != null, m.dfly_digest });
+            std.log.info("dfly2: rank {d} loaded from {s} (block_size={d}, top_k={d}, fixed_ms={d:.2}, step_ms={d:.2}, confidence={}, graphs={}, grouped_moe={s}, prebatch={}, early_exit_p={d}, side={}, profile={}, digest={x:0>16})", .{ o.rank, dfly_dir, DFlyConfig.block_size, cfg.draft_top_k, m.draft_fixed_ms, m.draft_ms, m.dfly.?.confidence, dfly_graphs, @tagName(grouped_moe), dfly_prebatch, early_exit_p, dfly_side, m.dfly.?.profile != null, m.dfly_digest });
         }
         if (m.draft_kind == .dspark) {
             m.dpool = try draft.Pool.init(&m.eng, &m.arena, m.streams);

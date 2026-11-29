@@ -419,6 +419,28 @@ const Side = struct {
     blas: Blas,
 };
 
+pub const GroupedMoe = enum(u8) {
+    off,
+    on,
+    auto,
+
+    pub fn parse(value: ?[]const u8) !GroupedMoe {
+        const v = value orelse return .auto;
+        if (std.mem.eql(u8, v, "auto")) return .auto;
+        if (std.mem.eql(u8, v, "0")) return .off;
+        if (std.mem.eql(u8, v, "1")) return .on;
+        return error.BadDFlySetting;
+    }
+
+    pub fn enabled(mode: GroupedMoe, rows: usize) bool {
+        return switch (mode) {
+            .auto => rows >= 12,
+            .off => false,
+            .on => true,
+        };
+    }
+};
+
 pub const Drafter = struct {
     cfg: C,
     w: weights.DFlyWeights,
@@ -471,7 +493,7 @@ pub const Drafter = struct {
     graphs: DFlyPassGraphs,
     profile: ?Profile = null,
     use_graphs: bool = true,
-    grouped_moe: bool = true,
+    grouped_moe: GroupedMoe = .auto,
     slots: usize,
     drafts: [draft.max_streams][steps_max]i64 = undefined,
     confs: [draft.max_streams][steps_max]f32 = undefined,
@@ -684,7 +706,8 @@ pub const Drafter = struct {
         const rows = n * block;
         const w = dr.w.layers[j];
         const k = dr.cfg.draft_top_k;
-        const side = if (dr.grouped_moe) dr.side else null;
+        const grouped = dr.grouped_moe.enabled(rows);
+        const side = if (grouped) dr.side else null;
         if (side) |sd| {
             try sd.sync.fork.record(e.s);
             try sd.sync.s.wait(sd.sync.fork);
@@ -700,7 +723,7 @@ pub const Drafter = struct {
             try mx.run(dr.image_routes, e.s, n, 1, 32, 0, .{ dr.coord(.images), dr.vl_ids, dr.vl_weights, ch.pick, ch.wts, @as(u32, @intCast(k + 1)) });
         }
         if (side == null) try dr.sharedExpert(e.s, e.blas, ch, w, rows);
-        if (dr.grouped_moe) {
+        if (grouped) {
             try dr.k.expertsGrouped(e.s, w.experts, rows, ch.x, ch.pick, ch.wts, @intCast(k), @intCast(k + 1), dr.act, dr.moe_work, dr.moe_partial, ch.pa, ch.pm, if (side) |sd| sd.sync.join else null);
         } else {
             try dr.k.experts(e.s, w.experts, rows, ch.x, ch.pick, ch.wts, @intCast(k), @intCast(k + 1), dr.act, ch.pa, ch.pm);
@@ -1486,6 +1509,19 @@ test "fixture cosine rejects a changed direction and nonfinite inputs" {
     try std.testing.expect(same.pass() and same.max_abs == 0);
     try std.testing.expect(!(try compareBf16(bytes, std.mem.asBytes(&[_]u16{ 0xbf80, 0x3f80 }))).pass());
     try std.testing.expect(!(try compareBf16(bytes, std.mem.asBytes(&[_]u16{ 0x7fc0, 0x3f80 }))).pass());
+}
+
+test "grouped MoE defaults to twelve active rows and honors explicit overrides" {
+    try std.testing.expectEqual(GroupedMoe.auto, try GroupedMoe.parse(null));
+    const auto = try GroupedMoe.parse("auto");
+    const on = try GroupedMoe.parse("1");
+    const off = try GroupedMoe.parse("0");
+    for ([_]usize{ 6, 11, 12, 24 }, [_]bool{ false, false, true, true }) |rows, expected| {
+        try std.testing.expectEqual(expected, auto.enabled(rows));
+        try std.testing.expect(on.enabled(rows));
+        try std.testing.expect(!off.enabled(rows));
+    }
+    try std.testing.expectError(error.BadDFlySetting, GroupedMoe.parse("2"));
 }
 
 test "graph keys reuse only identical DFly2 launch shapes" {

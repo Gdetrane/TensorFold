@@ -500,7 +500,7 @@ pub const Lanes = struct {
     }
 
     pub fn backend(self: *Lanes) be.Backend {
-        return if (self.m.dfly != null and self.m.dfly.?.early_exit_p > 0)
+        return if (self.m.dfly != null and self.m.dfly.?.early_exit.enabled())
             .{ .ptr = self, .vtable = &short_drafts }
         else
             .{ .ptr = self, .vtable = &vtable };
@@ -1207,7 +1207,7 @@ pub const Lanes = struct {
         if (n == 0) return;
         // The initial prefill path publishes the requested depth unconditionally.
         // Later rounds consult heldCount, so only those may publish a shorter prefix.
-        const dynamic = m.dfly != null and m.dfly.?.early_exit_p > 0;
+        const dynamic = m.dfly != null and m.dfly.?.early_exit.enabled();
         const allow_exit = dynamic and requests[0].rows != null;
         if (try self.begin(.pass)) {
             try self.wire.int(gpa, u32, @intCast(n));
@@ -2001,7 +2001,7 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
             .pass => {
                 const n = try r.int(u32);
                 const steps = try r.int(u32);
-                const allow_exit = m.dfly != null and m.dfly.?.early_exit_p > 0 and try r.int(u8) != 0;
+                const allow_exit = m.dfly != null and m.dfly.?.early_exit.enabled() and try r.int(u8) != 0;
                 if (n == 0 or n > max_streams) return error.BadFrame;
                 var tokens: [max_streams]i64 = undefined;
                 var q0: [max_streams]i64 = undefined;

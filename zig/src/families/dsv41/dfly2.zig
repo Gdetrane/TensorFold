@@ -441,6 +441,39 @@ pub const GroupedMoe = enum(u8) {
     }
 };
 
+pub const EarlyExit = struct {
+    pub const Mode = enum { max, mean, expected };
+
+    mode: Mode = .expected,
+    solo_p: f64 = 0,
+    batch_p: f64 = 0,
+
+    pub fn init(mode: ?[]const u8, solo_p: f64, batch_p: f64) !EarlyExit {
+        for ([2]f64{ solo_p, batch_p }) |p| if (!(p >= 0 and p <= 1)) return error.BadDFlySetting;
+        return .{
+            .mode = std.meta.stringToEnum(Mode, mode orelse "expected") orelse return error.BadDFlySetting,
+            .solo_p = solo_p,
+            .batch_p = batch_p,
+        };
+    }
+
+    pub fn enabled(exit: EarlyExit) bool {
+        return exit.solo_p > 0 or exit.batch_p > 0;
+    }
+
+    pub fn threshold(exit: EarlyExit, streams: usize) f64 {
+        return if (streams == 1) exit.solo_p else exit.batch_p;
+    }
+
+    pub fn digest(exit: EarlyExit, seed: u64) u64 {
+        var h = std.hash.Wyhash.init(seed);
+        h.update(@tagName(exit.mode));
+        h.update(std.mem.asBytes(&exit.solo_p));
+        h.update(std.mem.asBytes(&exit.batch_p));
+        return h.final();
+    }
+};
+
 pub const Drafter = struct {
     cfg: C,
     w: weights.DFlyWeights,
@@ -497,7 +530,7 @@ pub const Drafter = struct {
     slots: usize,
     drafts: [draft.max_streams][steps_max]i64 = undefined,
     confs: [draft.max_streams][steps_max]f32 = undefined,
-    early_exit_p: f64 = 0,
+    early_exit: EarlyExit = .{},
     counts: [draft.max_streams]usize = undefined,
     cal_file: ?CalibrationLog = null,
     raw_probs: [draft.max_streams][steps_max]f32 = undefined,
@@ -506,7 +539,7 @@ pub const Drafter = struct {
     conf_b: f64 = 0,
     probe: ?Probe = null,
 
-    pub fn init(gpa: std.mem.Allocator, e: *const Engine, a: *prompt.Arena, cfg: C, w: weights.DFlyWeights, slots: usize, early_exit_p: f64, moe_image: []const u8, attn_image: []const u8, w8_image: ?[]const u8) !Drafter {
+    pub fn init(gpa: std.mem.Allocator, e: *const Engine, a: *prompt.Arena, cfg: C, w: weights.DFlyWeights, slots: usize, early_exit: EarlyExit, moe_image: []const u8, attn_image: []const u8, w8_image: ?[]const u8) !Drafter {
         var k = try mx.Kernels.load(e.d, moe_image, attn_image, w8_image);
         errdefer k.unload();
         var log: [2048]u8 = undefined;
@@ -531,7 +564,7 @@ pub const Drafter = struct {
         var host_inputs = try cuda.HostBuffer.alloc(e.d, @typeInfo(Coord).@"enum".field_names.len * r * 8);
         errdefer host_inputs.free();
         @memset(host_inputs.bytes, 0);
-        var host_result = if (early_exit_p > 0) try cuda.HostBuffer.allocMapped(e.d, slots * steps_max * 12) else try cuda.HostBuffer.alloc(e.d, slots * steps_max * 12);
+        var host_result = if (early_exit.enabled()) try cuda.HostBuffer.allocMapped(e.d, slots * steps_max * 12) else try cuda.HostBuffer.alloc(e.d, slots * steps_max * 12);
         errdefer host_result.free();
         return .{
             .cfg = cfg,
@@ -567,8 +600,8 @@ pub const Drafter = struct {
             .positions = try a.take(host_inputs.bytes.len),
             .host_inputs = host_inputs,
             .host_result = host_result,
-            .step_result = if (early_exit_p > 0) try host_result.device() else 0,
-            .early_exit_p = early_exit_p,
+            .step_result = if (early_exit.enabled()) try host_result.device() else 0,
+            .early_exit = early_exit,
             .graphs = .{ .gpa = gpa },
             .snapshots = try a.take(slots * snapshot_bytes),
             .vl_logits = try a.take(slots * 128 * 4),
@@ -949,7 +982,7 @@ pub const Drafter = struct {
         try dr.prepare(e, tokens, q0, slots);
         const host = dr.host_result.bytes;
         var ran = steps;
-        const segmented = dr.early_exit_p > 0 and allow_exit;
+        const segmented = allow_exit and dr.early_exit.threshold(n) > 0;
         if (segmented) {
             try dr.launchPass(timed, e, ch, cs, rings, n, steps, 0);
             var survival: [draft.max_streams]f64 = @splat(1);
@@ -986,15 +1019,23 @@ pub const Drafter = struct {
         if (dr.cal_file != null) for (probs, 0..) |raw, i| {
             dr.raw_probs[i][k] = raw;
         };
-        var done = true;
+        const threshold = dr.early_exit.threshold(survival.len);
+        var sum: f64 = 0;
+        var peak: f64 = 0;
         for (survival, ids, probs, 0..) |*p, token, raw, i| {
-            if (p.* < dr.early_exit_p) continue;
-            dr.saveToken(i, k, token, raw);
-            dr.counts[i] = k + 1;
+            if (p.* >= threshold) {
+                dr.saveToken(i, k, token, raw);
+                dr.counts[i] = k + 1;
+            }
+            // Keep the cumulative probability current even after this row's prefix closes.
             p.* *= raw;
-            done = done and p.* < dr.early_exit_p;
+            sum += p.*;
+            peak = @max(peak, p.*);
         }
-        return done;
+        return switch (dr.early_exit.mode) {
+            .max => peak < threshold,
+            .mean, .expected => sum / @as(f64, @floatFromInt(survival.len)) < threshold,
+        };
     }
 };
 
@@ -1221,7 +1262,7 @@ fn replayFixture(m: *@import("model.zig").Model, f: Fixture, b: usize, length: u
                     @as(u32, @bitCast(dr.confs[i][k])) == @as(u32, @bitCast(eager_probs[i][k]));
             }
         }
-        if (dr.early_exit_p > 0) {
+        if (dr.early_exit.threshold(b) > 0) {
             for ([_]bool{ false, graphs }) |capture_graph| {
                 dr.use_graphs = capture_graph;
                 @memset(dr.host_result.bytes, 0xa5);
@@ -1238,11 +1279,11 @@ fn replayFixture(m: *@import("model.zig").Model, f: Fixture, b: usize, length: u
         passed = passed and identical and hits == b * steps;
         std.debug.print("rank={d} B={d} L={d} steps={d} graphs={} top1={d}/{d} matches_eager={}\n", .{ m.rank, b, length, steps, graphs, hits, b * steps, identical });
     }
-    if (graphs and dr.early_exit_p > 0) {
+    if (graphs and dr.early_exit.threshold(b) > 0) {
         // Compare equal work on a TP2 fixture. Both modes reuse their cached graphs.
-        const threshold = dr.early_exit_p;
-        defer dr.early_exit_p = threshold;
-        dr.early_exit_p = std.math.floatMin(f64);
+        const exit = dr.early_exit;
+        defer dr.early_exit = exit;
+        dr.early_exit = try EarlyExit.init(@tagName(exit.mode), std.math.floatMin(f64), std.math.floatMin(f64));
         dr.use_graphs = true;
         var times: [2][5]u64 = undefined;
         for (0..6) |trial| for (0..2) |j| {
@@ -1306,7 +1347,7 @@ fn checkGraphPieces(comptime rows: usize, c: *Component, kernels: *const mx.Kern
     // Feed deterministic TP2 records to the real choose kernel. Both physical
     // ranks obtain p1 ~= 0.3033, so a 0.15 threshold crosses on the second step.
     var dr: Drafter = undefined;
-    dr.early_exit_p = 0.15;
+    dr.early_exit = try EarlyExit.init(null, 0.15, 0.15);
     dr.conf_a = 1;
     dr.conf_b = 0;
     dr.probe = null;
@@ -1402,6 +1443,30 @@ fn checkGraphPieces(comptime rows: usize, c: *Component, kernels: *const mx.Kern
             !(p.window.backbone_ms > 0 and p.window.correction_ms > 0 and p.window.head_ms > 0 and p.window.total_ms > 0))) return error.BadDFlyProfile;
     }
     if (p.rounds != 50 or p.window.steps != 0 or graphs.map.count() != 5) return error.BadDFlyProfile;
+    if (rows == 4) {
+        // Three weak prefixes and one strong prefix from identical rank-ordered
+        // gathers. Replay the same five graph segments with both stop rules.
+        for (&records[0], &records[1], 0..) |*left, *right, i| {
+            left.* = .{ .max = 0, .id = @intCast(i), .lse = if (i == 3) 0.125 else 2.3, .reserved = 0 };
+            right.* = .{ .max = -20, .id = @intCast(100 + i), .lse = -19, .reserved = 0 };
+        }
+        try d.check(d.api.cuMemcpyHtoDAsync_v2(gathered, &records, @sizeOf(@TypeOf(records)), c.stream.handle), "cuMemcpyHtoDAsync");
+        for ([_]EarlyExit.Mode{ .expected, .max }, [_]usize{ 1, 5 }) |mode, want| {
+            dr.early_exit = .{ .mode = mode, .batch_p = 0.30 };
+            var survival: [rows]f64 = @splat(1);
+            try t.launch(&dr, &graphs, steps_max, 0);
+            for (0..steps_max) |k| {
+                try t.launch(&dr, &graphs, steps_max, k + 1);
+                try c.stream.synchronize();
+                const ids = mapped.slice(i64)[0..rows];
+                for (ids, 0..) |id, i| if (id != i) return error.DFlyDecisionMismatch;
+                const probs = std.mem.bytesAsSlice(f32, mapped.bytes[rows * 8 ..][0 .. rows * 4]);
+                if (dr.recordStep(&survival, ids, probs, k)) break;
+            }
+            if (!std.mem.eql(usize, dr.counts[0..rows], &.{ 1, 1, 1, want })) return error.DFlyDecisionMismatch;
+        }
+        std.debug.print("DFly2 B=4 mixed gathered confidence: expected=1 step, max=5 steps, top1 exact\n", .{});
+    }
     std.debug.print("DFly2 B={d} fused epilogues, side stream, profiled eager/capture/replay exact; segmented exit at 2 steps, 138 hits/5 misses in 50 rounds\n", .{rows});
 }
 
@@ -1746,45 +1811,48 @@ test "graph keys reuse only identical DFly2 launch shapes" {
     try std.testing.expect(!std.meta.eql(key(4, 5, 1, 0, true), key(4, 5, 2, 0, true)));
 }
 
-test "gathered TP2 confidence yields identical reached prefixes for singleton and shared verify" {
+test "TP2 exit rules preserve exact target prefixes when batch and solo draft lengths differ" {
     // Mix an immediate exit, an exact threshold tie, and two slower streams.
     const probs = [_][4]f32{ .{ 0.125, 0.25, 0.5, 1 }, .{ 1, 0.5, 0.5, 0.75 }, .{ 1, 1, 0.5, 0.5 }, .{ 1, 1, 1, 0.5 } };
-    var ranks: [2]Drafter = undefined;
-    var survival: [2][4]f64 = @splat(@splat(1));
-    const tokens = [_]i64{ 10, 11, 12, 13 };
-    for (&ranks, 0..) |*dr, rank| {
-        dr.early_exit_p = 0.25;
-        dr.cal_file = null;
-        dr.conf_a = 1;
-        dr.conf_b = @floatFromInt(rank); // a local Platt setting cannot influence a collective
-        dr.confs = @splat(@splat(0));
-    }
-    for (probs, 0..) |p, k| {
-        const column: [4]i64 = @splat(tokens[k]);
-        const stop = ranks[0].recordStep(&survival[0], &column, &p, k);
-        try std.testing.expectEqual(stop, ranks[1].recordStep(&survival[1], &column, &p, k));
-        try std.testing.expectEqual(k == probs.len - 1, stop);
-    }
-    try std.testing.expectEqualSlices(usize, &.{ 1, 2, 3, 4 }, ranks[0].counts[0..4]);
-    try std.testing.expectEqualSlices(usize, ranks[0].counts[0..4], ranks[1].counts[0..4]);
-    const accept = @import("lanes").accept;
-    const a = std.testing.allocator;
-    const drafts = [_]u32{ 5, 10, 11, 12, 13 };
-    const target = [_]u32{ 10, 11, 99, 17, 18 };
-    for (ranks[0].counts[0..4], 0..) |depth, i| {
-        var solo = &ranks[1];
-        var reach: [1]f64 = .{1};
-        for (probs, tokens, 0..) |p, token, k| if (solo.recordStep(&reach, &.{token}, p[i..][0..1], k)) break;
-        try std.testing.expectEqual(depth, solo.counts[0]);
-        try std.testing.expectEqualSlices(i64, ranks[0].drafts[i][0..depth], solo.drafts[0][0..depth]);
-        try std.testing.expect(std.mem.allEqual(f32, ranks[0].confs[i][depth..], 0));
-        const parents = try accept.rowParents(a, depth + 1, null);
-        defer a.free(parents);
-        const path = try accept.acceptPath(a, drafts[0 .. depth + 1], parents, target[0 .. depth + 1]);
-        defer a.free(path);
-        // All committed proposals and the target bonus token are an exact prefix of solo target draws.
-        for (path[1..], 0..) |r, j| try std.testing.expectEqual(target[j], drafts[r]);
-        try std.testing.expectEqual(target[@min(depth, 2)], target[path[path.len - 1]]);
+    for ([_]EarlyExit.Mode{ .max, .expected }) |mode| {
+        const last: usize = if (mode == .max) 4 else 3;
+        var ranks: [2]Drafter = undefined;
+        var survival: [2][4]f64 = @splat(@splat(1));
+        const tokens = [_]i64{ 10, 11, 12, 13 };
+        for (&ranks, 0..) |*dr, rank| {
+            dr.early_exit = .{ .mode = mode, .solo_p = 0.25, .batch_p = 0.25 };
+            dr.cal_file = null;
+            dr.conf_a = 1;
+            dr.conf_b = @floatFromInt(rank); // a local Platt setting cannot influence a collective
+            dr.confs = @splat(@splat(0));
+        }
+        for (probs[0..last], 0..) |p, k| {
+            const column: [4]i64 = @splat(tokens[k]);
+            const stop = ranks[0].recordStep(&survival[0], &column, &p, k);
+            try std.testing.expectEqual(stop, ranks[1].recordStep(&survival[1], &column, &p, k));
+            try std.testing.expectEqual(k == last - 1, stop);
+        }
+        try std.testing.expectEqualSlices(usize, &.{ 1, 2, 3, last }, ranks[0].counts[0..4]);
+        try std.testing.expectEqualSlices(usize, ranks[0].counts[0..4], ranks[1].counts[0..4]);
+        const accept = @import("lanes").accept;
+        const a = std.testing.allocator;
+        const drafts = [_]u32{ 5, 10, 11, 12, 13 };
+        const target = [_]u32{ 10, 11, 99, 17, 18 };
+        for (ranks[0].counts[0..4], 0..) |depth, i| {
+            var solo = &ranks[1];
+            var reach: [1]f64 = .{1};
+            for (probs, tokens, 0..) |p, token, k| if (solo.recordStep(&reach, &.{token}, p[i..][0..1], k)) break;
+            try std.testing.expectEqual(if (mode == .expected and i == 3) depth + 1 else depth, solo.counts[0]);
+            try std.testing.expectEqualSlices(i64, ranks[0].drafts[i][0..depth], solo.drafts[0][0..depth]);
+            try std.testing.expect(std.mem.allEqual(f32, ranks[0].confs[i][depth..], 0));
+            const parents = try accept.rowParents(a, depth + 1, null);
+            defer a.free(parents);
+            const path = try accept.acceptPath(a, drafts[0 .. depth + 1], parents, target[0 .. depth + 1]);
+            defer a.free(path);
+            // All committed proposals and the target bonus token are an exact prefix of solo target draws.
+            for (path[1..], 0..) |r, j| try std.testing.expectEqual(target[j], drafts[r]);
+            try std.testing.expectEqual(target[@min(depth, 2)], target[path[path.len - 1]]);
+        }
     }
 }
 
@@ -1797,4 +1865,44 @@ test "calibration emits raw conditional labels only through the first verified r
         bytes,
     );
     try std.testing.expectEqualStrings("", try CalibrationLog.decisions(&buf, 8, 123, &.{}, &.{}, &.{}));
+}
+
+test "expected and mean stop TP2 together on the full batch survival" {
+    const probs = [_][4]f32{
+        .{ 0.125, 0.125, 0.25, 0.75 }, // mean > 0.25
+        .{ 0.25, 0.25, 0.75, 1 }, // mean == 0.25, including the two closed prefixes
+        .{ 0, 0, 1, 1 }, // mean < 0.25 with one strong survivor
+    };
+    for ([_]?[]const u8{ null, "mean", "expected", "max" }) |mode| {
+        const exit = try EarlyExit.init(mode, 0, 0.25);
+        try std.testing.expect(exit.enabled());
+        try std.testing.expectEqual(@as(f64, 0), exit.threshold(1));
+        for (2..5) |n| try std.testing.expectEqual(@as(f64, 0.25), exit.threshold(n));
+        var ranks: [2]Drafter = undefined;
+        var survival: [2][4]f64 = @splat(@splat(1));
+        for (&ranks, 0..) |*dr, rank| {
+            dr.early_exit = exit;
+            dr.cal_file = null;
+            dr.conf_a = 1;
+            dr.conf_b = @floatFromInt(rank);
+            dr.counts = @splat(0);
+        }
+        for (probs, 0..) |p, k| {
+            const ids: [4]i64 = .{ 2, 3, 5, 7 };
+            const left = ranks[0].recordStep(&survival[0], &ids, &p, k);
+            try std.testing.expectEqual(left, ranks[1].recordStep(&survival[1], &ids, &p, k));
+            try std.testing.expectEqual(k == 2 and exit.mode != .max, left);
+        }
+        try std.testing.expectEqualSlices(usize, &.{ 1, 1, 2, 3 }, ranks[0].counts[0..4]);
+        try std.testing.expectEqualSlices(usize, ranks[0].counts[0..4], ranks[1].counts[0..4]);
+    }
+    const default = try EarlyExit.init(null, 0.14, 0.14);
+    try std.testing.expectEqual(EarlyExit.Mode.expected, default.mode);
+    for ([_]EarlyExit{
+        try EarlyExit.init("max", 0.14, 0.14),
+        try EarlyExit.init(null, 0.15, 0.14),
+        try EarlyExit.init(null, 0.14, 0.35),
+    }) |other| try std.testing.expect(default.digest(7) != other.digest(7));
+    try std.testing.expectError(error.BadDFlySetting, EarlyExit.init("median", 0, 0));
+    try std.testing.expectError(error.BadDFlySetting, EarlyExit.init(null, 0, 1.01));
 }

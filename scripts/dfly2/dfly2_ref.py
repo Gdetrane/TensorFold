@@ -95,23 +95,32 @@ def rotate(x, cs, inverse=False):
 
 def attention(q, keys, valid, sink):
     """One zero-valued sink per head. q[B,S,H,D], keys[B,N,D], valid[B,N]."""
-    scores = torch.einsum("bshd,bnd->bshn", q.float(), keys.float()) * q.size(-1)**-.5
+    gathered = keys[:, None].expand(-1, q.size(1), -1, -1).contiguous().float()
+    scores = (q.float() @ gathered.transpose(-1, -2)) * q.size(-1)**-.5
     scores.masked_fill_(~valid[:, None, None, :], -torch.inf)
     sink = sink.view(1, 1, -1, 1).expand(*scores.shape[:-1], 1)
     probs = torch.cat((scores, sink), dim=-1).softmax(-1)[..., :-1]
-    return torch.einsum("bshn,bnd->bshd", probs, keys.float()).to(q.dtype)
+    return (probs @ gathered).to(q.dtype)
+
+
+def gated_block(q, keys, ctx_read, alive, rel, sink, gate_logits, gate_bias, first_slot=0):
+    """Causal gated attention on physical query slots starting at first_slot."""
+    slots = torch.arange(first_slot, first_slot + q.size(1))
+    distance = slots[:, None] - torch.arange(keys.size(1))
+    logits = torch.einsum("bshd,bnd->bhsn", q.float(), keys.float()) * q.size(-1)**-.5
+    logits += rel[:, distance.clamp_min(0)]
+    logits.masked_fill_(distance < 0, torch.finfo(logits.dtype).min)
+    total = torch.logaddexp(logits.logsumexp(-1, keepdim=True), sink.view(1, -1, 1, 1))
+    read = torch.einsum("bhsn,bnd->bshd", (logits - total).exp(), keys.float())
+    gate = (gate_logits.float() + gate_bias[:, slots].T).tanh()
+    return (torch.where(alive[:, None, None, None], ctx_read.float(), 0.) +
+            gate[..., None] * read).to(q.dtype)
 
 
 def gated_read(q, cache, ctx_read, alive, rel, sink, gate_logits, gate_bias, slot):
-    """One physical query slot. The key cache starts at physical slot zero."""
-    keys = cache[:, :slot + 1].float()
-    logits = torch.einsum("bhd,bnd->bhn", q.float(), keys) * q.size(-1)**-.5
-    logits += rel[:, :slot + 1].flip(-1)
-    total = torch.logaddexp(logits.logsumexp(-1, keepdim=True), sink[:, None])
-    read = torch.einsum("bhn,bnd->bhd", (logits - total).exp(), keys)
-    gate = (gate_logits.float() + gate_bias[:, slot]).tanh()
-    return (torch.where(alive[:, None, None], ctx_read.float(), 0.) +
-            gate[..., None] * read).to(q.dtype)
+    """Single-query kernel oracle. Column zero of the cache contains the anchor."""
+    return gated_block(q[:, None], cache[:, :slot+1], ctx_read[:, None], alive, rel, sink,
+                       gate_logits[:, None], gate_bias, first_slot=slot)[:, 0]
 
 
 def linear(w, prefix, x):
@@ -133,9 +142,10 @@ def hc_mixes(w, prefix, h):
     x = h.flatten(-2).float()
     v = F.linear(x, w[prefix + "_fn"]) * torch.rsqrt(x.square().mean(-1, keepdim=True) + EPS)
     scale, base = w[prefix + "_scale"], w[prefix + "_base"]
-    a, b, c = (v * scale.repeat_interleave(torch.tensor([4, 4, 16])) + base).split([4, 4, 16], -1)
-    pre, post = a.sigmoid() + 1e-6, 2 * b.sigmoid()
-    comb = c.unflatten(-1, (4, 4)).softmax(-1) + 1e-6
+    pre = (v[..., :4] * scale[0] + base[:4]).sigmoid() + 1e-6
+    post = 2 * (v[..., 4:8] * scale[1] + base[4:8]).sigmoid()
+    comb = (v[..., 8:] * scale[2] + base[8:]).unflatten(-1, (4, 4))
+    comb = comb.softmax(-1) + 1e-6
     comb = comb / (comb.sum(-2, keepdim=True) + 1e-6)
     for _ in range(19):
         comb = comb / (comb.sum(-1, keepdim=True) + 1e-6)
@@ -234,26 +244,30 @@ def draft_round(w, target, anchor_ids, anchor_pos, prev_hidden, rings, plane, in
     p = "model.hidden_correction."
     a = p + "attention."
     keys, valid = ctx  # The correction borrows target layer 36.
-    prev = anchor_ids
-    cache, predictions = [], []
-    for slot in range(6):
-        pos_cs = tuple(t[:, slot] for t in cs)
-        inputs = torch.cat((norm(h[:, slot], w[p + "hidden_norm.weight"]),
-                            norm(embed[prev], w[p + "embed_norm.weight"])), -1)
-        cache.append(rotate(norm(linear(w, a + "kv_in", inputs), w[a + "kv_norm.weight"],
-                                 mla=True), pos_cs))
-        if slot == 0:
-            continue  # The anchor contributes a key but has no predicted token.
-        q = query(w, a, inputs, pos_cs, "q_in")
-        ctx_read = attention(q[:, None], keys, valid, w[a + "attn_sink"])[:, 0]
-        read = gated_read(q, torch.stack(cache, 1), ctx_read, valid.any(-1),
-                          w[a + "block_rel_bias"], w[a + "block_sink"],
-                          linear(w, a + "block_gate", inputs), w[a + "block_gate_bias"], slot)
+    # Keep the trained six-slot GEMM/reduction geometry, even on CPU. The five
+    # argmax decisions are serial. Future predecessor placeholders cannot affect
+    # the current slot under the causal mask.
+    prev = anchor_ids[:, None].expand(-1, 6).clone()
+    hn = norm(h, w[p + "hidden_norm.weight"])
+    predictions = []
+    # AngelSpec reuses the backbone's key list, masking the six draft entries.
+    keys = F.pad(keys, (0, 0, 0, 6))
+    valid = F.pad(valid, (0, 6), value=False)
+    for slot in range(1, 6):
+        inputs = torch.cat((hn, norm(embed[prev], w[p + "embed_norm.weight"])), -1)
+        cache = rotate(norm(linear(w, a + "kv_in", inputs), w[a + "kv_norm.weight"], mla=True), cs)
+        q = query(w, a, inputs, cs, "q_in")
+        ctx_read = attention(q, keys, valid, w[a + "attn_sink"])
+        read = gated_block(q, cache, ctx_read, valid.any(-1), w[a + "block_rel_bias"],
+                           w[a + "block_sink"], linear(w, a + "block_gate", inputs),
+                           w[a + "block_gate_bias"])
         delta = linear(w, p + "down_proj", F.silu(linear(w, p + "gate_proj", inputs)) *
                        linear(w, p + "up_proj", inputs))
-        corrected = h[:, slot] + (delta + grouped_out(w, a, read, pos_cs))
-        probes[f"corr_step_{slot - 1}_out"] = corrected
-        prev = F.linear(corrected, target["head.weight"]).argmax(-1)
-        predictions.append(prev)
+        corrected = h + (delta + grouped_out(w, a, read, cs))
+        probes[f"corr_step_{slot - 1}_out"] = corrected[:, slot]
+        token = F.linear(corrected[:, slot], target["head.weight"]).argmax(-1)
+        if slot < 5:
+            prev[:, slot+1] = token
+        predictions.append(token)
     probes["draft_tokens"] = torch.stack(predictions, 1)
     return probes

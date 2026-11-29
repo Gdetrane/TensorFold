@@ -19,7 +19,7 @@ Interpret both as byte streams. Each scale belongs to one output row and 32 cons
 | F32 | 31 | 11,809,672 |
 | Total | 2392 | 8,847,248,264 |
 
-HF index difference **0 B**. File lengths sum to 8,847,525,344 B, including 277,080 B of headers and length fields.
+All four whole-file SHA-256 hashes matched the published LFS objects for HF revision `d08e55a6897b1974307ea9771038838de5986e66`. HF index difference **0 B**. File lengths sum to 8,847,525,344 B, including 277,080 B of headers and length fields.
 
 ## 2. Router, normalization and clamp
 
@@ -36,6 +36,6 @@ Every active column has 64/64 nonzero heads. The five outputs use H[:,1:6]. For 
 
 ## 4. RoPE
 
-Both draft attention and attentive correction rotate channels [448,512) as 32 adjacent real/imaginary pairs, starting with (448,449). Forward rotation applies to queries and block latents. The output rotates by the negative angle before grouped wo_a, then wo_b. The 448-channel prefix passes through unchanged. DFly config specifies theta 160000, original length 65536, factor 16, beta_fast 32 and beta_slow 1. The frequency ramp applies at every sequence position. TensorFold model.zig lines 369–378 load the compressed FP32 cos/sin pair. tri_norm.zig lines 75–78 dispatch _rope_heads, whose kernel indexes HD-RD+2*j and the next element, negating sine for INV. TensorFold generates tables using torch.polar, AngelSpec uses cos and sin. Layout and parameters agree. Bitwise equality of the two trig implementations does not follow from that agreement. [AngelSpec rotation and grouped output](https://github.com/Tencent/AngelSpec/blob/9f11dd0450c44ec5a0a7c18eb35f8a8565fb52ee/angelspec/models/draft/dsv41_mla.py#L48-L157)
+Both draft attention and attentive correction rotate channels [448,512) as 32 adjacent real/imaginary pairs, starting with (448,449). Forward rotation applies to queries and block latents. The output rotates by the negative angle before grouped wo_a, then wo_b. The 448-channel prefix passes through unchanged. DFly config specifies theta 160000, original length 65536, factor 16, beta_fast 32 and beta_slow 1. The frequency ramp applies at every sequence position. TensorFold model.zig lines 369–378 load the compressed FP32 cos/sin pair. tri_norm.zig lines 75–78 dispatch _rope_heads, whose kernel indexes HD-RD+2*j and the next element, negating sine for INV. TensorFold generates tables using torch.polar, AngelSpec uses cos and sin. On CPU, against TensorFold rope_cs from af26d42 at positions 0, 1, 47, 2113, 65535, 65536, 65537, 524287, 524288 and 999999, 16/320 cosine values and 11/320 sine values differed by at most 5.960464477539063e-08. The layouts agree, with measurable FP32 trig rounding differences. [AngelSpec rotation and grouped output](https://github.com/Tencent/AngelSpec/blob/9f11dd0450c44ec5a0a7c18eb35f8a8565fb52ee/angelspec/models/draft/dsv41_mla.py#L48-L157)
 
 DSV41 uses two context planes. The training key builder retains a visible compressed candidate even when its absolute position is also in the layer-local window. Its two latent vectors can differ. TensorFold round.zig line 703 sets ratio-one visibility to p+1, where the captured target row p is anchor-1. Preserve valid IDs in [0,anchor) and mask -1. [Two-segment key builder](https://github.com/Tencent/AngelSpec/blob/9f11dd0450c44ec5a0a7c18eb35f8a8565fb52ee/angelspec/models/dflash.py#L276-L301)

@@ -121,24 +121,45 @@ def attn_fixture(w, root):
     q, window, sparse, block = rand(rows, heads, 512), rand(128, 512), rand(512, 512), rand(6, 512)
     ctx = torch.cat((window, sparse))
     sink = w["model.layers.0.attn.attn_sink"][:heads]
-    scores = torch.einsum("rhd,nd->rhn", q.float(), ctx.float()) * 512**-.5
-    # r23b assigns 32-key tiles cyclically to splits (20 tiles here).
-    # Physical [R,H/16,SPLITS,16,(D)] is consumed by the reduce kernel.
+    # Mirror r23b _sparse_attn_part / _attn_step. Each 32-key tile
+    # updates its split's FP32 max and denominator. The value dot consumes
+    # BF16-rounded probabilities relative to the *running* maximum.
     pm, pl, po = [], [], []
+    tiles = ctx.split(32)
     for split in range(splits):
-        select = torch.arange(ctx.size(0)) // 32 % splits == split
-        logits = scores[:, :, select]
-        mx = logits.amax(-1)
-        exp = (logits - mx[..., None]).exp()
+        mx = torch.full((rows, heads), -1e30)
+        den = torch.zeros_like(mx)
+        acc = torch.zeros(rows, heads, 512)
+        for tile in tiles[split::splits]:
+            kl, kh = tile.float().chunk(2, -1)
+            ql, qh = q.float().chunk(2, -1)
+            scores = ((ql @ kl.T) + (qh @ kh.T)) * 512**-.5
+            next_mx = torch.maximum(mx, scores.amax(-1))
+            alpha = (mx - next_mx).exp()
+            prob = (scores - next_mx[..., None]).exp()
+            den = den * alpha + prob.sum(-1)
+            acc = acc * alpha[..., None] + prob.to(BF).float() @ tile.float()
+            mx = next_mx
         pm.append(mx)
-        pl.append(exp.sum(-1))
-        po.append(exp @ ctx[select].float())
+        pl.append(den)
+        po.append(acc)
     def physical(parts):
         return torch.stack(parts, 2).unflatten(1, (heads // 16, 16)).transpose(2, 3).contiguous()
     keys = torch.cat((ctx, block))[None]
-    merged = attention(q[None], keys, torch.ones(1, keys.size(1), dtype=torch.bool), sink)[0]
+    dense = attention(q[None], keys, torch.ones(1, keys.size(1), dtype=torch.bool), sink)[0]
+    # Independent high-precision reduction of the actual supplied partials.
+    block_scores = (q.double() @ block.double().T) * 512**-.5
+    maximum = torch.stack((*pm, block_scores.amax(-1), sink.expand(rows, -1))).amax(0)
+    exp_block = (block_scores - maximum[..., None]).exp()
+    total = (sink - maximum).exp() + exp_block.sum(-1)
+    numerator = exp_block @ block.double()
+    for m, l, o in zip(pm, pl, po):
+        alpha = (m - maximum).exp()
+        total += l * alpha
+        numerator += o * alpha[..., None]
+    merged = (numerator / total[..., None]).to(BF)
     tensors = dict(pm=physical(pm), pl=physical(pl), po=physical(po), q=q, window=window,
-                   sparse=sparse, kv_blk=block[None], attn_sink=sink, merged=merged)
+                   sparse=sparse, kv_blk=block[None], attn_sink=sink, merged=merged, dense_ideal=dense)
     a = "model.hidden_correction.attention."
     rel, bsink, bias = (w[a+k][:heads] for k in ("block_rel_bias", "block_sink", "block_gate_bias"))
     alive = torch.tensor([True, False])

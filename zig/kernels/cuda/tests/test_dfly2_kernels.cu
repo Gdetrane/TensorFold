@@ -6,6 +6,7 @@
 // at production TP2 shapes, default N=1; N=1..16. Run on a drained candidate.
 #include "../dsv41_mxfp4_moe.cu"
 #include "../dsv41_dfly2.cu"
+#include "../dsv41_torch.cu" // deployed vectorized torch-order mean for the RMS parity check
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cmath>
@@ -291,6 +292,106 @@ template <class T> static void bits(const std::string &label, const Vec<T> &a, c
         mismatches += std::memcmp(&a[i], &b[i], sizeof(T)) != 0;
     std::printf("%s: %zu/%zu bitwise mismatches\n", label.c_str(), mismatches, a.size());
     require(mismatches == 0, label);
+}
+
+static void test_linear_add() {
+    constexpr int k=1280,n=17;
+    Pack w(n,k,1,119);
+    Device<uint8_t> codes(w.code),scales(w.scale);
+    double worst_fp=0,worst_bf=0;
+    for (int rows=1; rows<=16; ++rows) {
+        auto x=bf_random(rows*k,1.f);
+        Device<B> dx(x),bf(rows*n);
+        Device<float> fp(rows*n);
+        Vec<float> residual(rows*(n+3));
+        for (auto& v:residual) v=uniform(.5f);
+        Vec<double> ref(rows*n),rounded(rows*n);
+        for (int mode=0; mode<3; ++mode) {
+            int stride=mode==1 ? 0 : n+3;
+            for (int r=0; r<rows; ++r) for (int o=0; o<n; ++o) {
+                float v=float(w.dot(o,0,&x[r*k]));
+                if (mode==2 && o%3==0) residual[r*stride+o]=-v+0.0001f;
+                if (mode) v+=residual[r*stride+o];
+                ref[r*n+o]=v;
+                rounded[r*n+o]=bf_round(v);
+            }
+            Device<float> pre(residual);
+            replay([&] {
+                for (int f32 : {0,1})
+                    tf_mxfp4_linear_add_kernel<<<dim3((n+7)/8,(rows+1)/2),256,(rows==1?1:2)*68*(k/32),stream>>>(
+                        dx.p,codes.p,scales.p,mode?pre.p:nullptr,f32?(void*)fp.p:(void*)bf.p,k,n,rows,stride,f32);
+            });
+            worst_fp=std::max(worst_fp,max_diff(fp.read(),ref));
+            worst_bf=std::max(worst_bf,max_diff(bf.read(),rounded));
+        }
+    }
+    std::printf("linear_add M=1..16 null/bias/strided incl cancellation max_abs FP32=%.9g BF16=%.9g\n",worst_fp,worst_bf);
+    require(worst_fp<1e-4 && worst_bf<1e-2,"linear_add FP64 oracle");
+}
+
+static void test_silu_add() {
+    constexpr int width=263,rows=5,count=rows*width;
+    Vec<float> g(count),u(count),gh(count),uh(count);
+    Vec<B> gb(count),ub(count);
+    for (int i=0; i<count; ++i) {
+        g[i]=uniform(13.f); u[i]=uniform(13.f);
+        gh[i]=uniform(2.f); uh[i]=uniform(2.f);
+        gb[i]=B(g[i]); ub[i]=B(u[i]);
+    }
+    Device<float> gate(g),up(u),hgate(gh),hup(uh),fp(count);
+    Device<B> bgate(gb),bup(ub),bf(count);
+    double worst_fp=0,worst_bf=0;
+    for (int we : {0,1}) for (int clamp : {0,1}) for (int mask=0; mask<4; ++mask) for (int f32 : {0,1}) {
+        replay([&] {
+            tf_dfly_silu_mul_add_kernel<<<dim3((width+255)/256,rows),256,0,stream>>>(
+                we?(void*)gate.p:(void*)bgate.p,we?(void*)up.p:(void*)bup.p,mask&1?hgate.p:nullptr,
+                mask&2?hup.p:nullptr,f32?(void*)fp.p:(void*)bf.p,width,we,clamp,f32);
+        });
+        Vec<double> ref(count);
+        for (int i=0; i<count; ++i) {
+            double a=float((we?g[i]:float(gb[i]))+(mask&1?gh[i]:0.f));
+            double b=float((we?u[i]:float(ub[i]))+(mask&2?uh[i]:0.f));
+            if (!f32) { a=bf_round(a); b=bf_round(b); }
+            if (clamp) { a=std::min(a,10.); b=std::clamp(b,-10.,10.); }
+            double silu=a/(1.+std::exp(-a));
+            ref[i]=f32 ? silu*b : bf_round(bf_round(silu)*b);
+        }
+        if (f32) worst_fp=std::max(worst_fp,max_diff(fp.read(),ref));
+        else worst_bf=std::max(worst_bf,max_diff(bf.read(),ref));
+    }
+    std::printf("silu_mul_add FP64 oracle max_abs FP32=%.9g BF16=%.9g\n",worst_fp,worst_bf);
+    require(worst_fp<1e-4 && worst_bf<1e-2,"silu_mul_add clamp,partials,dtypes");
+}
+
+static void test_dflash_rms() {
+    constexpr float eps=1e-20f;
+    for (int width : {1280,5120}) for (int rows : {1,4,16}) {
+        int ldx=6*width,ldo=2*width;
+        auto hx=bf_random(rows*ldx,4),hg=bf_random(width,1.f);
+        std::fill(hx.begin(),hx.begin()+width/3,B(0.f));
+        Device<B> x(hx),gain(hg),ones(Vec<B>(width,B(1.f))),unit(rows*width);
+        Vec<B> initial(rows*ldo,B(41.f));
+        Device<B> out(initial);
+        int lanes=32;
+        while (lanes*2<=width/4 && lanes*2*rows<=512) lanes*=2;
+        replay([&] {
+            tf_ds_rms_norm_kernel<<<rows,lanes,lanes*sizeof(float),stream>>>(
+                x.p,ldx,ones.p,unit.p,width,rows,width,float(rows)/float(rows*width),eps);
+        });
+        auto normalized=unit.read();
+        for (int offset : {0,1}) {
+            auto expected=initial;
+            for (int r=0; r<rows; ++r) for (int c=0; c<width; ++c) {
+                double w=offset?bf_round(1.+float(hg[c])):float(hg[c]);
+                expected[r*ldo+c]=B(float(bf_round(float(normalized[r*width+c])*w)));
+            }
+            replay([&] {
+                tf_dfly_dflash_rmsnorm_kernel<<<rows,lanes,0,stream>>>(x.p,gain.p,out.p,width,ldx,ldo,eps,offset);
+            });
+            bits("DFlash norm + padding width="+std::to_string(width)+" rows="+std::to_string(rows)+
+                 " offset="+std::to_string(offset),out.read(),expected);
+        }
+    }
 }
 
 static void test_buckets() {
@@ -918,6 +1019,48 @@ static void bench_grouped() {
     CU(cudaEventDestroy(end));
 }
 
+static void bench_linear() {
+    struct Shape { int n,k; bool fp32; };
+    for (Shape shape : {Shape{2560,5120,false},{5120,2560,true},{1280,5120,false},{16384,1280,false},
+                        {4096,4096,false},{5120,4096,true}}) {
+        int k=shape.k,n=shape.n;
+        Device<uint8_t> codes(size_t(n)*k/2),scales(size_t(n)*k/32);
+        bench_bytes(codes,0,255); bench_bytes(scales,115,7);
+        auto packed=codes.read(),sc=scales.read();
+        constexpr double mag[]={0,.5,1,1.5,2,3,4,6};
+        for (int rows : {1,4,16}) {
+            auto hx=bf_random(rows*k,1);
+            Vec<float> residual(rows*n);
+            for (auto& v:residual) v=uniform(.5f);
+            Device<B> x(hx),bf(rows*n);
+            Device<float> fp(rows*n),pre(residual);
+            void* out=shape.fp32?(void*)fp.p:(void*)bf.p;
+            auto launch=[&]{
+                tf_mxfp4_linear_add_kernel<<<dim3((n+7)/8,(rows+1)/2),256,(rows==1?1:2)*68*(k/32),stream>>>(
+                    x.p,codes.p,scales.p,pre.p,out,k,n,rows,n,shape.fp32);
+            };
+            std::string label="linear_add "+std::to_string(n)+"x"+std::to_string(k)+" M"+std::to_string(rows);
+            time_kernel(label.c_str(),tf_mxfp4_linear_add_kernel,256,(rows==1?1:2)*68*(k/32),launch);
+            // Independent FP64 samples from the first, middle and last output tiles of every row.
+            auto actual=shape.fp32?as_double(fp.read()):as_double(bf.read());
+            Vec<double> samples,expected;
+            for (int r=0; r<rows; ++r) for (int o : {0,7,n/2,n-1}) {
+                double sum=0;
+                for (int c=0; c<k; ++c) {
+                    size_t i=size_t(o)*k+c;
+                    int nib=(packed[i/2]>>(4*(c%2)))&15;
+                    double w=std::ldexp(mag[nib&7],int(sc[i/32])-127);
+                    sum+=double(hx[r*k+c])*(nib&8?-w:w);
+                }
+                float v=float(sum)+residual[r*n+o];
+                expected.push_back(shape.fp32?v:bf_round(v));
+                samples.push_back(actual[r*n+o]);
+            }
+            compare(label+" FP64",samples,expected,shape.fp32?1e-4:1e-2);
+        }
+    }
+}
+
 static void bench(int n) {
     constexpr int d = 5120, inter = 1152, topk = 3, experts = 128, vocab = 64640, splits = 8;
     int r = n * 6;
@@ -992,6 +1135,8 @@ int main(int argc, char** argv) {
             return 2;
         std::printf("microbench streams=%d rows=%d topk=3 experts=128\n", n, 6 * n);
         bench(n);
+    } else if (argc == 2 && std::string(argv[1]) == "--bench-linear") {
+        bench_linear();
     } else if (argc == 2 && std::string(argv[1]) == "--bench-grouped") {
         bench_grouped();
     } else if (argc == 3 && std::string(argv[1]) == "--fixtures") {
@@ -1008,6 +1153,9 @@ int main(int argc, char** argv) {
         test_gated();
         test_mtp();
         test_argmax();
+        test_linear_add();
+        test_silu_add();
+        test_dflash_rms();
         std::printf("%d checks passed, %d failed\n", passed, failed);
     } else
         return 2;

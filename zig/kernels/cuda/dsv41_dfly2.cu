@@ -21,6 +21,13 @@
 // Pass topk=3. pick I32[R,topk+1], weights FP32[R,topk+1] feed MoE with route_stride=topk+1.
 // Normalize unbiased scores in FP32, then apply the checkpoint BF16 boundary in the FP32 buffer.
 // Rank by score+bias descending, lowest expert ID first on ties. Shared column = (128,1).
+// silu_mul_add: grid=(ceil(width/256),rows), block=256. W_e halves are contiguous,
+// we_f32 selects FP32 or BF16. Each optional W_h is FP32[rows,width]. bounded=1
+// clamps gate above 10 and up to [-10,10]. out_f32=0 preserves the BF16 projection,
+// SiLU and product rounding in the engine. out_f32=1 keeps the entire epilogue FP32.
+// dflash_rmsnorm: grid=(rows), block=Exact.rmsLanes(width,rows) (32..512, power of two).
+// x,out,gain are BF16. width is a multiple of four >=128; ldx,ldo are element strides.
+// unit_offset=0 uses the checkpoint gain directly. 1 uses BF16(1+gain). Zero dynamic smem.
 #include <cuda_bf16.h>
 #include <stdint.h>
 #include <math_constants.h>
@@ -48,6 +55,10 @@ __global__ void tf_dfly_argmax_lse_kernel(const float* logits, DFlyTop1* out, in
                                           int32_t rank);
 __global__ void tf_dfly_route_kernel(const float* logits, const float* bias, int32_t* pick, float* weights,
                                      uint32_t topk);
+__global__ void tf_dfly_silu_mul_add_kernel(const void* gate_we,const void* up_we,const float* gate_wh,
+    const float* up_wh,void* out,int32_t width,int32_t we_f32,int32_t bounded,int32_t out_f32);
+__global__ void tf_dfly_dflash_rmsnorm_kernel(const __nv_bfloat16* x,const __nv_bfloat16* gain,
+    __nv_bfloat16* out,int32_t width,int32_t ldx,int32_t ldo,float eps,int32_t unit_offset);
 }
 
 namespace dfly {
@@ -249,5 +260,69 @@ extern "C" __global__ void __launch_bounds__(256)
             else
                 out[row] = {m, rank * local_vocab + id, m + logf(sum), 0};
         }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+tf_dfly_silu_mul_add_kernel(const void* gate_we,const void* up_we,const float* gate_wh,const float* up_wh,
+                            void* out,int32_t width,int32_t we_f32,int32_t bounded,int32_t out_f32) {
+    int c=blockIdx.x*256+threadIdx.x;
+    if (c>=width) return;
+    int i=blockIdx.y*width+c;
+    float g=we_f32 ? static_cast<const float*>(gate_we)[i] : __bfloat162float(static_cast<const __nv_bfloat16*>(gate_we)[i]);
+    float u=we_f32 ? static_cast<const float*>(up_we)[i] : __bfloat162float(static_cast<const __nv_bfloat16*>(up_we)[i]);
+    if (gate_wh) g+=gate_wh[i];
+    if (up_wh) u+=up_wh[i];
+    if (!out_f32) {
+        g=__bfloat162float(__float2bfloat16_rn(g));
+        u=__bfloat162float(__float2bfloat16_rn(u));
+    }
+    if (bounded) {
+        if (g>10.f) g=10.f;
+        if (u>10.f) u=10.f;
+        if (u< -10.f) u=-10.f;
+    }
+    float silu=g/(1.f+expf(-g));
+    if (out_f32) static_cast<float*>(out)[i]=silu*u;
+    else static_cast<__nv_bfloat16*>(out)[i]=__float2bfloat16_rn(__bfloat162float(__float2bfloat16_rn(silu))*u);
+}
+
+extern "C" __global__ void __launch_bounds__(512)
+tf_dfly_dflash_rmsnorm_kernel(const __nv_bfloat16* x,const __nv_bfloat16* gain,__nv_bfloat16* out,
+                              int32_t width,int32_t ldx,int32_t ldo,float eps,int32_t unit_offset) {
+    int lane=threadIdx.x;
+    const auto* row=x+size_t(blockIdx.x)*ldx;
+    __shared__ float fold[512];
+    float sums[4]={};
+    // Match tf_ds_rms_norm_kernel's vectorized PyTorch mean, including its
+    // lane tree. A different association can move the unit across a BF16 tie.
+    for (int j=4*lane; j<width; j+=4*blockDim.x) {
+#pragma unroll
+        for (int i=0; i<4; ++i) {
+            float v=__bfloat162float(row[j+i]);
+            sums[i]=__fadd_rn(sums[i],__fmul_rn(v,v));
+        }
+    }
+    float sum=((sums[0]+sums[1])+sums[2])+sums[3];
+    fold[lane]=sum;
+    for (int delta=blockDim.x/2; delta>=32; delta/=2) {
+        __syncthreads();
+        if (lane<delta) { sum+=fold[lane+delta]; fold[lane]=sum; }
+    }
+    // Before the first warp reuses fold[0], all wide reductions have read it.
+    if (lane<32) {
+        for (int delta=16; delta; delta/=2) sum+=__shfl_down_sync(0xffffffff,sum,delta);
+        if (lane==0) {
+            float factor=float(gridDim.x)/float(gridDim.x*width);
+            fold[0]=rsqrtf(__fadd_rn(__fmul_rn(sum,factor),eps));
+        }
+    }
+    __syncthreads();
+    float inv=fold[0];
+    for (int c=lane; c<width; c+=blockDim.x) {
+        float unit=__bfloat162float(__float2bfloat16_rn(__bfloat162float(row[c])*inv));
+        float w=__bfloat162float(gain[c]);
+        if (unit_offset) w=__bfloat162float(__float2bfloat16_rn(1.f+w));
+        out[size_t(blockIdx.x)*ldo+c]=__float2bfloat16_rn(unit*w);
     }
 }

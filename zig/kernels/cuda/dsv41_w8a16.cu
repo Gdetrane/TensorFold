@@ -1,9 +1,12 @@
-// DFly2 W8A16. Launch 256 threads, grid (ceil(n/16), ceil(rows/M), groups).
+// Scalar W8A16 entries use 256 threads, grid (ceil(n/16), ceil(rows/M), groups).
 // M=4 for the original entries, M=12 for the wide entries (six-row tail).
 // n and k are per group; wo_a uses 4 groups, the other entries use 1.
 // x [rows,groups,k], w [groups,n,k], out [rows,groups,n]. Block scales
 // require k divisible by group_size. pre_stride is in floats (0 broadcasts).
+// TC entries require complete G128 groups and 16-byte aligned x/w. They use
+// 128 threads, tiles of 32 columns by M rows, and (2*M+32)*128 shared bytes.
 #include <cuda_bf16.h>
+#include <cuda_pipeline_primitives.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
 
@@ -230,3 +233,145 @@ tf_w8a16_wo_a_strided_wide_kernel(const __nv_bfloat16* x, const int8_t* w, const
         void* out, int32_t k, int32_t n, int32_t rows, int32_t group_size, int32_t out_f32) {
     w8a16::wide<false, 4>(x, w, scale, nullptr, out, k, n, rows, group_size, 0, out_f32);
 }
+
+namespace w8a16 {
+// Four warps cover 32 output columns. Each 16-byte copy stays contiguous in
+// global memory. XOR the packet index with the low row bits so the eight
+// rows of an MMA fragment land in distinct groups of four shared banks.
+enum { tc_threads = 128, tc_cols = 32 };
+__host__ __device__ constexpr int tc_word(int row, int word, int stride) {
+    return row * stride + (word ^ ((row & 7) * 4));
+}
+
+__device__ __forceinline__ uint4 tc_a(const uint32_t* act, int m, int step, int lane) {
+    // Each octet supplies the eight row addresses of one 8x8 quadrant,
+    // in PTX A-register order: top left, bottom left, top right, bottom right.
+    const auto* addr = act + tc_word(16 * m + lane % 16, step * 8 + (lane / 16) * 4, 64);
+    uint4 a;
+    asm("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+        : "=r"(a.x), "=r"(a.y), "=r"(a.z), "=r"(a.w)
+        : "r"(uint32_t(__cvta_generic_to_shared(addr))) : "memory");
+    return a;
+}
+
+__device__ __forceinline__ uint32_t tc_b_pair(const uint32_t* weight, int channel, int step, int t, int half) {
+    const int word = tc_word(channel, step * 4 + half * 2 + t / 2, 32);
+    const uint32_t bytes = weight[word] >> ((t % 2) * 16);
+    __nv_bfloat162 pair = __floats2bfloat162_rn(float(int8_t(bytes)), float(int8_t(bytes >> 8)));
+    uint32_t packed;
+    memcpy(&packed, &pair, sizeof(packed));
+    return packed;
+}
+
+template<int M, bool Add, int Groups, class Mma>
+__device__ __forceinline__ void tc_project(const __nv_bfloat16* x, const int8_t* w,
+        const float* scale, const float* pre, void* out, int k, int n, int rows,
+        int pre_stride, int out_f32) {
+    extern __shared__ uint4 tc_shared[];
+    auto* act = reinterpret_cast<uint32_t*>(tc_shared);
+    auto* weight = act + M * 64;
+    const int lane = threadIdx.x % 32, quad = lane / 4, t = lane % 4;
+    const int group = blockIdx.z, first = blockIdx.y * M, first_col = blockIdx.x * tc_cols;
+    const int warp_col = (threadIdx.x / 32) * 8;
+    const int col = first_col + warp_col + 2*t;
+    float total[M/16][4] = {};
+    for (int base = 0; base < k; base += 128) {
+#pragma unroll
+        for (int i = threadIdx.x; i < M * 16; i += tc_threads) {
+            int r = i / 16, packet = i % 16;
+            bool valid = first + r < rows;
+            const auto* src = valid ? x + (size_t(first + r) * Groups + group) * k + base + 8 * packet : x;
+            __pipeline_memcpy_async(act + tc_word(r, packet * 4, 64), src, 16, valid ? 0 : 16);
+        }
+#pragma unroll
+        for (int i = threadIdx.x; i < tc_cols * 8; i += tc_threads) {
+            int c = i / 8, packet = i % 8;
+            bool valid = first_col + c < n;
+            const auto* src = valid ? w + (size_t(group) * n + first_col + c) * k + base + 16 * packet : w;
+            __pipeline_memcpy_async(weight + tc_word(c, packet * 4, 32), src, 16, valid ? 0 : 16);
+        }
+        __pipeline_commit();
+        __pipeline_wait_prior(0);
+        __syncthreads();
+
+        float acc[M/16][4] = {};
+#pragma unroll 4
+        for (int step = 0; step < 8; ++step) {
+            // B is column-major. Each lane takes a pair at K=2*t and
+            // another at K=8+2*t in the same output channel.
+            const uint2 b = {tc_b_pair(weight, warp_col+quad, step, t, 0),
+                             tc_b_pair(weight, warp_col+quad, step, t, 1)};
+#pragma unroll
+            for (int m = 0; m < M/16; ++m)
+                Mma::apply(acc[m], tc_a(act, m, step, lane), b);
+        }
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            float sf = col + j < n ? scale[(size_t(group) * n + col + j) * (k / 128) + base / 128] : 0.f;
+#pragma unroll
+            for (int m = 0; m < M/16; ++m) {
+                total[m][j] = fmaf(acc[m][j], sf, total[m][j]);
+                total[m][j+2] = fmaf(acc[m][j+2], sf, total[m][j+2]);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int m = 0; m < M/16; ++m) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int r = first + 16 * m + quad + (i / 2) * 8, c = col + i % 2;
+            if (r < rows && c < n) {
+                float v = total[m][i];
+                if (Add && pre) v = __fadd_rn(v, pre[size_t(r) * pre_stride + c]);
+                size_t idx = (size_t(r) * Groups + group) * n + c;
+                if (out_f32) static_cast<float*>(out)[idx] = v;
+                else static_cast<__nv_bfloat16*>(out)[idx] = __float2bfloat16_rn(v);
+            }
+        }
+    }
+}
+
+template<bool Add, int Groups, class Mma>
+__device__ __forceinline__ void tc(const __nv_bfloat16* x, const int8_t* w,
+        const float* scale, const float* pre, void* out, int k, int n, int rows,
+        int pre_stride, int out_f32) {
+    if (rows <= 16)
+        tc_project<16, Add, Groups, Mma>(x, w, scale, pre, out, k, n, rows, pre_stride, out_f32);
+    else
+        tc_project<32, Add, Groups, Mma>(x, w, scale, pre, out, k, n, rows, pre_stride, out_f32);
+}
+} // namespace w8a16
+
+// The driver only sees TC symbols in images with a native BF16 MMA.
+#if __CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__)
+namespace w8a16 {
+struct NativeMma {
+    __device__ static __forceinline__ void apply(float (&d)[4], uint4 a, uint2 b) {
+        asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+            : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+            : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b.x), "r"(b.y));
+    }
+};
+} // namespace w8a16
+
+extern "C" __global__ void __launch_bounds__(128, 4) __local_maxnreg__(64)
+tf_w8a16_linear_tc_kernel(const __nv_bfloat16* x, const int8_t* w, const float* scale,
+        void* out, int32_t k, int32_t n, int32_t rows, int32_t, int32_t out_f32) {
+    w8a16::tc<false, 1, w8a16::NativeMma>(x, w, scale, nullptr, out, k, n, rows, 0, out_f32);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 4) __local_maxnreg__(64)
+tf_w8a16_linear_add_tc_kernel(const __nv_bfloat16* x, const int8_t* w, const float* scale,
+        const float* pre, void* out, int32_t k, int32_t n, int32_t rows, int32_t,
+        int32_t pre_stride, int32_t out_f32) {
+    w8a16::tc<true, 1, w8a16::NativeMma>(x, w, scale, pre, out, k, n, rows, pre_stride, out_f32);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 4) __local_maxnreg__(64)
+tf_w8a16_wo_a_strided_tc_kernel(const __nv_bfloat16* x, const int8_t* w, const float* scale,
+        void* out, int32_t k, int32_t n, int32_t rows, int32_t, int32_t out_f32) {
+    w8a16::tc<false, 4, w8a16::NativeMma>(x, w, scale, nullptr, out, k, n, rows, 0, out_f32);
+}
+#endif

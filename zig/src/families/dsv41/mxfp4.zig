@@ -26,28 +26,30 @@ pub const W8A16Kernels = struct {
         d: *const cuda.Driver,
         handle: cuda.abi.Function,
         wide: cuda.abi.Function = null,
+        tc: cuda.abi.Function = null,
+
+        fn optional(module: cuda.Module, comptime name: [:0]const u8) !cuda.abi.Function {
+            var handle: cuda.abi.Function = null;
+            const result = module.d.api.cuModuleGetFunction(&handle, module.handle, name);
+            if (result == cuda.abi.error_not_found) return null;
+            try module.d.check(result, name);
+            return handle;
+        }
 
         fn load(module: cuda.Module, comptime stem: []const u8) !Entry {
             const narrow = try module.function(stem ++ "_kernel");
-            var entry: Entry = .{ .d = narrow.d, .handle = narrow.handle };
-            // Sidecars are installed independently of the host. Older images
-            // export only the four-row ABI.
-            var wide: cuda.abi.Function = null;
-            const name = stem ++ "_wide_kernel";
-            const result = module.d.api.cuModuleGetFunction(&wide, module.handle, name);
-            if (result != cuda.abi.error_not_found) {
-                try module.d.check(result, name);
-                entry.wide = wide;
-            }
-            return entry;
-        }
-
-        fn function(entry: Entry, use_wide: bool) cuda.Function {
-            return .{ .d = entry.d, .handle = if (use_wide) entry.wide else entry.handle };
+            return .{
+                .d = narrow.d,
+                .handle = narrow.handle,
+                .wide = try optional(module, stem ++ "_wide_kernel"),
+                // The sm_75 image and older sidecars omit this entry.
+                .tc = try optional(module, stem ++ "_tc_kernel"),
+            };
         }
 
         pub fn occupancy(entry: Entry, threads: u32, shared: usize) !u32 {
-            return entry.function(false).occupancy(threads, shared);
+            const narrow: cuda.Function = .{ .d = entry.d, .handle = entry.handle };
+            return narrow.occupancy(threads, shared);
         }
     };
 
@@ -64,29 +66,36 @@ pub const W8A16Kernels = struct {
 
     pub fn project(k: *const W8A16Kernels, comptime op: enum { linear, linear_add, wo_a }, s: cuda.Stream, x: u64, w: W8A16, pre_h: u64, out: u64, rows: usize, width: usize, n: usize, out_f32: bool) !void {
         const entry = @field(k, @tagName(op));
-        const wide = rows > 4 and entry.wide != null;
-        const tile: usize = if (wide) 12 else 4;
-        const func = entry.function(wide);
-        const grid: cuda.launch.Dim3 = .{ .x = @intCast((n + 15) / 16), .y = @intCast((rows + tile - 1) / tile), .z = if (op == .wo_a) 4 else 1 };
+        const Tile = struct { handle: cuda.abi.Function, m: usize, n: usize = 16, threads: u32 = 256, shared: usize = 0 };
+        const tile: Tile = if (rows >= 6 and w.group_size == 128 and width % 128 == 0 and
+            (x | w.qweight) % 16 == 0 and entry.tc != null)
+        tc: {
+            const m: usize = if (rows <= 16) 16 else 32;
+            break :tc .{ .handle = entry.tc, .m = m, .n = 32, .threads = 128, .shared = m * 128 * 2 + 32 * 128 };
+        } else if (rows > 4 and entry.wide != null)
+            .{ .handle = entry.wide, .m = 12 }
+        else
+            .{ .handle = entry.handle, .m = 4 };
+        const func: cuda.Function = .{ .d = entry.d, .handle = tile.handle };
+        const grid: cuda.launch.Dim3 = .{ .x = @intCast((n + tile.n - 1) / tile.n), .y = @intCast((rows + tile.m - 1) / tile.m), .z = if (op == .wo_a) 4 else 1 };
         const pointers = .{ x, w.qweight, w.scale };
         const shape = .{ out, @as(i32, @intCast(width)), @as(i32, @intCast(n)), @as(i32, @intCast(rows)), @as(i32, @intCast(w.group_size)) };
         const format = .{@as(i32, @intFromBool(out_f32))};
         if (op == .linear_add) {
-            try runGrid(func, s, grid, 256, 0, pointers ++ .{pre_h} ++ shape ++ .{@as(i32, @intCast(n))} ++ format);
-        } else try runGrid(func, s, grid, 256, 0, pointers ++ shape ++ format);
+            try runGrid(func, s, grid, tile.threads, tile.shared, pointers ++ .{pre_h} ++ shape ++ .{@as(i32, @intCast(n))} ++ format);
+        } else try runGrid(func, s, grid, tile.threads, tile.shared, pointers ++ shape ++ format);
     }
 };
 
 test "W8A16 project selects the matching row tile and group grid" {
     const Host = struct {
         const Params = ?[*]?*anyopaque;
-        var grid: [3]u32 = undefined;
+        var launch_shape: [5]u32 = undefined;
         var entry: usize = undefined;
 
         fn launch(f: cuda.abi.Function, gx: u32, gy: u32, gz: u32, tx: u32, _: u32, _: u32, shared: u32, _: cuda.abi.Stream, _: Params, _: Params) callconv(.c) c_int {
-            grid = .{ gx, gy, gz };
+            launch_shape = .{ gx, gy, gz, tx, shared };
             entry = @intFromPtr(f);
-            std.debug.assert(tx == 256 and shared == 0);
             return cuda.abi.success;
         }
     };
@@ -94,19 +103,33 @@ test "W8A16 project selects the matching row tile and group grid" {
     driver.api.cuLaunchKernel = Host.launch;
     var kernels: W8A16Kernels = undefined;
     inline for (.{ "linear", "linear_add", "wo_a" }, 1..) |name, id|
-        @field(kernels, name) = .{ .d = &driver, .handle = @ptrFromInt(id), .wide = @ptrFromInt(id + 3) };
+        @field(kernels, name) = .{ .d = &driver, .handle = @ptrFromInt(id), .wide = @ptrFromInt(id + 3), .tc = @ptrFromInt(id + 6) };
     const s: cuda.Stream = .{ .d = &driver, .handle = null };
-    const w: W8A16 = .{ .qweight = 2, .scale = 3, .group_size = 128 };
-    for ([_]usize{ 1, 4, 5, 6, 12, 18, 24, 30 }, [_]u32{ 1, 1, 1, 1, 1, 2, 2, 3 }) |rows, tiles| {
+    const w: W8A16 = .{ .qweight = 32, .scale = 3, .group_size = 128 };
+    for ([_]usize{ 1, 4, 5, 6, 16, 17, 24, 32, 33 }) |rows| {
         inline for (.{ .linear, .linear_add, .wo_a }, 1..) |op, id| {
-            try kernels.project(op, s, 1, w, 4, 5, rows, 640, 19, false);
-            try std.testing.expectEqual([3]u32{ 2, tiles, if (op == .wo_a) 4 else 1 }, Host.grid);
-            try std.testing.expectEqual(id + @as(usize, if (rows > 4) 3 else 0), Host.entry);
+            try kernels.project(op, s, 16, w, 4, 5, rows, 640, 35, false);
+            const tc = rows >= 6;
+            try std.testing.expectEqual([5]u32{
+                if (tc) 2 else 3,
+                if (rows > 32) 2 else 1,
+                if (op == .wo_a) 4 else 1,
+                if (tc) 128 else 256,
+                if (!tc) 0 else if (rows <= 16) 8192 else 12288,
+            }, Host.launch_shape);
+            try std.testing.expectEqual(id + @as(usize, if (tc) 6 else if (rows > 4) 3 else 0), Host.entry);
         }
     }
+    const Fallback = struct { group: u32 = 128, width: usize = 640, x: u64 = 16, q: u64 = 32, missing_tc: bool = false };
+    for ([_]Fallback{ .{ .group = 0 }, .{ .group = 32 }, .{ .width = 576 }, .{ .x = 18 }, .{ .q = 33 }, .{ .missing_tc = true } }) |case| {
+        if (case.missing_tc) kernels.linear.tc = null;
+        try kernels.project(.linear, s, case.x, .{ .qweight = case.q, .scale = 3, .group_size = case.group }, 4, 5, 24, case.width, 19, false);
+        try std.testing.expectEqual([5]u32{ 2, 2, 1, 256, 0 }, Host.launch_shape);
+        try std.testing.expectEqual(@as(usize, 4), Host.entry);
+    }
     kernels.linear.wide = null;
-    try kernels.project(.linear, s, 1, w, 4, 5, 24, 640, 19, false);
-    try std.testing.expectEqual([3]u32{ 2, 6, 1 }, Host.grid);
+    try kernels.project(.linear, s, 16, w, 4, 5, 24, 640, 19, false);
+    try std.testing.expectEqual([5]u32{ 2, 6, 1, 256, 0 }, Host.launch_shape);
     try std.testing.expectEqual(@as(usize, 1), Host.entry);
 }
 

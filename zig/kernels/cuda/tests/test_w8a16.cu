@@ -52,9 +52,9 @@ constexpr bool conflict_free_tile() {
 }
 static_assert(conflict_free_tile(), "each BF16 pair load/store must visit all 32 banks");
 
-void launch(Op op, const __nv_bfloat16* x, const int8_t* w, const float* s, const float* pre,
-            void* y, int k, int n, int m, int group, int stride, bool fp32, bool legacy = false) {
-    const bool wide = m > 4 && !legacy;
+void launch_scalar(Op op, const __nv_bfloat16* x, const int8_t* w, const float* s, const float* pre,
+            void* y, int k, int n, int m, int group, int stride, bool fp32) {
+    const bool wide = m > 4;
     const int tile = wide ? 12 : 4;
     dim3 grid((n + 15) / 16, (m + tile - 1) / tile, op == Grouped ? 4 : 1);
     if (op == Grouped) {
@@ -67,6 +67,158 @@ void launch(Op op, const __nv_bfloat16* x, const int8_t* w, const float* s, cons
         auto kernel = wide ? tf_w8a16_linear_wide_kernel : tf_w8a16_linear_kernel;
         kernel<<<grid,256>>>(x, w, s, y, k, n, m, group, fp32);
     }
+}
+
+// Independent inverse PTX fragment map. The RTX executes the production
+// ldmatrix, weight conversion and epilogue. Only the MMA instruction is
+// replaced. FP32 FMA models the product, not hardware-specific MMA rounding.
+struct FragmentMma {
+    __device__ static __noinline__ void apply(float (&d)[4], uint4 a, uint2 b) {
+        const int lane = threadIdx.x % 32;
+        for (int k = 0; k < 16; ++k) {
+            int owner_k = (k % 8) / 2;
+            uint32_t upper = __shfl_sync(~0u, k < 8 ? a.x : a.z, (lane/4)*4 + owner_k);
+            uint32_t lower = __shfl_sync(~0u, k < 8 ? a.y : a.w, (lane/4)*4 + owner_k);
+            uint32_t left = __shfl_sync(~0u, k < 8 ? b.x : b.y, (2*(lane%4))*4 + owner_k);
+            uint32_t right = __shfl_sync(~0u, k < 8 ? b.x : b.y, (2*(lane%4)+1)*4 + owner_k);
+            auto element = [k](uint32_t p) {
+                return __bfloat162float(__ushort_as_bfloat16(uint16_t(p >> (16*(k%2)))));
+            };
+            d[0] = fmaf(element(upper), element(left), d[0]);
+            d[1] = fmaf(element(upper), element(right), d[1]);
+            d[2] = fmaf(element(lower), element(left), d[2]);
+            d[3] = fmaf(element(lower), element(right), d[3]);
+        }
+    }
+};
+
+constexpr bool tc_banks() {
+    for (int stride : {32,64}) for (int r = 0; r < 32; ++r) {
+        uint64_t visited = 0;
+        for (int c = 0; c < stride; ++c) {
+            int word = w8a16::tc_word(r, c, stride);
+            if (word / stride != r) return false;
+            uint64_t bit = uint64_t(1) << (word % stride);
+            if (visited & bit) return false;
+            visited |= bit;
+        }
+        for (int start = 0; start < stride; start += 32) {
+            uint32_t banks = 0;
+            for (int c = 0; c < 32; ++c)
+                banks |= 1u << (w8a16::tc_word(r, start+c, stride) % 32);
+            if (banks != UINT32_MAX) return false;  // 128B packet stores
+        }
+    }
+    for (int step = 0; step < 8; ++step) for (int half = 0; half < 2; ++half) {
+        uint32_t a = 0, b = 0;
+        for (int r = 0; r < 8; ++r) {
+            for (int t = 0; t < 4; ++t)
+                a |= 1u << (w8a16::tc_word(r, step*8 + half*4 + t, 64) % 32);
+            // Two lanes broadcast each INT8 word.
+            for (int t = 0; t < 2; ++t) {
+                uint32_t bit = 1u << (w8a16::tc_word(r, step*4 + half*2 + t, 32) % 32);
+                if (b & bit) return false;
+                b |= bit;
+            }
+        }
+        if (a != UINT32_MAX) return false;
+    }
+    return true;
+}
+static_assert(tc_banks());
+
+struct Fragments { uint4 a; uint2 b; };
+
+__global__ void read_fragments(Fragments* out) {
+    __shared__ __align__(16) uint32_t a[32*64], b[32*32];
+    for (int i = threadIdx.x; i < 32*64; i += blockDim.x)
+        a[w8a16::tc_word(i/64, i%64, 64)] = (2*i) | ((2*i+1) << 16);
+    for (int i = threadIdx.x; i < 32*32; i += blockDim.x) {
+        uint32_t packed = 0;
+        for (int j = 0; j < 4; ++j)
+            packed |= uint32_t(uint8_t((i/32)*17 + (i%32)*4 + j)) << (8*j);
+        b[w8a16::tc_word(i/32, i%32, 32)] = packed;
+    }
+    __syncthreads();
+    int tid = threadIdx.x, lane = tid%32, step = blockIdx.x, m = blockIdx.y;
+    int c = (tid/32)*8 + lane/4;
+    out[(m*8+step)*128+tid] = {w8a16::tc_a(a, m, step, lane),
+        {w8a16::tc_b_pair(b, c, step, lane%4, 0), w8a16::tc_b_pair(b, c, step, lane%4, 1)}};
+}
+
+void check_fragments() {
+    std::vector<Fragments> got(2*8*128);
+    Buffer<Fragments> device(got.size());
+    read_fragments<<<dim3(8,2),128>>>(device.p);
+    CUDA(cudaMemcpy(got.data(), device.p, got.size()*sizeof(Fragments), cudaMemcpyDeviceToHost));
+    for (int row = 0; row < 32; ++row) for (int k = 0; k < 128; ++k) {
+        int lane = (row%8)*4 + (k%8)/2;
+        for (int warp = 0; warp < 4; ++warp) {
+            auto a = got[((row/16)*8+k/16)*128 + warp*32+lane].a;
+            uint32_t regs[] = {a.x, a.y, a.z, a.w};
+            uint16_t bits = regs[((k/8)%2)*2+(row/8)%2] >> (16*(k%2));
+            if (bits != row*128+k) {
+                std::fprintf(stderr, "A fragment row=%d k=%d warp=%d\n", row, k, warp);
+                std::exit(1);
+            }
+        }
+        auto b = got[(k/16)*128 + (row/8)*32+lane].b;
+        uint16_t bits = ((k/8)%2 ? b.y : b.x) >> (16*(k%2));
+        if (__bfloat162float(__ushort_as_bfloat16(bits)) != int8_t(row*17+k)) {
+            std::fprintf(stderr, "B fragment channel=%d k=%d\n", row, k);
+            std::exit(1);
+        }
+    }
+}
+
+template<Op op>
+__global__ void fragment_project(const __nv_bfloat16* x, const int8_t* w, const float* s,
+        const float* pre, void* y, int k, int n, int rows, int stride, bool fp32) {
+    w8a16::tc<op == Add, op == Grouped ? 4 : 1, FragmentMma>(x, w, s, pre, y, k, n, rows, stride, fp32);
+}
+
+// A single-SM Turing test binary has no host stubs for the native entries.
+constexpr bool built_with_mma() {
+    for (int arch : {__CUDA_ARCH_LIST__}) if (arch >= 800) return true;
+    return false;
+}
+
+bool native_mma() {
+    static const bool supported = [] {
+        cudaDeviceProp gpu;
+        CUDA(cudaGetDeviceProperties(&gpu, 0));
+        return gpu.major >= 8 && built_with_mma();
+    }();
+    return supported;
+}
+
+void launch_tc(Op op, const __nv_bfloat16* x, const int8_t* w, const float* s, const float* pre,
+        void* y, int k, int n, int rows, int stride, bool fp32, bool model) {
+    const int tile = rows <= 16 ? 16 : 32;
+    dim3 grid((n+31)/32, (rows+tile-1)/tile, op == Grouped ? 4 : 1);
+    const int shared = (tile*2+32)*128;
+    if (model) {
+        auto kernel = op == Linear ? fragment_project<Linear> : op == Add ? fragment_project<Add> : fragment_project<Grouped>;
+        kernel<<<grid,128,shared>>>(x, w, s, pre, y, k, n, rows, stride, fp32);
+    }
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+    else if constexpr (built_with_mma()) {
+        if (op == Add)
+            tf_w8a16_linear_add_tc_kernel<<<grid,128,shared>>>(x, w, s, pre, y, k, n, rows, 128, stride, fp32);
+        else {
+            auto kernel = op == Grouped ? tf_w8a16_wo_a_strided_tc_kernel : tf_w8a16_linear_tc_kernel;
+            kernel<<<grid,128,shared>>>(x, w, s, y, k, n, rows, 128, fp32);
+        }
+    }
+#endif
+    CUDA(cudaGetLastError());
+}
+
+void launch(Op op, const __nv_bfloat16* x, const int8_t* w, const float* s, const float* pre,
+        void* y, int k, int n, int rows, int group, int stride, bool fp32, bool scalar = false) {
+    if (!scalar && rows >= 6 && group == 128 && k % 128 == 0 && native_mma())
+        launch_tc(op, x, w, s, pre, y, k, n, rows, stride, fp32, false);
+    else launch_scalar(op, x, w, s, pre, y, k, n, rows, group, stride, fp32);
 }
 
 // Dyadic inputs keep every partial representable in FP32. Non-dyadic scales
@@ -102,7 +254,7 @@ void correctness(Op op, int group, bool dyadic, int stride, int k = 640, bool nu
     for (bool fp32 : {true,false}) {
         size_t width = fp32 ? 4 : 2;
         for (int r=0; r<rows; ++r)
-            launch(op, dx.p+r*groups*k, dw.p, ds.p, null_pre ? nullptr : dp.p+r*stride,
+            launch_scalar(op, dx.p+r*groups*k, dw.p, ds.p, null_pre ? nullptr : dp.p+r*stride,
                    (char*)solo.p+r*groups*n*width, k, n, 1, group, stride, fp32);
         std::vector<unsigned char> one(reference.size()*width);
         CUDA(cudaMemcpy(one.data(), solo.p, one.size(), cudaMemcpyDeviceToHost));
@@ -137,7 +289,7 @@ void correctness(Op op, int group, bool dyadic, int stride, int k = 640, bool nu
         }
         for (int m=1; m<=rows; ++m) {
             CUDA(cudaMemset(out.p, 0xff, (m+1)*groups*n*width));
-            launch(op, dx.p, dw.p, ds.p, null_pre ? nullptr : dp.p, out.p, k, n, m, group, stride, fp32);
+            launch_scalar(op, dx.p, dw.p, ds.p, null_pre ? nullptr : dp.p, out.p, k, n, m, group, stride, fp32);
             size_t used = m*groups*n*width;
             std::vector<unsigned char> actual(used + groups*n*width);
             CUDA(cudaMemcpy(actual.data(), out.p, actual.size(), cudaMemcpyDeviceToHost));
@@ -148,6 +300,57 @@ void correctness(Op op, int group, bool dyadic, int stride, int k = 640, bool nu
             }
         }
     }
+}
+
+float tc_correctness(Op op, int n, int stride, bool model) {
+    constexpr int rows = 36, k = 640;
+    const int groups = op == Grouped ? 4 : 1, row_width = groups*n;
+    std::mt19937 rng(121);
+    std::vector<__nv_bfloat16> x(rows*groups*k);
+    std::vector<int8_t> w(groups*n*k);
+    std::vector<float> s(groups*n*(k/128)), pre(rows*(n+3));
+    for (auto& v : x) v = __float2bfloat16_rn(std::ldexp(float(int(rng()%513)-256), -8-int(rng()%14)));
+    for (auto& q : w) q = int(rng()%256)-128;
+    for (auto& v : s) v = (1+rng()%97)/25921.f;
+    for (auto& v : pre) v = (int(rng()%93)-46)/37.f;
+    Buffer<__nv_bfloat16> dx(x);
+    Buffer<int8_t> dw(w);
+    Buffer<float> ds(s), dp(pre), out((rows+1)*row_width), solo(rows*row_width);
+    float worst = 0;
+    for (int m : {6,12,16,17,24,32,36}) {
+        const int count = m * row_width;
+        auto* residual = stride < 0 ? nullptr : dp.p;
+        launch_scalar(op, dx.p, dw.p, ds.p, residual, out.p, k, n, m, 128, stride, true);
+        std::vector<float> scalar(count), values(count);
+        CUDA(cudaMemcpy(scalar.data(), out.p, count*sizeof(float), cudaMemcpyDeviceToHost));
+        for (bool fp32 : {true,false}) {
+            const int bytes = fp32 ? 4 : 2;
+            CUDA(cudaMemset(out.p, 0xff, (count+row_width)*bytes));
+            launch_tc(op, dx.p, dw.p, ds.p, residual, out.p, k, n, m, stride, fp32, model);
+            std::vector<unsigned char> full((count+row_width)*bytes), split(count*bytes);
+            CUDA(cudaMemcpy(full.data(), out.p, full.size(), cudaMemcpyDeviceToHost));
+            for (int r = 0; r < m; r += 6)
+                launch_tc(op, dx.p+r*groups*k, dw.p, ds.p, residual ? residual+r*stride : nullptr,
+                          (char*)solo.p+r*row_width*bytes, k, n, std::min(6, m-r), stride, fp32, model);
+            CUDA(cudaMemcpy(split.data(), solo.p, split.size(), cudaMemcpyDeviceToHost));
+            if (std::memcmp(split.data(), full.data(), split.size()) ||
+                !std::all_of(full.begin()+split.size(), full.end(), [](auto v) { return v == 0xff; })) {
+                std::fprintf(stderr, "TC six-row parity/output guard op=%d n=%d m=%d fp32=%d\n", op,n,m,fp32);
+                std::exit(1);
+            }
+            if (fp32) std::memcpy(values.data(), full.data(), count*bytes);
+            for (int i = 0; i < count; ++i) {
+                const float diff = std::abs(values[i]-scalar[i]);
+                const auto rounded = __float2bfloat16_rn(values[i]);
+                if (!(diff <= 1e-4f) || (!fp32 && std::memcmp(&rounded, full.data()+i*2, 2))) {
+                    std::fprintf(stderr, "TC scalar/rounding op=%d n=%d m=%d idx=%d diff=%g\n", op,n,m,i,diff);
+                    std::exit(1);
+                }
+                worst = std::max(diff, worst);
+            }
+        }
+    }
+    return worst;
 }
 
 // Interleave all three implementations on the same allocations and events.
@@ -189,18 +392,23 @@ template<class T> std::vector<T> read_vector(size_t count) {
     return data;
 }
 
-void projection(int n, int k, int group, int rows) {
+void projection(int n, int k, int group, int rows, bool model) {
     Buffer<__nv_bfloat16> x(read_vector<__nv_bfloat16>(rows*k));
     Buffer<int8_t> w(read_vector<int8_t>(n*k));
     Buffer<float> s(read_vector<float>(n*(group ? k/group : 1))), y(rows*n);
+    const bool tc = group == 128 && k%128 == 0 && rows >= 6 && (model || native_mma());
+    auto run = [&](int r, int m, void* dest, bool fp32) {
+        if (tc) launch_tc(Linear, x.p+r*k, w.p, s.p, nullptr, dest, k, n, m, 0, fp32, model);
+        else launch_scalar(Linear, x.p+r*k, w.p, s.p, nullptr, dest, k, n, m, group, 0, fp32);
+    };
     for (bool fp32 : {true,false}) {
-        launch(Linear, x.p, w.p, s.p, nullptr, y.p, k, n, rows, group, 0, fp32);
+        run(0, rows, y.p, fp32);
         size_t row_bytes = n * (fp32 ? sizeof(float) : sizeof(__nv_bfloat16));
         std::vector<unsigned char> bytes(rows*row_bytes), solo(bytes.size());
         CUDA(cudaMemcpy(bytes.data(), y.p, bytes.size(), cudaMemcpyDeviceToHost));
-        for (int r=0; r<rows; ++r)
-            launch(Linear, x.p+r*k, w.p, s.p, nullptr, (char*)y.p+r*row_bytes,
-                   k, n, 1, group, 0, fp32);
+        const int stream_rows = tc ? 6 : 1;
+        for (int r=0; r<rows; r+=stream_rows)
+            run(r, std::min(stream_rows, rows-r), (char*)y.p+r*row_bytes, fp32);
         CUDA(cudaMemcpy(solo.data(), y.p, solo.size(), cudaMemcpyDeviceToHost));
         if (solo != bytes) {
             std::fprintf(stderr, "real projection solo/batch mismatch G=%d f32=%d\n", group, fp32);
@@ -219,9 +427,15 @@ void benchmark(cublasHandle_t blas, cudaLibrary_t previous, Shape shape, double 
     const auto [k, n, groups, layer_calls, fp32] = shape;
     // G128 files contain complete scale groups. Pad only the W8 operands for K=576.
     const int ns = (k+127)/128, packed_k = ns*128;
-    cudaKernel_t baseline = nullptr;
-    if (previous) CUDA(cudaLibraryGetKernel(&baseline, previous, groups == 1
-        ? "tf_w8a16_linear_kernel" : "tf_w8a16_wo_a_strided_kernel"));
+    cudaKernel_t baseline = nullptr, wide = nullptr;
+    if (previous) {
+        CUDA(cudaLibraryGetKernel(&baseline, previous, groups == 1
+            ? "tf_w8a16_linear_kernel" : "tf_w8a16_wo_a_strided_kernel"));
+        auto found = cudaLibraryGetKernel(&wide, previous, groups == 1
+            ? "tf_w8a16_linear_wide_kernel" : "tf_w8a16_wo_a_strided_wide_kernel");
+        if (found == cudaErrorSymbolNotFound) cudaGetLastError();
+        else CUDA(found);
+    }
     std::mt19937 rng(23);
     std::vector<int8_t> w(groups*n*packed_k);
     std::vector<__nv_bfloat16> bf(groups*n*k), x(24*groups*k), padded_x(24*groups*packed_k);
@@ -253,7 +467,9 @@ void benchmark(cublasHandle_t blas, cudaLibrary_t previous, Shape shape, double 
             if (impl == 0 && baseline) {
                 int width=packed_k, channels=n, rows=m, group=128, out_f32=fp32;
                 void* args[] = {&dpadded.p, &dw.p, &ds.p, &dy.p, &width, &channels, &rows, &group, &out_f32};
-                CUDA(cudaLaunchKernel(baseline, dim3((n+15)/16, (m+3)/4, groups), 256, args, 0, nullptr));
+                const int tile = m > 4 && wide ? 12 : 4;
+                CUDA(cudaLaunchKernel(tile == 12 ? wide : baseline, dim3((n+15)/16, (m+tile-1)/tile, groups),
+                                      256, args, 0, nullptr));
                 return;
             }
             if (impl < 2) {
@@ -320,8 +536,9 @@ void benchmark(cublasHandle_t blas, cudaLibrary_t previous, Shape shape, double 
 }
 
 int main(int argc, char** argv) {
-    if ((argc == 5 || argc == 6) && std::strcmp(argv[1], "--projection") == 0) {
-        projection(std::atoi(argv[2]), std::atoi(argv[3]), std::atoi(argv[4]), argc == 6 ? std::atoi(argv[5]) : 4);
+    if ((argc == 5 || argc == 6) && (!std::strcmp(argv[1], "--projection") || !std::strcmp(argv[1], "--projection-model"))) {
+        projection(std::atoi(argv[2]), std::atoi(argv[3]), std::atoi(argv[4]), argc == 6 ? std::atoi(argv[5]) : 4,
+                   !std::strcmp(argv[1], "--projection-model"));
         return 0;
     }
     cudaDeviceProp gpu;
@@ -342,10 +559,21 @@ int main(int argc, char** argv) {
     }
     std::puts("PASS FP64 oracle (dyadic exact, FP32 max_abs <= 1e-4, cos >= .999999), BF16 rounding, "
               "and bitwise solo/batch M=1..30, all three scales and kernels");
+    check_fragments();
+    for (bool model : {true,false}) {
+        if (!model && !native_mma()) continue;
+        float worst = 0;
+        for (int n : {1,19,32,35}) {
+            for (Op op : {Linear, Grouped}) worst = std::max(worst, tc_correctness(op, n, 0, model));
+            for (int stride : {-1,0,n,n+3}) worst = std::max(worst, tc_correctness(Add, n, stride, model));
+        }
+        std::printf("PASS TC %s fragments, FP32 scalar max_abs=%.9g, BF16 rounding, six-row parity 0 ULP, tail guards\n",
+                    model ? "model" : "native", worst);
+    }
     if ((argc == 2 || argc == 3) && std::strcmp(argv[1], "--bench") == 0) {
         cudaLibrary_t previous = nullptr;
         if (argc == 3) CUDA(cudaLibraryLoadFromFile(&previous, argv[2], nullptr, nullptr, 0, nullptr, nullptr, 0));
-        std::printf("baseline=%s\n", previous ? argv[2] : "four-row entries in this build");
+        std::printf("scalar baseline=%s\n", previous ? argv[2] : "narrow/wide entries in this build");
         cublasHandle_t blas;
         BLAS(cublasCreate(&blas));
         double backbone[5][3] = {};

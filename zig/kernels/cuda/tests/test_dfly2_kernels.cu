@@ -1,8 +1,9 @@
 // nvcc -O3 --ftz=false -std=c++17 -arch=sm_75 test_dfly2_kernels.cu -o /tmp/test_dfly2
 // /tmp/test_dfly2                        # deterministic FP64 oracles, graph replay
-// /tmp/test_dfly2 --fixtures DIR          # Track A dump_fixtures.py output root
+// /tmp/test_dfly2 --fixtures DIR [BASE/cubins]  # Track A goldens and optional exact frozen gate comparison
 // /tmp/test_dfly2 --bench-grouped       # paired CUDA graph medians at R=6,24; uniform and Zipf(1)
 // /tmp/test_dfly2 --compare BASE/cubins # alternate frozen and compiled kernels with the same descriptor ABI
+// /tmp/test_dfly2 --bench-gate BASE/cubins # compare both gate paths across accumulator precisions
 // GB/s uses logical tensor bytes or packed weights per tile. The CUDA events time graph replay.
 // Build with -arch=sm_121a for GB10. --bench [N] uses TP2 shapes with 1..16 streams.
 #include "../dsv41_mxfp4_moe.cu"
@@ -104,14 +105,15 @@ template <class T> static double max_diff(const Vec<T>& actual, const Vec<double
 }
 template <class T>
 static void compare(const std::string& label, const Vec<T>& actual, const Vec<double>& expected, double limit) {
-    double err = max_diff(actual, expected), xy = 0, xx = 0, yy = 0;
+    double err = max_diff(actual, expected);
+    long double xy = 0, xx = 0, yy = 0;
     for (size_t i = 0; i < actual.size(); ++i) {
-        double a = double(actual[i]), b = expected[i];
+        long double a = double(actual[i]), b = expected[i];
         xx += a * a;
         xy += a * b;
         yy += b * b;
     }
-    std::printf("%-33s n=%zu max_abs=%.9g cosine=%.12f\n", label.c_str(), actual.size(), err,
+    std::printf("%-33s n=%zu max_abs=%.17g cosine=%.18Lg\n", label.c_str(), actual.size(), err,
                 xy / std::sqrt(xx * yy));
     if (!(err < limit)) {
         int shown = 0;
@@ -280,7 +282,7 @@ struct GroupBuffers {
              int rows, int d, int inter, int topk, int stride) {
         int pairs = rows * topk;
         tf_mxfp4_group_pairs_kernel<<<1, 256, 0, stream>>>(ids, work.p, rows, topk, stride);
-        tf_mxfp4_moe_grouped_gate_up_kernel<<<dim3((inter + 31) / 32, pairs), 512, 4 * 68 * (d / 32), stream>>>(
+        tf_mxfp4_moe_grouped_gate_up_kernel<<<dim3((inter + 31) / 32, pairs), 256, mxfp4::gate_shared_bytes(d), stream>>>(
             x, gu, gs, work.p, act, d, inter, topk);
         tf_mxfp4_moe_grouped_down_kernel<<<dim3((d + 31) / 32, pairs), 256, 4 * 68 * (inter / 32), stream>>>(
             act, down, ds, work.p, partial.p, d, inter);
@@ -522,7 +524,7 @@ static void test_moe(int rows, int topk) {
     }
 }
 
-// Cover the full E8M0 byte range in the FP64 gate projection. Using three
+// Cover the full E8M0 byte range in the FP32 gate projection. Using three
 // activation exponents exercises both ends before the SwiGLU clamps.
 static void test_grouped_scales() {
     constexpr int d = 256, inter = 256, rows = 4, k = 1;
@@ -542,6 +544,30 @@ static void test_grouped_scales() {
             x.p, codes.p, scale.p, work.p, grouped.p, d, inter, k);
     });
     bits("all E8M0 scales", grouped.read(), old.read());
+}
+
+// The last K stripe has eight groups and the last output tile has one
+// channel. Even warps without an output must reach every staging barrier.
+static void test_gate_stripe_tail() {
+    constexpr int rows = 4, d = 1280, inter = 33;
+    Device<B> x(bf_random(rows * d, 1.f)), single(rows * inter), grouped(single.n);
+    Vec<uint8_t> codes(inter * d);
+    for (auto& byte : codes) byte = uint8_t(rng());
+    Device<uint8_t> weights(codes), scales(Vec<uint8_t>(inter * d / 16, 123));
+    Device<int32_t> ids(Vec<int32_t>(rows, 0)), work(2 * rows);
+    replay([&] {
+        tf_mxfp4_group_pairs_kernel<<<1, 256, 0, stream>>>(ids.p, work.p, rows, 1, 1);
+        tf_mxfp4_moe_gate_up_kernel<<<dim3((inter + 7) / 8, rows), 256, 68 * (d / 32), stream>>>(
+            x.p, weights.p, scales.p, ids.p, single.p, d, inter, 1, 1);
+    });
+    for (int threads : {256, 512}) {
+        CU(cudaMemsetAsync(grouped.p, 0xa5, grouped.n * sizeof(B), stream));
+        replay([&] {
+            tf_mxfp4_moe_grouped_gate_up_kernel<<<dim3((inter + 31) / 32, rows), threads,
+                mxfp4::gate_shared_bytes(d), stream>>>(x.p, weights.p, scales.p, work.p, grouped.p, d, inter, 1);
+        });
+        bits("partial gate tile " + std::to_string(threads), grouped.read(), single.read());
+    }
 }
 
 static double score(const B* q, const B* key) {
@@ -772,7 +798,27 @@ static float project(const double* x, const float* w, int k) {
         value += x[i] * w[i];
     return float(value);
 }
-static void test_fixtures(const std::string& root) {
+struct BaselineImage {
+    cudaLibrary_t lib;
+    BaselineImage(const std::string& directory, const char* name) {
+        auto path = directory + "/" + name + ".fatbin";
+        CU(cudaLibraryLoadFromFile(&lib, path.c_str(), nullptr, nullptr, 0, nullptr, nullptr, 0));
+    }
+    cudaKernel_t get(const char* name) const {
+        cudaKernel_t k;
+        CU(cudaLibraryGetKernel(&k, lib, name));
+        return k;
+    }
+    ~BaselineImage() { CU(cudaLibraryUnload(lib)); }
+};
+
+template <class... Args>
+static void launch(const void* kernel, dim3 grid, int threads, size_t shared, Args... args) {
+    void* params[] = {static_cast<void*>(&args)...};
+    CU(cudaLaunchKernel(kernel, grid, threads, params, shared, stream));
+}
+
+static void test_fixtures(const std::string& root, const BaselineImage* baseline = nullptr) {
     const std::string moe = root + "/mxfp4_moe_fixture/", attn = root + "/dfly2_attn_fixture/";
     constexpr int d = 5120, inter = 1152, k = 3, matrix = 4 * d * inter;
     Device<uint8_t> gu(load<uint8_t>(moe + "gate_up_codes", matrix)),
@@ -792,11 +838,24 @@ static void test_fixtures(const std::string& root) {
             tf_mxfp4_moe_down_kernel<<<dim3(d / 8, r), 256, 68 * inter / 32, stream>>>(
                 act.p, down.p, ds.p, ids.p, route.p, nullptr, out.p, d, inter, k, k, 0);
         });
-        compare("PyTorch gate/up R" + std::to_string(r), act.read(),
-                as_double(load<B>(prefix + "gate_up_bf16", act.n)), 1e-2);
+        auto batched_act = act.read();
+        if (baseline) {
+            auto frozen = baseline->get("tf_mxfp4_moe_gate_up_kernel");
+            CU(cudaMemsetAsync(act.p, 0xa5, act.n * sizeof(B), stream));
+            replay([&] {
+                launch(frozen, dim3(inter / 8, r * k), 256, 68 * (d / 32),
+                       x.p, gu.p, gs.p, ids.p, act.p, d, inter, k, k);
+            });
+            bits("frozen gate/up R" + std::to_string(r), batched_act, act.read());
+        }
+        auto published_act = load<B>(prefix + "gate_up_bf16", act.n);
+        compare("PyTorch gate/up R" + std::to_string(r), batched_act, as_double(published_act), 1e-2);
+        size_t matches = 0;
+        for (size_t i = 0; i < act.n; ++i)
+            matches += __bfloat16_as_ushort(batched_act[i]) == __bfloat16_as_ushort(published_act[i]);
+        std::printf("PyTorch gate/up BF16 exact R%d: %zu/%zu values\n", r, matches, act.n);
         auto published_down = as_double(load<float>(prefix + "down_fp32", out.n));
         compare("PyTorch chained down R" + std::to_string(r), out.read(), published_down, 1e-4);
-        auto batched_act = act.read();
         auto batched_down = out.read();
         replay([&] {
             for (int row = 0; row < r; ++row) {
@@ -826,6 +885,13 @@ static void test_fixtures(const std::string& root) {
             bits("fixture grouped down R" + std::to_string(r) + " batch=" + std::to_string(batch),
                  grouped_down.read(), batched_down);
         }
+        CU(cudaMemsetAsync(grouped_act.p, 0xa5, grouped_act.n * sizeof(B), stream));
+        replay([&] {
+            tf_mxfp4_group_pairs_kernel<<<1, 256, 0, stream>>>(ids.p, buffers.work.p, r, k, k);
+            tf_mxfp4_moe_grouped_gate_up_kernel<<<dim3(inter / 32, r * k), 512, 4 * 68 * (d / 32), stream>>>(
+                x.p, gu.p, gs.p, buffers.work.p, grouped_act.p, d, inter, k);
+        });
+        bits("fixture legacy grouped gate/up R" + std::to_string(r), grouped_act.read(), batched_act);
         // Row-wise channel argmax is a local projection diagnostic.
         int top1_matches = 0;
         const auto projected = grouped_down.read();
@@ -978,28 +1044,7 @@ template <class Launch> struct TimedGraph {
     }
 };
 
-// Load the frozen fatbins alongside the compiled candidate. Both graph replays
-// see the same device, stream, inputs, launch geometry and event boundaries.
-struct BaselineImage {
-    cudaLibrary_t lib;
-    BaselineImage(const std::string& directory, const char* name) {
-        auto path = directory + "/" + name + ".fatbin";
-        CU(cudaLibraryLoadFromFile(&lib, path.c_str(), nullptr, nullptr, 0, nullptr, nullptr, 0));
-    }
-    cudaKernel_t get(const char* name) const {
-        cudaKernel_t k;
-        CU(cudaLibraryGetKernel(&k, lib, name));
-        return k;
-    }
-    ~BaselineImage() { CU(cudaLibraryUnload(lib)); }
-};
-
-template <class... Args>
-static void launch(const void* kernel, dim3 grid, int threads, size_t shared, Args... args) {
-    void* params[] = {static_cast<void*>(&args)...};
-    CU(cudaLaunchKernel(kernel, grid, threads, params, shared, stream));
-}
-
+// Warm both replay graphs and alternate their order on the same stream.
 template <class Old, class New>
 static void paired(const std::string& label, size_t bytes, int repeats, Old old, New candidate) {
     TimedGraph a([&] { for (int i = 0; i < repeats; ++i) old(); });
@@ -1104,7 +1149,7 @@ static void compare_hot(const std::string& directory) {
     }
 }
 
-static void bench_grouped(const BaselineImage* baseline = nullptr) {
+static void bench_grouped(const BaselineImage* baseline = nullptr, bool gate_only = false) {
     constexpr int d = 5120, inter = 1152, k = 3, stride = 4, experts = 128;
     size_t matrix = size_t(experts) * d * inter;
     Device<uint8_t> gu(matrix), gs(matrix / 16), down(matrix / 2), ds(matrix / 32);
@@ -1136,6 +1181,42 @@ static void bench_grouped(const BaselineImage* baseline = nullptr) {
             Device<float> route(Vec<float>(rows * stride, 1.f / k)), out(rows * d), grouped_out(rows * d);
             Device<B> x(bf_random(rows * d, 1)), act(rows * k * inter), grouped_act(act.n);
             GroupBuffers buffers(rows * k, d);
+            int tiles = 0;
+            for (int count : histogram)
+                tiles += (count + 3) / 4;
+            size_t gate_bytes = size_t(d) * inter * 17 / 16;
+            if (gate_only) {
+                std::string cell = " R" + std::to_string(rows) + (zipf ? " Zipf" : " uniform");
+                replay([&] { tf_mxfp4_group_pairs_kernel<<<1, 256, 0, stream>>>(pick.p, buffers.work.p, rows, k, stride); });
+                dim3 single_grid(inter / 8, rows * k), group_grid(inter / 32, rows * k);
+                auto single = [&](const void* f) {
+                    launch(f, single_grid, 256, 68 * (d / 32), x.p, gu.p, gs.p, pick.p, act.p, d, inter, k, stride);
+                };
+                auto group = [&](const void* f, int threads, int shared) {
+                    launch(f, group_grid, threads, shared, x.p, gu.p, gs.p, buffers.work.p, grouped_act.p, d, inter, k);
+                };
+                auto old_single = baseline->get("tf_mxfp4_moe_gate_up_kernel");
+                auto old_group = baseline->get("tf_mxfp4_moe_grouped_gate_up_kernel");
+                auto next_single = [&] { single((const void*)tf_mxfp4_moe_gate_up_kernel); };
+                auto next_group = [&](int threads, int shared) {
+                    group((const void*)tf_mxfp4_moe_grouped_gate_up_kernel, threads, shared);
+                };
+                int legacy = 4 * 68 * (d / 32), compact = mxfp4::gate_shared_bytes(d);
+                paired("ungrouped" + cell, gate_bytes * rows * k, 2, [&] { single(old_single); }, next_single);
+                replay(next_single);
+                auto expected = act.read();
+                for (int geometry = 0; geometry < 3; ++geometry) {
+                    int threads = geometry == 0 ? 256 : 512;
+                    int shared = geometry == 2 ? legacy : compact;
+                    auto candidate = [&] { next_group(threads, shared); };
+                    std::string label = "grouped " + std::to_string(threads) + "/" + std::to_string(shared) + cell;
+                    paired(label, gate_bytes * tiles, 2, [&] { group(old_group, 512, legacy); }, candidate);
+                    CU(cudaMemsetAsync(grouped_act.p, 0xa5, grouped_act.n * sizeof(B), stream));
+                    replay(candidate);
+                    bits(label, grouped_act.read(), expected);
+                }
+                continue;
+            }
             TimedGraph old([&] {
                 tf_mxfp4_moe_gate_up_kernel<<<dim3(inter / 8, rows * k), 256, 68 * (d / 32), stream>>>(
                     x.p, gu.p, gs.p, pick.p, act.p, d, inter, k, stride);
@@ -1176,12 +1257,9 @@ static void bench_grouped(const BaselineImage* baseline = nullptr) {
                 return v[v.size() / 2];
             };
             float a = median(single), b = median(tiled);
-            int tiles = 0;
-            for (int count : histogram)
-                tiles += (count + 3) / 4;
             std::printf("R%d %s tiles=%d/%d ungrouped_us=%.3f grouped_us=%.3f speedup=%.4fx bucket_us=%.3f\n",
                         rows, zipf ? "Zipf(1)" : "uniform", tiles, rows * k, a, b, a / b, median(bucketing));
-            size_t gate_bytes = size_t(d) * inter * 17 / 16, down_bytes = gate_bytes / 2;
+            size_t down_bytes = gate_bytes / 2;
             std::printf("effective packed weight GB/s: ungrouped=%.2f grouped=%.2f\n",
                         (gate_bytes + down_bytes) * rows * k / (1000. * a),
                         (gate_bytes + down_bytes) * tiles / (1000. * b));
@@ -1359,12 +1437,20 @@ int main(int argc, char** argv) {
         bench_linear();
     } else if (argc == 2 && std::string(argv[1]) == "--bench-grouped") {
         bench_grouped();
+    } else if (argc == 3 && std::string(argv[1]) == "--bench-gate") {
+        BaselineImage baseline(argv[2], "dsv41_mxfp4_moe");
+        bench_grouped(&baseline, true);
     } else if (argc == 3 && std::string(argv[1]) == "--compare") {
         BaselineImage baseline(argv[2], "dsv41_mxfp4_moe");
         bench_grouped(&baseline);
         compare_hot(argv[2]);
-    } else if (argc == 3 && std::string(argv[1]) == "--fixtures") {
-        test_fixtures(argv[2]);
+    } else if ((argc == 3 || argc == 4) && std::string(argv[1]) == "--fixtures") {
+        if (argc == 4) {
+            BaselineImage baseline(argv[3], "dsv41_mxfp4_moe");
+            test_fixtures(argv[2], &baseline);
+        } else {
+            test_fixtures(argv[2]);
+        }
         std::printf("%d fixture checks passed, %d failed\n", passed, failed);
     } else if (argc == 1) {
         test_linear();
@@ -1374,6 +1460,7 @@ int main(int argc, char** argv) {
         test_moe(24, 6);
         test_moe(96, 6);
         test_grouped_scales();
+        test_gate_stripe_tail();
         test_reduce(8);
         test_reduce(5);
         test_gated();

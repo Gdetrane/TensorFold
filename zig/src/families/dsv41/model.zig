@@ -233,6 +233,7 @@ pub const Model = struct {
         m.draft_ms = draft.draft_ms;
         m.draft_fixed_ms = 0;
         var sidecar: ?DFlyConfig = null;
+        var dfly_graphs = false;
         var dfly_dir: []const u8 = "";
         m.dfly_digest = 0;
         if (m.draft_kind == .dfly2) {
@@ -243,6 +244,8 @@ pub const Model = struct {
             defer gpa.free(json);
             sidecar = try DFlyConfig.parse(gpa, json);
             m.dfly_digest = std.hash.Wyhash.hash(@backingInt(DraftKind.dfly2), json);
+            dfly_graphs = try envSwitch("TF_DS_DFLY2_GRAPHS", true);
+            m.dfly_digest = std.hash.Wyhash.hash(m.dfly_digest, &.{@intFromBool(dfly_graphs)});
             const legacy = o.draft_ms orelse if (envOf("TF_DS_DFLY2_DRAFT_MS")) |v| try std.fmt.parseFloat(f64, v) else null;
             m.draft_ms = try envFloat("TF_DS_DFLY2_STEP_MS", legacy orelse 2.25);
             m.draft_fixed_ms = try envFloat("TF_DS_DFLY2_FIXED_MS", if (legacy != null) 0 else 5);
@@ -498,7 +501,8 @@ pub const Model = struct {
         if (sidecar) |cfg| {
             const path = try std.fs.path.join(a, &.{ dfly_dir, try std.fmt.allocPrint(a, "rank{d}.safetensors", .{o.rank}) });
             const w = try weights.loadDFly(&m.w, d, io, path, o.rank);
-            m.dfly = try dfly2.Drafter.init(&m.eng, &m.arena, cfg, w, o.streams, try readDFlyFatbin(a, io, dfly_dir, o.kit_dir, "dsv41_mxfp4_moe.fatbin"), try readDFlyFatbin(a, io, dfly_dir, o.kit_dir, "dsv41_dfly2.fatbin"));
+            m.dfly = try dfly2.Drafter.init(gpa, &m.eng, &m.arena, cfg, w, o.streams, try readDFlyFatbin(a, io, dfly_dir, o.kit_dir, "dsv41_mxfp4_moe.fatbin"), try readDFlyFatbin(a, io, dfly_dir, o.kit_dir, "dsv41_dfly2.fatbin"));
+            m.dfly.?.use_graphs = dfly_graphs;
             m.dfly.?.confidence = try envSwitch("TF_DS_DFLY2_CONF", true);
             m.dfly.?.conf_a = try envFloat("TF_DS_DFLY2_CONF_A", 1);
             m.dfly.?.conf_b = try envFloat("TF_DS_DFLY2_CONF_B", 0);

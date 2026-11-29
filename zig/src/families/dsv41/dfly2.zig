@@ -197,13 +197,26 @@ const glue_ptx: [:0]const u8 =
     \\ STORE: mad.lo.u32 %i,%r,%w,%i; mul.wide.u32 %off,%i,2; add.u64 %dst,%dst,%off;
     \\ st.global.b16 [%dst],%gv; mul.wide.u32 %off,%w,2; add.u64 %dst,%dst,%off; st.global.b16 [%dst],%uv; ret;
     \\}
-    \\.visible .entry clip_picks(.param .u64 src, .param .u64 dst, .param .s64 limit) {
-    \\ .reg .b64 %s,%d,%off,%v,%limit; .reg .b32 %i,%thread; .reg .pred %p;
-    \\ ld.param.u64 %s,[src]; ld.param.u64 %d,[dst]; ld.param.s64 %limit,[limit];
-    \\ mov.u32 %i,%ctaid.x; mov.u32 %thread,%tid.x; mad.lo.u32 %i,%i,256,%thread; mul.wide.u32 %off,%i,8;
-    \\ add.u64 %s,%s,%off; add.u64 %d,%d,%off; ld.global.s64 %v,[%s]; setp.ge.s64 %p,%v,%limit;
-    \\ @%p mov.s64 %v,-1; st.global.s64 [%d],%v; ret;
-    \\}
+    \\.visible .entry clip_picks(.param .u64 src, .param .u64 dst, .param .u64 positions) {
+    \\ .reg .b64 %s,%d,%off,%v,%limit; .reg .b32 %i,%thread,%row,%j; .reg .pred %p;
+    \\ ld.param.u64 %s,[src]; ld.param.u64 %d,[dst]; ld.param.u64 %limit,[positions];
+    \\ mov.u32 %row,%ctaid.y; mul.wide.u32 %off,%row,48; add.u64 %limit,%limit,%off; ld.global.s64 %limit,[%limit];
+    \\ mov.u32 %i,%ctaid.x; mov.u32 %thread,%tid.x; mad.lo.u32 %i,%i,256,%thread;
+    \\ mad.lo.u32 %j,%row,2816,%i; mul.wide.u32 %off,%j,8; add.u64 %s,%s,%off; ld.global.s64 %v,[%s];
+    \\ mad.lo.u32 %j,%row,512,%i; mul.wide.u32 %off,%j,8; add.u64 %d,%d,%off;
+    \\ setp.ge.s64 %p,%v,%limit; @%p mov.s64 %v,-1; st.global.s64 [%d],%v; ret;
+    \\ }
+    \\ .visible .entry image_routes(.param .u64 flags, .param .u64 vl_ids, .param .u64 vl_weights,
+    \\                              .param .u64 ids, .param .u64 weights, .param .u32 width) {
+    \\ .reg .b64 %flags,%vi,%vw,%oi,%ow,%off,%flag; .reg .u32 %row,%lane,%w,%j,%v; .reg .pred %p;
+    \\ ld.param.u64 %flags,[flags]; ld.param.u32 %w,[width]; mov.u32 %row,%ctaid.x; mov.u32 %lane,%tid.x;
+    \\ setp.ge.u32 %p,%lane,%w; @%p ret; mul.wide.u32 %off,%row,8; add.u64 %flags,%flags,%off;
+    \\ ld.global.u64 %flag,[%flags]; setp.eq.u64 %p,%flag,0; @%p ret;
+    \\ ld.param.u64 %vi,[vl_ids]; ld.param.u64 %vw,[vl_weights]; ld.param.u64 %oi,[ids]; ld.param.u64 %ow,[weights];
+    \\ mad.lo.u32 %j,%row,%w,%lane; mul.wide.u32 %off,%j,4; add.u64 %vi,%vi,%off; add.u64 %vw,%vw,%off;
+    \\ mul.lo.u32 %j,%row,6; mad.lo.u32 %j,%j,%w,%lane; mul.wide.u32 %off,%j,4; add.u64 %oi,%oi,%off; add.u64 %ow,%ow,%off;
+    \\ ld.global.u32 %v,[%vi]; st.global.u32 [%oi],%v; ld.global.u32 %v,[%vw]; st.global.u32 [%ow],%v; ret;
+    \\ }
     \\.visible .entry choose_token(.param .u64 best, .param .u64 tokens, .param .u64 ids, .param .u64 probs, .param .u32 steps, .param .u32 streams) {
     \\ .reg .b64 %a,%b,%out,%off,%v; .reg .b32 %i,%n,%ia,%ib; .reg .f32 %x,%y; .reg .pred %p;
     \\ ld.param.u64 %a,[best]; ld.param.u64 %out,[tokens]; ld.param.u32 %n,[streams];
@@ -236,6 +249,10 @@ const glue_ptx: [:0]const u8 =
     \\}
 ;
 
+comptime {
+    std.debug.assert(snapshot_bytes == 2816 * 8 and block == 6 and picks == 512);
+}
+
 const mx = @import("mxfp4.zig");
 const weights = @import("weights.zig");
 const basic = @import("tri_basic.zig");
@@ -255,6 +272,38 @@ pub const Probe = struct {
     read: *const fn (*anyopaque, Point, usize, u64, usize) anyerror!void,
     fn check(probe: ?Probe, point: Point, index: usize, ptr: u64, bytes: usize) !void {
         if (probe) |p| try p.read(p.ctx, point, index, ptr, bytes);
+    }
+};
+
+const DFlyPassGraphs = struct {
+    const Key = struct { streams: u32, steps: u32, shard_mode: u8 };
+    gpa: std.mem.Allocator,
+    map: std.AutoHashMapUnmanaged(Key, cuda.graph.Exec) = .empty,
+
+    fn deinit(g: *DFlyPassGraphs) void {
+        var it = g.map.valueIterator();
+        while (it.next()) |exec| exec.deinit();
+        g.map.deinit(g.gpa);
+    }
+
+    fn run(g: *DFlyPassGraphs, dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, cs: *const prompt.Caches, rings: []const u64, n: usize, steps: usize) !void {
+        const key: Key = .{ .streams = @intCast(n), .steps = @intCast(steps), .shard_mode = if (e.kv) |kv| @backingInt(kv.mode) else 0 };
+        if (g.map.getPtr(key)) |exec| return exec.launchOn(e.s);
+        try g.map.ensureUnusedCapacity(g.gpa, 1);
+        try cuda.graph.beginCapture(e.s, .thread_local);
+        dr.body(e, ch, cs, rings, n, steps) catch |err| {
+            if (cuda.graph.endCapture(e.s)) |captured| {
+                var graph = captured;
+                graph.deinit();
+            } else |_| {}
+            return err;
+        };
+        var graph = try cuda.graph.endCapture(e.s);
+        defer graph.deinit();
+        var exec = try graph.instantiate();
+        errdefer exec.deinit();
+        try exec.launchOn(e.s);
+        g.map.putAssumeCapacity(key, exec);
     }
 };
 
@@ -293,13 +342,20 @@ pub const Drafter = struct {
     positions: u64,
     prev: u64,
     alive: u64,
-    ids: u64,
     row_ids: u64,
     indices: u64,
     normalized_idx: u64,
     fc: u64,
     fs: u64,
-    image_anchor: [draft.max_streams]bool = @splat(false),
+    host_inputs: cuda.HostBuffer,
+    host_result: cuda.HostBuffer,
+    snapshots: u64,
+    vl_logits: u64,
+    vl_ids: u64,
+    vl_weights: u64,
+    image_routes: cuda.Function,
+    graphs: DFlyPassGraphs,
+    use_graphs: bool = true,
     slots: usize,
     drafts: [draft.max_streams][steps_max]i64 = undefined,
     confs: [draft.max_streams][steps_max]f32 = undefined,
@@ -308,7 +364,7 @@ pub const Drafter = struct {
     conf_b: f64 = 0,
     probe: ?Probe = null,
 
-    pub fn init(e: *const Engine, a: *prompt.Arena, cfg: C, w: weights.DFlyWeights, slots: usize, moe_image: []const u8, attn_image: []const u8) !Drafter {
+    pub fn init(gpa: std.mem.Allocator, e: *const Engine, a: *prompt.Arena, cfg: C, w: weights.DFlyWeights, slots: usize, moe_image: []const u8, attn_image: []const u8) !Drafter {
         var k = try mx.Kernels.load(e.d, moe_image, attn_image);
         errdefer k.unload();
         var log: [2048]u8 = undefined;
@@ -326,6 +382,11 @@ pub const Drafter = struct {
         const unit: [hidden]u16 = @splat(0x3f80);
         try prompt.upload(e, ones, &unit, h_bytes);
         const width = @max(inter * r, 2560 * slots);
+        var host_inputs = try cuda.HostBuffer.alloc(e.d, @typeInfo(Coord).@"enum".field_names.len * r * 8);
+        errdefer host_inputs.free();
+        @memset(host_inputs.bytes, 0);
+        var host_result = try cuda.HostBuffer.alloc(e.d, slots * steps_max * 12);
+        errdefer host_result.free();
         return .{
             .cfg = cfg,
             .w = w,
@@ -357,9 +418,16 @@ pub const Drafter = struct {
             .best = try a.take(slots * 16),
             .gathered = try a.take(slots * 2 * 16),
             .result = try a.take(slots * steps_max * 12),
-            .positions = try a.take(8 * r * 8),
+            .positions = try a.take(host_inputs.bytes.len),
+            .host_inputs = host_inputs,
+            .host_result = host_result,
+            .graphs = .{ .gpa = gpa },
+            .snapshots = try a.take(slots * snapshot_bytes),
+            .vl_logits = try a.take(slots * 128 * 4),
+            .vl_ids = try a.take(slots * (cfg.draft_top_k + 1) * 4),
+            .vl_weights = try a.take(slots * (cfg.draft_top_k + 1) * 4),
+            .image_routes = try glue.function("image_routes"),
             .prev = try a.take(slots * 8),
-            .ids = try a.take(r * 8),
             .row_ids = row_ids,
             .alive = try a.take(slots),
             .indices = try a.take(r * idx_bytes),
@@ -370,44 +438,42 @@ pub const Drafter = struct {
     }
 
     pub fn deinit(dr: *Drafter) void {
+        dr.graphs.deinit();
+        dr.host_result.free();
+        dr.host_inputs.free();
         dr.glue.unload();
         dr.k.unload();
     }
 
-    const Coord = enum(usize) { rope, last, ring, comp, owner, local, fetch_base, step };
+    const Coord = enum(usize) { rope, last, ring, comp, owner, local, fetch_base, step, ids, slots, images };
     fn coord(dr: *const Drafter, which: Coord) u64 {
         return dr.positions + @backingInt(which) * dr.slots * block * 8;
     }
 
     fn prepare(dr: *Drafter, e: *const Engine, anchors: []const i64, q0: []const i64, slots: []const i64) !void {
-        var v: [8][draft.max_streams * block]i64 = undefined;
-        var ids: [draft.max_streams * block]i64 = undefined;
+        const stride = dr.slots * block;
+        const buf = dr.host_inputs.slice(i64);
         const n = slots.len;
         for (anchors, q0, slots, 0..) |token, q, signed_slot, i| {
             const s: usize = @intCast(signed_slot);
-            dr.image_anchor[i] = if (e.c.image_token) |image| token == image else false;
+            buf[@backingInt(Coord.images) * stride + i] = @intFromBool(if (e.c.image_token) |image| token == image else false);
+            buf[@backingInt(Coord.slots) * stride + i] = signed_slot;
             const base = dr.target.base[s];
             const rank = if (e.kv) |kv| kv.sh.owner(base) else 0;
             const local = if (e.kv) |kv| kv.sh.local(base) else base;
             for (0..block) |j| {
                 const r = i * block + j;
-                ids[r] = if (j == 0) token else C.mask_token_id;
-                v[@backingInt(Coord.rope)][r] = q + @as(i64, @intCast(j));
-                v[@backingInt(Coord.last)][r] = q - 1;
-                v[@backingInt(Coord.ring)][r] = @intCast(s * (128 + prompt.ring_extra));
-                v[@backingInt(Coord.comp)][r] = @intCast(base);
-                v[@backingInt(Coord.fetch_base)][r] = @intCast((rank * n + i) * picks);
+                buf[@backingInt(Coord.ids) * stride + r] = if (j == 0) token else C.mask_token_id;
+                buf[@backingInt(Coord.rope) * stride + r] = q + @as(i64, @intCast(j));
+                buf[@backingInt(Coord.last) * stride + r] = q - 1;
+                buf[@backingInt(Coord.ring) * stride + r] = @intCast(s * (128 + prompt.ring_extra));
+                buf[@backingInt(Coord.comp) * stride + r] = @intCast(base);
+                buf[@backingInt(Coord.fetch_base) * stride + r] = @intCast((rank * n + i) * picks);
             }
-            v[@backingInt(Coord.owner)][i] = @intFromBool(rank == e.comm.rank);
-            v[@backingInt(Coord.local)][i] = @intCast(local);
+            buf[@backingInt(Coord.owner) * stride + i] = @intFromBool(rank == e.comm.rank);
+            buf[@backingInt(Coord.local) * stride + i] = @intCast(local);
         }
-        inline for ([_]Coord{ .rope, .last, .ring, .comp, .fetch_base, .owner, .local }) |c| {
-            const rows = if (c == .owner or c == .local) n else n * block;
-            try prompt.upload(e, dr.coord(c), &v[@backingInt(c)], rows * 8);
-        }
-        try prompt.upload(e, dr.ids, &ids, n * block * 8);
-        try prompt.upload(e, dr.prev, anchors.ptr, n * 8);
-        try prompt.fill(e, dr.alive, 1, n); // resolve requires a real preceding target row in each stream
+        try prompt.upload(e, dr.positions, buf.ptr, dr.host_inputs.bytes.len);
     }
 
     fn normalizedPair(dr: *Drafter, e: *const Engine, first: u64, first_stride: usize, wn: u64, second: u64, second_stride: usize, we: u64, rows: usize) !void {
@@ -420,11 +486,11 @@ pub const Drafter = struct {
         try mx.run(dr.gain, e.s, hidden / 256, rows, 256, 0, .{ out, w, @as(u32, @intCast(ldo)) });
     }
 
-    fn fusion(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, slots: []const i64) !void {
-        const n = slots.len;
+    fn fusion(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, n: usize) !void {
         const r = n * block;
-        try e.ops.gatherRows(e.s, e.w.embed, e.c.vocab, dr.ids, dr.embedding, h_bytes, r, ch.invalid);
-        for (slots, 0..) |s, i| try copy(e, ch.x + i * h_bytes, dr.target.hiddenRow(@intCast(s)), h_bytes);
+        try e.ops.gatherRows(e.s, e.w.embed, e.c.vocab, dr.coord(.ids), dr.embedding, h_bytes, r, ch.invalid);
+        try e.ops.gatherRows(e.s, dr.target.data, dr.slots, dr.coord(.slots), dr.snapshots, snapshot_bytes, n, ch.invalid);
+        try e.ops.copyRows(e.s, dr.snapshots, snapshot_bytes, ch.x, h_bytes, h_bytes, n);
         try dr.normalizedPair(e, dr.embedding, block * hidden, dr.w.enorm, ch.x, hidden, dr.w.hnorm, n);
         try e.blas.linearBf16(dr.inputs, dr.w.fusion_proj, ch.x, n, 2 * hidden, hidden);
         try mx.run(dr.k.fuse, e.s, hidden / 256, n, 256, 0, .{ dr.embedding, ch.x, dr.w.fusion_gate, @as(i32, hidden) });
@@ -432,13 +498,8 @@ pub const Drafter = struct {
         try basic.embedInit(e.t, dr.embedding, dr.row_ids, ch.h, ch.pre, r, hidden, 4);
     }
 
-    fn context(dr: *Drafter, e: *const Engine, cs: *const prompt.Caches, j: usize, q0: []const i64, slots: []const i64) !attn.Comp {
-        const n = slots.len;
-        for (slots, q0, 0..) |s, q, i| {
-            const src = dr.target.indices(@intCast(s)) + j * idx_bytes;
-            // The target selection can include keys inside the raw window.
-            try mx.run(dr.clip, e.s, 2, 1, 256, 0, .{ src, dr.normalized_idx + i * idx_bytes, q });
-        }
+    fn context(dr: *Drafter, e: *const Engine, cs: *const prompt.Caches, j: usize, n: usize) !attn.Comp {
+        try mx.run(dr.clip, e.s, 2, n, 256, 0, .{ dr.snapshots + h_bytes + j * idx_bytes, dr.normalized_idx, dr.coord(.rope) });
         const src: attn.Comp = .{ .fp4 = .{ .codes = cs.comp_codes[20], .scales = cs.comp_scales[20] } };
         var comp = src;
         var idx = dr.normalized_idx;
@@ -482,17 +543,18 @@ pub const Drafter = struct {
         try mx.run(dr.silu, e.s, (rows * width + 255) / 256, 1, 256, 0, .{ dr.gu, dr.act, @as(i32, @intCast(rows)), @as(i32, @intCast(width)) });
     }
 
-    fn moe(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, j: usize, slots: []const i64) !void {
-        const rows = slots.len * block;
+    fn moe(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, j: usize, n: usize) !void {
+        const rows = n * block;
         const w = dr.w.layers[j];
         const k = dr.cfg.draft_top_k;
         try e.blas.linearBf16ToF32(ch.x, w.router, ch.logits, rows, hidden, 128);
         try mx.run(dr.k.route, e.s, rows, 1, 128, 0, .{ ch.logits, w.bias, ch.pick, ch.wts, @as(u32, @intCast(k)) });
         // Only the first slot can carry an image ID. Mask-token rows use the text gate.
-        for (dr.image_anchor[0..slots.len], 0..) |image, i| if (image) {
-            const row = i * block;
-            try mx.run(dr.k.route, e.s, 1, 1, 128, 0, .{ ch.logits + row * 128 * 4, w.bias_vl, ch.pick + row * (k + 1) * 4, ch.wts + row * (k + 1) * 4, @as(u32, @intCast(k)) });
-        };
+        if (e.c.image_token != null) {
+            try e.ops.copyRows(e.s, ch.logits, block * 128 * 4, dr.vl_logits, 128 * 4, 128 * 4, n);
+            try mx.run(dr.k.route, e.s, n, 1, 128, 0, .{ dr.vl_logits, w.bias_vl, dr.vl_ids, dr.vl_weights, @as(u32, @intCast(k)) });
+            try mx.run(dr.image_routes, e.s, n, 1, 32, 0, .{ dr.coord(.images), dr.vl_ids, dr.vl_weights, ch.pick, ch.wts, @as(u32, @intCast(k + 1)) });
+        }
         try e.blas.linearBf16(ch.x, w.shared_gate, dr.gate, rows, hidden, inter);
         try e.blas.linearBf16(ch.x, w.shared_up, dr.up, rows, hidden, inter);
         try dr.activate(e, rows, inter, true);
@@ -509,22 +571,22 @@ pub const Drafter = struct {
         return .{ .q = ch.q, .out = ch.o, .rows = rows, .h = heads, .hd = hd, .sink = sink, .wsrc = ring, .wsrc_rows = dr.slots * (128 + prompt.ring_extra), .wlo = ch.wlo, .ring = true, .comp = comp, .idx = dr.indices, .n_idx = picks, .pos = dr.coord(.last), .scale = prompt.scale(hd), .window = 128, .wbase = dr.coord(.ring), .cbase = dr.coord(if (e.kv != null) .fetch_base else .comp), .ring_rows = 128 + prompt.ring_extra, .parts = dr.parts };
     }
 
-    fn backbone(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, cs: *const prompt.Caches, rings: []const u64, q0: []const i64, slots: []const i64) !attn.Comp {
-        const rows = slots.len * block;
+    fn backbone(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, cs: *const prompt.Caches, rings: []const u64, n: usize) !attn.Comp {
+        const rows = n * block;
         var comp: attn.Comp = .none;
         var pre = ch.pre;
         for (dr.w.layers, 0..) |w, j| {
             try dr.mixes(e, ch, w.hc_attn, pre, w.attn_norm, ch.pre_a, rows);
             try dr.query(e, ch, w.attn, ch.x, hidden, dr.coord(.rope), rows);
             try dr.key(e, ch, w.attn, ch.x, hidden, dr.coord(.rope), rows);
-            comp = try dr.context(e, cs, j, q0, slots);
+            comp = try dr.context(e, cs, j, n);
             try attn.sparseAttnParts(e.t, dr.attentionArgs(e, ch, rings[C.layers[j]], comp, w.attn.sink, rows));
             try mx.run(dr.k.reduce, e.s, rows, heads, 128, 0, .{ dr.parts.pm, dr.parts.pl, dr.parts.po, ch.q, dr.keys, w.attn.sink, ch.o, @as(i32, splits) });
             try dr.projectOut(e, ch, w.attn, dr.coord(.rope), rows);
             try e.gatherF32(ch.pa, ch.ga, rows * hidden);
             try basic.hcPost(e.t, ch.ga, ch.h, ch.post, ch.comb, ch.h, 2, rows, hidden);
             try dr.mixes(e, ch, w.hc_ffn, ch.pre_a, w.ffn_norm, ch.pre_f, rows);
-            try dr.moe(e, ch, j, slots);
+            try dr.moe(e, ch, j, n);
             try e.gatherF32(ch.pm, ch.gm, rows * hidden);
             try basic.hcPost(e.t, ch.gm, ch.h, ch.post, ch.comb, ch.h, 2, rows, hidden);
             pre = ch.pre_f;
@@ -584,6 +646,16 @@ pub const Drafter = struct {
         try Probe.check(dr.probe, .tokens, 0, dr.result, n * steps * 8);
     }
 
+    fn body(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, cs: *const prompt.Caches, rings: []const u64, n: usize, steps: usize) !void {
+        try prompt.fill(e, ch.wlo, 0, 8);
+        try prompt.fill(e, dr.alive, 1, n);
+        try e.ops.copyRows(e.s, dr.coord(.ids), block * 8, dr.prev, 8, 8, n);
+        try dr.fusion(e, ch, n);
+        const comp = try dr.backbone(e, ch, cs, rings, n);
+        try dr.correction(e, ch, rings[36], comp, n, steps);
+        try e.d.check(e.d.api.cuMemcpyDtoHAsync_v2(dr.host_result.bytes.ptr, dr.result, n * steps * 12, e.s.handle), "cuMemcpyDtoHAsync");
+    }
+
     pub fn pass(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, rd: *const round.Round, cs: *const prompt.Caches, rings: []const u64, tokens: []const i64, q0: []const i64, slots: []const i64, steps: usize) !void {
         const n = slots.len;
         if (n == 0 or n > dr.slots or q0.len != n or tokens.len != n or steps == 0 or steps > steps_max) return error.BadDraftPass;
@@ -591,14 +663,13 @@ pub const Drafter = struct {
             if (s < 0 or s >= dr.slots or t < 0 or t >= e.c.vocab) return error.BadDraftPass;
             try dr.target.resolve(e, rd, @intCast(s), q);
         }
-        try prompt.fill(e, ch.wlo, 0, 8);
+        errdefer e.s.synchronize() catch {};
         try dr.prepare(e, tokens, q0, slots);
-        try dr.fusion(e, ch, slots);
-        const comp = try dr.backbone(e, ch, cs, rings, q0, slots);
-        try dr.correction(e, ch, rings[36], comp, n, steps);
-        var host: [draft.max_streams * steps_max * 12]u8 align(8) = undefined;
+        if (dr.use_graphs and dr.probe == null) {
+            try dr.graphs.run(dr, e, ch, cs, rings, n, steps);
+        } else try dr.body(e, ch, cs, rings, n, steps);
         try e.s.synchronize();
-        try e.d.check(e.d.api.cuMemcpyDtoH_v2(&host, dr.result, n * steps * 12), "cuMemcpyDtoH");
+        const host = dr.host_result.bytes;
         const count = n * steps;
         const ids = std.mem.bytesAsSlice(i64, host[0 .. count * 8]);
         const probs = std.mem.bytesAsSlice(f32, host[count * 8 ..][0 .. count * 4]);
@@ -784,7 +855,33 @@ fn replayFixture(m: *@import("model.zig").Model, f: Fixture, b: usize, length: u
     dr.probe = .{ .ctx = &probe, .read = FixtureProbe.check };
     defer dr.probe = null;
     try m.pass(anchors, pos, slots[0..b], steps_max);
-    return !probe.failed and probe.count == 11;
+    dr.probe = null;
+    var passed = !probe.failed and probe.count == 11;
+    const gold = std.mem.bytesAsSlice(i64, try f.read("draft_tokens", "int64", &.{ b, steps_max }));
+    const graphs = dr.use_graphs;
+    defer dr.use_graphs = graphs;
+    for (1..steps_max + 1) |steps| {
+        dr.use_graphs = false;
+        try m.pass(anchors, pos, slots[0..b], steps);
+        const eager_ids = dr.drafts;
+        const eager_probs = dr.confs;
+        if (graphs) {
+            dr.use_graphs = true;
+            try m.pass(anchors, pos, slots[0..b], steps);
+        }
+        var hits: usize = 0;
+        var identical = true;
+        for (0..b) |i| {
+            for (0..steps) |k| {
+                hits += @intFromBool(dr.drafts[i][k] == gold[i * steps_max + k]);
+                identical = identical and dr.drafts[i][k] == eager_ids[i][k] and
+                    @as(u32, @bitCast(dr.confs[i][k])) == @as(u32, @bitCast(eager_probs[i][k]));
+            }
+        }
+        passed = passed and identical and hits == b * steps;
+        std.debug.print("rank={d} B={d} L={d} steps={d} graphs={} top1={d}/{d} matches_eager={}\n", .{ m.rank, b, length, steps, graphs, hits, b * steps, identical });
+    }
+    return passed;
 }
 
 // Run the same Zig launch bindings against Track A's single-rank fixtures on an sm_75 workstation.

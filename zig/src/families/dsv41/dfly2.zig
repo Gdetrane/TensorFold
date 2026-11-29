@@ -878,7 +878,8 @@ pub fn fixtureMain(init: std.process.Init) !u8 {
     if (args.len == 5 and std.mem.eql(u8, args[1], "kernels")) return if (try checkKernels(init, args[2], args[3], args[4])) 0 else 1;
     const usage = "tf-dsv41-dfly2-check kernels FIXTURES MXFP4_IMAGE DFLY2_IMAGE\n" ++
         "tf-dsv41-dfly2-check check CONFIG TP2_DIR FIXTURES\n" ++
-        "tf-dsv41-dfly2-check replay FIXTURES TARGET_DIR TARGET_RANK_CACHE KIT_DIR RANK MASTER_IP PORT\n";
+        "tf-dsv41-dfly2-check replay FIXTURES TARGET_DIR TARGET_RANK_CACHE KIT_DIR RANK MASTER_IP PORT\n" ++
+        "replay uses TF_DS_ENGRAM and TF_DS_TOKEN_MAP from the target recipe, with TF_DS_WINDOW=4096\n";
     if (args.len == 5 and std.mem.eql(u8, args[1], "check")) {
         const json = try std.Io.Dir.cwd().readFileAlloc(init.io, args[2], a, .limited(1 << 20));
         const cfg = try C.parse(a, json);
@@ -902,6 +903,8 @@ pub fn fixtureMain(init: std.process.Init) !u8 {
         std.debug.print("{s}", .{usage});
         return 2;
     }
+    const engram_dir = init.environ_map.get("TF_DS_ENGRAM") orelse return error.NoEngramTables;
+    const token_map = init.environ_map.get("TF_DS_TOKEN_MAP") orelse return error.NoTokenMap;
     var driver = try cuda.Driver.open();
     defer driver.close();
     var ctx = try cuda.Context.init(&driver, 0);
@@ -911,6 +914,9 @@ pub fn fixtureMain(init: std.process.Init) !u8 {
         .model_dir = args[3],
         .cache_dir = args[4],
         .kit_dir = args[5],
+        .aot_dir = init.environ_map.get("TENSORFOLD_CUDA_KERNELS"),
+        .engram_dir = engram_dir,
+        .token_map = token_map,
         .rank = try std.fmt.parseInt(u32, args[6], 10),
         .world = 2,
         .master = try @import("link.zig").parseIp(args[7]),

@@ -234,6 +234,7 @@ pub const Model = struct {
         m.draft_fixed_ms = 0;
         var sidecar: ?DFlyConfig = null;
         var dfly_graphs = false;
+        var cond_graph: ?dfly2.ConditionalGraph = null;
         var dfly_shard: ?weights.DFlyShard = null;
         defer if (dfly_shard) |*sidecar_shard| sidecar_shard.file.close(io);
         var dfly_prebatch = false;
@@ -259,6 +260,8 @@ pub const Model = struct {
             dfly_prebatch = try envSwitch("TF_DS_DFLY2_PREBATCH", dfly_shard.?.split_wh_we);
             const early_exit_p = try envFloat("TF_DS_DFLY2_EARLY_EXIT_P", 0);
             early_exit = try dfly2.EarlyExit.init(envOf("TF_DS_DFLY2_EARLY_EXIT_MODE"), early_exit_p, try envFloat("TF_DS_DFLY2_EARLY_EXIT_P_X4", early_exit_p));
+            if (try envSwitch("TF_DS_DFLY2_COND_GRAPH", true) and dfly_graphs and early_exit.enabled() and o.rdma_devices != null)
+                cond_graph = try dfly2.ConditionalGraph.detect(ctx);
             grouped_moe = try dfly2.GroupedMoe.parse(envOf("TF_DS_DFLY2_GROUPED_MOE"));
             dfly_side = o.side and grouped_moe.enabled(o.streams * dfly2.block) and try envSwitch("TF_DS_DFLY2_SIDE", true);
             step_overlap = dfly_side and try envSwitch("TF_DS_DFLY2_STEP_OVERLAP", true);
@@ -266,7 +269,7 @@ pub const Model = struct {
                 max_steps_x4 = std.fmt.parseInt(usize, v, 10) catch return error.BadDFlySetting;
                 if (max_steps_x4 == 0 or max_steps_x4 > dfly2.steps_max) return error.BadDFlySetting;
             }
-            m.dfly_digest = std.hash.Wyhash.hash(m.dfly_digest, &.{ @intFromBool(dfly_graphs), @intFromBool(dfly_prebatch), @intFromBool(dfly_side), @intFromBool(step_overlap), @backingInt(grouped_moe), @as(u8, @intCast(max_steps_x4)) });
+            m.dfly_digest = std.hash.Wyhash.hash(m.dfly_digest, &.{ @intFromBool(dfly_graphs), @intFromBool(cond_graph != null), @intFromBool(dfly_prebatch), @intFromBool(dfly_side), @intFromBool(step_overlap), @backingInt(grouped_moe), @as(u8, @intCast(max_steps_x4)) });
             // Collective counts depend on the same stop rule on both ranks.
             m.dfly_digest = early_exit.digest(m.dfly_digest);
             const legacy = o.draft_ms orelse if (envOf("TF_DS_DFLY2_DRAFT_MS")) |v| try std.fmt.parseFloat(f64, v) else null;
@@ -538,6 +541,8 @@ pub const Model = struct {
             const w = try weights.loadDFly(&dfly_shard.?, &m.w, d, dfly_prebatch);
             const w8_image = if (dfly_shard.?.quant_w8a16 != .none) try readDFlyFatbin(a, io, dfly_dir, o.kit_dir, "dsv41_w8a16.fatbin") else null;
             m.dfly = try dfly2.Drafter.init(gpa, &m.eng, &m.arena, cfg, w, o.streams, early_exit, try readDFlyFatbin(a, io, dfly_dir, o.kit_dir, "dsv41_mxfp4_moe.fatbin"), try readDFlyFatbin(a, io, dfly_dir, o.kit_dir, "dsv41_dfly2.fatbin"), w8_image);
+            m.dfly.?.conditional = cond_graph;
+            if (cond_graph != null) m.dfly.?.decision = try m.dfly.?.k.attention.function("tf_dfly_early_exit_kernel");
             m.dfly.?.fast_head = fast_head;
             fast_head = null;
             m.dfly.?.use_graphs = dfly_graphs;
@@ -552,7 +557,7 @@ pub const Model = struct {
             m.dfly.?.confidence = try envSwitch("TF_DS_DFLY2_CONF", true);
             m.dfly.?.conf_a = try envFloat("TF_DS_DFLY2_CONF_A", 1);
             m.dfly.?.conf_b = try envFloat("TF_DS_DFLY2_CONF_B", 0);
-            std.log.info("dfly2: rank {d} loaded from {s} (block_size={d}, top_k={d}, fixed_ms={d:.2}, step_ms={d:.2}, confidence={}, graphs={}, grouped_moe={s}, quant_w8a16={s}, prebatch={}, early_exit_mode={s}, early_exit_p={d}, early_exit_p_x4={d}, fast_head={}, side={}, step_overlap={}, profile={}, digest={x:0>16})", .{ o.rank, dfly_dir, DFlyConfig.block_size, cfg.draft_top_k, m.draft_fixed_ms, m.draft_ms, m.dfly.?.confidence, dfly_graphs, @tagName(grouped_moe), @tagName(dfly_shard.?.quant_w8a16), dfly_prebatch, @tagName(early_exit.mode), early_exit.solo_p, early_exit.batch_p, m.dfly.?.fast_head != null, dfly_side, step_overlap, m.dfly.?.profile != null, m.dfly_digest });
+            std.log.info("dfly2: rank {d} loaded from {s} (block_size={d}, top_k={d}, fixed_ms={d:.2}, step_ms={d:.2}, confidence={}, graphs={}, conditional_graph={}, grouped_moe={s}, quant_w8a16={s}, prebatch={}, early_exit_mode={s}, early_exit_p={d}, early_exit_p_x4={d}, fast_head={}, side={}, step_overlap={}, profile={}, digest={x:0>16})", .{ o.rank, dfly_dir, DFlyConfig.block_size, cfg.draft_top_k, m.draft_fixed_ms, m.draft_ms, m.dfly.?.confidence, dfly_graphs, cond_graph != null, @tagName(grouped_moe), @tagName(dfly_shard.?.quant_w8a16), dfly_prebatch, @tagName(early_exit.mode), early_exit.solo_p, early_exit.batch_p, m.dfly.?.fast_head != null, dfly_side, step_overlap, m.dfly.?.profile != null, m.dfly_digest });
         }
         if (m.draft_kind == .dspark) {
             m.dpool = try draft.Pool.init(&m.eng, &m.arena, m.streams);

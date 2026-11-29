@@ -483,3 +483,66 @@ extern "C" __global__ void tf_dfly_correction_epilogue_kernel(const float* g0, c
     out[i] = __float2bfloat16_rn(__fadd_rn(__bfloat162float(sum),
                                            __bfloat162float(predicted[blockIdx.y * pred_stride + col])));
 }
+
+// Positive binary64 arithmetic for the host stop rule. choose_token clamps
+// p1 to [1e-6, 1-1e-6], so five products and their sum are always normal.
+// Keep the 53 significant bits and round ties to even without FP64 hardware.
+namespace dfly {
+constexpr uint64_t implicit = 1ull << 52;
+__device__ __forceinline__ uint64_t significand(uint64_t a) {
+    return implicit | (a & (implicit - 1));
+}
+__device__ __forceinline__ uint64_t survival_product(uint64_t a, float p) {
+    if (!a || p == 0) return 0;
+    uint32_t b = __float_as_uint(p);
+    uint64_t m = significand(a), f = (b & 0x7fffff) | 0x800000;
+    uint64_t lo = m * f, hi = __umul64hi(m, f);
+    unsigned carry = hi >> 12; // product has 76 or 77 significant bits
+    unsigned shift = 23 + carry;
+    uint64_t value = (hi << (64 - shift)) | (lo >> shift);
+    uint32_t half = 1u << (shift - 1), tail = uint32_t(lo) & (2 * half - 1);
+    value += tail > half || (tail == half && (value & 1));
+    return (((a >> 52) + (b >> 23) - 127 + carry - 1) << 52) + value;
+}
+__device__ __forceinline__ uint64_t survival_sum(uint64_t a, uint64_t b) {
+    if (b > a) { uint64_t t = a; a = b; b = t; }
+    unsigned gap = (a >> 52) - (b >> 52);
+    if (!b || gap > 53) return a;
+    // Two extra low bits: round bit and sticky bit.
+    uint64_t small = significand(b) << 2;
+    uint64_t value = (significand(a) << 2) + ((small >> gap) | ((small & ((1ull << gap) - 1)) != 0));
+    uint64_t exponent = a >> 52;
+    if (value & (implicit << 3)) {
+        value = (value >> 1) | (value & 1);
+        ++exponent;
+    }
+    uint64_t rounded = (value >> 2) + ((value & 3) == 3 || (value & 7) == 6);
+    return ((exponent - 1) << 52) + rounded;
+}
+} // namespace dfly
+
+// One ordered lane consumes the uncalibrated, rank-ordered choose_token output.
+// 'column' is [int64 ids[n], float raw[n]]. The mapped output is row-major
+// ids[n,steps], raw[n,steps], counts[n], steps_run. Skipped IFs write nothing.
+extern "C" __global__ void tf_dfly_early_exit_kernel(const int64_t* column, uint64_t* survival,
+        int64_t* output, int n, int steps, int k, uint64_t threshold, uint64_t batch_cutoff,
+        int mean, cudaGraphConditionalHandle next) {
+    if (threadIdx.x != 0) return;
+    const float* raw = reinterpret_cast<const float*>(column + n);
+    float* probs = reinterpret_cast<float*>(output + n * steps);
+    uint32_t* counts = reinterpret_cast<uint32_t*>(probs + n * steps);
+    uint64_t aggregate = 0;
+    for (int i = 0; i < n; ++i) {
+        uint64_t prior = k ? survival[i] : 0x3ff0000000000000ull;
+        int at = i * steps + k;
+        // At k=0 prior is one and all rows open, resetting all counts on replay.
+        if (prior >= threshold) counts[i] = k + 1;
+        output[at] = column[i];
+        probs[at] = raw[i];
+        uint64_t product = dfly::survival_product(prior, raw[i]);
+        survival[i] = product;
+        aggregate = mean ? dfly::survival_sum(aggregate, product) : (aggregate > product ? aggregate : product);
+    }
+    counts[n] = k + 1;
+    if (k + 1 < steps) cudaGraphSetConditional(next, aggregate >= batch_cutoff);
+}

@@ -67,7 +67,7 @@ pub const W8A16Kernels = struct {
     pub fn project(k: *const W8A16Kernels, comptime op: enum { linear, linear_add, wo_a }, s: cuda.Stream, x: u64, w: W8A16, pre_h: u64, out: u64, rows: usize, width: usize, n: usize, out_f32: bool) !void {
         const entry = @field(k, @tagName(op));
         const Tile = struct { handle: cuda.abi.Function, m: usize, n: usize = 16, threads: u32 = 256, shared: usize = 0 };
-        const tile: Tile = if (rows >= 6 and w.group_size == 128 and width % 128 == 0 and
+        const tile: Tile = if (rows >= 12 and w.group_size == 128 and width % 128 == 0 and
             (x | w.qweight) % 16 == 0 and entry.tc != null)
         tc: {
             const m: usize = if (rows <= 16) 16 else 32;
@@ -106,10 +106,10 @@ test "W8A16 project selects the matching row tile and group grid" {
         @field(kernels, name) = .{ .d = &driver, .handle = @ptrFromInt(id), .wide = @ptrFromInt(id + 3), .tc = @ptrFromInt(id + 6) };
     const s: cuda.Stream = .{ .d = &driver, .handle = null };
     const w: W8A16 = .{ .qweight = 32, .scale = 3, .group_size = 128 };
-    for ([_]usize{ 1, 4, 5, 6, 16, 17, 24, 32, 33 }) |rows| {
+    for ([_]usize{ 1, 4, 5, 6, 12, 16, 17, 24, 32, 33 }) |rows| {
         inline for (.{ .linear, .linear_add, .wo_a }, 1..) |op, id| {
             try kernels.project(op, s, 16, w, 4, 5, rows, 640, 35, false);
-            const tc = rows >= 6;
+            const tc = rows >= 12;
             try std.testing.expectEqual([5]u32{
                 if (tc) 2 else 3,
                 if (rows > 32) 2 else 1,

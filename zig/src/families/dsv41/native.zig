@@ -30,6 +30,9 @@
 //!                                               recently replayed destroyed first (0 or unset: all); rank 1's
 //!                                               --graph-cap, the same number on both ranks
 //!   TF_DS_HC_SIDE=1                             the mixes' side work on a stream of its own
+//!   TF_DS_MHC_CUDA=1                            fused TP2 mHC decode, 1..16 rows (TF_DS_MHC_FATBIN overrides the kit image)
+//!   TF_DS_MHC_PF=1                              fused TP2 mHC prefill, >=256 rows (TF_DS_MHC_PF_FATBIN overrides it)
+//!   TF_DS_MHC_DEFER=1                           run decode coefficients separately when TF_DS_HC_SIDE is enabled
 //!   TF_DS_L2_PREFETCH=1                         the paced L2 prefetch of the next kernels' weights
 //!   TF_DS_ENGRAM_AIO=1                          a round's Engram reads by Linux AIO on O_DIRECT
 //!   TF_DS_FIX_K=K                               a measurement: every drafted stream verifies K drafts a round

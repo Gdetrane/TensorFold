@@ -11,6 +11,7 @@
 //! made on the host. A node of the four-node 2D split takes its column parts and their exchanges through round2d.zig's
 //! hooks (Engine.two).
 const std = @import("std");
+const mhc = @import("mhc_cuda.zig");
 const cuda = @import("cuda");
 const prompt = @import("prompt.zig");
 const weights = @import("weights.zig");
@@ -127,6 +128,7 @@ pub const Round = struct {
     h_alt: u64,
     x: u64,
     part: u64,
+    mhc_cnt: u64,
     pre: u64,
     pre_a: u64,
     pre_f: u64,
@@ -312,6 +314,12 @@ pub const Round = struct {
         rd.h_alt = try a.take(R * hc * d * 2);
         rd.x = try a.take(R * d * 2);
         rd.part = try a.take(R * tri_basic.hc_blocks * 32 * 4);
+        rd.mhc_cnt = 0;
+        if (e.mhc_dec != null) {
+            const bytes = mhc.counterBytes(.decode, R);
+            rd.mhc_cnt = try a.take(bytes);
+            try prompt.fill(e, rd.mhc_cnt, 0, bytes);
+        }
         rd.pre = try a.take(R * hc * 4);
         rd.pre_a = try a.take(R * hc * 4);
         rd.pre_f = try a.take(R * hc * 4);
@@ -1600,11 +1608,13 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
             try rd.mark(e, .engram);
         }
         // the attention mixes, the pending post fused in (pre_mix)
-        h = try mix(e, rd, h, &spare, &pending, lay.hc_attn, pre, lay.attn_norm, rd.pre_a, R);
+        const taps = c.dspark_taps.slice();
+        const tapped = std.mem.indexOfScalar(u16, taps, @intCast(l)) != null;
+        const tap_dst = if (tapped) rd.taps + ntap * d * 2 else 0;
+        h = try mix(e, rd, h, &spare, &pending, lay.hc_attn, pre, lay.attn_norm, rd.pre_a, R, tap_dst);
         try rd.mark(e, .mix_attn);
-        if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(l)) != null) {
-            // one launch a tap, straight into its block of the taps buffer
-            try tri_basic.tap(t, h, rd.taps + ntap * d * 2, c.dspark_taps.slice().len * d, R, d);
+        if (tapped) {
+            if (e.mhc_dec == null or !mhc.supported(.decode, R)) try tri_basic.tap(t, h, tap_dst, taps.len * d, R, d);
             ntap += 1;
         }
         try Probe.check(probe, .attn_in, l, rd.x);
@@ -1615,7 +1625,7 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
         try rd.mark(e, .gather_a);
         try Probe.check(probe, .attn_gather, l, rd.ga);
         pending = rd.ga;
-        h = try mix(e, rd, h, &spare, &pending, lay.hc_ffn, rd.pre_a, lay.ffn_norm, pre_f, R);
+        h = try mix(e, rd, h, &spare, &pending, lay.hc_ffn, rd.pre_a, lay.ffn_norm, pre_f, R, 0);
         try rd.mark(e, .mix_ffn);
         try Probe.check(probe, .moe_in, l, rd.x);
         try moe(e, rd, ch, l);
@@ -1650,9 +1660,30 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
 
 /// rounds.py pre_mix: hc_pre2 of the streams h with the pending gathered partials posted in (into the spare buffer,
 /// which becomes the streams), the Sinkhorn half deferred to the side stream (this one); returns the streams.
-fn mix(e: *const Engine, rd: *Round, h: u64, spare: *u64, pending: *?u64, params: [3]u64, pre_in: u64, norm: u64, pre_out: u64, R: usize) !u64 {
+fn mix(e: *const Engine, rd: *Round, h: u64, spare: *u64, pending: *?u64, params: [3]u64, pre_in: u64, norm: u64, pre_out: u64, R: usize, tap_dst: u64) !u64 {
     const c = e.c;
     try rd.joinSide(e);
+    if (e.mhc_dec) |kernels| {
+        if (mhc.supported(.decode, R)) {
+            var args = mhc.Args.init(c, rd, R, h, spare.*, pending.*, params, pre_in, norm, pre_out, tap_dst, c.dspark_taps.slice().len * c.hidden);
+            const side_stream = if (e.mhc_defer) rd.side else null;
+            args.defer_coef = @intFromBool(side_stream != null);
+            try kernels.run(e.s, args);
+            if (side_stream) |side| {
+                try rd.sink.fork.record(e.s);
+                try side.wait(rd.sink.fork);
+                try kernels.coefficients(side, args);
+                try rd.join.?.record(side);
+                rd.side_out = true;
+            }
+            if (pending.* != null) {
+                pending.* = null;
+                spare.* = h;
+                return args.xout;
+            }
+            return h;
+        }
+    }
     defer if (rd.side) |s| if (rd.join.?.record(s)) {
         rd.side_out = true;
     } else |_| {};

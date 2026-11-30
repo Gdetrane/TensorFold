@@ -70,18 +70,36 @@ test "page disk: a completed read without a bundle is a clean miss" {
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
     defer t.allocator.free(root);
+    var gate: work.ReadGate = .{};
     const r = try fixture.Rig.open(root, fixture.identity_base);
     defer r.close();
+    defer gate.proceed.store(true, .release);
+    r.tier.worker.read_gate = &gate;
     const q = radix.Query.of(&fixture.prompt_a);
     const job = try work.fs.a.create(work.Job);
-    job.* = .{ .tag = .read, .name = r.tier.requestName(q), .done = .init(true) };
+    job.* = .{ .tag = .read, .name = r.tier.requestName(q), .done = .init(true), .taken = true };
     const name = job.name;
     try t.expect(r.tier.worker.submit(job));
+    const probe = try work.fs.a.create(work.Job);
+    probe.* = .{ .tag = .read, .name = name };
+    probe.name[0] ^= 1;
+    try t.expect(r.tier.worker.submit(probe));
+    try wait(&gate.entered);
+    while (!r.tier.worker.mutex.tryLock()) std.Thread.yield() catch {};
+    const probe_claimed = probe.taken;
+    // Drain a wrongly claimed fixture before reporting ownership, so regressions never free live worker memory.
+    if (!probe_claimed) job.done.store(false, .release);
+    r.tier.worker.mutex.unlock();
+    gate.proceed.store(true, .release);
+    if (!probe_claimed) try wait(&job.done);
+    try wait(&probe.done);
+    r.tier.worker.remove(probe);
     try t.expectEqual(@as(u32, 0), try r.begin(q));
     try t.expect(r.tier.worker.readJob(name) == null);
     try t.expectEqual(@as(u64, 1), r.tier.counts.no_page);
     try t.expectEqual(@as(u64, 0), r.tier.worker.read_used);
     try t.expectEqual(@as(usize, 64), r.f.pool.available());
+    try t.expect(probe_claimed);
 }
 test "page disk: codec faults after one page or a blank snapshot release holds without tree publication" {
     for ([_]bool{ false, true }) |state_fault| {

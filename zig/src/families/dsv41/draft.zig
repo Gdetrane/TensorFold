@@ -658,12 +658,61 @@ pub fn passSteps(n_streams: usize, slots: usize, drafts: usize, round_rows: usiz
 pub const round_ms = [_]f64{ 30.0, 35.2, 39.9, 44.9, 48.6, 52.1, 55.6, 59.1, 62.7, 66.3, 69.6, 72.9, 75.5, 78.2, 81.3, 84.4, 87.5, 90.6, 93.7, 96.8, 99.9, 103.0, 106.1, 109.2 };
 pub const draft_ms: f64 = 3.5;
 
+/// Six measured r23b verify widths. For wider packs use the final marginal cost
+/// until a wider measured table is supplied.
+pub const r23_round_ms = blk: {
+    const measured = [_]f64{ 21.5, 27.4, 33.3, 39.3, 44.5, 49.5 };
+    var ms: [@import("round.zig").max_rows]f64 = undefined;
+    @memcpy(ms[0..measured.len], &measured);
+    for (measured.len..ms.len) |i| ms[i] = ms[i - 1] + (measured[5] - measured[4]);
+    break :blk ms;
+};
+
+pub fn parseRoundMs(a: std.mem.Allocator, text: []const u8) ![]const f64 {
+    var ms: std.ArrayList(f64) = .empty;
+    defer ms.deinit(a);
+    var it = std.mem.splitScalar(u8, text, ',');
+    while (it.next()) |part| {
+        const v = std.fmt.parseFloat(f64, std.mem.trim(u8, part, " ")) catch return error.BadRoundMs;
+        if (!std.math.isFinite(v) or v <= 0) return error.BadRoundMs;
+        try ms.append(a, v);
+    }
+    return ms.toOwnedSlice(a);
+}
+
+pub const Costs = struct {
+    verify: []const f64,
+    pass_ms: ?f64,
+
+    pub fn fromEnv(a: std.mem.Allocator, cli: ?[]const f64) !Costs {
+        return resolve(a, cli, env("TF_DS_ROUND_MS"), env("TF_DS_R23_CURVE"), env("TF_DS_DRAFT_MS"));
+    }
+
+    fn env(name: [:0]const u8) ?[]const u8 {
+        return std.mem.span(std.c.getenv(name) orelse return null);
+    }
+
+    fn resolve(a: std.mem.Allocator, cli: ?[]const f64, table: ?[]const u8, preset: ?[]const u8, overhead: ?[]const u8) !Costs {
+        const flag = preset orelse "0";
+        const r23 = std.mem.eql(u8, flag, "1");
+        if (!r23 and !std.mem.eql(u8, flag, "0")) return error.BadR23Curve;
+        const pass: ?f64 = if (overhead) |s| blk: {
+            const v = std.fmt.parseFloat(f64, s) catch return error.BadDraftMs;
+            if (!std.math.isFinite(v) or v < 0) return error.BadDraftMs;
+            break :blk v;
+        } else null;
+        const verify = cli orelse if (table) |s| try parseRoundMs(a, s) else if (r23) &r23_round_ms else &round_ms;
+        if (verify.len == 0) return error.BadRoundMs;
+        return .{ .verify = verify, .pass_ms = pass };
+    }
+};
+
 extern "c" fn exp(x: f64) f64;
 
 /// MultiDecoder._choose_k: the k in 0 .. kmax with the most expected tokens a millisecond (1 + the prefix survivals'
 /// sum, survival the sigmoid of each confidence, over the round's table cost with the other streams at their table
 /// depth), in Python's float64 arithmetic (libm's exp, as Python's math.exp calls it); the first best wins.
-pub fn chooseK(conf: []const f32, kmax: usize, live: usize, drafts: usize, round_rows: usize) usize {
+pub fn chooseK(costs: Costs, conf: []const f32, kmax: usize, live: usize, drafts: usize, round_rows: usize) usize {
     const others = (live - 1) * (depth(live, drafts, round_rows) + 1);
     var best: usize = 0;
     var best_v: f64 = -1.0;
@@ -674,8 +723,8 @@ pub fn chooseK(conf: []const f32, kmax: usize, live: usize, drafts: usize, round
             surv *= 1.0 / (1.0 + exp(-@as(f64, conf[kk - 1])));
             exp_tokens += surv;
         }
-        const rows = @min(round_ms.len, others + kk + 1);
-        const v = exp_tokens * @as(f64, @floatFromInt(live)) / (round_ms[rows - 1] + draft_ms);
+        const rows = @min(costs.verify.len, others + kk + 1);
+        const v = exp_tokens * @as(f64, @floatFromInt(live)) / (costs.verify[rows - 1] + (costs.pass_ms orelse draft_ms));
         if (v > best_v) {
             best = kk;
             best_v = v;
@@ -700,4 +749,25 @@ test "draft depths and pass steps as multi.py takes them" {
 fn notPorted(src: std.builtin.SourceLocation) error{NotPortedYet} {
     std.debug.print("{{\"not_ported\": \"{s}:{d}\"}}\n", .{ src.file, src.line });
     return error.NotPortedYet;
+}
+
+test "DSpark verify and pass costs select depth and preserve explicit table precedence" {
+    const a = std.testing.allocator;
+    const base = try Costs.resolve(a, null, null, null, null);
+    const r23 = try Costs.resolve(a, null, null, "1", "2.0");
+    try std.testing.expectEqualSlices(f64, &round_ms, base.verify);
+    try std.testing.expectEqualSlices(f64, &.{ 21.5, 27.4, 33.3, 39.3, 44.5, 49.5, 54.5 }, r23.verify[0..7]);
+    try std.testing.expectEqual(@as(usize, 2), chooseK(base, &.{ 0.85, -0.75 }, 2, 1, 5, 16));
+    try std.testing.expectEqual(@as(usize, 1), chooseK(r23, &.{ 0.85, -0.75 }, 2, 1, 5, 16));
+    const slow_pass = try Costs.resolve(a, null, null, "1", "40");
+    try std.testing.expectEqual(@as(usize, 2), chooseK(slow_pass, &.{ 0.85, -0.75 }, 2, 1, 5, 16));
+    const custom = try Costs.resolve(a, null, "15, 18", "1", "0");
+    defer a.free(custom.verify);
+    try std.testing.expectEqualSlices(f64, &.{ 15, 18 }, custom.verify);
+    try std.testing.expectEqualSlices(f64, &.{11}, (try Costs.resolve(a, &.{11}, "15", "0", null)).verify);
+    for ([_][]const u8{ "", "1,", "1,0", "-1", "inf", "nan" }) |v|
+        try std.testing.expectError(error.BadRoundMs, Costs.resolve(a, null, v, null, null));
+    for ([_][]const u8{ "", "-1", "inf", "nan" }) |v|
+        try std.testing.expectError(error.BadDraftMs, Costs.resolve(a, null, null, null, v));
+    try std.testing.expectError(error.BadR23Curve, Costs.resolve(a, null, null, "on", null));
 }

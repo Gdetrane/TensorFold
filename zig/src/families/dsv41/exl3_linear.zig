@@ -4,6 +4,7 @@
 const std = @import("std");
 const cuda = @import("cuda");
 const weights = @import("weights.zig");
+const dense3 = @import("exl3_dense3.zig");
 const elf = @import("elf.zig");
 
 /// The layers one launch takes (linear_grouped.cu GMAX).
@@ -90,6 +91,7 @@ comptime {
 /// The cubin's kernels: glinear_kernel<K2, codebook, warps> by name, and rot_many_kernel.
 pub const Kernels = struct {
     module: cuda.Module,
+    dense: ?*const dense3.Kernels = null,
     rot_many: cuda.Function,
     glinear: [17][3][2]?cuda.Function = @splat(@splat(@splat(null))),
 
@@ -185,7 +187,7 @@ pub fn glinear(k: *const Kernels, stream: cuda.Stream, calls: []const Call, m: u
         var any_z = false;
         for (calls[i..], i..) |c, j| {
             const pj = plan(c.layer.k, planN(c.layer));
-            if (done[j] or c.layer.k2 != first.layer.k2 or pj.wk != pf.wk) continue;
+            if (done[j] or c.layer.k2 != first.layer.k2 or c.layer.lanes != first.layer.lanes or pj.wk != pf.wk) continue;
             done[j] = true;
             const s = strides(c.layer);
             const n: usize = @intCast(a.n);
@@ -212,7 +214,12 @@ pub fn glinear(k: *const Kernels, stream: cuda.Stream, calls: []const Call, m: u
             a.n += 1;
         }
         a.discard = @intFromBool(discard and any_z);
-        const f = k.glinear[first.layer.k2][codebook_mul1][if (pf.wk == 8) 1 else 0] orelse return error.MissingKernel;
+        const w: usize = @intFromBool(pf.wk == 8);
+        const v = dense3.variant(if (k.dense) |d| d.mode else .{}, first.layer.lanes, first.layer.k2, m);
+        const f = (if (v) |kind|
+            (k.dense orelse return error.MissingKernel).project[@backingInt(kind)][first.layer.k2][w]
+        else
+            k.glinear[first.layer.k2][codebook_mul1][w]) orelse return error.MissingKernel;
         var args: cuda.Args = .{};
         args.add(a);
         const smem: u32 = @intCast(pf.wk * @min(m, 8) * 128 * 4);

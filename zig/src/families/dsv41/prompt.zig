@@ -121,6 +121,7 @@ pub const Engine = struct {
     blas: *const cublas.Blas,
     comm: *const comm.Comm,
     pf: *const exl3_prefill.Kernels,
+    pf_lanes: ?*const exl3_prefill.Kernels = null, // same rot_in; only the unpack table differs
     lin: *const exl3_linear.Kernels,
     ex: *const exl3_experts.Kernels,
     ops: *const ops.Ops,
@@ -899,7 +900,7 @@ fn mmRows(e: *const Engine, ch: *const Chunk, m: usize, l: weights.Linear, x: u6
         }
         return;
     }
-    if (prompt_rows.denseOnGemm(m, e.gemm_rows)) return exl3_prefill.matmul(e.pf, e.t, ch.ws, l, x, .bf16, ldx, out, out_type, os, m);
+    if (prompt_rows.denseOnGemm(m, e.gemm_rows)) return exl3_prefill.matmul(if (l.lanes) (e.pf_lanes orelse return error.MissingKernel) else e.pf, e.t, ch.ws, l, x, .bf16, ldx, out, out_type, os, m);
     const dt: exl3_linear.DType = switch (out_type) {
         .bf16 => .bf16,
         .fp32 => .f32,

@@ -37,7 +37,8 @@ const exl3_experts = @import("exl3_experts.zig");
 pub const env_dir = "TF_DS_TFQ3_DIR";
 pub const env_layers = "TF_DS_TFQ3_LAYERS"; // optional: "0-17,23-39" (default: every layer with both rank files)
 pub const env_slot_rows = "TF_DS_TFQ3_SLOT_ROWS"; // optional: per-slot kernels up to these rows (default 16)
-pub const env_image = "TF_DS_TFQ3_IMAGE"; // optional: the kernel image (default <dir>/dsv41_tfq3.fatbin)
+pub const env_fatbin = "TF_DS_TFQ3_FATBIN"; // optional kernel image, defaults to <dir>/dsv41_tfq3.fatbin
+pub const env_image = "TF_DS_TFQ3_IMAGE"; // legacy image override
 pub const env_dw = "TF_DS_TFQ3_DW"; // optional: "1" runs decode windows through tf_tfq3d_* (default "0": off)
 pub const env_dw_side = "TF_DS_TFQ3_DW_SIDE"; // optional, with DW: "0" runs the shared expert on the caller's stream (default "1": its own)
 pub const tables_name = "pw_v3_tables.bin";
@@ -116,9 +117,11 @@ pub fn fromEnv(n_layers: usize) !?Config {
         if (s.len > 0) c.layers = try parseLayers(s, n_layers);
     }
     if (std.c.getenv(env_slot_rows)) |v| c.slot_rows = std.fmt.parseInt(usize, std.mem.span(v), 10) catch return error.BadTfq3SlotRows;
-    if (std.c.getenv(env_image)) |v| {
-        const s = std.mem.span(v);
-        if (s.len > 0) c.image = s;
+    for ([_][*:0]const u8{ env_fatbin, env_image }) |name| {
+        const path = std.mem.span(std.c.getenv(name) orelse continue);
+        if (path.len == 0) continue;
+        c.image = path;
+        break;
     }
     if (std.c.getenv(env_dw)) |v| c.dw = try parseDw(std.mem.span(v));
     if (std.c.getenv(env_dw_side)) |v| c.dw_side = try parseDwSide(std.mem.span(v));

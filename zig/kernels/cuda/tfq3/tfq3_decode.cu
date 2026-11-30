@@ -173,8 +173,16 @@ __device__ __forceinline__ void sq8_5b(uint32_t& st, uint32_t hi8, uint32_t lo32
     st = (st << 10) | sym3;
 }
 
+// Load A in the lane that consumes it in mma16816. This permutation visits the
+// same 32 packed lanes and applies to both the packed words and their decoder seed.
+__device__ __forceinline__ uint32_t packed_lane(uint32_t lane) {
+    const uint32_t g = lane >> 2, t = lane & 3u;
+    return (t & 1u) | ((g & 3u) << 1) | ((t >> 1) << 3) | ((g >> 2) << 4);
+}
+
 template <uint32_t BITS>
 __device__ __forceinline__ void ldw(const uint32_t* __restrict__ w_s, uint32_t bc, uint32_t lane, uint32_t (&w)[BITS * 2u]) {
+    lane = packed_lane(lane);
     if constexpr (BITS == 2u) {
         const uint4* p = reinterpret_cast<const uint4*>(w_s + static_cast<uint64_t>(bc) * 4ull * 32ull);
         uint4 v = __ldg(&p[lane]);
@@ -215,17 +223,12 @@ __device__ __forceinline__ void mma16816(float (&d)[4], uint32_t a0, uint32_t a1
 
 __device__ __forceinline__ uint32_t h2u(__half2 h) { return *reinterpret_cast<uint32_t*>(&h); }
 
-__device__ __forceinline__ uint32_t mma_src(uint32_t lane) {
-    const uint32_t g = lane >> 2, t = lane & 3u;
-    return (t & 1u) | ((g & 3u) << 1) | ((t >> 1) << 3) | ((g >> 2) << 4);
-}
-
 template <uint32_t BITS, bool DOUBLE_BUF = true>
 __device__ __forceinline__ void mv(const uint32_t* __restrict__ w_base, const __half* __restrict__ sc_base, uint32_t bc0,
                                     uint32_t bc1, const uint32_t* lut, const uint2* c64, const __half* __restrict__ xm,
                                     uint32_t lane, const uint32_t (&w0)[BITS * 2u], uint32_t st0, float (&acc)[4]) {
     constexpr uint32_t NW = BITS * 2u;
-    const uint32_t src = mma_src(lane), boff = (lane & 3u) * 4u;
+    const uint32_t boff = (lane & 3u) * 4u;
     uint32_t st = st0;
     acc[0] = acc[1] = acc[2] = acc[3] = 0.0f;
     uint32_t wc[NW];
@@ -243,8 +246,8 @@ __device__ __forceinline__ void mv(const uint32_t* __restrict__ w_base, const __
         __half2 q0a, q0b, q1a, q1b;
 #define TFQ3DW_MMA(k0)                                                                                     \
     {                                                                                                      \
-        const uint32_t a0 = __shfl_sync(0xFFFFFFFFu, h2u(q0a), src), a1 = __shfl_sync(0xFFFFFFFFu, h2u(q1a), src); \
-        const uint32_t a2 = __shfl_sync(0xFFFFFFFFu, h2u(q0b), src), a3 = __shfl_sync(0xFFFFFFFFu, h2u(q1b), src); \
+        const uint32_t a0 = h2u(q0a), a1 = h2u(q1a);                                                       \
+        const uint32_t a2 = h2u(q0b), a3 = h2u(q1b);                                                       \
         uint2 bx = make_uint2(0u, 0u);                                                                     \
         if (xm) bx = *reinterpret_cast<const uint2*>(xm + (k0) + boff);                                    \
         mma16816(d, a0, a1, a2, a3, bx.x, bx.y);                                                           \
@@ -317,7 +320,7 @@ __device__ __forceinline__ void gu_impl(
     const uint32_t* mem = place_members + static_cast<uint64_t>(place) * mstride;
     uint32_t w0[wpb];
     if (bc0 < bc1) ldw<BITS>(w, bc0, lane, w0);
-    const uint32_t st0 = tfq3_init_st<BITS>(w, bc0, lane);
+    const uint32_t st0 = tfq3_init_st<BITS>(w, bc0, packed_lane(lane));
     l2_prefetch<wpb>(w, bc0 + 1u, bc1, lane);
     load_tables<BITS>(T, s_lut, s_c64, threadIdx.x, blockDim.x);
     __syncthreads();
@@ -425,7 +428,7 @@ __device__ __forceinline__ void down_impl(
     const uint32_t* mem = place_members + static_cast<uint64_t>(place) * mstride;
     uint32_t w0[wpb];
     if (bc0 < bc1) ldw<BITS>(wd + br0 * band_words, bc0, lane, w0);
-    uint32_t st0 = tfq3_init_st<BITS>(wd + br0 * band_words, bc0, lane);
+    uint32_t st0 = tfq3_init_st<BITS>(wd + br0 * band_words, bc0, packed_lane(lane));
     l2_prefetch<wpb>(wd + br0 * band_words, bc0 + 1u, bc1, lane);
     for (uint32_t br = br0 + 1u; br < br1; ++br) l2_prefetch<wpb>(wd + br * band_words, bc0, bc1, lane);
     load_tables<BITS>(T, s_lut, s_c64, threadIdx.x, blockDim.x);
@@ -437,7 +440,7 @@ __device__ __forceinline__ void down_impl(
         const __half* scp = scales + em.down_sc_off + static_cast<uint64_t>(br) * n_bc;
         if (br != br0) {
             if (bc0 < bc1) ldw<BITS>(w, bc0, lane, w0);
-            st0 = tfq3_init_st<BITS>(w, bc0, lane);
+            st0 = tfq3_init_st<BITS>(w, bc0, packed_lane(lane));
         }
         for (uint32_t c0 = 0; c0 < cnt; c0 += kMMA) {
             const uint32_t mc = min(static_cast<uint32_t>(kMMA), cnt - c0);
@@ -525,7 +528,7 @@ __device__ __forceinline__ void gu_stage(
     const __half* scp = scales + (mat ? em.up_sc_off : em.gate_sc_off) + static_cast<uint64_t>(br) * n_bc;
     uint32_t w0[wpb];
     if (bc0 < bc1) ldw<BITS>(w, bc0, lane, w0);
-    const uint32_t st0 = tfq3_init_st<BITS>(w, bc0, lane);
+    const uint32_t st0 = tfq3_init_st<BITS>(w, bc0, packed_lane(lane));
     l2_prefetch<wpb>(w, bc0 + 1u, bc1, lane);
     load_tables<BITS>(T, s_lut, s_c64, threadIdx.x, blockDim.x);
     __syncthreads();
@@ -643,7 +646,7 @@ __device__ __forceinline__ void down_stage(
     const uint64_t band_words = 8ull * n_bc * wpb * 32ull;
     uint32_t w0[wpb];
     if (bc0 < bc1) ldw<BITS>(wd + br0 * band_words, bc0, lane, w0);
-    uint32_t st0 = tfq3_init_st<BITS>(wd + br0 * band_words, bc0, lane);
+    uint32_t st0 = tfq3_init_st<BITS>(wd + br0 * band_words, bc0, packed_lane(lane));
     l2_prefetch<wpb>(wd + br0 * band_words, bc0 + 1u, bc1, lane);
     for (uint32_t br = br0 + 1u; br < br1; ++br) l2_prefetch<wpb>(wd + br * band_words, bc0, bc1, lane);
     load_tables<BITS>(T, s_lut, s_c64, threadIdx.x, blockDim.x);
@@ -655,7 +658,7 @@ __device__ __forceinline__ void down_stage(
         const __half* scp = scales + em.down_sc_off + static_cast<uint64_t>(br) * n_bc;
         if (br != br0) {
             if (bc0 < bc1) ldw<BITS>(w, bc0, lane, w0);
-            st0 = tfq3_init_st<BITS>(w, bc0, lane);
+            st0 = tfq3_init_st<BITS>(w, bc0, packed_lane(lane));
         }
         for (uint32_t c0 = 0; c0 < cnt; c0 += kMMA) {
             const uint32_t mc = min(static_cast<uint32_t>(kMMA), cnt - c0);

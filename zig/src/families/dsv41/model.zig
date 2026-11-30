@@ -13,6 +13,7 @@ const weights = @import("weights.zig");
 const prompt = @import("prompt.zig");
 const engram_lead = @import("engram_lead.zig");
 const prompt2d = @import("prompt2d.zig");
+const router_cuda = @import("router_cuda.zig");
 const round = @import("round.zig");
 const draft = @import("draft.zig");
 const engram = @import("engram.zig");
@@ -111,6 +112,7 @@ pub const Model = struct {
     lg: exl3_linear.Kernels,
     dense: ?dense3.Kernels,
     exk: exl3_experts.Kernels,
+    router: ?router_cuda.Router,
     ops: ops_mod.Ops,
     ex: exact.Exact,
     rope_buf: cuda.DeviceBuffer,
@@ -374,6 +376,11 @@ pub const Model = struct {
                 try readKit(a, io, o.kit_dir, "dsv41_x3ld.fatbin");
             try m.exk.loadExpertLoads(ctx, img);
         }
+        m.router = if (router_cuda.fits(c.hidden, c.experts, c.top_k) and std.mem.eql(u8, envOf("TF_DS_ROUTER_CUDA") orelse "0", "1"))
+            try router_cuda.Router.load(d, try optionalImage(a, io, o.kit_dir, "TF_DS_ROUTER_FATBIN", "dsv41_router_gemv.fatbin"))
+        else
+            null;
+        errdefer if (m.router) |*r| r.module.unload();
         if (!cuda.kernels.available) return error.NoKernelImages;
         m.ops = try ops_mod.Ops.load(d, cuda.kernels.torch_pointwise, cuda.kernels.torch_movement, cuda.kernels.dsv41_ops);
         errdefer m.ops.unload();
@@ -420,7 +427,7 @@ pub const Model = struct {
                 m.two.?.rings = &m.rdma_rings.?;
             }
         }
-        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream }, .blas = undefined, .comm = &m.comm, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (m.two) |*t| t else null };
+        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream }, .blas = undefined, .comm = &m.comm, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .router = if (m.router) |*r| r else null, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (m.two) |*t| t else null };
         if (dense_mode.lanes) {
             m.pf_lanes = m.pf;
             for (dense3.widths) |w| m.pf_lanes.unpack[w][exl3_linear.codebook_mul1] = m.dense.?.unpack[w];
@@ -684,6 +691,7 @@ pub const Model = struct {
         m.rope_buf.free();
         m.ex.unload();
         m.ops.unload();
+        if (m.router) |*r| r.module.unload();
         m.exk.unload();
         m.lg.unload();
         if (m.dense) |*dk| dk.module.unload();
@@ -726,6 +734,11 @@ pub const Model = struct {
         try stream.synchronize();
         try r.start();
         return r;
+    }
+
+    fn optionalImage(a: std.mem.Allocator, io: std.Io, kit: []const u8, env: [:0]const u8, name: []const u8) ![]const u8 {
+        if (envOf(env)) |p| return std.Io.Dir.cwd().readFileAllocOptions(io, p, a, .limited(1 << 26), .@"16", null);
+        return readKit(a, io, kit, name);
     }
 
     fn readKit(a: std.mem.Allocator, io: std.Io, kit: []const u8, name: []const u8) ![]const u8 {

@@ -53,6 +53,7 @@ pub fn memberStride(r: usize) usize {
 
 pub const Kernels = struct {
     base: cuda.Module,
+    loads: ?struct { module: cuda.Module, funcs: [2]cuda.Function, blocks: [2]u32 } = null,
     cb: cuda.Module,
     group_count: cuda.Function,
     group_place: cuda.Function,
@@ -118,7 +119,21 @@ pub const Kernels = struct {
         return k;
     }
 
+    pub fn loadExpertLoads(k: *Kernels, ctx: *const cuda.Context, image: []const u8) !void {
+        var module = try cuda.Module.load(k.base.d, image);
+        errdefer module.unload();
+        const funcs = [2]cuda.Function{ try module.function("dsv41_x3ld_gu"), try module.function("dsv41_x3ld_down") };
+        const sms: u32 = @intCast(try ctx.attribute(.multiprocessor_count));
+        var blocks: [2]u32 = undefined;
+        for (funcs, &blocks) |f, *b| {
+            b.* = sms * try f.occupancy(128, 0);
+            if (b.* == 0) return error.UnsupportedShape;
+        }
+        k.loads = .{ .module = module, .funcs = funcs, .blocks = blocks };
+    }
+
     pub fn unload(k: *Kernels) void {
+        if (k.loads) |*loads| loads.module.unload();
         k.base.unload();
         k.cb.unload();
         k.* = undefined;
@@ -356,6 +371,19 @@ pub const DecodeLaunch = struct {
 /// dependents.
 pub fn decode(k: *const Kernels, s: cuda.Stream, ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) !void {
     var ls = try decodeLaunches(ex, sc, x, x_stride, pick, wts, out, r, limit);
+    // Keep the complete r23b pair for wider packs: its down kernel consumes its gate/up readiness epochs.
+    if (k.loads != null and expertLoadsCover(ex.k2_gu) and expertLoadsCover(ex.k2_d)) {
+        const opt = k.loads.?;
+        // x3ld consumes decode_prep's existing ABI, including both tickets. Each persistent CTA
+        // takes another ordered member tile while independent CTAs finish their fused epilogues.
+        try cuda.launch.launch(k.decode_prep, ls[0].cfg, s, &ls[0].args);
+        for (ls[1..], opt.funcs, opt.blocks) |*l, f, blocks| {
+            const grid = l.cfg.grid;
+            l.cfg.grid = .{ .x = @min(blocks, grid.x * grid.y * grid.z) };
+            try cuda.launch.launch(f, l.cfg, s, &l.args);
+        }
+        return;
+    }
     var fs: [3]cuda.Function = undefined;
     for (&ls, &fs) |*l, *f| f.* = switch (l.kernel) {
         .prep => k.decode_prep,
@@ -363,6 +391,17 @@ pub fn decode(k: *const Kernels, s: cuda.Stream, ex: weights.Experts, sc: Decode
         .down => k.cp[l.range][1] orelse return error.MissingKernel,
     };
     for (&ls, fs) |*l, f| try cuda.launch.launch(f, l.cfg, s, &l.args);
+}
+
+fn expertLoadsCover(widths: [2]u32) bool {
+    return widths[0] >= 2 and widths[0] <= widths[1] and widths[1] <= 10;
+}
+
+test "expert loads cover both EAQ projections and defer wider packs to the r23b pair" {
+    for ([_][2]u32{ .{ 4, 10 }, .{ 6, 8 }, .{ 8, 8 }, .{ 2, 10 } }) |w|
+        try std.testing.expect(expertLoadsCover(w));
+    for ([_][2]u32{ .{ 2, 12 }, .{ 16, 16 }, .{ 0, 8 }, .{ 8, 4 } }) |w|
+        try std.testing.expect(!expertLoadsCover(w));
 }
 
 /// Whether `r` rows are a decode window of `sc`: under exact_rows rows, or under the scratch's rows when it holds more

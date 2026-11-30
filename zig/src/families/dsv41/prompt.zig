@@ -124,6 +124,7 @@ pub const Engine = struct {
     pf_lanes: ?*const exl3_prefill.Kernels = null, // same rot_in; only the unpack table differs
     lin: *const exl3_linear.Kernels,
     ex: *const exl3_experts.Kernels,
+    router: ?*const @import("router_cuda.zig").Router = null,
     ops: *const ops.Ops,
     exact: *const exact.Exact,
     c: *const Config,
@@ -254,6 +255,7 @@ pub const Chunk = struct {
     // Model._moe_scratch's decode scratch: windows under 64 rows (a prompt's small chunk, every decode round), one for
     // every layer of the same slots and experts, its epoch carried from call to call
     xsd: exl3_experts.DecodeScratch,
+    router_count: u64,
     gl: u64, // fp32 [16, D / 256, experts]: rowmm_gate's chunk sums (chunks of up to 16 rows)
     cidxp: u64 = 0, // int64 [cap, index_topk + 16]: the selection padded with -1 to whole 16-column tiles
     // Engram (zero when no layer has it)
@@ -427,6 +429,8 @@ pub const Chunk = struct {
         }
         ch.xs = xs;
         ch.xsd = try decodeScratch(e, a, ex, sl);
+        ch.router_count = if (e.router != null) try a.take(4) else 0;
+        if (e.router != null) try fill(e, ch.router_count, 0, 4);
         ch.gl = try a.take(16 * (d / 256) * c.experts * 4);
         // prefill.Workspace: the largest prompt GEMM's rotated input and W_q (fp16) over every layer, and the Hadamard
         var max_xk: usize = 0;
@@ -1370,7 +1374,20 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
     const sl = e.slots();
     const shared_id = sharedId(e, lay);
     var kc: usize = 0;
-    if (n <= tri.decode_rows) {
+    if (e.router != null and n <= 16 and ch.spans.len == 0) {
+        try e.router.?.run(e.s, .{
+            .x = ch.x,
+            .w = lay.gate_w,
+            .bias = lay.gate_b,
+            .pick = ch.pick,
+            .wts = ch.wts,
+            .logits = ch.gl,
+            .count = ch.router_count,
+            .rows = @intCast(n),
+            .shared_id = @intCast(shared_id),
+            .scale = c.routed_scaling,
+        });
+    } else if (n <= tri.decode_rows) {
         // a decode-sized chunk: the row-invariant gate (rowmm_gate's chunk sums) and its routing
         kc = try tri_norm.rowmmGate(e.t, ch.x, d, lay.gate_w, ch.gl, n, d, c.experts);
         try tri_norm.route(e.t, ch.gl, kc, lay.gate_b, c.top_k, c.routed_scaling, shared_id, ch.pick, ch.wts, n, c.experts, sl);

@@ -99,9 +99,38 @@ __device__ __forceinline__ bf16 collapse(float x0, float x1, float x2, float x3,
     return __float2bfloat16_rn(__fmaf_rn(pre.w, x3, __fmaf_rn(pre.z, x2, pair)));
 }
 
+// The norm CTAs are the sole writers of posted streams and optional DSpark taps.
+template <bool PF> __device__ __forceinline__ bf16 collapsed_column(const Args &a, int r, int d, float4 pre) {
+    const bf16 *p = a.x + r * 4 * D + d;
+    float x[4] = {p[0], p[D], p[2 * D], p[3 * D]};
+    if (a.g) {
+        const float br =
+            __bfloat162float(__float2bfloat16_rn(__fadd_rn(a.g[r * D + d], a.g[(a.rows + r) * D + d])));
+        float y[4];
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const float *m = a.comb + r * 16 + s;
+            const float v = dot4(x[0], x[1], x[2], x[3], make_float4(m[0], m[4], m[8], m[12]));
+            const bf16 post = __float2bfloat16_rn(__fmaf_rn(a.post[r * 4 + s], br, v));
+            a.xout[(r * 4 + s) * D + d] = post;
+            y[s] = post;
+        }
+#pragma unroll
+        for (int s = 0; s < 4; ++s)
+            x[s] = y[s];
+    }
+    if (a.tap) {
+        float sum = __fadd_rn(__fadd_rn(__fadd_rn(x[0], x[1]), x[2]), x[3]);
+        if constexpr (PF)
+            sum = __fadd_rn(0.f, sum); // torch mean accumulates from positive zero
+        a.tap[r * a.ts + d] = __float2bfloat16_rn(__fmul_rn(sum, 0.25f));
+    }
+    return collapse(x[0], x[1], x[2], x[3], pre, d);
+}
+
 // Eight warps, four contiguous columns per lane. Each column accumulates its five squares
 // first, then the four lane values, the warp butterfly, and finally the eight warp sums.
-__device__ __forceinline__ void norm(const Args &a, const bf16 *x, int r) {
+__device__ __forceinline__ void prefill_norm(const Args &a, int r) {
     __shared__ float warp_sums[8];
     const int t = threadIdx.x;
     const float4 pre = reinterpret_cast<const float4 *>(a.pre)[r];
@@ -111,9 +140,7 @@ __device__ __forceinline__ void norm(const Args &a, const bf16 *x, int r) {
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int col = k * 1024 + 4 * t + j;
-            const bf16 *p = x + r * 4 * D + col;
-            const float x0 = p[0], x1 = p[D], x2 = p[2 * D], x3 = p[3 * D];
-            c[k][j] = collapse(x0, x1, x2, x3, pre, j);
+            c[k][j] = collapsed_column<true>(a, r, col, pre);
             ss[j] = __fmaf_rn(c[k][j], c[k][j], ss[j]);
         }
     }

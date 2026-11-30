@@ -9,28 +9,7 @@ __device__ __forceinline__ void norm_slice(const Args &a, int r, int b) {
     const float4 pre = reinterpret_cast<const float4 *>(a.pre)[r];
     for (int i = t; i < 5 * 128; i += NT) {
         const int k = i / 128, j = i % 128, d = k * 1024 + b * 128 + j;
-        const bf16 *p = a.x + r * 4 * D + d;
-        float x[4] = {p[0], p[D], p[2 * D], p[3 * D]};
-        if (a.g) {
-            const float br =
-                __bfloat162float(__float2bfloat16_rn(__fadd_rn(a.g[r * D + d], a.g[(a.rows + r) * D + d])));
-            float y[4];
-#pragma unroll
-            for (int s = 0; s < 4; ++s) {
-                const float *m = a.comb + r * 16 + s;
-                const float v = dot4(x[0], x[1], x[2], x[3], make_float4(m[0], m[4], m[8], m[12]));
-                const bf16 post = __float2bfloat16_rn(__fmaf_rn(a.post[r * 4 + s], br, v));
-                a.xout[(r * 4 + s) * D + d] = post;
-                y[s] = post;
-            }
-#pragma unroll
-            for (int s = 0; s < 4; ++s)
-                x[s] = y[s];
-        }
-        if (a.tap)
-            a.tap[r * a.ts + d] =
-                __float2bfloat16_rn(__fmul_rn(__fadd_rn(__fadd_rn(__fadd_rn(x[0], x[1]), x[2]), x[3]), 0.25f));
-        const bf16 c = collapse(x[0], x[1], x[2], x[3], pre, d);
+        const bf16 c = collapsed_column<false>(a, r, d, pre);
         a.out[r * D + d] = collapsed[k][j] = c;
     }
     __syncthreads();

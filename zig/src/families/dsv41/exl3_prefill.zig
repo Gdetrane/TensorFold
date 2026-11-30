@@ -12,8 +12,9 @@ const weights = @import("weights.zig");
 
 pub const DType = exl3_linear.DType;
 
-// dsv41_exl3_opt/pfdense.cu uses upstream cfg 0 and the strips uploaded by weights.linear.
+// dsv41_exl3_opt/pfdense.cu uses upstream cfg 0 for both packed layouts.
 const fused_widths = [_]u32{ 6, 8, 10, 12, 16 };
+const FusedFuncs = [fused_widths.len]cuda.Function;
 const DenseArgs = extern struct {
     xh: u64,
     words: u64,
@@ -37,7 +38,7 @@ fn sharedBytes(k2: u32) u32 {
 }
 fn fusedIndex(l: weights.Linear, xh: u64, out: u64, ty: tri_markov.OutType, os: usize) ?usize {
     const out_align: u64 = if (ty == .fp32) 8 else 4;
-    if (l.lanes or l.k == 0 or l.k % 128 != 0 or l.n == 0 or l.n % 128 != 0 or
+    if (l.k == 0 or l.k % 128 != 0 or l.n == 0 or l.n % 128 != 0 or
         xh % 16 != 0 or l.words % 16 != 0 or l.svh % 4 != 0 or out % out_align != 0 or os % 2 != 0) return null;
     for (fused_widths, 0..) |w, j| if (l.k2 == w) return j;
     return null;
@@ -46,7 +47,9 @@ fn fusedIndex(l: weights.Linear, xh: u64, out: u64, ty: tri_markov.OutType, os: 
 pub const Kernels = struct {
     module: cuda.Module,
     rot_in: cuda.Function,
-    fused: ?struct { module: cuda.Module, funcs: [fused_widths.len]cuda.Function } = null,
+    fused_module: ?cuda.Module = null,
+    fused: ?FusedFuncs = null,
+    fused_lanes: ?FusedFuncs = null,
     unpack: [17][3]?cuda.Function = @splat(@splat(null)),
 
     /// linear.cu's cubin (the one with unpack_kernel): kernels found by name, since the anonymous namespace's hash
@@ -72,19 +75,26 @@ pub const Kernels = struct {
         return k;
     }
 
-    pub fn loadFused(k: *Kernels, image: []const u8) !void {
-        var module = try cuda.Module.load(k.module.d, image);
-        errdefer module.unload();
-        var funcs: [fused_widths.len]cuda.Function = undefined;
+    fn loadFuncs(module: cuda.Module, comptime prefix: []const u8) !FusedFuncs {
+        var funcs: FusedFuncs = undefined;
         inline for (fused_widths, 0..) |w, j| {
-            funcs[j] = try module.function(std.fmt.comptimePrint("dsv41_pfdense_k{d}", .{w}));
+            funcs[j] = try module.function(std.fmt.comptimePrint(prefix ++ "{d}", .{w}));
             if (sharedBytes(w) > 48 * 1024) try funcs[j].allowDynamicShared(sharedBytes(w));
         }
-        k.fused = .{ .module = module, .funcs = funcs };
+        return funcs;
+    }
+
+    pub fn loadFused(k: *Kernels, image: []const u8, lanes: bool) !void {
+        var module = try cuda.Module.load(k.module.d, image);
+        errdefer module.unload();
+        const strips = try loadFuncs(module, "dsv41_pfdense_k");
+        k.fused_lanes = if (lanes) try loadFuncs(module, "dsv41_pfdense_lanes_k") else null;
+        k.fused = strips;
+        k.fused_module = module;
     }
 
     pub fn unload(k: *Kernels) void {
-        if (k.fused) |*fused| fused.module.unload();
+        if (k.fused_module) |*module| module.unload();
         k.module.unload();
         k.* = undefined;
     }
@@ -147,7 +157,8 @@ pub const Workspace = struct { xh: u64, w: u64, h: u64 };
 /// x [M, K] (row stride ldx) @ W, the prompt path's arithmetic.
 pub fn matmul(k: *const Kernels, t: tri.Tri, ws: Workspace, l: weights.Linear, x: u64, x_dtype: DType, ldx: usize, out: u64, out_type: tri_markov.OutType, os: usize, m: usize) !void {
     try rotIn(k, t.stream, x, x_dtype, ldx, l.suh, ws.xh, m, l.k);
-    if (k.fused) |fused| {
+    const table = if (l.lanes) &k.fused_lanes else &k.fused;
+    if (table.*) |*funcs| {
         if (fusedIndex(l, ws.xh, out, out_type, os)) |j| {
             const strides = exl3_linear.strides(l);
             var args: cuda.Args = .{};
@@ -164,7 +175,7 @@ pub fn matmul(k: *const Kernels, t: tri.Tri, ws: Workspace, l: weights.Linear, x
                 .n = @intCast(l.n),
                 .out_type = if (out_type == .bf16) 1 else 2,
             });
-            return cuda.launch.launch(fused.funcs[j], .{
+            return cuda.launch.launch(funcs[j], .{
                 .grid = .{ .x = @intCast(((m + 127) / 128) * (l.n / 128)) },
                 .block = .{ .x = 256 },
                 .shared = sharedBytes(l.k2),
@@ -202,14 +213,14 @@ test "unpack kernels by template arguments" {
     try std.testing.expectEqual(@as(?[2]u32, null), template2("v"));
 }
 
-test "fused prefill selects supported strips and aligned output pairs" {
+test "fused prefill selects supported widths in both layouts and aligned output pairs" {
     var l: weights.Linear = .{ .words = 16, .svh = 4, .suh = 2, .k = 5120, .n = 1280, .k2 = 0 };
-    for (2..17) |w| {
-        l.k2 = @intCast(w);
-        const j = fusedIndex(l, 16, 8, .fp32, 1536);
-        if (std.mem.indexOfScalar(u32, &fused_widths, l.k2)) |expected| {
-            try std.testing.expectEqual(expected, j.?);
-        } else try std.testing.expect(j == null);
+    for ([_]bool{ false, true }) |lanes| {
+        l.lanes = lanes;
+        for (2..17) |w| {
+            l.k2 = @intCast(w);
+            try std.testing.expectEqual(std.mem.indexOfScalar(u32, &fused_widths, l.k2), fusedIndex(l, 16, 8, .fp32, 1536));
+        }
     }
     try std.testing.expect(fusedIndex(l, 16, 4, .fp32, 1536) == null);
     try std.testing.expect(fusedIndex(l, 16, 4, .bf16, 1536) != null);

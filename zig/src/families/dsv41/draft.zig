@@ -7,8 +7,8 @@
 //! the sparse attention over the stream's 128 newest absorbed positions and its own block rows; wo_a's epilogue
 //! rotating wo_b's rows; the MoE at top 3 of the routed experts and the shared one), the Markov loop (markov.py: the
 //! vocabulary split over the ranks, the bias rows of 256 frequent tokens cached, each step's bests gathered) and the
-//! confidence head (one fp32 GEMV as torch issues it). The served L2 prefetch forks move no bytes and are left out; the
-//! RDMA gathers are NCCL all-gathers (the same bytes).
+//! confidence head (the collapsed row and its preceding Markov token in one fp32 dot product). The served L2
+//! prefetch forks move no bytes and are left out; the RDMA gathers are NCCL all-gathers (the same bytes).
 const std = @import("std");
 const cuda = @import("cuda");
 const prompt = @import("prompt.zig");
@@ -211,11 +211,7 @@ pub const Drafter = struct {
     mg: u64, // fp32 [world, max_streams, 4]: a step's gathered bests
     out: u64, // int64 [max_streams, n + 1]: each stream's last token, then its drafts
     // the confidence head
-    embs: u64, // bf16 [max_rows, rank]: the Markov embedding rows of the tokens each step read
-    xcf: u64, // fp32 [max_rows, D]
-    ef: u64, // fp32 [max_rows, rank]
-    conf_in: u64, // fp32 [max_rows, D + rank]
-    confw: u64, // fp32 [D + rank]: the head's weight widened (conf.float())
+    conf_kernel: cuda.Function,
     conf: u64, // fp32 [max_rows]
     // absorbs: the taps rows (one item's or the items' cat), main_proj's rows, main_x, each stage's wkv rows, the
     // keys' normed rows (kv_norm_rope's out, not read), positions and ring rows
@@ -337,13 +333,7 @@ pub const Drafter = struct {
         dr.mg = try a.take(dr.mk.world * max_streams * 4 * 4);
         dr.out = try a.take(max_streams * (max_block + 1) * 8);
         // the confidence head
-        const rank = c.markov_rank;
-        dr.embs = try a.take(R * rank * 2);
-        dr.xcf = try a.take(R * d * 4);
-        dr.ef = try a.take(R * rank * 4);
-        dr.conf_in = try a.take(R * (d + rank) * 4);
-        dr.confw = try a.take((d + rank) * 4);
-        try e.ops.f16ToF32(e.s, ds.conf, dr.confw, d + rank);
+        dr.conf_kernel = try e.ops.family.function("tf_dspark_conf_kernel");
         dr.conf = try a.take(R * 4);
         // absorbs
         const ring = c.window + ring_extra;
@@ -527,18 +517,13 @@ pub const Drafter = struct {
         var g: MarkovGather = .{ .e = e, .dst = dr.mg };
         try dr.mk.steps(t, dr.local, dr.out, ts, N, n, steps, dr.msc, .{ .ctx = &g, .run = MarkovGather.run });
         try Probe.check(probe, .markov, S, dr.out);
-        // the confidence head: [xc (fp32), the embedding rows the steps read (fp32)] @ conf^T, a stream's first steps rows
-        const rank = c.markov_rank;
-        const w = d + rank;
-        try e.d.check(e.d.api.cuMemsetD8Async(ch.invalid, 0, 4, e.s.handle), "cuMemsetD8Async");
-        for (0..N) |i| {
-            try e.ops.gatherRows(e.s, dr.ds.markov_embed, c.vocab, dr.out + i * ts * 8, dr.embs + i * steps * rank * 2, rank * 2, steps, ch.invalid);
-            try e.ops.toF32(e.s, dr.xc + i * n * d * 2, dr.xcf + i * steps * d * 4, steps * d);
-        }
-        try e.ops.toF32(e.s, dr.embs, dr.ef, N * steps * rank);
-        try e.ops.copyRows(e.s, dr.xcf, d * 4, dr.conf_in, w * 4, d * 4, N * steps);
-        try e.ops.copyRows(e.s, dr.ef, rank * 4, dr.conf_in + d * 4, w * 4, rank * 4, N * steps);
-        try e.blas.xv(dr.conf_in, dr.confw, dr.conf, N * steps, w);
+        var args: cuda.Args = .{};
+        for ([_]u64{ dr.xc, dr.ds.markov_embed, dr.out, dr.ds.conf, dr.conf }) |ptr| args.add(ptr);
+        for ([_]usize{ d, c.markov_rank, c.vocab, n, steps }) |v| args.add(@as(c_int, @intCast(v)));
+        try cuda.launch.launch(dr.conf_kernel, .{
+            .grid = .{ .x = @intCast(steps), .y = @intCast(N) },
+            .block = .{ .x = 256 },
+        }, e.s, &args);
     }
 
     /// pre_mix of _stages_fused: hc_pre2 of the streams h with the pending gathered partials posted in (into the spare

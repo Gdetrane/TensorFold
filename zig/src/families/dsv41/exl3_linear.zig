@@ -177,10 +177,12 @@ pub fn rotMany(k: *const Kernels, stream: cuda.Stream, calls: []const Call, m: u
 /// The glinear launches of a group (Exl3Group.rotated, with each call's folds): each (bits, codebook, warps) set in
 /// first-seen order, its split layers' partials in z (fp32, SK * M * N floats each, in order).
 pub fn glinear(k: *const Kernels, stream: cuda.Stream, calls: []const Call, m: usize, z: u64, pdl: bool, discard: bool) !void {
+    const mode: dense3.Mode = if (k.dense) |d| d.mode else .{};
     var done: [gmax]bool = @splat(false);
     for (calls, 0..) |first, i| {
         if (done[i]) continue;
         const pf = plan(first.layer.k, planN(first.layer));
+        const cluster = dense3.clusterSize(mode, first.layer.k2, pf.sk, pf.wk);
         var a: GArgs = .{ .M = @intCast(m) };
         var blocks: usize = 0;
         var zoff: u64 = 0;
@@ -188,10 +190,12 @@ pub fn glinear(k: *const Kernels, stream: cuda.Stream, calls: []const Call, m: u
         for (calls[i..], i..) |c, j| {
             const pj = plan(c.layer.k, planN(c.layer));
             if (done[j] or c.layer.k2 != first.layer.k2 or c.layer.lanes != first.layer.lanes or pj.wk != pf.wk) continue;
+            // Contiguous ranks of a cluster are all the splits of one column block.
+            if (dense3.clusterSize(mode, c.layer.k2, pj.sk, pj.wk) != cluster) continue;
             done[j] = true;
             const s = strides(c.layer);
             const n: usize = @intCast(a.n);
-            a.l[n] = .{ .xh = c.xh, .ldx = @intCast(c.layer.k), .T = c.layer.words, .stride_k = s[0], .stride_nb = s[1], .svh = c.layer.svh, .y = c.y, .y_dtype = @intFromEnum(c.y_dtype), .ldy = c.ldy, .K = @intCast(c.layer.k), .N = @intCast(c.layer.n), .SK = @intCast(pj.sk), .counters = c.counters, .first = @intCast(blocks) };
+            a.l[n] = .{ .xh = c.xh, .ldx = @intCast(c.layer.k), .T = c.layer.words, .stride_k = s[0], .stride_nb = s[1], .svh = c.layer.svh, .y = c.y, .y_dtype = @intFromEnum(c.y_dtype), .ldy = c.ldy, .K = @intCast(c.layer.k), .N = @intCast(c.layer.n), .SK = @intCast(pj.sk), .counters = if (cluster == 0) c.counters else 0, .first = @intCast(blocks) };
             if (c.rot) |r| {
                 a.l[n].rsuh = r.suh;
                 a.l[n].rxh = r.xh;
@@ -205,7 +209,7 @@ pub fn glinear(k: *const Kernels, stream: cuda.Stream, calls: []const Call, m: u
                 a.l[n].rhd = @intCast(r.hd);
                 a.l[n].rrd = @intCast(r.rd);
             }
-            if (pj.sk > 1) {
+            if (pj.sk > 1 and cluster == 0) {
                 a.l[n].Z = z + zoff * 4;
                 zoff += @as(u64, pj.sk) * m * c.layer.n;
                 any_z = true;
@@ -215,15 +219,19 @@ pub fn glinear(k: *const Kernels, stream: cuda.Stream, calls: []const Call, m: u
         }
         a.discard = @intFromBool(discard and any_z);
         const w: usize = @intFromBool(pf.wk == 8);
-        const v = dense3.variant(if (k.dense) |d| d.mode else .{}, first.layer.lanes, first.layer.k2, m);
-        const f = (if (v) |kind|
+        const v = dense3.variant(mode, first.layer.lanes, first.layer.k2, m);
+        const cf = dense3.clusterVariant(mode, first.layer.lanes, m);
+        const f = (if (cluster != 0)
+            k.dense.?.clustered[@backingInt(cf)][first.layer.k2]
+        else if (v) |kind|
             (k.dense orelse return error.MissingKernel).project[@backingInt(kind)][first.layer.k2][w]
         else
             k.glinear[first.layer.k2][codebook_mul1][w]) orelse return error.MissingKernel;
         var args: cuda.Args = .{};
         args.add(a);
-        const smem: u32 = @intCast(pf.wk * @min(m, 8) * 128 * 4);
-        try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(blocks) }, .block = .{ .x = pf.wk * 32 }, .shared = smem, .pdl = pdl }, stream, &args);
+        const cluster_rows = if (cluster == 0) 0 else @min(m, @as(usize, if (cf == .lanes2c or cf == .strips2c) 32 else 16));
+        const smem: u32 = @intCast((pf.wk * @min(m, 8) + cluster_rows) * 128 * 4);
+        try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(blocks) }, .block = .{ .x = pf.wk * 32 }, .shared = smem, .cluster = if (cluster != 0) .{ .x = cluster } else null, .pdl = pdl }, stream, &args);
     }
 }
 
@@ -273,4 +281,61 @@ test "a 2D node's column part keeps its TP2 slice's plan" {
     try std.testing.expectEqual(plan(1024, 16384), plan(part.k, planN(part)));
     const whole: weights.Linear = .{ .words = 0, .suh = 0, .svh = 0, .k = 1024, .n = 16384, .k2 = 2 };
     try std.testing.expectEqual(plan(1024, 16384), plan(whole.k, planN(whole)));
+}
+
+test "grouped split-K dispatch passes the cluster and PDL to cuLaunchKernelEx" {
+    const Seen = struct {
+        var n: usize = 0;
+        var calls: [3]struct { grid: u32, block: u32, shared: u32, cluster: u32, pdl: bool, f: cuda.abi.Function, args: GArgs } = undefined;
+
+        fn launch(cfg: *const cuda.abi.LaunchConfig, f: cuda.abi.Function, params: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) c_int {
+            var cluster: u32 = 0;
+            var pdl = false;
+            for (cfg.attrs.?[0..cfg.num_attrs]) |attr| switch (attr.id) {
+                .cluster_dimension => {
+                    if (attr.value.cluster_dim.y != 1 or attr.value.cluster_dim.z != 1) unreachable;
+                    cluster = attr.value.cluster_dim.x;
+                },
+                .programmatic_stream_serialization => pdl = attr.value.int == 1,
+                else => unreachable,
+            };
+            calls[n] = .{ .grid = cfg.grid_x, .block = cfg.block_x, .shared = cfg.shared_bytes, .cluster = cluster, .pdl = pdl, .f = f, .args = @as(*const GArgs, @ptrCast(@alignCast(params.?[0].?))).* };
+            n += 1;
+            return 0;
+        }
+    };
+    var d: cuda.Driver = undefined;
+    d.api.cuLaunchKernelEx = Seen.launch;
+    const clustered: cuda.Function = .{ .d = &d, .handle = @ptrFromInt(1) };
+    const plain: cuda.Function = .{ .d = &d, .handle = @ptrFromInt(2) };
+    var dk: dense3.Kernels = .{ .module = undefined, .mode = .{ .cluster = true, .lin2 = true } };
+    dk.clustered[@intFromEnum(dense3.ClusterVariant.strips2c)][10] = clustered;
+    dk.project[@intFromEnum(dense3.Variant.strips2)][10][0] = plain;
+    const k: Kernels = .{ .module = undefined, .dense = &dk, .rot_many = undefined };
+    var calls: [4]Call = undefined;
+    for (&calls, [_]u32{ 5120, 1280, 512, 5120 }, [_]u32{ 1280, 4096, 128, 512 }) |*c, K, N| {
+        c.* = .{ .layer = .{ .k = K, .n = N, .k2 = 10, .words = 1, .suh = 2, .svh = 3 }, .x = 4, .xh = 5, .y = 6, .ldx = K, .ldy = N, .x_dtype = .bf16, .y_dtype = .f32, .counters = 7 };
+    }
+    Seen.n = 0;
+    try glinear(&k, .{ .d = &d, .handle = null }, &calls, 20, 42, true, true);
+    try std.testing.expectEqual(3, Seen.n);
+    for (Seen.calls, [_]u32{ 8, 2, 0 }, [_]u32{ 112, 64, 1 }) |got, cluster, grid| {
+        try std.testing.expectEqual(cluster, got.cluster);
+        try std.testing.expectEqual(grid, got.grid);
+        try std.testing.expectEqual(128, got.block);
+        try std.testing.expectEqual(@as(u32, if (cluster != 0) (32 + 20) * 512 else 32 * 512), got.shared);
+        try std.testing.expect(got.pdl);
+        try std.testing.expectEqual(if (cluster != 0) clustered.handle else plain.handle, got.f);
+        try std.testing.expectEqual(0, got.args.discard);
+        for (got.args.l[0..@intCast(got.args.n)]) |l| {
+            try std.testing.expectEqual(0, l.Z);
+            if (cluster != 0) {
+                try std.testing.expectEqual(0, l.counters);
+                try std.testing.expectEqual(cluster, @as(u32, @intCast(l.SK)));
+                try std.testing.expectEqual(0, @mod(l.first, l.SK));
+            }
+        }
+    }
+    try std.testing.expectEqual(2, Seen.calls[0].args.n);
+    try std.testing.expectEqual(80, Seen.calls[0].args.l[1].first);
 }

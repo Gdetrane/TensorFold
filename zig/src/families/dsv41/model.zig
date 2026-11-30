@@ -266,9 +266,9 @@ pub const Model = struct {
         const tq_cfg = try tfq3.fromEnv(c.layers);
         if (tq_cfg != null and (o.world != 2 or sp.pair != null)) return error.Tfq3NeedsTp2;
         var tq_got: tfq3.Loaded = .{};
-        const dense_mode: dense3.Mode = .{ .lanes = try dense3.flag(envOf("TF_DS_DENSE_V3")), .lin2 = try dense3.flag(envOf("TF_DS_LIN2")) };
+        const dense_mode: dense3.Mode = .{ .lanes = try dense3.flag(envOf("TF_DS_DENSE_V3")), .lin2 = try dense3.flag(envOf("TF_DS_LIN2")), .cluster = try dense3.flag(envOf("TF_DS_DENSE_CLUSTER")) };
         m.dense = null;
-        if (dense_mode.lanes or dense_mode.lin2) {
+        if (dense_mode.lanes or dense_mode.lin2 or dense_mode.cluster) {
             if (o.world != 2) return error.Dense3NeedsTp2;
             m.dense = try dense3.Kernels.open(d, gpa, io, o.kit_dir, envOf("TF_DS_DENSE3_FATBIN"), dense_mode);
         }

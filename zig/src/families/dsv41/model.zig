@@ -360,7 +360,7 @@ pub const Model = struct {
                 try std.Io.Dir.cwd().readFileAllocOptions(io, p, a, .limited(1 << 26), .@"16", null)
             else
                 try readKit(a, io, o.kit_dir, "dsv41_pfdense.fatbin");
-            try m.pf.loadFused(img);
+            try m.pf.loadFused(img, dense_mode.lanes);
         }
         m.lg = try exl3_linear.Kernels.load(d, try readKit(a, io, o.kit_dir, "linear_grouped.cubin"));
         errdefer m.lg.unload();
@@ -423,7 +423,6 @@ pub const Model = struct {
         m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream }, .blas = undefined, .comm = &m.comm, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (m.two) |*t| t else null };
         if (dense_mode.lanes) {
             m.pf_lanes = m.pf;
-            m.pf_lanes.fused = null;
             for (dense3.widths) |w| m.pf_lanes.unpack[w][exl3_linear.codebook_mul1] = m.dense.?.unpack[w];
             m.eng.pf_lanes = &m.pf_lanes;
         }

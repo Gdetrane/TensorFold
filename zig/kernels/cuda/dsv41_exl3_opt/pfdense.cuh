@@ -44,7 +44,7 @@ struct Lay {
     static_assert(A_BYTES % 16 == 0 && STAGE % 16 == 0, "16-byte stages");
 };
 
-using Tile = Cfg<128, 2, 4, 2, 3>;  // upstream cfg 0, strips layout
+using Tile = Cfg<128, 2, 4, 2, 3>;  // upstream cfg 0
 
 // -- small device helpers -----------------------------------------------------------------------------------------
 __device__ __forceinline__ void cp_async16(void* smem, const void* gmem, bool ok) { tf_common::cp16z(smem, gmem, ok); }
@@ -64,7 +64,7 @@ __device__ __forceinline__ int swz(int r, int c) {
 // the epilogue's [rows][128] bf16 planes: 16 chunks a row, the low 3 bits XORed with the row
 __device__ __forceinline__ int esw(int r, int c) { return c ^ (r & 7); }
 
-// -- decode: stage tiles into B fragments; strips / stored via decode.cuh's decode_lane (upstream unpack_kernel's) --
+// Decode one staged trellis tile directly into its two n8 B fragments.
 template <int K2>
 __device__ __forceinline__ uint4 frag_strips(const uint32_t* tile, int lane) {
     uint32_t w[lane_words<K2>()];
@@ -74,13 +74,47 @@ __device__ __forceinline__ uint4 frag_strips(const uint32_t* tile, int lane) {
     return make_uint4(b0[0], b0[1], b1[0], b1[1]);
 }
 
-template <int K2, class C>
+// dense3::pack interleaves 4-word chunks from the 32 lanes. Each lane owns
+// 4*K2 consecutive bits per tile in a group of 8 or 16 tiles. WK only
+// partitions groups among decode warps; it never enters the packing address.
+template <int K2>
+__device__ __forceinline__ uint4 frag_lanes(const uint32_t* stage, int ti, int lane) {
+    constexpr int bits = 4 * K2, tiles = K2 == 16 ? 8 : 16;
+    const uint32_t* group = stage + (ti / tiles) * tiles * bits + 4 * lane;
+    const int bit = (ti % tiles) * bits;
+    auto word = [&](int w) { return group[(w / 4) * 128 + w % 4]; };
+    // At these widths a tile's lane bits span at most two words, even at an
+    // unaligned start. The last tile reads only words inside its group.
+    static_assert(K2 == 6 || K2 == 8 || K2 == 10 || K2 == 12 || K2 == 16);
+    const uint64_t pair = (uint64_t(word(bit / 32)) << 32) | word((bit + bits - 1) / 32);
+    const uint64_t own = (pair << (bit % 32)) >> (64 - bits);
+    // Window [end-16, end) reaches into the preceding lane of this same
+    // tile for its first values. Lane zero wraps to lane 31, as in dense3::unpack.
+    const uint32_t prev = __shfl_sync(0xffffffffu, uint32_t(own), (lane + 31) & 31);
+    uint32_t s[8];
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+        const int end = (v + 1) * (K2 / 2);
+        uint32_t window = uint32_t(own >> (bits - end));
+        if (end < 16) window |= prev << end;
+        s[v] = window & 0xffffu;
+    }
+    return make_uint4(decode2<CB_MUL1>(s[0], s[1]), decode2<CB_MUL1>(s[2], s[3]),
+                      decode2<CB_MUL1>(s[4], s[5]), decode2<CB_MUL1>(s[6], s[7]));
+}
+
+template <int K2, class C, bool Lanes>
 __device__ __forceinline__ void decode_stage(const uint32_t* W, uint4* D, int warp, int lane) {
     using L = Lay<K2, C>;
 #pragma unroll
     for (int i = 0; i < L::TPW; ++i) {
         const int ti = warp * L::TPW + i;
-        D[ti * 32 + lane] = frag_strips<K2>(W + ti * L::TW, lane);
+        if constexpr (Lanes) {
+            static_assert(C::KS % (K2 == 16 ? 1 : 2) == 0, "stage contains complete pack groups");
+            D[ti * 32 + lane] = frag_lanes<K2>(W, ti, lane);
+        } else {
+            D[ti * 32 + lane] = frag_strips<K2>(W + ti * L::TW, lane);
+        }
     }
 }
 
@@ -121,7 +155,7 @@ __device__ __forceinline__ void store2(const Args& a, long long row, int col, fl
 }
 
 // -- the kernel -----------------------------------------------------------------------------------------------------
-template <int K2, class C>
+template <int K2, class C, bool Lanes>
 __device__ __forceinline__ void pfd_kernel(const Args a) {
     using L = Lay<K2, C>;
     constexpr int BM = C::BM, KS = C::KS, NST = C::NST, CPR = C::CPR, LDA = C::LDA, MT = C::MT, NT = C::NT;
@@ -184,7 +218,7 @@ __device__ __forceinline__ void pfd_kernel(const Args a) {
     }
     cp_wait<NST - 1>();
     bar_sync();
-    decode_stage<K2, C>(words_of(NST - 1), bbuf(0), warp, lane);
+    decode_stage<K2, C, Lanes>(words_of(NST - 1), bbuf(0), warp, lane);
 
 #pragma unroll 1
     for (int s = 0; s < S; ++s) {
@@ -196,7 +230,7 @@ __device__ __forceinline__ void pfd_kernel(const Args a) {
             if (f + 1 < S) load_w(f + 1, f % NST);
             cp_commit();
         }
-        if (s + 1 < S) decode_stage<K2, C>(words_of(s % NST), bbuf((s + 1) & 1), warp, lane);
+        if (s + 1 < S) decode_stage<K2, C, Lanes>(words_of(s % NST), bbuf((s + 1) & 1), warp, lane);
         const half* A = reinterpret_cast<const half*>(smem + (s % NST) * L::STAGE);
         const uint4* D = bbuf(s & 1);
 #pragma unroll

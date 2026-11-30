@@ -356,11 +356,25 @@ pub const Model = struct {
         errdefer m.set.deinit();
         m.pf = try exl3_prefill.Kernels.load(d, try readKit(a, io, o.kit_dir, "linear.cubin"));
         errdefer m.pf.unload();
+        if (o.world == 2 and std.mem.eql(u8, envOf("TF_DS_PFDENSE") orelse "0", "1")) {
+            const img = if (envOf("TF_DS_PFDENSE_FATBIN")) |p|
+                try std.Io.Dir.cwd().readFileAllocOptions(io, p, a, .limited(1 << 26), .@"16", null)
+            else
+                try readKit(a, io, o.kit_dir, "dsv41_pfdense.fatbin");
+            try m.pf.loadFused(img);
+        }
         m.lg = try exl3_linear.Kernels.load(d, try readKit(a, io, o.kit_dir, "linear_grouped.cubin"));
         errdefer m.lg.unload();
         m.lg.dense = if (m.dense) |*dk| dk else null;
         m.exk = try exl3_experts.Kernels.load(d, try readKit(a, io, o.kit_dir, "experts.cubin"), try readKit(a, io, o.kit_dir, "experts_cb.cubin"), exl3_linear.codebook_mul1);
         errdefer m.exk.unload();
+        if (o.world == 2 and std.mem.eql(u8, envOf("TF_DS_EXPERT_LOADS") orelse "0", "1")) {
+            const img = if (envOf("TF_DS_X3LD_FATBIN")) |p|
+                try std.Io.Dir.cwd().readFileAllocOptions(io, p, a, .limited(1 << 26), .@"16", null)
+            else
+                try readKit(a, io, o.kit_dir, "dsv41_x3ld.fatbin");
+            try m.exk.loadExpertLoads(ctx, img);
+        }
         if (!cuda.kernels.available) return error.NoKernelImages;
         m.ops = try ops_mod.Ops.load(d, cuda.kernels.torch_pointwise, cuda.kernels.torch_movement, cuda.kernels.dsv41_ops);
         errdefer m.ops.unload();
@@ -410,6 +424,7 @@ pub const Model = struct {
         m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream }, .blas = undefined, .comm = &m.comm, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (m.two) |*t| t else null };
         if (dense_mode.lanes) {
             m.pf_lanes = m.pf;
+            m.pf_lanes.fused = null;
             for (dense3.widths) |w| m.pf_lanes.unpack[w][exl3_linear.codebook_mul1] = m.dense.?.unpack[w];
             m.eng.pf_lanes = &m.pf_lanes;
         }

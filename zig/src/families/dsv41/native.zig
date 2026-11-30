@@ -4,6 +4,7 @@
 //! beyond the checkpoint come from the environment:
 //!   TF_TP_WORLD (2), TF_TP_MASTER, TF_TP_PORT   the ranks: rank 0's fabric address and port (rank 1 connects)
 //!   TF_DS_RANK_CACHE                            the lane's per-rank weight files (the Python lane's TF_DS_RANK_CACHE)
+//!   TF_DS_VISION=0                              skip the rank-0 vision tower and serve text only
 //!   TF_DS_KIT                                   cubins/ (the served extension cubins), the served RoPE tables
 //!                                               (rope-*.f32, as many rows as the context) and engram.json
 //!   TF_DS_ENGRAM, TF_DS_TOKEN_MAP               the Engram tables and the compressed token map
@@ -171,6 +172,14 @@ fn nonEmpty(v: ?[]const u8) ?[]const u8 {
     return if (s.len == 0) null else s;
 }
 
+/// An empty setting keeps the checkpoint's image support.
+fn visionOn(value: ?[]const u8) error{BadVision}!bool {
+    const s = nonEmpty(value) orelse return true;
+    if (std.mem.eql(u8, s, "0")) return false;
+    if (std.mem.eql(u8, s, "1")) return true;
+    return error.BadVision;
+}
+
 /// The device bytes this rank's weights take, for the host's memory check: its file in TF_DS_RANK_CACHE (the
 /// checkpoint holds both ranks'); 0 when there is none to read (open then says what to set).
 pub fn weightBytes(io: std.Io, dir: []const u8) u64 {
@@ -195,6 +204,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     const arena_gib = if (getenv("TF_DS_ARENA_GIB")) |t| std.fmt.parseInt(usize, t, 10) catch return error.BadArena else 0;
     if (o.spill != null) try spillPreflight(getenvFn); // (before the staging, the weights and the pool)
     const pair_mode = try pairMode(getenvFn); // (a bad value refused before anything loads)
+    const tower = try visionOn(getenv("TF_DS_VISION"));
     const st = try gpa.create(State);
     errdefer gpa.destroy(st);
     st.gpa = gpa;
@@ -267,7 +277,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     st.lanes.no_copies = if (getenv("TF_DS_NO_COPIES")) |v| !std.mem.eql(u8, v, "0") else false;
     // a vision checkpoint's tower on this rank, from the kit's vision/ (torch's attention cubin, the routing bias)
     st.vision = null;
-    if (st.m.cfg.vision) st.vision = try vision_mod.Vision.open(gpa, io, st.m, dir, getenv("TF_DS_KIT").?);
+    if (tower and st.m.cfg.vision) st.vision = try vision_mod.Vision.open(gpa, io, st.m, dir, getenv("TF_DS_KIT").?);
     errdefer if (st.vision) |v| v.close();
     st.lanes.vision = st.vision;
     // the pool is the model's (preallocated): a stream takes no device memory of its own
@@ -651,6 +661,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.BadStreams => "TF_DS_STREAMS: the pool's streams, 1 .. 16",
         error.ContextFull => "the streams' prompts and budgets fill the context's pool: lower max_tokens, or retry when a stream ends",
         error.PromptTooLong => "the prompt and its max_tokens do not fit the context window",
+        error.BadVision => "TF_DS_VISION accepts 0 for text only, or 1 to load the vision tower",
         error.NoVisionKit => "this checkpoint reads images: its kit (TF_DS_KIT) needs vision/torch_fmha_sm120.cubin and vision/gate_bias_vl.safetensors",
         error.BadPool => "TF_DS_POOL (rank 1: --pool): the pool's positions, a whole number of at least the context (unset: the context)",
         error.BadWindow => "TF_DS_WINDOW: the positions one request may use, a whole number; on rank 0 it must be --context (start.sh sets both from CONTEXT)",
@@ -944,4 +955,12 @@ test "a follower killed mid-round: the link watch stops the collectives and the 
     try std.testing.expect(std.mem.startsWith(u8, host.pair_why[0..host.pair_why_len], "rank 1's link to rank 0 closed"));
     try std.testing.expect(!host.pair_drain);
     try std.testing.expectEqual(api.LaneHost.pair_exit_code, stuck.code.load(.acquire));
+}
+
+test "TF_DS_VISION disables the tower only for literal zero" {
+    for ([_]?[]const u8{ null, "", "1" }) |value| try std.testing.expect(try visionOn(value));
+    try std.testing.expect(!try visionOn("0"));
+    for ([_][]const u8{ "false", " 0", "0 ", "00", "2" }) |value|
+        try std.testing.expectError(error.BadVision, visionOn(value));
+    try std.testing.expect(explain(null, error.BadVision) != null);
 }

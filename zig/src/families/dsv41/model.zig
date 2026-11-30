@@ -346,6 +346,8 @@ pub const Model = struct {
         errdefer m.set.deinit();
         m.pf = try exl3_prefill.Kernels.load(d, try readKit(a, io, o.kit_dir, "linear.cubin"));
         errdefer m.pf.unload();
+        if (o.world == 2 and std.mem.eql(u8, envOf("TF_DS_PFDENSE") orelse "0", "1"))
+            try m.pf.loadFused(try readKit(a, io, o.kit_dir, "dsv41_pfdense.fatbin"));
         m.lg = try exl3_linear.Kernels.load(d, try readKit(a, io, o.kit_dir, "linear_grouped.cubin"));
         errdefer m.lg.unload();
         m.exk = try exl3_experts.Kernels.load(d, try readKit(a, io, o.kit_dir, "experts.cubin"), try readKit(a, io, o.kit_dir, "experts_cb.cubin"), exl3_linear.codebook_mul1);

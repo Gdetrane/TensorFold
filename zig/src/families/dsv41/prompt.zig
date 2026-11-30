@@ -11,6 +11,7 @@
 //! Not yet: ring mode (verify windows), a pool that leaves blocks out, a chunk starting inside a compressor group;
 //! those return error.NotPortedYet.
 const std = @import("std");
+const mhc = @import("mhc_cuda.zig");
 const cuda = @import("cuda");
 const Config = @import("config.zig").Config;
 const weights = @import("weights.zig");
@@ -131,6 +132,9 @@ pub const Engine = struct {
     world: usize,
     plain: Rope,
     compressed: Rope,
+    mhc_dec: ?*const mhc.Kernels = null,
+    mhc_pf: ?*const mhc.Kernels = null,
+    mhc_defer: bool = false,
     round_rows: usize = 16, // a concurrent round's rows at most (TF_DS_ROUND_ROWS; round.max_rows at most)
     plain_rows: usize = 0, // a mixed pack's plain linear runs over at least these rows (TF_DS_PLAIN_ROWS; model.zig sets it)
     window_rows: usize = prompt_rows.default_window, // a chunk under these rows takes the MoE decode window (TF_DS_PROMPT_WINDOW_ROWS)
@@ -188,6 +192,7 @@ pub const Chunk = struct {
     h: u64, // bf16 [cap, hc, D]: the streams
     h_alt: u64, // their second buffer (hc_pre_pf writes the posted streams there)
     x: u64, // bf16 [cap, D]: a block's input rows
+    mhc_cnt: u64,
     part: u64, // fp32 [cap * HC_BLOCKS * 32]
     pre: u64, // fp32 [cap, hc]: the layer's input pre (the previous layer's FFN pre_out)
     pre_a: u64, // fp32 [cap, hc]
@@ -328,6 +333,12 @@ pub const Chunk = struct {
         ch.h_alt = try a.take(cap * hc * d * 2);
         ch.x = try a.take(cap * d * 2);
         ch.part = try a.take(cap * tri_basic.hc_blocks * 32 * 4);
+        ch.mhc_cnt = 0;
+        if (e.mhc_pf != null and mhc.supported(.prefill, cap)) {
+            const bytes = mhc.counterBytes(.prefill, cap);
+            ch.mhc_cnt = try a.take(bytes);
+            try fill(e, ch.mhc_cnt, 0, bytes);
+        }
         ch.pre = try a.take(cap * hc * 4);
         ch.pre_a = try a.take(cap * hc * 4);
         ch.pre_f = try a.take(cap * hc * 4);
@@ -874,8 +885,27 @@ fn swapStreams(ch: *Chunk, src: u64) void {
 /// Layer `li`'s attention mixes: x = RMSNorm of the streams mixed by pre, pre_a / post / comb from their own mixes;
 /// with a pending MoE gather, hc_pre_pf posts it into the streams first.
 pub fn attnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
+    return attnMixesTapped(e, ch, li, null);
+}
+
+fn fusedMix(e: *const Engine, ch: *Chunk, params: [3]u64, pre: u64, norm_w: u64, pre_out: u64, gathered: ?u64, tap_dst: u64) !bool {
+    const kernels = e.mhc_pf orelse return false;
+    if (!mhc.supported(.prefill, ch.n)) return false;
+    const args = mhc.Args.init(e.c, ch, ch.n, ch.h, ch.h_alt, gathered, params, pre, norm_w, pre_out, tap_dst, e.c.hidden);
+    try kernels.run(e.s, args);
+    if (gathered != null) swapStreams(ch, ch.h_alt);
+    return true;
+}
+
+pub fn attnMixesTapped(e: *const Engine, ch: *Chunk, li: usize, tap_index: ?usize) !void {
     const lay = e.w.layers[li];
     const c = e.c;
+    const tap_dst = if (tap_index) |j| tapRows(e, ch, j) else 0;
+    if (try fusedMix(e, ch, lay.hc_attn, ch.pre, lay.attn_norm, ch.pre_a, if (ch.pending) ch.gm else null, tap_dst)) {
+        ch.pending = false;
+        return;
+    }
+    if (tap_index) |j| try tap(e, ch, j);
     if (ch.pending) {
         const src = try tri_hc.hcPrePf(e.t, ch.h, lay.hc_attn[0], lay.hc_attn[1], lay.hc_attn[2], ch.pre, lay.attn_norm, c.eps, c.hc_eps, c.hc_iters, ch.x, ch.pre_a, ch.post, ch.comb, ch.part, .{ .gathered = ch.gm, .world = e.world, .h_out = ch.h_alt }, ch.n, c.hidden);
         swapStreams(ch, src);
@@ -1356,6 +1386,7 @@ pub fn gather(e: *const Engine, ch: *const Chunk, src: u64, dst: u64) !void {
 pub fn ffnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
     const lay = e.w.layers[li];
     const c = e.c;
+    if (try fusedMix(e, ch, lay.hc_ffn, ch.pre_a, lay.ffn_norm, ch.pre_f, ch.ga, 0)) return;
     const src = try tri_hc.hcPrePf(e.t, ch.h, lay.hc_ffn[0], lay.hc_ffn[1], lay.hc_ffn[2], ch.pre_a, lay.ffn_norm, c.eps, c.hc_eps, c.hc_iters, ch.x, ch.pre_f, ch.post, ch.comb, ch.part, .{ .gathered = ch.ga, .world = e.world, .h_out = ch.h_alt }, ch.n, c.hidden);
     swapStreams(ch, src);
 }

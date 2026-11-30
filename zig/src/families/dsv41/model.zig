@@ -6,6 +6,7 @@
 //! the windows' taps absorbed (verify), and the drafter's batched pass (pass). Every primitive is the gates' own code
 //! path (prompt.zig, round.zig, draft.zig) with no checks.
 const std = @import("std");
+const mhc = @import("mhc_cuda.zig");
 const cuda = @import("cuda");
 const Config = @import("config.zig").Config;
 const rank_cache = @import("rank_cache.zig");
@@ -115,6 +116,8 @@ pub const Model = struct {
     ex: exact.Exact,
     rope_buf: cuda.DeviceBuffer,
     arena: prompt.Arena,
+    mhc_dec: ?mhc.Kernels,
+    mhc_pf: ?mhc.Kernels,
     eng: prompt.Engine,
     ch: prompt.Chunk,
     caches: prompt.Caches,
@@ -362,6 +365,15 @@ pub const Model = struct {
                 try readKit(a, io, o.kit_dir, "dsv41_pfdense.fatbin");
             try m.pf.loadFused(img, dense_mode.lanes);
         }
+        m.mhc_dec = null;
+        m.mhc_pf = null;
+        const mhc_shape = o.world == 2 and c.hidden == 5120 and c.hc == 4;
+        if (mhc_shape and std.mem.eql(u8, envOf("TF_DS_MHC_CUDA") orelse "0", "1"))
+            m.mhc_dec = try loadMhc(a, io, d, o.kit_dir, .decode, "TF_DS_MHC_FATBIN", "dsv41_mhc.fatbin");
+        errdefer if (m.mhc_dec) |*k| k.module.unload();
+        if (mhc_shape and std.mem.eql(u8, envOf("TF_DS_MHC_PF") orelse "0", "1"))
+            m.mhc_pf = try loadMhc(a, io, d, o.kit_dir, .prefill, "TF_DS_MHC_PF_FATBIN", "dsv41_mhc_pf.fatbin");
+        errdefer if (m.mhc_pf) |*k| k.module.unload();
         m.lg = try exl3_linear.Kernels.load(d, try readKit(a, io, o.kit_dir, "linear_grouped.cubin"));
         errdefer m.lg.unload();
         m.lg.dense = if (m.dense) |*dk| dk else null;
@@ -421,6 +433,9 @@ pub const Model = struct {
             }
         }
         m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream }, .blas = undefined, .comm = &m.comm, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (m.two) |*t| t else null };
+        m.eng.mhc_defer = std.mem.eql(u8, envOf("TF_DS_MHC_DEFER") orelse "0", "1");
+        m.eng.mhc_dec = if (m.mhc_dec) |*k| k else null;
+        m.eng.mhc_pf = if (m.mhc_pf) |*k| k else null;
         if (dense_mode.lanes) {
             m.pf_lanes = m.pf;
             for (dense3.widths) |w| m.pf_lanes.unpack[w][exl3_linear.codebook_mul1] = m.dense.?.unpack[w];
@@ -687,6 +702,8 @@ pub const Model = struct {
         m.exk.unload();
         m.lg.unload();
         if (m.dense) |*dk| dk.module.unload();
+        if (m.mhc_dec) |*k| k.module.unload();
+        if (m.mhc_pf) |*k| k.module.unload();
         m.pf.unload();
         m.set.deinit();
         if (m.ring) |r| {
@@ -726,6 +743,14 @@ pub const Model = struct {
         try stream.synchronize();
         try r.start();
         return r;
+    }
+
+    fn loadMhc(a: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, kit: []const u8, kind: mhc.Kind, env: [:0]const u8, name: []const u8) !mhc.Kernels {
+        const image = if (envOf(env)) |path|
+            try std.Io.Dir.cwd().readFileAllocOptions(io, path, a, .limited(1 << 26), .@"16", null)
+        else
+            try readKit(a, io, kit, name);
+        return mhc.Kernels.load(d, image, kind);
     }
 
     fn readKit(a: std.mem.Allocator, io: std.Io, kit: []const u8, name: []const u8) ![]const u8 {
@@ -1358,8 +1383,8 @@ pub const Model = struct {
                 if (pt) |t| try t.mark(m.stream, .engram);
             }
             // a DSpark tap reads the streams after the layer's Engram (_forward_k's order)
-            if (taps) if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, ch, j);
-            try prompt.attnMixes(e, ch, li);
+            const tap_index = if (taps) std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li)) else null;
+            try prompt.attnMixesTapped(e, ch, li, tap_index);
             if (pt) |t| try t.mark(m.stream, .mix_attn);
             try prompt.attention(e, ch, &m.view, &shared, li, m.ring_view[li], floor, kv_done != null and kv_done.? == li);
             if (pt) |t| try t.mark(m.stream, .attn);

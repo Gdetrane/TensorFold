@@ -53,12 +53,49 @@ __device__ __forceinline__ int2 tfq3_frag_home(uint32_t lane) {
     return make_int2(x, y);
 }
 
+// Packed lane whose four half2 values belong to this MMA lane (as A in decode or B in prefill).
+__device__ __forceinline__ uint32_t tfq3_packed_lane(uint32_t lane) {
+    const uint32_t g = lane >> 2, t = lane & 3u;
+    return (t & 1u) | ((g & 3u) << 1) | ((t >> 1) << 3) | ((g >> 2) << 4);
+}
+
 __device__ __forceinline__ uint32_t tfq3_sr0(uint32_t r0, uint32_t sr_split) {
     return (sr_split != 0u && r0 >= sr_split) ? (r0 - sr_split) : r0;
 }
 
 __device__ __forceinline__ __half2 tfq3_u32_to_h2(uint32_t u) {
     return *reinterpret_cast<const __half2*>(&u);
+}
+
+// The trellis state is the 32 bits preceding a symbol in the packed stream.
+// With unrolled offsets each state needs at most one funnel shift, and the
+// four hashes for an MMA can issue independently.
+template <uint32_t NW>
+__device__ __forceinline__ uint32_t tfq3_history(const uint32_t (&words)[NW], uint32_t seed, uint32_t bit) {
+    const uint32_t word = bit >> 5, shift = bit & 31u;
+    const uint32_t prev = word ? words[word - 1] : seed;
+    return shift ? __funnelshift_l(words[word], prev, shift) : prev;
+}
+
+template <uint32_t BITS, uint32_t NW>
+__device__ __forceinline__ void tfq3_decode_mma(const uint32_t (&words)[NW], uint32_t seed, uint32_t j,
+                                                 const uint32_t* lut, const uint2* c64,
+                                                 __half2& q0a, __half2& q0b, __half2& q1a, __half2& q1b) {
+    static_assert(BITS == 2 || BITS == 3);
+    constexpr uint32_t width = 2 * BITS;
+    uint32_t index[4], hash[4];
+#pragma unroll
+    for (uint32_t i = 0; i < 4; ++i) {
+        const uint32_t pos = (4 * j + i) * width;
+        hash[i] = tfq3_history(words, seed, pos) * 0x9E3779B1u;
+        const uint32_t sym = tfq3_history(words, seed, pos + width);
+        index[i] = ((sym << (8 - width)) ^ (hash[i] >> 24)) & 255u;
+    }
+    const uint2 c0 = c64[(hash[0] >> 16) & 63u], c2 = c64[(hash[2] >> 16) & 63u];
+    q0a = __hfma2(tfq3_u32_to_h2(lut[index[0]]), tfq3_u32_to_h2(c0.x), tfq3_u32_to_h2(c0.y));
+    q0b = __hfma2(tfq3_u32_to_h2(lut[index[1]]), tfq3_u32_to_h2(c0.x), tfq3_u32_to_h2(c0.y));
+    q1a = __hfma2(tfq3_u32_to_h2(lut[index[2]]), tfq3_u32_to_h2(c2.x), tfq3_u32_to_h2(c2.y));
+    q1b = __hfma2(tfq3_u32_to_h2(lut[index[3]]), tfq3_u32_to_h2(c2.x), tfq3_u32_to_h2(c2.y));
 }
 
 __device__ __forceinline__ void tfq3_fwht128_simd4(float4& v, uint32_t lane) {

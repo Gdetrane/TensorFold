@@ -175,7 +175,8 @@ pub const Round = struct {
     pa: u64, // fp32 [R, D]
     ga: u64, // fp32 [world, R, D]
     // MoE
-    gl: u64, // fp32 [R, D / 256, experts]: the gate's chunk sums
+    gl: u64, // fp32 chunk sums, or [R, experts] logits for the fused router
+    router_count: u64,
     pick: u64, // int32 [R, slots]
     mw: u64, // fp32 [R, slots]
     pm: u64, // fp32 [R, D]
@@ -360,7 +361,10 @@ pub const Round = struct {
         rd.u = try a.take(R * l0.groups * l0.wo_a[0].n * 2);
         rd.pa = try a.take(R * d * 4);
         rd.ga = try a.take(e.world * R * d * 4);
-        rd.gl = try a.take(R * (d / 256) * c.experts * 4);
+        const chunks = if (e.router != null and R <= 16) 1 else d / 256;
+        rd.gl = try a.take(R * chunks * c.experts * 4);
+        rd.router_count = if (e.router != null) try a.take(4) else 0;
+        if (e.router != null) try prompt.fill(e, rd.router_count, 0, 4);
         rd.pick = try a.take(R * e.slots() * 4);
         rd.mw = try a.take(R * e.slots() * 4);
         rd.pm = try a.take(R * d * 4);
@@ -1280,8 +1284,24 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
     const c = e.c;
     const R = rd.r;
     const sl = e.slots();
-    const kc = try tri_norm.rowmmGate(e.t, rd.x, c.hidden, lay.gate_w, rd.gl, R, c.hidden, c.experts);
-    try tri_norm.route(e.t, rd.gl, kc, lay.gate_b, c.top_k, c.routed_scaling, prompt.sharedId(e, lay), rd.pick, rd.mw, R, c.experts, sl);
+    const shared_id = prompt.sharedId(e, lay);
+    if (e.router != null and R <= 16) {
+        try e.router.?.run(e.s, .{
+            .x = rd.x,
+            .w = lay.gate_w,
+            .bias = lay.gate_b,
+            .pick = rd.pick,
+            .wts = rd.mw,
+            .logits = rd.gl,
+            .count = rd.router_count,
+            .rows = @intCast(R),
+            .shared_id = @intCast(shared_id),
+            .scale = c.routed_scaling,
+        });
+    } else {
+        const kc = try tri_norm.rowmmGate(e.t, rd.x, c.hidden, lay.gate_w, rd.gl, R, c.hidden, c.experts);
+        try tri_norm.route(e.t, rd.gl, kc, lay.gate_b, c.top_k, c.routed_scaling, shared_id, rd.pick, rd.mw, R, c.experts, sl);
+    }
     try rd.mark(e, .m_rt);
     if (lay.tfq3) |tl| {
         // arm T: the routed slots from TFPW, the shared expert's decode window alone, the slot-order combine

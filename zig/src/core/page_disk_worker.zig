@@ -39,6 +39,7 @@ pub const Job = struct {
     }
 };
 pub const Worker = struct {
+    owner: std.mem.Allocator = a,
     root: [:0]u8,
     dir: [:0]u8,
     limits: fs.Limits,
@@ -59,14 +60,20 @@ pub const Worker = struct {
     failure: ?anyerror = null,
     nonce: u64,
     pub fn open(root: []const u8, dir: []const u8, limits: fs.Limits, page: u32, page_bytes: u64) !*Worker {
-        const w = try a.create(Worker);
-        errdefer a.destroy(w);
-        const r = try a.dupeSentinel(u8, root, 0);
-        errdefer a.free(r);
-        const d = try a.dupeSentinel(u8, dir, 0);
-        errdefer a.free(d);
-        w.* = .{ .root = r, .dir = d, .limits = limits, .page = page, .page_bytes = page_bytes, .thread = undefined, .nonce = @truncate(@as(u128, @intCast(clock.nowNs()))) };
-        w.thread = try std.Thread.spawn(.{}, run, .{w});
+        return openOwned(a, root, dir, limits, page, page_bytes);
+    }
+    fn openOwned(owner: std.mem.Allocator, root: []const u8, dir: []const u8, limits: fs.Limits, page: u32, page_bytes: u64) !*Worker {
+        const w = spawned: {
+            const w = try owner.create(Worker);
+            errdefer owner.destroy(w);
+            const r = try owner.dupeSentinel(u8, root, 0);
+            errdefer owner.free(r);
+            const d = try owner.dupeSentinel(u8, dir, 0);
+            errdefer owner.free(d);
+            w.* = .{ .owner = owner, .root = r, .dir = d, .limits = limits, .page = page, .page_bytes = page_bytes, .thread = undefined, .nonce = @truncate(@as(u128, @intCast(clock.nowNs()))) };
+            w.thread = try std.Thread.spawn(.{}, run, .{w});
+            break :spawned w;
+        };
         while (!w.ready.load(.acquire)) clock.nap();
         if (w.failure) |err| {
             w.close();
@@ -319,12 +326,62 @@ pub const Worker = struct {
     }
     fn release(w: *Worker) void {
         if (w.refs.fetchSub(1, .acq_rel) == 1) {
-            a.free(w.root);
-            a.free(w.dir);
-            a.destroy(w);
+            const owner = w.owner;
+            owner.free(w.root);
+            owner.free(w.dir);
+            owner.destroy(w);
         }
     }
 };
+
+const TrackedOwner = struct {
+    const Entry = struct { bytes: []u8, alignment: std.mem.Alignment, frees: usize = 0 };
+    entries: [3]Entry = undefined,
+    count: usize = 0,
+    fn allocator(o: *TrackedOwner) std.mem.Allocator {
+        return .{ .ptr = o, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const o: *TrackedOwner = @ptrCast(@alignCast(ctx));
+        const ptr = std.testing.allocator.rawAlloc(len, alignment, ra) orelse return null;
+        o.entries[o.count] = .{ .bytes = ptr[0..len], .alignment = alignment };
+        o.count += 1;
+        return ptr;
+    }
+    fn resize(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) bool {
+        return false;
+    }
+    fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+        return null;
+    }
+    fn free(ctx: *anyopaque, memory: []u8, _: std.mem.Alignment, _: usize) void {
+        const o: *TrackedOwner = @ptrCast(@alignCast(ctx));
+        for (o.entries[0..o.count]) |*entry| if (entry.bytes.ptr == memory.ptr) {
+            entry.frees += 1;
+            return;
+        };
+        unreachable;
+    }
+    fn deinit(o: *TrackedOwner) void {
+        for (o.entries[0..o.count]) |entry| std.testing.allocator.rawFree(entry.bytes, entry.alignment, @returnAddress());
+    }
+};
+
+test "page disk: post-spawn invalid root releases each worker allocation exactly once" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "regular-file", .data = "keep" });
+    const root = try tmp.dir.realPathFileAlloc(t.io, "regular-file", t.allocator);
+    defer t.allocator.free(root);
+    const dir = try std.fmt.allocPrint(t.allocator, "{s}/identity", .{root});
+    defer t.allocator.free(dir);
+    var owner: TrackedOwner = .{};
+    defer owner.deinit();
+    try t.expectError(error.PageDiskDirectory, Worker.openOwned(owner.allocator(), root, dir, .{ .cap = 1 << 20, .daily = 1 << 20, .floor = 0 }, 4, 16));
+    try t.expectEqual(@as(usize, 3), owner.count);
+    for (owner.entries[0..owner.count]) |entry| try t.expectEqual(@as(usize, 1), entry.frees);
+}
 
 test "page disk: worker publishes dependencies before the manifest and reads after pending publication" {
     const t = std.testing;

@@ -3,6 +3,8 @@
 //! loader keeps it. Every device tensor is listed by the Python engine's name for digests against its weights.
 const std = @import("std");
 const cuda = @import("cuda");
+const dense3 = @import("exl3_dense3.zig");
+const exl3_linear = @import("exl3_linear.zig");
 const Config = @import("config.zig").Config;
 const plan = @import("plan.zig");
 const rank_cache = @import("rank_cache.zig");
@@ -15,13 +17,13 @@ const max_span = 4 << 30;
 /// The size of one direct read within such a stretch.
 const span_piece = 64 << 20;
 
-/// An EXL3 linear in the strips layout: words int32 [N/128, K/16, 8, 8 * bits], fp16 suh [K] and svh [N].
+/// An EXL3 linear in strips (or the size-preserving dense3 layout when lanes is true): words int32 [N/128, K/16, 8, 8 * bits], fp16 suh [K] and svh [N].
 /// plan_n: the N its decode plan is made for, when not n: a 2D node's column part of a TP2 slice keeps that slice's
 /// plan (linear.py pinned plans), so its columns sum in the slice's K order.
 /// plain: a mixed pack's float linear (EAQ v1.1 stores 27 indexer/compressor linears as BF16 `.weight`): its BF16
 /// [N, K] bytes, with words, suh and svh 0. A plain linear runs through cuBLAS (`cublas.Blas.linearBf16`) instead of
 /// the EXL3 kernels; the same image still serves packs whose every linear is EXL3.
-pub const Linear = struct { words: u64, suh: u64, svh: u64, k: u32, n: u32, k2: u32, plan_n: u32 = 0, plain: u64 = 0 };
+pub const Linear = struct { words: u64, suh: u64, svh: u64, k: u32, n: u32, k2: u32, plan_n: u32 = 0, plain: u64 = 0, lanes: bool = false };
 
 /// A layer's routed experts and its shared expert (the last entry), as exl3_experts.prepare lays them out. On a 2D node
 /// (exl3/experts2d.py prepare) gate / up hold its intermediate blocks (width of the half's down_k) and down its
@@ -290,6 +292,7 @@ const Loader = struct {
     d: *const cuda.Driver,
     src: Source,
     w: *Weights,
+    dense: ?*const dense3.Kernels = null,
     host: std.ArrayList(u8) = .empty,
     aux: std.ArrayList(u8) = .empty,
     // A layer's expert entries read whole: experts() visits them out of file order, which defeats kernel readahead.
@@ -454,9 +457,16 @@ const Loader = struct {
         try L.aux.resize(L.gpa, tr.len);
         strips(tr, L.aux.items, kt, nt, w16 * 2);
         const words = try L.upload(try std.fmt.bufPrint(&nb, "{s}.words", .{prefix}), L.aux.items);
+        const k2: u32 = @intCast(w16 / 8);
+        const lanes = if (L.dense) |d| convert: {
+            const p = exl3_linear.plan(kt * 16, nt * 16);
+            if (!dense3.canPack(k2, kt, p.sk, p.wk)) break :convert false;
+            try d.packWords(words, tr.len, k2);
+            break :convert true;
+        } else false;
         const suh = try L.upload(try std.fmt.bufPrint(&nb, "{s}.suh", .{prefix}), try L.entry(try plan.partKey(&kb, prefix, cols, rows, "suh")));
         const svh = try L.upload(try std.fmt.bufPrint(&nb, "{s}.svh", .{prefix}), try L.entry(try plan.partKey(&kb, prefix, cols, rows, "svh")));
-        return .{ .words = words, .suh = suh, .svh = svh, .k = @intCast(kt * 16), .n = @intCast(nt * 16), .k2 = @intCast(w16 / 8) };
+        return .{ .words = words, .suh = suh, .svh = svh, .k = @intCast(kt * 16), .n = @intCast(nt * 16), .k2 = k2, .lanes = lanes };
     }
 
     /// A trellis entry's [kt, nt, w16].
@@ -706,10 +716,15 @@ pub fn load(gpa: std.mem.Allocator, d: *const cuda.Driver, src: Source, c: Confi
 /// load, with arm T's layers (tq: TF_DS_TFQ3_*): a layer tq has takes its shared expert alone from the rank cache and
 /// its routed experts from <dir>/layer_XX.rank<r>.tffpw; `got` records what was loaded. TP2 only.
 pub fn loadWith(gpa: std.mem.Allocator, d: *const cuda.Driver, src: Source, c: Config, s: plan.Split, dspark: bool, tq: ?tfq3.Config, got: ?*tfq3.Loaded) !Weights {
+    return loadDense(gpa, d, src, c, s, dspark, tq, got, null);
+}
+
+pub fn loadDense(gpa: std.mem.Allocator, d: *const cuda.Driver, src: Source, c: Config, s: plan.Split, dspark: bool, tq: ?tfq3.Config, got: ?*tfq3.Loaded, dense: ?*const dense3.Kernels) !Weights {
     if (tq != null and (s.world != 2 or s.pair != null)) return error.Tfq3NeedsTp2;
+    if (dense != null and (s.world != 2 or s.pair != null)) return error.Dense3NeedsTp2;
     var w: Weights = .{ .gpa = gpa };
     errdefer w.deinit();
-    var L: Loader = .{ .gpa = gpa, .d = d, .src = src, .w = &w };
+    var L: Loader = .{ .gpa = gpa, .d = d, .src = src, .w = &w, .dense = dense };
     defer L.deinit();
     var pf: Prefetch = undefined;
     var pf_chunks: [][2]u64 = &.{};

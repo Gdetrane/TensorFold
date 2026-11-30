@@ -19,6 +19,7 @@ const engram = @import("engram.zig");
 const engram_io = @import("engram_io.zig");
 const engram_aio = @import("engram_aio.zig");
 const exl3_prefill = @import("exl3_prefill.zig");
+const dense3 = @import("exl3_dense3.zig");
 const exl3_linear = @import("exl3_linear.zig");
 const exl3_experts = @import("exl3_experts.zig");
 const ops_mod = @import("ops.zig");
@@ -106,7 +107,9 @@ pub const Model = struct {
     ring: ?*rdma.Ring = null,
     set: cuda.aot.Set,
     pf: exl3_prefill.Kernels,
+    pf_lanes: exl3_prefill.Kernels, // borrows pf and dense module handles
     lg: exl3_linear.Kernels,
+    dense: ?dense3.Kernels,
     exk: exl3_experts.Kernels,
     ops: ops_mod.Ops,
     ex: exact.Exact,
@@ -264,7 +267,14 @@ pub const Model = struct {
         const tq_cfg = try tfq3.fromEnv(c.layers);
         if (tq_cfg != null and (o.world != 2 or sp.pair != null)) return error.Tfq3NeedsTp2;
         var tq_got: tfq3.Loaded = .{};
-        m.w = try weights.loadWith(gpa, d, .{ .cache = .{ .file = m.cache_file, .index = &m.ix, .io = io } }, c.*, sp, o.drafts, tq_cfg, &tq_got);
+        const dense_mode: dense3.Mode = .{ .lanes = try dense3.flag(envOf("TF_DS_DENSE_V3")), .lin2 = try dense3.flag(envOf("TF_DS_LIN2")) };
+        m.dense = null;
+        if (dense_mode.lanes or dense_mode.lin2) {
+            if (o.world != 2) return error.Dense3NeedsTp2;
+            m.dense = try dense3.Kernels.open(d, gpa, io, o.kit_dir, envOf("TF_DS_DENSE3_FATBIN"), dense_mode);
+        }
+        errdefer if (m.dense) |*dk| dk.module.unload();
+        m.w = try weights.loadDense(gpa, d, .{ .cache = .{ .file = m.cache_file, .index = &m.ix, .io = io } }, c.*, sp, o.drafts, tq_cfg, &tq_got, if (dense_mode.lanes) &m.dense.? else null);
         errdefer m.w.deinit();
         errdefer if (m.tq_tables) |*b| b.free();
         errdefer if (m.tq_k) |*k| k.unload();
@@ -348,6 +358,7 @@ pub const Model = struct {
         errdefer m.pf.unload();
         m.lg = try exl3_linear.Kernels.load(d, try readKit(a, io, o.kit_dir, "linear_grouped.cubin"));
         errdefer m.lg.unload();
+        m.lg.dense = if (m.dense) |*dk| dk else null;
         m.exk = try exl3_experts.Kernels.load(d, try readKit(a, io, o.kit_dir, "experts.cubin"), try readKit(a, io, o.kit_dir, "experts_cb.cubin"), exl3_linear.codebook_mul1);
         errdefer m.exk.unload();
         if (!cuda.kernels.available) return error.NoKernelImages;
@@ -397,6 +408,11 @@ pub const Model = struct {
             }
         }
         m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream }, .blas = undefined, .comm = &m.comm, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (m.two) |*t| t else null };
+        if (dense_mode.lanes) {
+            m.pf_lanes = m.pf;
+            for (dense3.widths) |w| m.pf_lanes.unpack[w][exl3_linear.codebook_mul1] = m.dense.?.unpack[w];
+            m.eng.pf_lanes = &m.pf_lanes;
+        }
         m.eng.round_rows = o.round_rows;
         m.eng.window_rows = m.window_rows;
         m.eng.gemm_rows = m.gemm_rows;
@@ -657,6 +673,7 @@ pub const Model = struct {
         m.ops.unload();
         m.exk.unload();
         m.lg.unload();
+        if (m.dense) |*dk| dk.module.unload();
         m.pf.unload();
         m.set.deinit();
         if (m.ring) |r| {

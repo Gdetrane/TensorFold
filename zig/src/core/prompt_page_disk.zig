@@ -248,6 +248,10 @@ pub const Tier = struct {
             t.miss(why);
             return;
         }
+        if (j.bundle == null) {
+            t.miss(.no_page);
+            return;
+        }
         t.hydrate(q, j) catch |err| {
             t.worker.reject(j);
             t.miss(work.fs.reason(err));

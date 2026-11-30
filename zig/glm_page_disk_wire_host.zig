@@ -64,6 +64,14 @@ const Wire = struct {
         out.* = 0;
         return 0;
     }
+    fn version(out: *c_int) callconv(.c) cuda.abi.Result {
+        out.* = 13000;
+        return 0;
+    }
+    fn name(out: [*]u8, _: c_int, _: cuda.abi.Device) callconv(.c) cuda.abi.Result {
+        @memcpy(out[0..9], "recorded\x00");
+        return 0;
+    }
     fn attribute(out: *c_int, _: cuda.abi.DeviceAttribute, _: cuda.abi.Device) callconv(.c) cuda.abi.Result {
         out.* = 0;
         return 0;
@@ -72,6 +80,8 @@ const Wire = struct {
 test "page disk GLM: native codec preserves different rank bytes through actual leader and follower disk dispatch" {
     var d = rec.init();
     d.api.cuCtxGetDevice = Wire.device;
+    d.api.cuDeviceGetName = Wire.name;
+    d.api.cuDriverGetVersion = Wire.version;
     d.api.cuDeviceGetAttribute = Wire.attribute;
     d.api.cuMemcpyDtoH_v2 = Wire.download;
     d.api.cuMemcpyHtoD_v2 = Wire.upload;
@@ -100,6 +110,16 @@ test "page disk GLM: native codec preserves different rank bytes through actual 
         e.gpa = t.allocator;
         e.io = t.io;
         e.w.tfq3 = null;
+        e.settings = .{};
+        e.m.tiled = false;
+        e.m.mm.prompt_fixed_k = false;
+        e.m.index = null;
+        e.m.dsel = false;
+        e.m.dscore = null;
+        e.m.moe_direct = false;
+        e.m.experts.fact = 0;
+        e.m.experts.wide_tile = false;
+        e.m.tfq5_prefill = .fp16;
         e.checkpoint_digest = @splat(0x57);
         e.share = undefined;
         e.share.rank = rank;
@@ -147,4 +167,56 @@ test "page disk GLM: native codec preserves different rank bytes through actual 
     try glm.page_disk.transfer(&engines[0], 1, .checkpoint, 0, 0, &remote);
     try t.expect(!std.mem.eql(u8, &own, &remote));
     try t.expectEqual(@as(usize, 4), Wire.frames);
+    engines[1].checkpoint_digest[31] ^= 1;
+    try kernelRestart(&engines, &pages, c);
+}
+
+fn diskIdentity(e: *glm.engine.Engine) !@import("engine_api").prompt_radix.PageDisk.Identity {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    const checkpoint = try @import("page_bridge").rankIdentity(e, &h);
+    return .{ .checkpoint = checkpoint, .profile = h.finalResult() };
+}
+fn kernelRestart(engines: *[2]glm.engine.Engine, pages: *[2]glm.pages.Pages, codec: @import("engine_api").prompt_radix.PageDisk.Codec) !void {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(root);
+    const manifest = "{\"kernels\":[{\"fn\":\"f\",\"hash\":\"h\",\"name\":\"k\",\"num_warps\":4,\"params\":[],\"consts\":{}}]}";
+    for (engines, pages, 0..) |*e, *p, rank| {
+        const dir = try std.fmt.allocPrint(t.allocator, "{s}/rank{d}", .{ root, rank });
+        defer t.allocator.free(dir);
+        const cubins = try std.fmt.allocPrint(t.allocator, "{s}/cubins", .{dir});
+        defer t.allocator.free(cubins);
+        try std.Io.Dir.cwd().createDirPath(t.io, cubins);
+        const meta = try std.fmt.allocPrint(t.allocator, "{s}/aot.json", .{dir});
+        defer t.allocator.free(meta);
+        const cubin = try std.fmt.allocPrint(t.allocator, "{s}/cubins/h.cubin", .{dir});
+        defer t.allocator.free(cubin);
+        try std.Io.Dir.cwd().writeFile(t.io, .{ .sub_path = meta, .data = manifest });
+        try std.Io.Dir.cwd().writeFile(t.io, .{ .sub_path = cubin, .data = "kernel-A" });
+        try glm.page_disk.capture(e, dir);
+        @memset(rec.bytes(p.arena.?.ptr, 128), @as(u8, @intCast(0xA0 + rank)));
+    }
+    const before = try diskIdentity(&engines[0]);
+    const rank0 = try glm.page_disk.runtime(&engines[0]);
+    const reuse = @import("test_support/page_disk_reuse.zig");
+    try reuse.check(root, before, codec, &pages[0].pool, true, 0);
+    for (pages) |*p| @memset(rec.bytes(p.arena.?.ptr, 128), 0);
+    try reuse.check(root, before, codec, &pages[0].pool, false, 16);
+    const changed = try std.fmt.allocPrint(t.allocator, "{s}/rank1/cubins/h.cubin", .{root});
+    defer t.allocator.free(changed);
+    try std.Io.Dir.cwd().writeFile(t.io, .{ .sub_path = changed, .data = "kernel-B" });
+    const rank1 = try std.fmt.allocPrint(t.allocator, "{s}/rank1", .{root});
+    defer t.allocator.free(rank1);
+    try glm.page_disk.capture(&engines[1], rank1);
+    const after = try diskIdentity(&engines[0]);
+    try t.expectEqual(rank0, try glm.page_disk.runtime(&engines[0]));
+    try t.expectEqual(before.checkpoint, after.checkpoint);
+    try t.expect(!std.mem.eql(u8, &before.profile, &after.profile));
+    try reuse.check(root, after, codec, &pages[0].pool, false, 0);
+    try t.expectEqual(@as(usize, 8), pages[0].pool.available());
+    try std.Io.Dir.cwd().writeFile(t.io, .{ .sub_path = changed, .data = "kernel-A" });
+    try glm.page_disk.capture(&engines[1], rank1);
+    try t.expectEqualDeep(before, try diskIdentity(&engines[0]));
+    try reuse.check(root, before, codec, &pages[0].pool, false, 16);
 }

@@ -59,14 +59,22 @@ fn stateCopy(e: *Engine, id: u64, off_: u64, host_: []u8, out: bool) !void {
         done += n;
     }
 }
-/// Every rank contributes its driver, device, effective settings and resolved arithmetic paths.
+/// Captured files are fingerprinted on each rank before its follower starts, only when page disk is enabled.
+pub fn capture(e: *Engine, kernels: ?[]const u8) !void {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update("glm-page-captured-v1");
+    if (kernels) |dir| try cuda.aot.identity.write(&h, e.gpa, e.io, dir);
+    e.page_kernel_digest = h.finalResult();
+}
+/// Every rank contributes its kernels, driver, device, settings and resolved arithmetic paths.
 pub fn runtime(e: *Engine) ![32]u8 {
     var device: cuda.abi.Device = 0;
     try e.d.check(e.d.api.cuCtxGetDevice(&device), "cuCtxGetDevice");
     const ctx: cuda.Context = .{ .d = e.d, .device = device, .handle = null };
     var name: [256]u8 = undefined;
     var h = std.crypto.hash.sha2.Sha256.init(.{});
-    h.update("glm-page-runtime-v1");
+    h.update("glm-page-runtime-v2");
+    h.update(&e.page_kernel_digest);
     h.update(try ctx.name(&name));
     const facts = [_]u64{ try ctx.capability(), @intCast(try e.d.version()), e.share.world, e.share.rank, e.pages.?.page, @intFromBool(e.m.tiled), @intFromBool(e.m.mm.prompt_fixed_k), @intFromBool(e.m.index != null), @intFromBool(e.m.dsel), @intFromBool(e.m.dscore != null), @intFromBool(e.m.moe_direct), e.m.experts.fact, @intFromBool(e.m.experts.wide_tile), @backingInt(e.m.tfq5_prefill) };
     h.update(std.mem.sliceAsBytes(&facts));

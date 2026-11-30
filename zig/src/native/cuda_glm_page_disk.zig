@@ -153,20 +153,11 @@ pub fn attach(a: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, e: *En
     hash.update(std.mem.sliceAsBytes(&facts));
     const asleep = glm.disk_ranks.asleep(e);
     defer Bridge.rest(e, asleep);
-    var checkpoint = std.crypto.hash.sha2.Sha256.init(.{});
-    checkpoint.update("glm-page-checkpoint-ranks-v1");
-    for (0..e.share.world) |rank| {
-        var content: [32]u8 = undefined;
-        try raw.transfer(e, @intCast(rank), .checkpoint, 0, 0, &content);
-        checkpoint.update(&content);
-        var runtime: [32]u8 = undefined;
-        try raw.transfer(e, @intCast(rank), .profile, 0, 0, &runtime);
-        hash.update(&runtime);
-    }
+    const checkpoint = try rankIdentity(e, &hash);
     var problem: []const u8 = "";
     const memory = try @import("cuda_family_memory.zig").pool(a, io, ctx, &problem) orelse return error.PageDiskMemory;
     const buffers = memoryLimits(memory.free);
-    const tier = try disk.Tier.open(store, root, .{ .checkpoint = checkpoint.finalResult(), .profile = hash.finalResult() }, b.codec(), .{ .cap = @intFromFloat(o.learn_gib * (1 << 30)), .daily = @intFromFloat(o.learn_daily_gib * (1 << 30)), .floor = @intFromFloat(o.learn_min_free_gib * (1 << 30)), .staging = buffers.staging, .reads = buffers.reads });
+    const tier = try disk.Tier.open(store, root, .{ .checkpoint = checkpoint, .profile = hash.finalResult() }, b.codec(), .{ .cap = @intFromFloat(o.learn_gib * (1 << 30)), .daily = @intFromFloat(o.learn_daily_gib * (1 << 30)), .floor = @intFromFloat(o.learn_min_free_gib * (1 << 30)), .staging = buffers.staging, .reads = buffers.reads });
     tier.external_restore = true;
     return b;
 }
@@ -190,4 +181,19 @@ pub fn accepts(comptime F: type, share: bool, o: api.Open, problem: *[]const u8)
     if (!o.learn_conversations or !share or wanted(F, share, o)) return true;
     problem.* = "--prompt-cache-disk with TF_KV_SHARE needs GLM CUDA and TF_KV_PAGE_DISK=1";
     return false;
+}
+
+/// The checkpoint and profile from every rank, in rank order, through the production disk wire.
+pub fn rankIdentity(e: *Engine, h: *std.crypto.hash.sha2.Sha256) ![32]u8 {
+    var checkpoint = std.crypto.hash.sha2.Sha256.init(.{});
+    checkpoint.update("glm-page-checkpoint-ranks-v1");
+    for (0..e.share.world) |rank| {
+        var content: [32]u8 = undefined;
+        try raw.transfer(e, @intCast(rank), .checkpoint, 0, 0, &content);
+        checkpoint.update(&content);
+        var runtime: [32]u8 = undefined;
+        try raw.transfer(e, @intCast(rank), .profile, 0, 0, &runtime);
+        h.update(&runtime);
+    }
+    return checkpoint.finalResult();
 }

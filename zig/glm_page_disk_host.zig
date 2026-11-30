@@ -86,6 +86,7 @@ test "page disk GLM: raw pages and shared-prefix recurrence leases round-trip th
         f.e.m.experts.fact = 0;
         f.e.m.experts.wide_tile = false;
         f.e.m.tfq5_prefill = .fp16;
+        f.e.page_kernel_digest = @splat(0);
         const baseline_profile = try raw.runtime(&f.e);
         driver_version += 1;
         try t.expect(!std.mem.eql(u8, &baseline_profile, &(try raw.runtime(&f.e))));

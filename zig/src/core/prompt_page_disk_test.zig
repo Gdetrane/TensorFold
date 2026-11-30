@@ -11,6 +11,10 @@ const Fake = struct {
     data: [64][16]u8 = @splat(@splat(0)),
     live: State = .{},
     imports: usize = 0,
+    fail_page: ?usize = null,
+    fail_state: bool = false,
+    blanks: usize = 0,
+    drops: usize = 0,
     fn of(p: *anyopaque) *Fake {
         return @ptrCast(@alignCast(p));
     }
@@ -27,8 +31,9 @@ const Fake = struct {
         const s: *State = @ptrCast(@alignCast(saved));
         of(p).live = s.*;
     }
-    fn drop(_: *anyopaque, saved: radix.Saved) void {
+    fn drop(p: *anyopaque, saved: radix.Saved) void {
         const s: *State = @ptrCast(@alignCast(saved));
+        of(p).drops += 1;
         t.allocator.destroy(s);
     }
     fn family(f: *Fake) radix.Snapshots {
@@ -38,6 +43,7 @@ const Fake = struct {
         @memcpy(out, &of(p).data[id]);
     }
     fn writePage(p: *anyopaque, id: u32, in: []const u8) !void {
+        if (of(p).fail_page == of(p).imports) return error.InjectedCodec;
         @memcpy(&of(p).data[id], in);
         of(p).imports += 1;
     }
@@ -48,14 +54,16 @@ const Fake = struct {
         const s: *State = @ptrCast(@alignCast(saved));
         @memcpy(out, std.mem.asBytes(s)[@intCast(off)..][0..out.len]);
     }
-    fn blank(_: *anyopaque, at: u32, len: u64) !radix.Saved {
+    fn blank(p: *anyopaque, at: u32, len: u64) !radix.Saved {
         if (len != @sizeOf(State)) return error.Corrupt;
         const s = try t.allocator.create(State);
         s.* = .{ .at = at };
+        of(p).blanks += 1;
         return s;
     }
-    fn writeState(_: *anyopaque, saved: radix.Saved, off: u64, in: []const u8) !void {
+    fn writeState(p: *anyopaque, saved: radix.Saved, off: u64, in: []const u8) !void {
         const s: *State = @ptrCast(@alignCast(saved));
+        if (of(p).fail_state) return error.InjectedCodec;
         @memcpy(std.mem.asBytes(s)[@intCast(off)..][0..in.len], in);
     }
     fn finish(_: *anyopaque, saved: radix.Saved) !void {
@@ -66,11 +74,11 @@ const Fake = struct {
         return .{ .ctx = f, .page_bytes = 16, .read_page = readPage, .write_page = writePage, .state_size = stateSize, .read_state = readState, .state_blank = blank, .write_state = writeState, .state_finish = finish };
     }
 };
-const Rig = struct {
+pub const Rig = struct {
     f: *Fake,
     s: *radix.Store,
     tier: *disk.Tier,
-    fn open(root: []const u8, id: disk.Identity) !Rig {
+    pub fn open(root: []const u8, id: disk.Identity) !Rig {
         const f = try t.allocator.create(Fake);
         errdefer t.allocator.destroy(f);
         f.* = .{ .pool = try kv.Pool.init(t.allocator, 64, 16) };
@@ -82,13 +90,13 @@ const Rig = struct {
         s.limit(.{ .pages = 64, .snaps = 2 });
         return .{ .f = f, .s = s, .tier = try disk.Tier.open(s, root, id, f.codec(), .{ .cap = 1 << 26, .daily = 1 << 27, .floor = 0, .staging = 1 << 20, .reads = 1 << 20 }) };
     }
-    fn close(r: Rig) void {
+    pub fn close(r: Rig) void {
         r.s.deinit();
         t.allocator.destroy(r.s);
         r.f.pool.deinit();
         t.allocator.destroy(r.f);
     }
-    fn keep(r: Rig, q: radix.Query, at: u32) !void {
+    pub fn keep(r: Rig, q: radix.Query, at: u32) !void {
         const n = at / 4;
         const ids = try t.allocator.alloc(u32, n);
         defer t.allocator.free(ids);
@@ -100,7 +108,7 @@ const Rig = struct {
         defer t.allocator.free(path);
         try t.expect(r.s.keep(q, at, null, ids, path).held);
     }
-    fn flush(r: Rig) !void {
+    pub fn flush(r: Rig) !void {
         const until = clock.nowNs() + 5 * std.time.ns_per_s;
         while (true) {
             r.tier.flush();
@@ -112,11 +120,11 @@ const Rig = struct {
             clock.nap();
         }
     }
-    fn evict(r: Rig, q: radix.Query) !void {
+    pub fn evict(r: Rig, q: radix.Query) !void {
         const f = r.s.find(q) orelse return error.NoState;
         r.s.tree.evictAt(f);
     }
-    fn begin(r: Rig, q: radix.Query) !u32 {
+    pub fn begin(r: Rig, q: radix.Query) !u32 {
         var adopt: std.ArrayList(u32) = .empty;
         defer adopt.deinit(t.allocator);
         defer for (adopt.items) |id| r.f.pool.release(id);
@@ -131,7 +139,7 @@ fn hash(tokens: []const u32) u64 {
     for (tokens) |v| h = (h ^ v) *% 0x100000001b3;
     return h;
 }
-const identity_base: disk.Identity = .{ .checkpoint = @splat(1), .profile = @splat(2) };
+pub const identity_base: disk.Identity = .{ .checkpoint = @splat(1), .profile = @splat(2) };
 test "page disk: eviction restores exact page and recurrence bytes on the actual radix begin path" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -151,7 +159,7 @@ test "page disk: eviction restores exact page and recurrence bytes on the actual
     try t.expectEqual(@as(u64, 1), r.tier.counts.restored);
 }
 
-const prompt_a = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17 };
+pub const prompt_a = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17 };
 test "page disk: full checkpoint/profile digests, exact optional salt, namespace and cut schedule isolate identical keys" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -470,4 +478,8 @@ test "page disk: lookup extends a surviving VRAM prefix and uploads only consecu
     try t.expectEqual(@as(u32, 16), try r.begin(q));
     try t.expectEqual(@as(usize, 2), r.f.imports);
     try t.expectEqual(hash(prompt_a[0..16]), r.f.live.hash);
+}
+
+comptime {
+    _ = @import("page_disk_faults_test.zig");
 }

@@ -38,7 +38,9 @@ pub const Job = struct {
         a.destroy(j);
     }
 };
+pub const ReadGate = struct { entered: std.atomic.Value(bool) = .init(false), proceed: std.atomic.Value(bool) = .init(false) };
 pub const Worker = struct {
+    read_gate: if (@import("builtin").is_test) ?*ReadGate else void = if (@import("builtin").is_test) null else {},
     owner: std.mem.Allocator = a,
     root: [:0]u8,
     dir: [:0]u8,
@@ -113,7 +115,7 @@ pub const Worker = struct {
     pub fn readJob(w: *Worker, name: chain.Name) ?*Job {
         w.lock();
         defer w.mutex.unlock();
-        for (w.slots) |j_| if (j_) |j| if (j.tag == .read and std.mem.eql(u8, &j.name, &name)) return j;
+        for (w.slots) |j_| if (j_) |j| if (j.tag == .read and !j.discard and std.mem.eql(u8, &j.name, &name)) return j;
         return null;
     }
     pub fn remove(w: *Worker, j: *Job) void {
@@ -146,7 +148,7 @@ pub const Worker = struct {
         w.lock();
         defer w.mutex.unlock();
         for (&w.slots) |*slot| if (slot.*) |j| {
-            if (j.tag != .read or named(ctx, j.name)) continue;
+            if (j.tag != .read or (!j.discard and named(ctx, j.name))) continue;
             j.discard = true;
             if (j.done.load(.acquire)) {
                 w.read_used -= j.charge;
@@ -222,6 +224,10 @@ pub const Worker = struct {
                 w.lock();
                 const skip = j.discard;
                 w.mutex.unlock();
+                if (comptime @import("builtin").is_test) if (w.read_gate) |g| {
+                    g.entered.store(true, .release);
+                    while (!g.proceed.load(.acquire)) clock.nap();
+                };
                 if (!skip) w.read(j);
             }
             w.lock();

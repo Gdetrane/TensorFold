@@ -1,5 +1,5 @@
-// Standalone, model-free check for both production entries. Build on the test GPU's architecture.
-// Materialize W with a scalar circular-bit decoder. The reference GEMMs read only that plain W.
+// Build for the test GPU's architecture. No arguments runs the strips and expert checks.
+// The lanes suite takes a dense3 fatbin and compares against its materialized unpacked weights.
 #include "pfdense.cu"
 #include "x3ld_epi.cu"
 #include <algorithm>
@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <string>
 #include <vector>
 
 #define CUDA(call)                                                                                                     \
@@ -392,7 +393,113 @@ static void experts(int rows, int slots, int k2, Metrics& partials, Metrics& int
     }
 }
 
-int main() {
+// Reuse the dense3 fatbin's actual in-place pack and plain [K,N] unpack. Check
+// every decoded half before any MMA, independently of inputs and output rounding.
+template<int K2>
+__global__ void checkFragments(const uint32_t* words, const half* plain, int k, int n, int* bad) {
+    const int nb = blockIdx.x, stage = blockIdx.y, lane = threadIdx.x % 32;
+    const auto* w = words + (size_t(nb) * (k / 32) + stage) * 64 * K2;
+    for (int ti = threadIdx.x / 32; ti < 16; ti += blockDim.x / 32) {
+        uint4 b = frag_lanes<K2>(w, ti, lane);
+        const uint32_t halves[] = {b.x, b.y, b.z, b.w};
+        for (int v = 0; v < 8; ++v) {
+            int row = stage * 32 + ti / 8 * 16 + 2 * (lane % 4) + v % 2 + 8 * (v / 2 % 2);
+            int col = nb * 128 + ti % 8 * 16 + lane / 4 + 8 * (v / 4);
+            if (uint16_t(halves[v / 2] >> (16 * (v % 2))) != __half_as_ushort(plain[size_t(row) * n + col]))
+                atomicExch(bad, 1);
+        }
+    }
+}
+
+// Compare raw output bits, including two padding columns and a trailing guard row.
+// Cycling coprime reference rows makes the largest TP2 head affordable on Turing.
+constexpr int ref_rows = 17;
+__global__ void checkRows(Args a, const float* ref, int* bad) {
+    int col = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
+    if (col >= a.o_stride) return;
+    unsigned want = 0xa5a5a5a5;
+    if (row < a.M && col < a.N) {
+        float v = ref[(row % ref_rows) * a.N + col] * HAD_SCALE * float(static_cast<const half*>(a.svh)[col]);
+        want = a.out_type == OUT_F32 ? __float_as_uint(v) : __bfloat16_as_ushort(__float2bfloat16_rn(v));
+        if (!isfinite(v)) atomicExch(bad, 1);
+    }
+    size_t at = row * a.o_stride + col;
+    if (a.out_type == OUT_F32 ? static_cast<unsigned*>(a.out)[at] != want
+                              : static_cast<uint16_t*>(a.out)[at] != uint16_t(want))
+        atomicExch(bad, 1);
+}
+
+template<int K2>
+static void lanes(cudaLibrary_t lib, const void* fn, int k, int n, const std::vector<int>& rows, bool from_file) {
+    int max_m = *std::max_element(rows.begin(), rows.end()), os = n + 2;
+    Buffer<uint32_t> words(size_t(k) * n * K2 / 64);
+    Buffer<half> plain(size_t(k) * n), x(size_t(max_m) * k), sv(n);
+    Buffer<half*> wp(1);
+    wp[0] = plain.p;
+    Buffer<float> z(ref_rows * n), ref(ref_rows * n), out(size_t(max_m + 1) * os);
+    Buffer<int> bad(1);
+    if (from_file) {
+        if (fread(words.p, 4, words.size, stdin) != words.size || fread(sv.p, 2, n, stdin) != size_t(n)) exit(2);
+    } else {
+        for (size_t i = 0; i < words.size; ++i) words[i] = rng();
+        for (int j = 0; j < n; ++j) sv[j] = .5f + float(j % 7) / 8;
+    }
+    for (int i = 0; i < ref_rows * k; ++i) x[i] = float(int(rng() % 17) - 8) / 8;
+    for (int r = ref_rows; r < max_m; ++r)
+        std::copy_n(x.p + (r % ref_rows) * k, k, x.p + r * k);
+
+    cudaKernel_t pack, unpack;
+    CUDA(cudaLibraryGetKernel(&pack, lib, ("pack_" + std::to_string(K2)).c_str()));
+    CUDA(cudaLibraryGetKernel(&unpack, lib, ("unpack_" + std::to_string(K2)).c_str()));
+    int64_t sk = 32 * K2, sn = sk * (k / 16);
+    void* pack_args[] = {&words.p};
+    void* unpack_args[] = {&words.p, &plain.p, &n, &sk, &sn};
+    CUDA(cudaLaunchKernel(pack, words.size / (sk * (K2 == 16 ? 1 : 2)), 128, pack_args, 0, nullptr));
+    CUDA(cudaLaunchKernel(unpack, dim3(n / 16, k / 16), 32, unpack_args, 0, nullptr));
+    checkFragments<K2><<<dim3(n / 128, k / 32), 256>>>(words.p, plain.p, k, n, bad.p);
+    plainDot<<<dim3(n / 8, ref_rows), 32>>>(x.p, wp.p, nullptr, z.p, ref_rows, k, n, 1, 1);
+    plainHad<<<dim3(n / 8, ref_rows), 32>>>(z.p, ref.p, n);
+    CUDA(cudaDeviceSynchronize());
+    if (bad[0]) { fprintf(stderr, "lane fragment differs from dense3 unpack\n"); exit(1); }
+    const int shared = Lay<K2, Tile>::SMEM;
+    CUDA(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, shared));
+    for (int m : rows) {
+        for (int ty : {OUT_BF16, OUT_F32}) {
+            Args a{x.p, words.p, sk, sn, sv.p, nullptr, out.p, os, m, k, n, 8, ty};
+            void* args[] = {&a};
+            CUDA(cudaMemset(out.p, 0xa5, size_t(m + 1) * os * (ty == OUT_F32 ? 4 : 2)));
+            CUDA(cudaLaunchKernel(fn, ((m + 127) / 128) * (n / 128), 256, args, shared, nullptr));
+            checkRows<<<dim3((os + 255) / 256, m + 1), 256>>>(a, ref.p, bad.p);
+            CUDA(cudaDeviceSynchronize());
+            if (bad[0]) { fprintf(stderr, "output/padding mismatch M=%d type=%d\n", m, ty); exit(1); }
+        }
+        printf("lanes K2=%d K=%d N=%d M=%d BF16+FP32 bit_mismatches=0\n", K2, k, n, m);
+    }
+}
+
+int main(int argc, char** argv) {
+    if (argc > 1) {
+        if (argc < 7) { fprintf(stderr, "parity DENSE3.fatbin K2 K N {random|stdin} M...\n"); return 2; }
+        cudaLibrary_t lib;
+        CUDA(cudaLibraryLoadFromFile(&lib, argv[1], nullptr, nullptr, 0, nullptr, nullptr, 0));
+        int k = atoi(argv[3]), n = atoi(argv[4]);
+        bool from_file = !strcmp(argv[5], "stdin");
+        if ((!from_file && strcmp(argv[5], "random")) || k <= 0 || k % 128 || n <= 0 || n % 128) return 2;
+        std::vector<int> rows;
+        for (int i = 6; i < argc; ++i) {
+            int m = atoi(argv[i]);
+            if (m < ref_rows) return 2;
+            rows.push_back(m);
+        }
+        switch (atoi(argv[2])) {
+#define CHECK(K2) case K2: lanes<K2>(lib, (const void*)dsv41_pfdense_lanes_k##K2, k, n, rows, from_file); break;
+            CHECK(6) CHECK(8) CHECK(10) CHECK(12) CHECK(16)
+#undef CHECK
+            default: return 2;
+        }
+        CUDA(cudaLibraryUnload(lib));
+        return 0;
+    }
     Metrics pf, partials, gu, down;
     dense<6>(pf);
     dense<8>(pf);

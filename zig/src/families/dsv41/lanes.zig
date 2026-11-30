@@ -376,13 +376,7 @@ pub const Profile = struct {
 };
 
 /// A round-cost table "30.0,35.2,..." (TF_DS_ROUND_MS's form): ms by rows from 1.
-pub fn parseMs(a: std.mem.Allocator, text: []const u8) ![]const f64 {
-    var out: std.ArrayList(f64) = .empty;
-    var it = std.mem.splitScalar(u8, text, ',');
-    while (it.next()) |x| try out.append(a, try std.fmt.parseFloat(f64, std.mem.trim(u8, x, " ")));
-    if (out.items.len == 0) return error.BadRoundMs;
-    return out.items;
-}
+pub const parseMs = draft.parseRoundMs;
 
 /// A calibration weight ("0.5"): finite, from 0 (off) to 1 (TF_DS_T25_DRAFT_CAL).
 pub fn parseCalWeight(text: []const u8) !f64 {
@@ -480,8 +474,11 @@ pub const Lanes = struct {
     pub fn init(gpa: std.mem.Allocator, m: *Model) Lanes {
         var ln: Lanes = .{ .gpa = gpa, .m = m, .peer = if (m.world > 1) m.peer() else null };
         // the round costs by rows: ROUND_MS[min(rows, len) - 1] (the served table, or TF_DS_ROUND_MS)
-        const t = m.round_ms;
-        for (&ln.wc, 0..) |*c, i| c.* = .{ .width = @intCast(i + 1), .ms = t[@min(i, t.len - 1)] };
+        const t = m.draft_costs.verify;
+        // DSpark emits all proposals in one pass. When calibrated, charge it once
+        // for a drafted window; shared costs stay verify-only for the live timer.
+        const pass_ms = if (m.drafting()) m.draft_costs.pass_ms orelse 0 else 0;
+        for (&ln.wc, 0..) |*c, i| c.* = .{ .width = @intCast(i + 1), .ms = t[@min(i, t.len - 1)] + (if (i > 0) pass_ms else 0) };
         for (&ln.sc, 0..) |*c, i| c.* = .{ .width = @intCast(i + 1), .ms = t[@min(i, t.len - 1)] };
         return ln;
     }
@@ -529,8 +526,8 @@ pub const Lanes = struct {
             .speculate_early = false,
             .drafts = if (self.m.dr) |dr| @intCast(dr.n) else 1,
             .window_costs = self.wc[0..],
-            .mtp_step_ms = draft.draft_ms,
-            .solo_head_overhead_ms = if (drafting and self.solo_overhead) draft.draft_ms else null, // opt-in: the Python engine's fixed draft allowance
+            .mtp_step_ms = if (self.m.draft_costs.pass_ms != null) 0 else draft.draft_ms,
+            .solo_head_overhead_ms = if (drafting) self.m.draft_costs.pass_ms orelse (if (self.solo_overhead) draft.draft_ms else null) else null,
             .draft_cal = self.draft_cal,
             .cal_log = self.cal_log,
             .copy_proposals = !(drafting and self.no_copies), // opt-in: the draft head proposes; the Python engine makes no copies either
@@ -2713,4 +2710,25 @@ test "spill + shard: an owner-sharded reserve lands only on the follower planner
     other = want;
     other.generation = 0;
     try std.testing.expectError(error.SpillNotAgreed, pf.reserve(h, other));
+}
+
+test "a calibrated DSpark pass is charged once per drafted window" {
+    var m: Model = undefined;
+    m.world = 1;
+    m.streams = 1;
+    m.eng.round_rows = 16;
+    var dr: draft.Drafter = undefined;
+    dr.n = 5;
+    m.dr = dr;
+    m.draft_costs = .{ .verify = &draft.r23_round_ms, .pass_ms = 2.0 };
+    const ln = Lanes.init(std.testing.allocator, &m);
+    const f = ln.facts();
+    try std.testing.expectEqual(@as(f64, 0), f.mtp_step_ms);
+    try std.testing.expectEqual(@as(?f64, 2.0), f.solo_head_overhead_ms);
+    for (f.window_costs, 0..) |c, i|
+        try std.testing.expectEqual(draft.r23_round_ms[i] + @as(f64, if (i == 0) 0 else 2), c.ms);
+    for (f.shared_costs, 0..) |c, i| try std.testing.expectEqual(draft.r23_round_ms[i], c.ms);
+    m.dr = null;
+    const plain = Lanes.init(std.testing.allocator, &m);
+    for (plain.wc, 0..) |c, i| try std.testing.expectEqual(draft.r23_round_ms[i], c.ms);
 }

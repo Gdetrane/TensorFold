@@ -4,7 +4,7 @@ const cuda = @import("cuda");
 
 pub const widths = [_]u32{ 4, 6, 8, 10, 12, 16 };
 const strip_widths = [_]u32{ 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16 };
-pub const Mode = struct { lanes: bool = false, lin2: bool = false };
+pub const Mode = struct { lanes: bool = false, lin2: bool = false, cluster: bool = false };
 
 pub fn flag(value: ?[]const u8) !bool {
     const v = value orelse return false;
@@ -28,10 +28,23 @@ pub fn variant(mode: Mode, lanes_layout: bool, k2: u32, m: usize) ?Variant {
     return null;
 }
 
+pub const ClusterVariant = enum { lanesc, lanes2c, stripsc, strips2c };
+
+pub fn clusterSize(mode: Mode, k2: u32, sk: u32, wk: u32) u32 {
+    if (!mode.cluster or wk != 4 or (sk != 2 and sk != 4 and sk != 8)) return 0;
+    return if (std.mem.indexOfScalar(u32, &strip_widths, k2) != null) sk else 0;
+}
+
+pub fn clusterVariant(mode: Mode, lanes: bool, m: usize) ClusterVariant {
+    const two = mode.lin2 and m > 16 and m <= 32;
+    return if (lanes) (if (two) .lanes2c else .lanesc) else (if (two) .strips2c else .stripsc);
+}
+
 pub const Kernels = struct {
     module: cuda.Module,
     mode: Mode,
     project: [3][17][2]?cuda.Function = @splat(@splat(@splat(null))),
+    clustered: [4][17]?cuda.Function = @splat(@splat(null)),
     unpack: [17]?cuda.Function = @splat(null),
     pack: [17]?cuda.Function = @splat(null),
 
@@ -72,6 +85,16 @@ pub const Kernels = struct {
             }
         }
         for (strip_widths) |w| {
+            if (mode.cluster) {
+                for ([_]ClusterVariant{ .lanesc, .lanes2c, .stripsc, .strips2c }) |v| {
+                    const active = switch (v) {
+                        .lanesc, .lanes2c => mode.lanes and std.mem.indexOfScalar(u32, &widths, w) != null,
+                        .stripsc, .strips2c => true,
+                    };
+                    if (!active or (!mode.lin2 and (v == .lanes2c or v == .strips2c))) continue;
+                    k.clustered[@backingInt(v)][w] = try module.function(try std.fmt.bufPrintSentinel(&name, "{s}_{d}", .{ @tagName(v), w }, 0));
+                }
+            }
             for ([_]Variant{ .lanes, .lanes2, .strips2 }) |v| {
                 const supported = std.mem.indexOfScalar(u32, &widths, w) != null;
                 const active = switch (v) {
@@ -116,4 +139,22 @@ test "dense flags, layouts, and two-tile boundaries" {
         try t.expectEqual(Variant.strips2, variant(.{ .lin2 = true }, false, 10, m).?);
     }
     try t.expect(variant(.{}, false, 10, 20) == null);
+}
+
+test "clusters keep supported served splits and the selected row tile and layout" {
+    const mode: Mode = .{ .cluster = true, .lin2 = true };
+    for ([_]u32{ 2, 4, 8 }) |sk| try std.testing.expectEqual(sk, clusterSize(mode, 10, sk, 4));
+    for ([_]u32{ 1, 3, 16 }) |sk| try std.testing.expectEqual(0, clusterSize(mode, 10, sk, 4));
+    try std.testing.expectEqual(0, clusterSize(.{}, 10, 8, 4));
+    try std.testing.expectEqual(0, clusterSize(mode, 9, 8, 4));
+    try std.testing.expectEqual(0, clusterSize(mode, 10, 8, 8));
+    for ([_]usize{ 1, 16, 33, 128 }) |m| {
+        try std.testing.expectEqual(.lanesc, clusterVariant(mode, true, m));
+        try std.testing.expectEqual(.stripsc, clusterVariant(mode, false, m));
+    }
+    for (17..33) |m| {
+        try std.testing.expectEqual(.lanes2c, clusterVariant(mode, true, m));
+        try std.testing.expectEqual(.strips2c, clusterVariant(mode, false, m));
+        try std.testing.expectEqual(.stripsc, clusterVariant(.{ .cluster = true }, false, m));
+    }
 }

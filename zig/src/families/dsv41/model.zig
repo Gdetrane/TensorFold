@@ -352,6 +352,8 @@ pub const Model = struct {
         errdefer m.lg.unload();
         m.exk = try exl3_experts.Kernels.load(d, try readKit(a, io, o.kit_dir, "experts.cubin"), try readKit(a, io, o.kit_dir, "experts_cb.cubin"), exl3_linear.codebook_mul1);
         errdefer m.exk.unload();
+        if (o.world == 2 and std.mem.eql(u8, envOf("TF_DS_EXPERT_LOADS") orelse "0", "1"))
+            try m.exk.loadExpertLoads(ctx, try readKit(a, io, o.kit_dir, "dsv41_x3ld.fatbin"));
         if (!cuda.kernels.available) return error.NoKernelImages;
         m.ops = try ops_mod.Ops.load(d, cuda.kernels.torch_pointwise, cuda.kernels.torch_movement, cuda.kernels.dsv41_ops);
         errdefer m.ops.unload();

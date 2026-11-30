@@ -6,24 +6,13 @@ namespace tfq3_v2 {
 
 __device__ __forceinline__ uint32_t h2u(__half2 h) { return *reinterpret_cast<uint32_t*>(&h); }
 
-// Source lane for register-direct B shuffle: tfq3_frag_home(src) == (x = 4*t, y = g).
-__device__ __forceinline__ uint32_t mma_src(uint32_t lane) {
-    const uint32_t g = lane >> 2, t = lane & 3u;
-    return (t & 1u) | ((g & 3u) << 1) | ((t >> 1) << 3) | ((g >> 2) << 4);
-}
-
 // Load one half-K (64 columns) of weight words for lane `lane`: exactly BITS uint32 words.
-// For BITS==2u, weights are packed AoS as 1x uint4 per lane per full 128-col bc ({x,y}=h0, {z,w}=h1).
+// The separate 2-bit path loads both halves as one packed uint4.
 template <uint32_t BITS>
 __device__ __forceinline__ void ldw_half(const uint32_t* __restrict__ w_s, uint32_t hk, uint32_t lane,
                                          uint32_t (&w)[BITS]) {
-    if constexpr (BITS == 2u) {
-        const uint32_t bc = hk >> 1, h = hk & 1u;
-        const uint4* p4 = reinterpret_cast<const uint4*>(w_s) + static_cast<uint64_t>(bc) * 32ull;
-        const uint2* p2 = reinterpret_cast<const uint2*>(&p4[lane]);
-        uint2 v = __ldg(&p2[h]);
-        w[0] = v.x; w[1] = v.y;
-    } else if constexpr (BITS == 4u) {
+    static_assert(BITS >= 3u && BITS <= 5u);
+    if constexpr (BITS == 4u) {
         const uint4* p = reinterpret_cast<const uint4*>(w_s + static_cast<uint64_t>(hk) * 4ull * 32ull);
         uint4 v = __ldg(&p[lane]);
         w[0] = v.x; w[1] = v.y; w[2] = v.z; w[3] = v.w;
@@ -36,7 +25,9 @@ __device__ __forceinline__ void ldw_half(const uint32_t* __restrict__ w_s, uint3
 
 // XOR-swizzled 64-col half-K async load of BM = 16*MS rows into `buf` (BM x 64 halfs, 16-byte chunks = BM*8).
 // For MS=4 (BM=64): 512 chunks / 256 threads = 2 cp16z/thread (skips u=1 completely when nb <= 32!).
-constexpr int kStages = 3;
+// The v2 launch ABI reserves three 64x64 half tiles. Reuse the beginning for
+// two activation buffers, then for the 8 KiB FWHT slab even on a 16-row tile.
+constexpr uint32_t kArenaHalfs = 3u * 64u * 64u;
 template <int MS>
 constexpr int kAChunksPerThread = (MS * 16 * 8 + 255) / 256;
 
@@ -85,44 +76,27 @@ __device__ __forceinline__ void mma_reg_b(float (&b0)[MS][8], const __half* __re
     }
 }
 
-// Decode + register-direct B shuffle + MMA for one 64-col half-K block (supports 2/3/4/5-bit).
+// Decode in the consuming MMA lane for one 64-col half-K block (supports 2/3/4/5-bit).
 template <uint32_t BITS, int MS>
 __device__ __forceinline__ void bc_half_w(const uint32_t (&w)[BITS], const uint32_t* lut, const uint2* c64,
-                                          uint32_t& st, uint32_t src_lane, uint32_t g, uint32_t t,
+                                          uint32_t& st, uint32_t g, uint32_t t,
                                           const __half* __restrict__ sm_a, uint32_t nb, float (&b0)[MS][8]) {
     __half2 q0a, q0b, q1a, q1b;
-    if constexpr (BITS == 2u) {
-        uint32_t mv[4] = {w[0] >> 16, w[0] & 0xFFFFu, w[1] >> 16, w[1] & 0xFFFFu};
+    if constexpr (BITS <= 3u) {
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            tfq3s_q8_2b(st, mv[j], lut, c64, q0a, q0b, q1a, q1b);
-            const uint32_t b_lo[2] = {__shfl_sync(0xFFFFFFFFu, h2u(q0a), src_lane),
-                                      __shfl_sync(0xFFFFFFFFu, h2u(q0b), src_lane)};
-            const uint32_t b_hi[2] = {__shfl_sync(0xFFFFFFFFu, h2u(q1a), src_lane),
-                                      __shfl_sync(0xFFFFFFFFu, h2u(q1b), src_lane)};
+        for (uint32_t j = 0; j < 4; ++j) {
+            tfq3_decode_mma<BITS>(w, st, j, lut, c64, q0a, q0b, q1a, q1b);
+            const uint32_t b_lo[2] = {h2u(q0a), h2u(q0b)};
+            const uint32_t b_hi[2] = {h2u(q1a), h2u(q1b)};
             mma_reg_b<MS>(b0, sm_a, j, g, t, nb, b_lo, b_hi);
         }
-    } else if constexpr (BITS == 3u) {
-        uint32_t a0 = w[0], a1 = w[1], a2 = w[2];
-        uint32_t mv[4] = {a0 >> 8, ((a0 << 16) | (a1 >> 16)) & 0xFFFFFFu,
-                          ((a1 << 8) | (a2 >> 24)) & 0xFFFFFFu, a2 & 0xFFFFFFu};
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            tfq3s_q8_3b(st, mv[j], lut, c64, q0a, q0b, q1a, q1b);
-            const uint32_t b_lo[2] = {__shfl_sync(0xFFFFFFFFu, h2u(q0a), src_lane),
-                                      __shfl_sync(0xFFFFFFFFu, h2u(q0b), src_lane)};
-            const uint32_t b_hi[2] = {__shfl_sync(0xFFFFFFFFu, h2u(q1a), src_lane),
-                                      __shfl_sync(0xFFFFFFFFu, h2u(q1b), src_lane)};
-            mma_reg_b<MS>(b0, sm_a, j, g, t, nb, b_lo, b_hi);
-        }
+        st = w[BITS - 1u];
     } else if constexpr (BITS == 4u) {
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             tfq3s_q8_4b(st, w[j], lut, c64, q0a, q0b, q1a, q1b);
-            const uint32_t b_lo[2] = {__shfl_sync(0xFFFFFFFFu, h2u(q0a), src_lane),
-                                      __shfl_sync(0xFFFFFFFFu, h2u(q0b), src_lane)};
-            const uint32_t b_hi[2] = {__shfl_sync(0xFFFFFFFFu, h2u(q1a), src_lane),
-                                      __shfl_sync(0xFFFFFFFFu, h2u(q1b), src_lane)};
+            const uint32_t b_lo[2] = {h2u(q0a), h2u(q0b)};
+            const uint32_t b_hi[2] = {h2u(q1a), h2u(q1b)};
             mma_reg_b<MS>(b0, sm_a, j, g, t, nb, b_lo, b_hi);
         }
     } else {
@@ -132,10 +106,8 @@ __device__ __forceinline__ void bc_half_w(const uint32_t (&w)[BITS], const uint3
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             tfq3s_q8_5b(st, hv[j], lv[j], lut, c64, q0a, q0b, q1a, q1b);
-            const uint32_t b_lo[2] = {__shfl_sync(0xFFFFFFFFu, h2u(q0a), src_lane),
-                                      __shfl_sync(0xFFFFFFFFu, h2u(q0b), src_lane)};
-            const uint32_t b_hi[2] = {__shfl_sync(0xFFFFFFFFu, h2u(q1a), src_lane),
-                                      __shfl_sync(0xFFFFFFFFu, h2u(q1b), src_lane)};
+            const uint32_t b_lo[2] = {h2u(q0a), h2u(q0b)};
+            const uint32_t b_hi[2] = {h2u(q1a), h2u(q1b)};
             mma_reg_b<MS>(b0, sm_a, j, g, t, nb, b_lo, b_hi);
         }
     }
@@ -161,7 +133,7 @@ __device__ __forceinline__ void prefetch_w_l2(const uint32_t* __restrict__ w_s, 
 #endif
 }
 
-// Full K loop with 3-stage half-K cp.async A ring + 1-step register weight prefetch + 4-step L2 prefetch (0 spills <= 128 regs).
+// Double-buffer 64 columns of activations. The CTA barrier protects both the next read and reuse of the other buffer.
 template <uint32_t BITS, int MS>
 __device__ __forceinline__ void kloop_v2(const uint32_t* __restrict__ w_s, const __half* __restrict__ sc0,
                                          uint32_t n_bc, const uint32_t* lut, const uint2* c64,
@@ -170,27 +142,15 @@ __device__ __forceinline__ void kloop_v2(const uint32_t* __restrict__ w_s, const
                                          float (&acc)[MS][8]) {
     constexpr uint32_t stage_elems = static_cast<uint32_t>(MS * 16 * 64);
     const uint32_t n_hk = n_bc * 2u;
-    const uint32_t src_lane = mma_src(lane), g = lane >> 2, t = lane & 3u;
-    uint32_t st = tfq3_init_st<BITS>(w_s, 0u, lane);
+    const uint32_t packed = tfq3_packed_lane(lane), g = lane >> 2, t = lane & 3u;
+    uint32_t st = tfq3_init_st<BITS>(w_s, 0u, packed);
 #pragma unroll
     for (int ms = 0; ms < MS; ++ms) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) acc[ms][i] = 0.0f;
     }
-    // Prologue: stages 0 and 1 of A in flight, half-K 0 (or bc 0 for 2b) loaded ahead, half-Ks 1..4 prefetched into L2.
+    // Start the first activation copy and prefetch the next packed weights.
     issue_a_half<MS>(src_off, base, 0u, tid, a_ring, nb);
-    tf_common::cp_commit();
-    uint32_t wc[BITS], wn[BITS];
-    uint4 v4_cur = make_uint4(0u, 0u, 0u, 0u), v4_nxt = make_uint4(0u, 0u, 0u, 0u);
-    if constexpr (BITS == 2u) {
-        const uint4* w4 = reinterpret_cast<const uint4*>(w_s);
-        v4_cur = __ldg(&w4[lane]);
-    } else if constexpr (BITS != 5u) {
-        ldw_half<BITS>(w_s, 0u, lane, wc);
-    }
-    if (n_hk > 1u) {
-        issue_a_half<MS>(src_off, base, 1u, tid, a_ring + stage_elems, nb);
-    }
     tf_common::cp_commit();
 #pragma unroll
     for (uint32_t pf = 1u; pf <= 4u; ++pf) {
@@ -204,59 +164,28 @@ __device__ __forceinline__ void kloop_v2(const uint32_t* __restrict__ w_s, const
 #pragma unroll
             for (int i = 0; i < 8; ++i) b0[ms][i] = 0.0f;
         }
+        uint4 block2;
         if constexpr (BITS == 2u) {
             if (bc + 2u < n_bc) prefetch_w_l2<2u>(w_s, (bc + 2u) * 2u, lane);
-            if (bc + 1u < n_bc) {
-                const uint4* w4 = reinterpret_cast<const uint4*>(w_s);
-                v4_nxt = __ldg(&w4[static_cast<uint64_t>(bc + 1u) * 32ull + lane]);
-            }
-#pragma unroll 1
-            for (uint32_t h = 0u; h < 2u; ++h) {
-                const uint32_t hk = bc * 2u + h;
-                const uint32_t w2[2] = {h == 0u ? v4_cur.x : v4_cur.z, h == 0u ? v4_cur.y : v4_cur.w};
-                tf_common::cp_wait<1>();
-                __syncthreads();
-                if (hk + 2u < n_hk) {
-                    issue_a_half<MS>(src_off, base, hk + 2u, tid, a_ring + ((hk + 2u) % kStages) * stage_elems, nb);
-                }
-                tf_common::cp_commit();
-                bc_half_w<2u, MS>(w2, lut, c64, st, src_lane, g, t, a_ring + (hk % kStages) * stage_elems, nb, b0);
-            }
-            v4_cur = v4_nxt;
-        } else if constexpr (BITS == 5u) {
-            // 5-bit uses 5 weight regs; rely on 4-step L2 prefetch without wn[5] so gp_gu_v2 stays 0-spill <=128 regs.
-#pragma unroll 1
-            for (uint32_t h = 0u; h < 2u; ++h) {
-                const uint32_t hk = bc * 2u + h;
-                uint32_t w5[5];
-                if (hk + 4u < n_hk) prefetch_w_l2<5u>(w_s, hk + 4u, lane);
-                ldw_half<5u>(w_s, hk, lane, w5);
-                tf_common::cp_wait<1>();
-                __syncthreads();
-                if (hk + 2u < n_hk) {
-                    issue_a_half<MS>(src_off, base, hk + 2u, tid, a_ring + ((hk + 2u) % kStages) * stage_elems, nb);
-                }
-                tf_common::cp_commit();
-                bc_half_w<5u, MS>(w5, lut, c64, st, src_lane, g, t, a_ring + (hk % kStages) * stage_elems, nb, b0);
-            }
-        } else {
-#pragma unroll 1
-            for (uint32_t h = 0u; h < 2u; ++h) {
-                const uint32_t hk = bc * 2u + h;
-                tf_common::cp_wait<1>();
-                __syncthreads();
-                if (hk + 2u < n_hk) {
-                    issue_a_half<MS>(src_off, base, hk + 2u, tid, a_ring + ((hk + 2u) % kStages) * stage_elems, nb);
-                }
-                tf_common::cp_commit();
-                if (hk + 4u < n_hk) prefetch_w_l2<BITS>(w_s, hk + 4u, lane);
-                if (hk + 1u < n_hk) ldw_half<BITS>(w_s, hk + 1u, lane, wn);
-                bc_half_w<BITS, MS>(wc, lut, c64, st, src_lane, g, t, a_ring + (hk % kStages) * stage_elems, nb, b0);
-                if (hk + 1u < n_hk) {
+            block2 = __ldg(reinterpret_cast<const uint4*>(w_s) + static_cast<uint64_t>(bc) * 32u + packed);
+        }
 #pragma unroll
-                    for (uint32_t i = 0u; i < BITS; ++i) wc[i] = wn[i];
-                }
+        for (uint32_t h = 0; h < 2; ++h) {
+            const uint32_t hk = bc * 2u + h;
+            uint32_t words[BITS];
+            if constexpr (BITS == 2u) {
+                words[0] = h ? block2.z : block2.x;
+                words[1] = h ? block2.w : block2.y;
+            } else {
+                if (hk + 4u < n_hk) prefetch_w_l2<BITS>(w_s, hk + 4u, lane);
+                ldw_half<BITS>(w_s, hk, packed, words);
             }
+            tf_common::cp_wait<0>();
+            __syncthreads();
+            if (hk + 1u < n_hk)
+                issue_a_half<MS>(src_off, base, hk + 1u, tid, a_ring + (1u - h) * stage_elems, nb);
+            tf_common::cp_commit();
+            bc_half_w<BITS, MS>(words, lut, c64, st, g, t, a_ring + h * stage_elems, nb, b0);
         }
         const float fsv = __half2float(__ldg(&sc0[bc]));
 #pragma unroll
@@ -277,7 +206,7 @@ __device__ __forceinline__ void kloop_v2(const uint32_t* __restrict__ w_s, const
 //     down_v2 (2/3/4/5b)= 24,576 +      0 + 4,608 = 29,184 B (28.5 KB)
 template <int MS, bool SMALL_LUT>
 __host__ __device__ constexpr uint32_t smem_bytes_v2(bool gate) {
-    constexpr uint32_t a_bytes = static_cast<uint32_t>(kStages) * MS * 16u * 64u * 2u;
+    constexpr uint32_t a_bytes = kArenaHalfs * sizeof(__half);
     const uint32_t g_bytes = gate ? static_cast<uint32_t>(MS) * 16u * 128u * 2u : 0u;
     constexpr uint32_t t_bytes = SMALL_LUT ? (256u * 4u + 64u * 8u) : (1024u * 4u + 64u * 8u);
     return a_bytes + g_bytes + t_bytes;
@@ -300,8 +229,12 @@ __device__ void gu_impl_v2(const uint32_t* __restrict__ W, const __half* __restr
                            const uint32_t* __restrict__ pair_src, const Tfq3Tile& tl, __half* __restrict__ act_rot,
                            uint32_t dims, uint32_t inter, uint32_t top_k, float lim, uint32_t act_mode,
                            unsigned char* smem) {
+    if constexpr (MS == 4 && SMALL_LUT) {
+        if (tl.nb <= 16u)
+            return gu_impl_v2<BITS, 1, SMALL_LUT>(W, scales, em, T, X_rot, pair_src, tl, act_rot, dims, inter, top_k, lim, act_mode, smem);
+    }
     __half* a_ring = reinterpret_cast<__half*>(smem);
-    __nv_bfloat16* gate = reinterpret_cast<__nv_bfloat16*>(a_ring + kStages * MS * 16 * 64);
+    __nv_bfloat16* gate = reinterpret_cast<__nv_bfloat16*>(a_ring + kArenaHalfs);
     uint32_t* lut = reinterpret_cast<uint32_t*>(gate + MS * 16 * 128);
     uint2* c64 = reinterpret_cast<uint2*>(lut + (SMALL_LUT ? 256 : 1024));
     float* f = reinterpret_cast<float*>(smem);  // 8,192 B epilogue slab overlaid on a_ring (24,576 B)
@@ -369,8 +302,12 @@ __device__ void down_impl_v2(const uint32_t* __restrict__ W, const __half* __res
                              const uint32_t* __restrict__ pair_src, const Tfq3Tile& tl, void* __restrict__ ey,
                              uint32_t dims, uint32_t inter, uint32_t top_k, uint32_t out_slot_stride,
                              uint32_t out_f32, unsigned char* smem) {
+    if constexpr (MS == 4 && SMALL_LUT) {
+        if (tl.nb <= 16u)
+            return down_impl_v2<BITS, 1, SMALL_LUT>(W, scales, em, T, act_rot, pair_src, tl, ey, dims, inter, top_k, out_slot_stride, out_f32, smem);
+    }
     __half* a_ring = reinterpret_cast<__half*>(smem);
-    uint32_t* lut = reinterpret_cast<uint32_t*>(a_ring + kStages * MS * 16 * 64);
+    uint32_t* lut = reinterpret_cast<uint32_t*>(a_ring + kArenaHalfs);
     uint2* c64 = reinterpret_cast<uint2*>(lut + (SMALL_LUT ? 256 : 1024));
     float* f = reinterpret_cast<float*>(smem);
     const uint32_t rb = blockIdx.x, r0 = rb * 128u, n_bc = inter >> 7, nb = tl.nb;

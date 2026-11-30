@@ -110,13 +110,28 @@ const MarkovGather = struct {
     }
 };
 
-/// The drafter pass's CUDA graphs (BatchDraftGraph), one a (streams, steps): every pointer it reads is a fixed
-/// buffer and every per-pass value (ids, positions, slots, the pick lists) is uploaded ahead of the replay.
+const max_result_bytes = max_streams * (max_block + 1) * @sizeOf(i64) + max_rows * @sizeOf(f32);
+const PassShape = struct {
+    streams: usize,
+    steps: usize,
+
+    fn tokenBytes(shape: PassShape) usize {
+        return shape.streams * (shape.steps + 1) * @sizeOf(i64);
+    }
+
+    fn bytes(shape: PassShape) usize {
+        return shape.tokenBytes() + shape.streams * shape.steps * @sizeOf(f32);
+    }
+};
+
+/// One model owns these graphs and their fixed drafter, chunk, pool and host result buffer.
+/// Variable taps, positions and ring slots are staged before replay of an absorb shape.
 pub const PassGraphs = struct {
     gpa: std.mem.Allocator,
     map: std.AutoHashMapUnmanaged(Key, cuda.graph.Exec) = .empty,
+    result: ?cuda.HostBuffer = null,
 
-    pub const Key = struct { streams: u32, steps: u32 };
+    pub const Key = union(enum) { pass: PassShape, absorb: usize };
 
     pub fn init(gpa: std.mem.Allocator) PassGraphs {
         return .{ .gpa = gpa };
@@ -126,6 +141,7 @@ pub const PassGraphs = struct {
         var it = g.map.valueIterator();
         while (it.next()) |x| x.deinit();
         g.map.deinit(g.gpa);
+        if (g.result) |*r| r.free();
         g.* = undefined;
     }
 
@@ -133,11 +149,20 @@ pub const PassGraphs = struct {
         return g.map.count();
     }
 
-    fn run(g: *PassGraphs, dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *const Pool, N: usize, steps: usize) !void {
-        const key: Key = .{ .streams = @intCast(N), .steps = @intCast(steps) };
+    fn hostResult(g: *PassGraphs, d: *const cuda.Driver) ![]align(16) u8 {
+        if (g.result == null) g.result = try cuda.HostBuffer.alloc(d, max_result_bytes);
+        return g.result.?.bytes;
+    }
+
+    fn run(g: *PassGraphs, dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *const Pool, key: Key) !void {
         if (g.map.getPtr(key)) |x| return x.launchOn(e.s);
+        try g.map.ensureUnusedCapacity(g.gpa, 1);
         try cuda.graph.beginCapture(e.s, .thread_local);
-        dr.body(e, ch, pool, N, steps, null) catch |err| {
+        const work = switch (key) {
+            .pass => |shape| dr.passBody(e, ch, pool, shape, null, g.result.?.bytes),
+            .absorb => |rows| dr.absorbBody(e, ch, pool, rows),
+        };
+        work catch |err| {
             if (cuda.graph.endCapture(e.s)) |got| {
                 var x = got;
                 x.deinit();
@@ -148,8 +173,8 @@ pub const PassGraphs = struct {
         defer graph.deinit();
         var exec = try graph.instantiate();
         errdefer exec.deinit();
-        try g.map.put(g.gpa, key, exec);
         try exec.launchOn(e.s);
+        g.map.putAssumeCapacity(key, exec);
     }
 };
 
@@ -212,7 +237,6 @@ pub const Drafter = struct {
     out: u64, // int64 [max_streams, n + 1]: each stream's last token, then its drafts
     // the confidence head
     conf_kernel: cuda.Function,
-    conf: u64, // fp32 [max_rows]
     // absorbs: the taps rows (one item's or the items' cat), main_proj's rows, main_x, each stage's wkv rows, the
     // keys' normed rows (kv_norm_rope's out, not read), positions and ring rows
     at: u64,
@@ -331,10 +355,9 @@ pub const Drafter = struct {
         };
         try prompt.fill(e, dr.msc.send, 0, max_streams * 4 * 4);
         dr.mg = try a.take(dr.mk.world * max_streams * 4 * 4);
-        dr.out = try a.take(max_streams * (max_block + 1) * 8);
+        dr.out = try a.take(max_result_bytes); // active token rows immediately followed by active fp32 confidences
         // the confidence head
         dr.conf_kernel = try e.ops.family.function("tf_dspark_conf_kernel");
-        dr.conf = try a.take(R * 4);
         // absorbs
         const ring = c.window + ring_extra;
         dr.at = try a.take(ring * dr.taps_w * 2);
@@ -343,8 +366,9 @@ pub const Drafter = struct {
         dr.ak = @splat(0);
         for (0..ds.blocks.len) |j| dr.ak[j] = try a.take(ring * hd * 2);
         dr.ao = try a.take(ring * hd * 2);
-        dr.apos = try a.take(ring * 8);
-        dr.arows = try a.take(ring * 8);
+        const ring_stride = std.mem.alignForward(usize, ring, 2);
+        dr.apos = try a.take((ring_stride + ring) * 8);
+        dr.arows = dr.apos + ring_stride * 8;
         return dr;
     }
 
@@ -379,24 +403,49 @@ pub const Drafter = struct {
     /// ring); the caller sets each slot's `absorbed` (eager: the kept length, known after sampling).
     pub fn absorbMany(dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *const Pool, items: []const Item) !void {
         var n: usize = 0;
-        var pos: [max_absorb]i64 = undefined;
-        var rows: [max_absorb]i64 = undefined;
         for (items) |it| {
-            if (it.slot >= pool.slots or n + it.n > max_absorb) return error.BadAbsorb;
-            try e.ops.copyRows(e.s, it.taps, dr.taps_w * 2, dr.at + n * dr.taps_w * 2, dr.taps_w * 2, dr.taps_w * 2, it.n);
-            for (0..it.n) |r| {
-                const p = it.start + r;
-                pos[n + r] = @intCast(p);
-                rows[n + r] = @intCast(it.slot * pool.ring + p % pool.ring);
-            }
+            if (it.slot >= pool.slots or it.n > max_absorb - n) return error.BadAbsorb;
             n += it.n;
         }
         if (n == 0) return;
-        try prompt.upload(e, dr.apos, &pos, n * 8);
-        try prompt.upload(e, dr.arows, &rows, n * 8);
+        if (n > pool.ring) return error.BadAbsorb;
+
+        // The AOT KV kernel can specialize both pointers as 16-byte aligned.
+        const row_offset = std.mem.alignForward(usize, n, 2);
+        var indices: [2 * max_absorb + 1]i64 = undefined;
+        indices[n] = 0; // padding for an odd row count
+        var at: usize = 0;
+        var span: usize = 0;
+        var source: u64 = 0;
+        const stride = dr.taps_w * 2;
+        for (items) |it| {
+            if (it.n == 0) continue;
+            if (at == 0 or it.taps != source + (at - span) * stride) {
+                if (at > span) try dr.copyTaps(e, source, span, at - span);
+                span = at;
+                source = it.taps;
+            }
+            for (it.start..it.start + it.n) |pos| {
+                indices[at] = @intCast(pos);
+                indices[row_offset + at] = @intCast(it.slot * pool.ring + pos % pool.ring);
+                at += 1;
+            }
+        }
+        try dr.copyTaps(e, source, span, at - span);
+        try prompt.upload(e, dr.apos, &indices, (row_offset + n) * 8);
+        if (dr.graphs) |g| return g.run(dr, e, ch, pool, .{ .absorb = n });
+        try dr.absorbBody(e, ch, pool, n);
+    }
+
+    fn copyTaps(dr: *Drafter, e: *const Engine, source: u64, row0: usize, rows: usize) !void {
+        const stride = dr.taps_w * 2;
+        try e.d.check(e.d.api.cuMemcpyDtoDAsync_v2(dr.at + row0 * stride, source, rows * stride, e.s.handle), "cuMemcpyDtoDAsync");
+    }
+
+    fn absorbBody(dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *const Pool, n: usize) !void {
         try dr.mainKeys(e, ch, dr.at, n);
         for (dr.ds.blocks, 0..) |lay, j| {
-            try tri_norm.kvNormRope(e.t, dr.ak[j], lay.kv_norm, e.plain.cos, e.plain.sin, dr.apos, pool.rings[j], pool.slots * pool.ring, dr.arows, e.c.eps, true, e.c.rope_dim, dr.ao, n, e.c.head_dim);
+            try tri_norm.kvNormRope(e.t, dr.ak[j], lay.kv_norm, e.plain.cos, e.plain.sin, dr.apos, pool.rings[j], pool.slots * pool.ring, dr.apos + std.mem.alignForward(usize, n, 2) * 8, e.c.eps, true, e.c.rope_dim, dr.ao, n, e.c.head_dim);
         }
     }
 
@@ -455,14 +504,20 @@ pub const Drafter = struct {
         var ho: [max_streams * (max_block + 1)]i64 = @splat(0);
         for (0..N) |i| ho[i * ts] = tokens[i];
         try prompt.upload(e, dr.out, &ho, N * ts * 8);
-        if (dr.graphs != null and probe == null) try dr.graphs.?.run(dr, e, ch, pool, N, steps) else try dr.body(e, ch, pool, N, steps, probe);
-        // one host read: the drafts and the confidences
+        const shape: PassShape = .{ .streams = N, .steps = steps };
+        // A captured copy needs a stable pinned destination until all graph execs are destroyed.
+        var eager: [max_result_bytes]u8 align(16) = undefined;
+        const host = if (dr.graphs) |g| try g.hostResult(e.d) else &eager;
+        if (dr.graphs != null and probe == null) {
+            try dr.graphs.?.run(dr, e, ch, pool, .{ .pass = shape });
+        } else {
+            try dr.passBody(e, ch, pool, shape, probe, host);
+        }
         try e.s.synchronize();
-        var hc: [max_streams * max_block]f32 = undefined;
-        try e.d.check(e.d.api.cuMemcpyDtoH_v2(&ho, dr.out, N * ts * 8), "cuMemcpyDtoH");
-        try e.d.check(e.d.api.cuMemcpyDtoH_v2(&hc, dr.conf, N * steps * 4), "cuMemcpyDtoH");
+        const ids = std.mem.bytesAsSlice(i64, host[0..shape.tokenBytes()]);
+        const hc = std.mem.bytesAsSlice(f32, host[shape.tokenBytes()..shape.bytes()]);
         for (0..N) |i| for (0..steps) |j| {
-            dr.drafts[i][j] = ho[i * ts + 1 + j];
+            dr.drafts[i][j] = ids[i * ts + 1 + j];
             dr.confs[i][j] = hc[i * steps + j];
         };
         dr.streams = N;
@@ -471,7 +526,9 @@ pub const Drafter = struct {
 
     /// The pass's device work for N streams of `steps` drafts, from the rows' embeddings to the confidence head (its
     /// inputs uploaded: the index rows, the pick lists, the Markov loop's first column): what a pass graph captures.
-    fn body(dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *const Pool, N: usize, steps: usize, probe: ?Probe) !void {
+    fn passBody(dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *const Pool, shape: PassShape, probe: ?Probe, host: []u8) !void {
+        const N = shape.streams;
+        const steps = shape.steps;
         const c = e.c;
         const t = e.t;
         const n = dr.n;
@@ -518,12 +575,13 @@ pub const Drafter = struct {
         try dr.mk.steps(t, dr.local, dr.out, ts, N, n, steps, dr.msc, .{ .ctx = &g, .run = MarkovGather.run });
         try Probe.check(probe, .markov, S, dr.out);
         var args: cuda.Args = .{};
-        for ([_]u64{ dr.xc, dr.ds.markov_embed, dr.out, dr.ds.conf, dr.conf }) |ptr| args.add(ptr);
+        for ([_]u64{ dr.xc, dr.ds.markov_embed, dr.out, dr.ds.conf, dr.out + shape.tokenBytes() }) |ptr| args.add(ptr);
         for ([_]usize{ d, c.markov_rank, c.vocab, n, steps }) |v| args.add(@as(c_int, @intCast(v)));
         try cuda.launch.launch(dr.conf_kernel, .{
             .grid = .{ .x = @intCast(steps), .y = @intCast(N) },
             .block = .{ .x = 256 },
         }, e.s, &args);
+        try e.d.check(e.d.api.cuMemcpyDtoHAsync_v2(host.ptr, dr.out, shape.bytes(), e.s.handle), "cuMemcpyDtoHAsync");
     }
 
     /// pre_mix of _stages_fused: hc_pre2 of the streams h with the pending gathered partials posted in (into the spare

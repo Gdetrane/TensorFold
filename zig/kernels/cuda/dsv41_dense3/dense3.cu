@@ -1,6 +1,7 @@
 // TensorFold v1.3.7 dense3/lin2 weight walk on dsv41's served GArgs and fused epilogues.
 #include "grouped.cuh"
 #include "lanes.cuh"
+#include <cooperative_groups.h>
 
 namespace {
 using namespace dense3;
@@ -27,9 +28,9 @@ __device__ __forceinline__ void pack(uint32_t* words) {
 }
 
 // Keep the served split-K indexing, rounding, both folded outputs and discard behavior.
-template<int WK>
+template<int WK, bool Cluster>
 __device__ __forceinline__ void reduce(const GArgs& args, const GLayer& L, const float (&acc)[8][2][4],
-                                       int pass, int nb, int split) {
+                                       int pass, int nb, int split, float* part) {
     extern __shared__ __align__(16) float red[];
     __shared__ int last;
     const int M = args.M, RH = min(M, 8), m0 = 16 * pass, R = min(16, M-m0);
@@ -56,7 +57,7 @@ __device__ __forceinline__ void reduce(const GArgs& args, const GLayer& L, const
         }
         __syncthreads();
 
-        if (SK == 1) {
+        if (!Cluster && SK == 1) {
             for (int r = warp; r < rn; r += WK) {
                 float v[4];
                 const float4 u = *reinterpret_cast<const float4*>(red + r * 128 + 4 * lane);
@@ -80,11 +81,14 @@ __device__ __forceinline__ void reduce(const GArgs& args, const GLayer& L, const
                     const float4 q = *reinterpret_cast<const float4*>(red + (w * RH + r) * 128 + c);
                     s.x += q.x; s.y += q.y; s.z += q.z; s.w += q.w;
                 }
-                *reinterpret_cast<float4*>(Z + ((size_t)split * M + m0 + rlo + r) * N + col0 + c) = s;
+                if constexpr (Cluster)
+                    *reinterpret_cast<float4*>(part + (rlo + r) * 128 + c) = s;
+                else
+                    *reinterpret_cast<float4*>(Z + ((size_t)split * M + m0 + rlo + r) * N + col0 + c) = s;
             }
         }
     }
-    if (SK > 1) {
+    if (!Cluster && SK > 1) {
         __threadfence();
         __syncthreads();
         if (threadIdx.x == 0) last = atomicAdd(counters + pass * NB + nb, 1) == SK - 1;
@@ -120,10 +124,34 @@ __device__ __forceinline__ void reduce(const GArgs& args, const GLayer& L, const
             if (threadIdx.x == 0) counters[pass * NB + nb] = 0;   // every program of the block has arrived
         }
     }
-    __syncthreads();                             // red is reused in the next pass
+    if constexpr (!Cluster) __syncthreads();     // clustered passes synchronize before reusing shared memory
 }
 
-template<int K2, int WK, int Tiles, bool Lanes>
+#if __CUDA_ARCH__ >= 900
+template<int WK>
+__device__ __forceinline__ void finish_cluster(const GLayer& l, float* part, int rows, int row0, int nb, int split) {
+    auto cluster = cooperative_groups::this_cluster();
+    const int lane = threadIdx.x % 32, col0 = 128 * nb;
+    cluster.sync();
+    for (int r = split * WK + int(threadIdx.x / 32); r < rows; r += l.SK * WK) {
+        auto* vec = reinterpret_cast<float4*>(part + r * 128) + lane;
+        float4 sum = *cluster.map_shared_rank(vec, 0);
+        for (int q = 1; q < l.SK; ++q) {
+            const float4 v = *cluster.map_shared_rank(vec, q);
+            sum.x += v.x; sum.y += v.y; sum.z += v.z; sum.w += v.w;
+        }
+        float v[4] = {sum.x, sum.y, sum.z, sum.w};
+        const size_t row = row0 + r;
+        finish(v, lane, l.svh, l.bias, col0 + 4 * lane);
+        if (l.rcos) rope_out(l, v, l.y_dtype, lane, row, col0);
+        store4(l.y, l.y_dtype, row * l.ldy + col0 + 4 * lane, v);
+        if (l.rsuh) rot_out(l, v, l.y_dtype, lane, row, col0);
+    }
+    cluster.sync(); // peers must finish reading before reuse or CTA exit
+}
+#endif
+
+template<int K2, int WK, int Tiles, bool Lanes, bool Cluster = false>
 __device__ __forceinline__ void project(const GArgs& args) {
     int li = 0;
 #pragma unroll
@@ -131,7 +159,8 @@ __device__ __forceinline__ void project(const GArgs& args) {
         if (i < args.n && (int)blockIdx.x >= args.l[i].first) li = i;
     const GLayer& l = args.l[li];
     const int nb_count = l.N / 128, block = (int)blockIdx.x - l.first;
-    const int nb = block % nb_count, split = block / nb_count;
+    const int nb = Cluster ? block / l.SK : block % nb_count;
+    const int split = Cluster ? block % l.SK : block / nb_count;
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const int steps = l.K / 16 / l.SK / WK, kt0 = (split * WK + warp) * steps;
     const uint32_t* base = l.T + nb * l.stride_nb + kt0 * l.stride_k;
@@ -214,8 +243,17 @@ __device__ __forceinline__ void project(const GArgs& args) {
             int out_layer = li;
             if constexpr (Tiles == 1 && WK == 4)
                 asm volatile("mov.b32 %0, %1;" : "=r"(out_layer) : "r"(li) : "memory");
-            reduce<WK>(args, args.l[out_layer], acc[u], pass + u, nb, split);
+            extern __shared__ __align__(16) float red[];
+            float* part = Cluster ? red + (WK * min(args.M, 8) + 16 * u) * 128 : nullptr;
+            reduce<WK, Cluster>(args, args.l[out_layer], acc[u], pass + u, nb, split, part);
         }
+#if __CUDA_ARCH__ >= 900
+        if constexpr (Cluster) {
+            extern __shared__ __align__(16) float red[];
+            finish_cluster<WK>(l, red + WK * min(args.M, 8) * 128,
+                               min(args.M - 16 * pass, 16 * Tiles), 16 * pass, nb, split);
+        }
+#endif
     }
 }
 }  // namespace
@@ -249,3 +287,31 @@ STRIPS(3)
 STRIPS(5)
 STRIPS(7)
 STRIPS(14)
+
+// plan() produces split-K only at WK=4. A launch supplies the cluster dimension
+// dynamically so the same kernel serves SK=2, 4 and 8.
+#if __CUDA_ARCH__ >= 900
+#define CLUSTER(NAME, K, T, L, B) \
+    extern "C" __global__ void __launch_bounds__(128, B) NAME##_##K(const __grid_constant__ GArgs args) { \
+        project<K, 4, T, L, true>(args); \
+    }
+#define CLUSTER_LANES(K) CLUSTER(lanesc, K, 1, true, 3) CLUSTER(lanes2c, K, 2, true, 2)
+#define CLUSTER_STRIPS(K) CLUSTER(stripsc, K, 1, false, 3) CLUSTER(strips2c, K, 2, false, 2)
+CLUSTER_LANES(4)
+CLUSTER_LANES(6)
+CLUSTER_LANES(8)
+CLUSTER_LANES(10)
+CLUSTER_LANES(12)
+CLUSTER_LANES(16)
+CLUSTER_STRIPS(2)
+CLUSTER_STRIPS(3)
+CLUSTER_STRIPS(4)
+CLUSTER_STRIPS(5)
+CLUSTER_STRIPS(6)
+CLUSTER_STRIPS(7)
+CLUSTER_STRIPS(8)
+CLUSTER_STRIPS(10)
+CLUSTER_STRIPS(12)
+CLUSTER_STRIPS(14)
+CLUSTER_STRIPS(16)
+#endif

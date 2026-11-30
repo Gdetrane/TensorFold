@@ -155,8 +155,8 @@ static void boundary(Images &images, Streams &s, Args a, bool reference, bool si
     const bool pf = r >= 256;
     auto &k = images.kernels;
     if (!reference) {
-        const unsigned bm = pf ? 4 : r >= 8 ? 2 : 1;
-        k.at(pf ? "prefill_kernel" : "boundary_kernel").run(s.main, {pf ? 40u : 40 + 8 * bm, (r + bm - 1) / bm}, a);
+        const unsigned bm = pf ? 8 : r >= 8 ? 2 : 1;
+        k.at(pf ? "prefill_kernel" : "boundary_kernel").run(s.main, {pf ? 48u : 40 + 8 * bm, (r + bm - 1) / bm}, a);
         if (a.defer_coef) {
             s.start_side();
             k.at("coef_kernel").run(s.side, r, a);
@@ -269,7 +269,7 @@ static unsigned cell(Images &images, Streams &streams, int r, bool post, bool ta
     a.base = b.make<float>(24, 7);
     Args ref = a;
     const int tap_count = r * a.ts + 2 * D;
-    const int counters = 3 * (r >= 256 ? (r + 3) / 4 : r);
+    const int counters = 3 * (r >= 256 ? (r + 7) / 8 : r);
     for (auto *p : {&a, &ref}) {
         p->xout = b.make<bf16>(r * 4 * D);
         p->out = b.make<bf16>(r * D);
@@ -314,20 +314,23 @@ static unsigned cell(Images &images, Streams &streams, int r, bool post, bool ta
                 baseline.timed(streams.main, 32);
             } while (std::chrono::steady_clock::now() < until);
         }
+        const int reps = r >= 256 ? 3 : 32;
         std::vector<float> us, ref_us, side_us;
         for (int i = 0; i < 11; ++i) {
             if (i % 2 == 0)
-                us.push_back(candidate.timed(streams.main, 32));
-            ref_us.push_back(baseline.timed(streams.main, 32));
-            side_us.push_back(side_baseline.timed(streams.main, 32));
+                us.push_back(candidate.timed(streams.main, reps));
+            ref_us.push_back(baseline.timed(streams.main, reps));
+            if (r < 256)
+                side_us.push_back(side_baseline.timed(streams.main, reps));
             if (i % 2)
-                us.push_back(candidate.timed(streams.main, 32));
+                us.push_back(candidate.timed(streams.main, reps));
         }
         std::sort(us.begin(), us.end());
         std::sort(ref_us.begin(), ref_us.end());
         std::sort(side_us.begin(), side_us.end());
-        printf(" fused_us=%.3f triton_us=%.3f triton_side_us=%.3f speedup=%.3f side_speedup=%.3f", us[5], ref_us[5],
-               side_us[5], ref_us[5] / us[5], side_us[5] / us[5]);
+        printf(" fused_us=%.3f triton_us=%.3f speedup=%.3f", us[5], ref_us[5], ref_us[5] / us[5]);
+        if (!side_us.empty())
+            printf(" triton_side_us=%.3f side_speedup=%.3f", side_us[5], side_us[5] / us[5]);
     }
     puts("");
     fflush(stdout);
@@ -363,7 +366,8 @@ int main(int argc, char **argv) {
                         continue;
                     failed += cell(im, streams, r, post, tap, defer,
                                    !check_only && post &&
-                                       (r == 1 || r == 2 || r == 4 || r == 6 || r == 8 || r == 12 || r == 16)) != 0;
+                                       (r == 1 || r == 2 || r == 4 || r == 6 || r == 8 || r == 12 || r == 16 ||
+                                        r == 256 || r == 512 || r == 2048)) != 0;
                     ++cells;
                 }
     printf("%u/%u cells passed\n", cells - failed, cells);

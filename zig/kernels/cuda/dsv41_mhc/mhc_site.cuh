@@ -5,7 +5,7 @@
 #include "common/cp_async.cuh"
 #include <cuda/atomic>
 
-constexpr int PF_ROWS = 4;
+constexpr int PF_ROWS = 8;
 constexpr int WARPS = NT / 32;
 
 __device__ __forceinline__ void stage_weights(float4 *tile, const float *fn, int group, int b) {
@@ -17,7 +17,8 @@ __device__ __forceinline__ void stage_weights(float4 *tile, const float *fn, int
 }
 
 template <int BM, bool PF> __device__ __forceinline__ void mix_partial(const Args &a, int b, int r0) {
-    __shared__ __align__(16) float vals[BM][KB];
+    using Value = typename std::conditional<PF, bf16, float>::type;
+    __shared__ __align__(16) Value vals[BM][KB];
     __shared__ float sq[BM][2];
     __shared__ float4 weights[PF ? 2 : 1][PF ? WARPS * KB / 4 : 1];
     const int s = b / 10, t = threadIdx.x;
@@ -36,8 +37,6 @@ template <int BM, bool PF> __device__ __forceinline__ void mix_partial(const Arg
                 const float *m = a.comb + r * 16 + s;
                 const float mix = dot4(xr[0], xr[D], xr[2 * D], xr[3 * D], make_float4(m[0], m[4], m[8], m[12]));
                 bf16 y = __float2bfloat16_rn(__fmaf_rn(a.post[r * 4 + s], br, mix));
-                if constexpr (PF)
-                    a.xout[(r * 4 + s) * D + d] = y;
                 val = y;
             } else {
                 val = xr[s * D];
@@ -88,7 +87,7 @@ template <int BM, bool PF> __device__ __forceinline__ void mix_partial(const Arg
                 const float4 w = weights[group % 2][warp * (KB / 4) + j / 4];
 #pragma unroll
                 for (int rl = 0; rl < BM; ++rl) {
-                    const float *v = vals[rl] + j;
+                    const auto *v = vals[rl] + j;
                     total[rl] = __fadd_rn(total[rl], warp_sum(dot4(v[0], v[1], v[2], v[3], w)));
                 }
             }

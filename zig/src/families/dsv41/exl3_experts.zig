@@ -53,6 +53,7 @@ pub fn memberStride(r: usize) usize {
 
 pub const Kernels = struct {
     base: cuda.Module,
+    pf: ?struct { module: cuda.Module, gu: cuda.Function, down: cuda.Function } = null,
     loads: ?struct { module: cuda.Module, funcs: [2]cuda.Function, blocks: [2]u32 } = null,
     cb: cuda.Module,
     group_count: cuda.Function,
@@ -132,7 +133,14 @@ pub const Kernels = struct {
         k.loads = .{ .module = module, .funcs = funcs, .blocks = blocks };
     }
 
+    pub fn loadPrompt(k: *Kernels, image: []const u8) !void {
+        var module = try cuda.Module.load(k.base.d, image);
+        errdefer module.unload();
+        k.pf = .{ .module = module, .gu = try module.function("dsv41_x3pf_gu"), .down = try module.function("dsv41_x3pf_down") };
+    }
+
     pub fn unload(k: *Kernels) void {
+        if (k.pf) |*pf| pf.module.unload();
         if (k.loads) |*loads| loads.module.unload();
         k.base.unload();
         k.cb.unload();
@@ -218,16 +226,21 @@ pub fn prompt(k: *const Kernels, s: cuda.Stream, ex: weights.Experts, sc: Scratc
     // the served fast path: mma for gate / up (K chains a multiple of MMA_KB), grouped_rows for down
     const chain_gu = (d / 16) / (cgu[1] * cgu[2]);
     if ((d / 16) % (cgu[1] * cgu[2]) != 0 or chain_gu % 4 != 0) return error.UnsupportedShape;
+    // Only the Flash target EXL3 group (including its shared slot). TFQ3's
+    // shared-only group and the drafter keep their original implementations.
+    const use_pf = k.pf != null and e == 385 and slots == 7 and d == 5120 and
+        (i == 1152 or i == 2304) and ex.down_k == i and ex.down_n == d and ex.k2_gu[0] >= 2 and ex.k2_gu[1] <= 12 and
+        ex.k2_d[0] >= 2 and ex.k2_d[1] <= 12;
     const chain_d = (i / 16) / (cd[1] * cd[2]);
-    if ((i / 16) % (cd[1] * cd[2]) == 0 and chain_d % 4 == 0) return error.UnsupportedShape; // down would take mma
+    if (!use_pf and (i / 16) % (cd[1] * cd[2]) == 0 and chain_d % 4 == 0) return error.UnsupportedShape; // down would take mma
     if (cd[2] != 1) return error.UnsupportedShape;
     const p = r * slots;
     const maxu = @min(p, e);
     const maxm = memberStride(r);
     const n_gu = listLen(p, maxu, mma_rows_gu);
     const n_d = listLen(p, maxu, rows_rows_d);
-    const mma = k.mma[range(ex.k2_gu[0], ex.k2_gu[1])] orelse return error.MissingKernel;
-    const down = k.rows[range(ex.k2_d[0], ex.k2_d[1])] orelse return error.MissingKernel;
+    const mma = if (use_pf) k.pf.?.gu else k.mma[range(ex.k2_gu[0], ex.k2_gu[1])] orelse return error.MissingKernel;
+    const down = if (use_pf) k.pf.?.down else k.rows[range(ex.k2_d[0], ex.k2_d[1])] orelse return error.MissingKernel;
 
     var a: cuda.Args = .{};
     a.add(pick);
@@ -264,7 +277,8 @@ pub fn prompt(k: *const Kernels, s: cuda.Stream, ex: weights.Experts, sc: Scratc
     for ([_]u64{ sc.xg, sc.xu, ex.gate_ptr, ex.up_ptr, ex.gate_k2, ex.up_k2, sc.ids, sc.count, sc.members, sc.z }) |v| a.add(v);
     for ([_]usize{ d, i, p, cgu[2], cgu[1], maxm, slots, n_gu }) |v| i32a(&a, v);
     a.add(sc.work_gu);
-    if (n_gu > 0) try launch(mma, s, .{ 1, i / mma_cols, n_gu * 2 }, 256, &a);
+    // x3pf splits the list's 64 members into two 32-row CTAs.
+    if (n_gu > 0) try launch(mma, s, .{ if (use_pf) 2 else 1, i / mma_cols, n_gu * 2 }, if (use_pf) 128 else 256, &a);
 
     a = .{};
     for ([_]u64{ sc.z, pick, ex.svh_g, ex.svh_u, ex.suh_d, sc.xd }) |v| a.add(v);
@@ -278,7 +292,7 @@ pub fn prompt(k: *const Kernels, s: cuda.Stream, ex: weights.Experts, sc: Scratc
     for ([_]u64{ sc.xd, sc.xd, ex.down_ptr, ex.down_ptr, ex.down_k2, ex.down_k2, sc.ids, sc.count, sc.members, sc.z }) |v| a.add(v);
     for ([_]usize{ i, d, p, 1, maxm, slots, n_d }) |v| i32a(&a, v);
     a.add(sc.work_d);
-    if (n_d > 0) try launch(down, s, .{ 1, d / 128, n_d }, 4 * 32, &a);
+    if (n_d > 0) try launch(down, s, .{ 1, d / @as(usize, if (use_pf) 64 else 128), n_d }, 4 * 32, &a);
 
     a = .{};
     for ([_]u64{ sc.z, pick, ex.svh_d, sc.no_y, wts, 0, out }) |v| a.add(v);

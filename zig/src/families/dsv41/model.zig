@@ -376,6 +376,9 @@ pub const Model = struct {
                 try readKit(a, io, o.kit_dir, "dsv41_x3ld.fatbin");
             try m.exk.loadExpertLoads(ctx, img);
         }
+        if (o.world == 2 and std.mem.eql(u8, envOf("TF_DS_X3PF") orelse "0", "1")) {
+            try m.exk.loadPrompt(try optionalImage(a, io, o.kit_dir, "TF_DS_X3PF_FATBIN", "dsv41_x3pf.fatbin"));
+        }
         m.router = if (router_cuda.fits(c.hidden, c.experts, c.top_k) and std.mem.eql(u8, envOf("TF_DS_ROUTER_CUDA") orelse "0", "1"))
             try router_cuda.Router.load(d, try optionalImage(a, io, o.kit_dir, "TF_DS_ROUTER_FATBIN", "dsv41_router_gemv.fatbin"))
         else

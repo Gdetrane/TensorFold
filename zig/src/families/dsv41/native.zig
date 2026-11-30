@@ -10,6 +10,8 @@
 //!   TF_DS_ENGRAM, TF_DS_TOKEN_MAP               the Engram tables and the compressed token map
 //!   TF_DS_ARENA_GIB                             a first block of device memory for the buffers (unset: they take what
 //!                                               they need, the pool's caches by the context)
+//!   TF_DS_R23_CURVE=1                           use the GB10 r23b verify curve unless TF_DS_ROUND_MS is supplied
+//!   TF_DS_DRAFT_MS                              fixed milliseconds per batched DSpark pass
 //!   TF_DS_ROUND_MS                              the lane core's round costs by rows (ms, comma separated; the
 //!                                               served ROUND_MS unless set: a four-node lane's rounds cost less)
 //!   TF_DS_ROUND_ROWS, TF_DS_STREAMS             a round's rows at most (16; the four-node lane's 48) and the pool's
@@ -242,7 +244,6 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
         .window_rows = if (getenv(rows_mod.window_env)) |v| rows_mod.parseWindow(v) catch return error.BadPromptWindowRows else rows_mod.default_window,
         .gemm_rows = if (getenv(rows_mod.gemm_env)) |v| rows_mod.parseGemm(v) catch return error.BadPromptGemmRows else rows_mod.default_gemm,
         .plain_rows = if (getenv("TF_DS_PLAIN_ROWS")) |v| std.fmt.parseInt(usize, v, 10) catch return error.BadPlainRows else round.default_rows,
-        .round_ms = if (getenv("TF_DS_ROUND_MS")) |v| lanes_mod.parseMs(std.heap.page_allocator, v) catch return error.BadRoundMs else null,
         .streams = if (getenv("TF_DS_STREAMS")) |v| std.fmt.parseInt(usize, v, 10) catch return error.BadStreams else model.max_streams_default,
     };
     st.m = try model.Model.open(gpa, io, ctx, mo);
@@ -655,6 +656,9 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.BadPromptWindowRows => rows_mod.window_hint,
         error.BadPromptGemmRows => rows_mod.gemm_hint,
         error.PromptRowsMismatch => "TF_DS_PROMPT_WINDOW_ROWS / TF_DS_PROMPT_GEMM_ROWS: the ranks run different prompt paths; set them alike on every rank (tf-dsv41-lanes reads them too)",
+        error.BadR23Curve => "TF_DS_R23_CURVE accepts 0 or 1",
+        error.BadRoundMs => "TF_DS_ROUND_MS needs positive finite milliseconds per verify width",
+        error.BadDraftMs => "TF_DS_DRAFT_MS needs finite nonnegative milliseconds per draft pass",
         error.BadRoundRows => "TF_DS_ROUND_ROWS: a round's rows at most, 16 .. 48",
         error.BadGraphCap => "TF_DS_GRAPH_CAP: the captured CUDA graphs kept at most, a count (0: all)",
         error.BadPlainRows => "TF_DS_PLAIN_ROWS: the rows a mixed pack's plain linear runs over, 0 (the round's own) or a count up to TF_DS_ROUND_ROWS",

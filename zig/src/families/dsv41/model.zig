@@ -94,7 +94,7 @@ pub const Model = struct {
     streams: usize, // the pool's streams (Options.streams)
     window_rows: usize, // Options.window_rows
     gemm_rows: usize, // Options.gemm_rows
-    round_ms: []const f64, // the lane core's round costs by rows (Options.round_ms, else draft.round_ms)
+    draft_costs: draft.Costs,
     pool_cap: usize,
     cache_dir: std.Io.Dir,
     cache_file: std.Io.File,
@@ -205,8 +205,7 @@ pub const Model = struct {
         if (!prompt_rows.validGemm(o.gemm_rows)) return error.BadPromptGemmRows;
         m.window_rows = o.window_rows;
         m.gemm_rows = o.gemm_rows;
-        m.round_ms = o.round_ms orelse &draft.round_ms;
-        if (m.round_ms.len == 0) return error.BadRoundMs;
+        m.draft_costs = try draft.Costs.fromEnv(a, o.round_ms);
         m.pool_cap = o.pool; // (agree, below, compares it with the other rank's)
         m.fill_slot = 0;
         m.prof = false;

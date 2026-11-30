@@ -670,6 +670,7 @@ fn runRounds(run: *Run, eng: *const prompt.Engine, ch: *prompt.Chunk, caches: *c
     const w_out = run.out;
     const c = eng.c;
     const vocab = vocabOf(eng);
+    const costs = try draft_mod.Costs.fromEnv(a, null);
     const R_max = round_mod.default_rows; // the recordings' round bound
     var rd = try round_mod.Round.init(eng, arena, a, ch.max_comp);
     if (side_on) try rd.useSide(eng);
@@ -772,7 +773,7 @@ fn runRounds(run: *Run, eng: *const prompt.Engine, ch: *prompt.Chunk, caches: *c
             };
             const emitted: usize = @intCast(pos[0] - @as(i64, @intCast(prompt_len)) + 1);
             const cap_k = @min(draft_mod.depth(1, most, R_max), drafts -| emitted);
-            const kk = draft_mod.chooseK(dr.confs[0][0..steps], @min(cap_k, steps), 1, most, R_max);
+            const kk = draft_mod.chooseK(costs, dr.confs[0][0..steps], @min(cap_k, steps), 1, most, R_max);
             var window_ok = kk + 1 == ids.len;
             if (window_ok) for (1..ids.len) |j| {
                 if (ids[j] != dr.drafts[0][j - 1]) window_ok = false;
@@ -1086,6 +1087,7 @@ fn runDrafted(run: *Run, eng: *const prompt.Engine, ch: *prompt.Chunk, caches: *
     const c = eng.c;
     const pts = fx.points;
     const vocab = vocabOf(eng);
+    const costs = try draft_mod.Costs.fromEnv(a, null);
     const R_max = round_mod.default_rows; // the recordings' round bound
     const most = 5; // the engine's drafts (--mtp-drafts 5)
     var rd = try round_mod.Round.init(eng, arena, a, ch.max_comp);
@@ -1258,7 +1260,7 @@ fn runDrafted(run: *Run, eng: *const prompt.Engine, ch: *prompt.Chunk, caches: *
                     try w_out.flush();
                     return false;
                 }
-                const kk = draft_mod.chooseK(dr.confs[di][0..steps], @min(st.want, steps), nl, most, R_max);
+                const kk = draft_mod.chooseK(costs, dr.confs[di][0..steps], @min(st.want, steps), nl, most, R_max);
                 for (0..kk) |jj| st.win[1 + jj] = dr.drafts[di][jj];
                 st.n = 1 + kk;
                 di += 1;

@@ -765,7 +765,7 @@ pub const Drafter = struct {
     probe: ?Probe = null,
 
     pub fn init(gpa: std.mem.Allocator, e: *const Engine, a: *prompt.Arena, cfg: C, w: weights.DFlyWeights, slots: usize, early_exit: EarlyExit, jacobi_k: u8, fuse_step: bool, parallel_1pass: bool, moe_image: []const u8, attn_image: []const u8, w8_image: ?[]const u8) !Drafter {
-        comptime std.debug.assert(draft.max_streams * steps_max <= 32);
+        if (parallel_1pass and slots * steps_max > 32) return error.BadDraftPass;
         var k = try mx.Kernels.load(e.d, moe_image, attn_image, w8_image);
         errdefer k.unload();
         var log: [2048]u8 = undefined;

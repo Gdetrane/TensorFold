@@ -44,6 +44,8 @@ const Window = struct {
 
 pub const Target = struct {
     // A slot's snapshot is one contiguous hidden row followed by its three pick lists.
+    // Suffix fill (TF_DS_FILL_LANES) may extend a verified linear window beyond `block` up to `round.max_rows`.
+    pub const max_window: usize = round.max_rows;
     data: u64,
     slots: usize,
     previous: u64,
@@ -54,7 +56,7 @@ pub const Target = struct {
     pub fn init(e: *const prompt.Engine, arena: *prompt.Arena, slots: usize) !Target {
         const data = try arena.take(slots * snapshot_bytes);
         try prompt.fill(e, data, 0, slots * snapshot_bytes);
-        return .{ .data = data, .slots = slots, .previous = try arena.take(slots * block * snapshot_bytes) };
+        return .{ .data = data, .slots = slots, .previous = try arena.take(slots * max_window * snapshot_bytes) };
     }
 
     pub fn hiddenRow(t: *const Target, slot: usize) u64 {
@@ -81,7 +83,7 @@ pub const Target = struct {
     pub fn beforeVerify(t: *Target, e: *const prompt.Engine, rd: *const round.Round, replacing: []const i64) !void {
         for (&t.windows, 0..) |*w, s| {
             if (w.count == 0 or w.saved or std.mem.indexOfScalar(i64, replacing, @intCast(s)) != null) continue;
-            for (0..w.count) |i| try copyRow(e, rd, t.previous + (s * block + i) * snapshot_bytes, w.row + i);
+            for (0..w.count) |i| try copyRow(e, rd, t.previous + (s * max_window + i) * snapshot_bytes, w.row + i);
             w.saved = true;
         }
     }
@@ -93,7 +95,7 @@ pub const Target = struct {
         if (wins.len != drafting.len or slots.len != rows.pos.len or bases.len != rows.pos.len) return error.BadRound;
         var seen: [draft.max_streams]bool = @splat(false);
         for (wins, drafting) |w, active| {
-            if (w.n == 0 or w.n > block or w.row > slots.len or w.n > slots.len - w.row) return error.BadDFlyWindow;
+            if (w.n == 0 or w.n > max_window or w.row > slots.len or w.n > slots.len - w.row) return error.BadDFlyWindow;
             const slot = std.math.cast(usize, slots[w.row]) orelse return error.BadSlot;
             if (slot >= t.slots or seen[slot] or bases[w.row] < 0 or rows.pos[w.row] < 0) return error.BadDFlyWindow;
             for (w.row..w.row + w.n, 0..) |r, i| {
@@ -109,7 +111,7 @@ pub const Target = struct {
         if (s >= t.slots or anchor <= 0) return error.MissingDFlyAnchor;
         const w = t.windows[s];
         if (w.offset(anchor)) |i| {
-            if (w.saved) try copy(e, t.hiddenRow(s), t.previous + (s * block + i) * snapshot_bytes, snapshot_bytes) else try copyRow(e, rd, t.hiddenRow(s), w.row + i);
+            if (w.saved) try copy(e, t.hiddenRow(s), t.previous + (s * max_window + i) * snapshot_bytes, snapshot_bytes) else try copyRow(e, rd, t.hiddenRow(s), w.row + i);
             t.pos[s] = anchor - 1;
             t.windows[s] = .{};
         }

@@ -3,7 +3,7 @@
 From dsv41_exl3_opt, with the parity and dense3 kernels built for the local GPU:
   nvcc -arch=sm_75 -O3 -std=c++17 parity.cu -o /tmp/pfd-parity
   nvcc -arch=sm_75 -O3 -std=c++17 --fatbin ../dsv41_dense3/dense3.cu -o /tmp/dense3-sm75.fatbin
-  uv run --no-project -p 3.12 check_lanes.py /tmp/pfd-parity /tmp/dense3-sm75.fatbin EAQ_SHARD_DIR
+  uv run --no-project -p 3.12 check_lanes.py /tmp/pfd-parity /tmp/dense3-sm75.fatbin EAQ_SHARD_DIR [V2.fatbin]
 """
 
 import json
@@ -46,9 +46,10 @@ def eaq_strips(shard, name, k, n):
         return w16 // 8, data
 
 
-def main(parity, dense3, shards):
+def main(parity, dense3, shards, candidate=None):
     def check(k2, k, n, data=None):
-        args = [parity, dense3, k2, k, n, "stdin" if data is not None else "random", *ROWS]
+        image = ["--v2", candidate] if candidate else []
+        args = [parity, dense3, k2, k, n, "stdin" if data is not None else "random", *image, *ROWS]
         subprocess.run(list(map(str, args)), input=data, check=True)
 
     real = [(1, "layers.0.attn." + name, k, n) for name, (k, n) in SHAPES.items() if name != "head"]

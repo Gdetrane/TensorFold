@@ -1,13 +1,15 @@
 """Build the standalone RTX comparison with the served EXL3 CUDA sources.
 
-uv run --no-project -p 3.12 check_x3pf.py FORK/src/tensorfold/cuda/exl3 OUT_DIR
+uv run --no-project -p 3.12 check_x3pf.py FORK/src/tensorfold/cuda/exl3 OUT_DIR [V1.fatbin V2.fatbin]
 """
 import subprocess
 import sys
 from pathlib import Path
 
 
-def main(reference, output):
+def main(reference, output, *images):
+    if len(images) not in (0, 2):
+        raise ValueError("pass both v1 and v2 fatbins for paired timing")
     here = Path(__file__).resolve().parent
     output = Path(output).resolve()
     output.mkdir(parents=True, exist_ok=True)
@@ -31,7 +33,7 @@ template <int N> __device__ __forceinline__ void cp_async_wait() { tf_common::cp
     binary = output / "check_x3pf"
     subprocess.run(["nvcc", "-O3", "-std=c++17", "-arch=sm_75", "-I", str(output),
                     str(here / "check_x3pf.cu"), "-o", str(binary)], check=True)
-    subprocess.run([binary], check=True)
+    subprocess.run([binary, *images], check=True)
 
 
 if __name__ == "__main__":

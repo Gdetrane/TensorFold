@@ -152,9 +152,14 @@ struct Streams {
 
 static void boundary(Images &images, Streams &s, Args a, bool reference, bool side_stream) {
     const int r = a.rows, stride = r * D;
-    const bool pf = r >= 256;
+    const bool pf = r > 16;
     auto &k = images.kernels;
     if (!reference) {
+        if (pf && k.count("prefill_tile_v2")) {
+            k.at("prefill_tile_v2").run(s.main, {unsigned((r + 7) / 8), 10u}, a);
+            k.at("prefill_finish_v2").run(s.main, r, a);
+            return;
+        }
         const unsigned bm = pf ? 8 : r >= 8 ? 2 : 1;
         k.at(pf ? "prefill_kernel" : "boundary_kernel").run(s.main, {pf ? 48u : 40 + 8 * bm, (r + bm - 1) / bm}, a);
         if (a.defer_coef) {
@@ -306,7 +311,7 @@ static unsigned cell(Images &images, Streams &streams, int r, bool post, bool ta
     printf(" bit_mismatches=%u", diff);
     if (bench && !diff) {
         Graph side_baseline(images, streams, ref, true, true);
-        if (r == 1 && !tapped && !defer) {
+        if ((r == 1 || r == 128) && !tapped && !defer) {
             // Bring the workstation GPU out of idle before collecting the first timings.
             const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
             do {
@@ -320,7 +325,7 @@ static unsigned cell(Images &images, Streams &streams, int r, bool post, bool ta
             if (i % 2 == 0)
                 us.push_back(candidate.timed(streams.main, reps));
             ref_us.push_back(baseline.timed(streams.main, reps));
-            if (r < 256)
+            if (r <= 16)
                 side_us.push_back(side_baseline.timed(streams.main, reps));
             if (i % 2)
                 us.push_back(candidate.timed(streams.main, reps));
@@ -339,8 +344,9 @@ static unsigned cell(Images &images, Streams &streams, int r, bool post, bool ta
 
 int main(int argc, char **argv) {
     bool check_only = argc == 4 && std::strcmp(argv[3], "--check-only") == 0;
-    if (argc != 3 && !check_only) {
-        fprintf(stderr, "usage: parity IMAGE_DIR REFERENCE_DIR [--check-only]\n");
+    bool v2 = argc == 4 && std::strcmp(argv[3], "--v2") == 0;
+    if (argc != 3 && !check_only && !v2) {
+        fprintf(stderr, "usage: parity IMAGE_DIR REFERENCE_DIR [--check-only|--v2]\n");
         return 2;
     }
     check(cudaFree(nullptr));
@@ -356,18 +362,22 @@ int main(int argc, char **argv) {
     im.load("boundary_kernel", bin + "/dsv41_mhc.fatbin", "boundary_kernel", NT, 0);
     im.load("coef_kernel", bin + "/dsv41_mhc.fatbin", "coef_kernel", 32, 0);
     im.load("prefill_kernel", bin + "/dsv41_mhc_pf.fatbin", "prefill_kernel", NT, 0);
+    if (v2) {
+        for (auto name : {"prefill_tile_v2", "prefill_finish_v2"})
+            im.load(name, bin + "/dsv41_mhc_pf_v2.fatbin", name, NT, 0);
+    }
     Streams streams;
     unsigned failed = 0, cells = 0;
-    for (int r : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 256, 257, 512, 2048})
+    for (int r : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 128, 256, 257, 512, 2048})
         for (bool post : {false, true})
             for (bool tap : {false, true})
                 for (bool defer : {false, true}) {
-                    if (r >= 256 && defer)
+                    if ((r > 16 && defer) || (r == 128 && !v2) || (v2 && r <= 16))
                         continue;
                     failed += cell(im, streams, r, post, tap, defer,
                                    !check_only && post &&
                                        (r == 1 || r == 2 || r == 4 || r == 6 || r == 8 || r == 12 || r == 16 ||
-                                        r == 256 || r == 512 || r == 2048)) != 0;
+                                        r == 128 || r == 256 || r == 512 || r == 2048)) != 0;
                     ++cells;
                 }
     printf("%u/%u cells passed\n", cells - failed, cells);

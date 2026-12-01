@@ -63,7 +63,7 @@ __device__ __forceinline__ void pf_tiles(const uint32_t* __restrict__ T, int NTI
 
 // Walk r24's compact (place, member group) list. Gate/up folds splits in K order
 // into the existing [2, P, N] scratch. Down has a single split.
-template <int NT, int MTL, bool FOLD>
+template <int NT, int MTL, bool FOLD, bool VectorFold = false>
 __device__ __forceinline__ void pf_kernel(
     const half* __restrict__ X0, const half* __restrict__ X1, const int64_t* __restrict__ TP0,
     const int64_t* __restrict__ TP1, const int* __restrict__ K2_0, const int* __restrict__ K2_1,
@@ -131,7 +131,7 @@ __device__ __forceinline__ void pf_kernel(
         }
 
         // grouped_kernel's reduction, one member tile at a time: the warps' partials added in warp order
-        __shared__ float red[W][16][NT * 16];
+        __shared__ __align__(16) float red[W][16][NT * 16];
 #pragma unroll
         for (int mt = 0; mt < MTL; ++mt) {
             if (mt >= live) break;                                   // CTA-uniform
@@ -146,7 +146,32 @@ __device__ __forceinline__ void pf_kernel(
                     red[warp][g + 8][col + 1] = acc[mt][i][h][3];
                 }
             __syncthreads();
-            for (int idx = threadIdx.x; idx < 16 * NT * 16; idx += W * 32) {
+            if constexpr (VectorFold) {
+                // Every output belongs to the same CTA across K splits.
+                // Keep its ordered split sum on chip until the final store.
+                __shared__ float4 prior[FOLD ? MTL : 1][FOLD ? 16 * NT * 4 : 1];
+                for (int vec = threadIdx.x; vec < 16 * NT * 4; vec += W * 32) {
+                    const int row = vec / (NT * 4), col = (vec % (NT * 4)) * 4;
+                    const int r = rows_sh[mt * 16 + row];
+                    if (r < 0) continue;
+                    float4 sum = *reinterpret_cast<float4 *>(&red[0][row][col]);
+#pragma unroll
+                    for (int w = 1; w < W; ++w) {
+                        float4 v = *reinterpret_cast<float4 *>(&red[w][row][col]);
+                        sum = make_float4(sum.x + v.x, sum.y + v.y, sum.z + v.z, sum.w + v.w);
+                    }
+                    if constexpr (FOLD) {
+                        float4 v = split ? prior[mt][vec] : make_float4(0.f, 0.f, 0.f, 0.f);
+                        sum = make_float4(__fadd_rn(v.x, sum.x), __fadd_rn(v.y, sum.y),
+                                          __fadd_rn(v.z, sum.z), __fadd_rn(v.w, sum.w));
+                        if (split + 1 < SK) {
+                            prior[mt][vec] = sum;
+                            continue;
+                        }
+                    }
+                    *reinterpret_cast<float4 *>(Z + ((size_t)mat * P + r) * N + nt0 * 16 + col) = sum;
+                }
+            } else for (int idx = threadIdx.x; idx < 16 * NT * 16; idx += W * 32) {
                 const int row = idx / (NT * 16), col = idx % (NT * 16);
                 const int r = rows_sh[mt * 16 + row];
                 if (r < 0) continue;
@@ -169,12 +194,21 @@ __device__ __forceinline__ void pf_kernel(
     const int* ids, const int* count, const int* members, float* z, int k, int n, int p, int sk
 #define PF_LIST int maxm, int slots, int nexp, const int* work
 #define PF_PASS x0, x1, t0, t1, k0, k1, ids, count, members, z, k, n, p, sk, maxm, slots, nexp, work
+#ifdef DSV41_X3PF_V2
+extern "C" __global__ __launch_bounds__(128, 2) void dsv41_x3pf_gu(PF_ARGS, int wk, PF_LIST) {
+    dsv41_x3pf::pf_kernel<4, 2, true, true>(PF_PASS);
+}
+extern "C" __global__ __launch_bounds__(128, 4) void dsv41_x3pf_down(PF_ARGS, PF_LIST) {
+    dsv41_x3pf::pf_kernel<4, 2, false, true>(PF_PASS);
+}
+#else
 extern "C" __global__ __launch_bounds__(128) void dsv41_x3pf_gu(PF_ARGS, int wk, PF_LIST) {
     dsv41_x3pf::pf_kernel<4, 2, true>(PF_PASS);
 }
 extern "C" __global__ __launch_bounds__(128) void dsv41_x3pf_down(PF_ARGS, PF_LIST) {
     dsv41_x3pf::pf_kernel<4, 2, false>(PF_PASS);
 }
+#endif
 #undef PF_PASS
 #undef PF_LIST
 #undef PF_ARGS

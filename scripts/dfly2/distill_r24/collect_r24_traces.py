@@ -30,7 +30,10 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-import torch
+try:
+    import torch
+except ImportError:
+    torch = None  # Pure-stdlib JSONL collection on hosts without PyTorch
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -1062,13 +1065,18 @@ def collect_openai_traces(
             trace_row["frame_end_idx"] = frame_end
         traces.append(trace_row)
 
-    anchor_ids = torch.tensor([w["anchor_id"] for w in all_windows], dtype=torch.int64)
-    anchor_pos = torch.tensor([w["anchor_pos"] for w in all_windows], dtype=torch.int64)
-    target_tokens = (
-        torch.tensor([w["target_tokens"] for w in all_windows], dtype=torch.int64)
-        if all_windows
-        else torch.empty((0, 5), dtype=torch.int64)
-    )
+    if torch is not None:
+        anchor_ids = torch.tensor([w["anchor_id"] for w in all_windows], dtype=torch.int64)
+        anchor_pos = torch.tensor([w["anchor_pos"] for w in all_windows], dtype=torch.int64)
+        target_tokens = (
+            torch.tensor([w["target_tokens"] for w in all_windows], dtype=torch.int64)
+            if all_windows
+            else torch.empty((0, 5), dtype=torch.int64)
+        )
+    else:
+        anchor_ids = [w["anchor_id"] for w in all_windows]
+        anchor_pos = [w["anchor_pos"] for w in all_windows]
+        target_tokens = [w["target_tokens"] for w in all_windows]
     return {
         "kind": "token_traces",
         "model": served_model,
@@ -1177,7 +1185,8 @@ def save_trace_dataset(dataset: dict[str, Any], out_dir: Path, *, prefix: str = 
         for row in dataset.get("traces", []):
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
 
-    torch.save(dataset, pt_path)
+    if torch is not None:
+        torch.save(dataset, pt_path)
     return jsonl_path, pt_path
 
 

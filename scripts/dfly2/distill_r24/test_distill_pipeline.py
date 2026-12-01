@@ -34,6 +34,7 @@ from __init__ import (  # noqa: E402
 from collect_r24_traces import (  # noqa: E402
     LocalTokenizer,
     build_prompt_suite,
+    build_rich_prompt_suite,
     collect_openai_traces,
     convert_fixtures_to_dataset,
     extract_draft_windows,
@@ -46,11 +47,21 @@ from distill_hc import (  # noqa: E402
     HiddenCorrectionModule,
     distill_hidden_correction,
     save_distill_checkpoint,
+    split_dataset_by_prompt,
 )
 from export_to_dfly2 import (  # noqa: E402
     _tensor_raw_bytes,
     export_checkpoint,
     write_safetensors_shard,
+)
+from pair_real_frames import (  # noqa: E402
+    DFL2_HEADER_STRUCT,
+    DFL2_MAGIC,
+    DFL2_RECORD_BYTES,
+    pair_frames_with_traces,
+    read_dfl2_frames,
+    record_bytes_for_hidden,
+    write_dfl2_frames,
 )
 
 
@@ -493,6 +504,289 @@ class DistillPipelineUnitTests(unittest.TestCase):
         self.assertGreater(len(ids), 4)
         self.assertGreater(tok.vocab_size, 100000)
         self.assertIn("merge_intervals", tok.decode(ids))
+
+    def test_rich_prompt_preset_80_and_zero_eval_overlap(self):
+        prompts = build_rich_prompt_suite()
+        self.assertEqual(len(prompts), 80)
+        ids = [p["id"] for p in prompts]
+        self.assertEqual(len(set(ids)), 80)
+        cats = {p["category"] for p in prompts}
+        for required_cat in (
+            "code_python",
+            "code_rust",
+            "code_zig",
+            "code_cpp",
+            "code_ts",
+            "code_sql",
+            "code_bash",
+            "debugging",
+            "prose_systems",
+            "math",
+            "structured_json",
+            "long_context",
+        ):
+            self.assertIn(required_cat, cats)
+
+        # Ensure 4 long-context prompts span ~2K-8K tokens (~7K-28K chars).
+        long_lens = sorted(
+            len(p["messages"][0]["content"]) for p in prompts if p["category"] == "long_context"
+        )
+        self.assertEqual(len(long_lens), 4)
+        self.assertGreater(long_lens[0], 7000)
+        self.assertGreater(long_lens[-1], 24000)
+
+        # Zero overlap with dfly2_eval.py benchmark topics/identifiers.
+        forbidden_eval_phrases = (
+            "B+ tree",
+            "TCP congestion control",
+            "generational garbage collector",
+            "Raft consensus",
+            "LRU cache with TTL",
+            "token-bucket rate limiter",
+            "BM25 ranking",
+            "task DAG scheduler",
+            "telemetry_router",
+            "kv_slab_allocator",
+            "rdma_ring_transport",
+            "capital of France",
+            "def is_prime",
+        )
+        all_text = "\n".join(p["messages"][0]["content"] for p in prompts).lower()
+        for phrase in forbidden_eval_phrases:
+            self.assertNotIn(phrase.lower(), all_text, f"rich preset overlapped eval phrase: {phrase!r}")
+
+    def test_dfl2_binary_abi_and_frame_pairing_both_modes(self):
+        # Verify exact ABI constants agreed with Track 3 (#240/#241/#242).
+        self.assertEqual(DFL2_MAGIC, 0x44464C32)
+        self.assertEqual(DFL2_HEADER_STRUCT.size, 16)
+        self.assertEqual(DFL2_RECORD_BYTES, 61456)
+        self.assertEqual(record_bytes_for_hidden(5120), 61456)
+
+        d = 32
+        gen = torch.Generator().manual_seed(77)
+        # Three sequential traces with increasing prompt_tokens (testing non-decreasing pos boundary!).
+        traces = [
+            {
+                "id": "t0",
+                "category": "code_python",
+                "prompt_tokens": 20,
+                "completion_ids": [100, 101, 102, 103, 104, 105, 106, 107, 108, 109],
+            },
+            {
+                "id": "t1",
+                "category": "prose_systems",
+                "prompt_tokens": 50,  # > t0 max pos (29), tests chronological transition!
+                "completion_ids": [200, 201, 202, 203, 204, 205, 206, 207],
+            },
+            {
+                "id": "t2",
+                "category": "math",
+                "prompt_tokens": 12,  # < t1 pos, tests reset boundary!
+                "completion_ids": [300, 301, 302, 303, 304, 305, 306],
+            },
+        ]
+        # Construct frames:
+        # t0: pos=20 (valid), pos=20 (dup), pos=23 (valid), pos=27 (tail_short: only 2 tokens left)
+        # t1: pos=50 (valid), pos=52 (valid)
+        # t2: pos=12 (valid), pos=99 (unmatched noise)
+        raw_frames = [
+            (20, 100, torch.randn(6, d, generator=gen).to(torch.bfloat16)),
+            (20, 100, torch.randn(6, d, generator=gen).to(torch.bfloat16)),  # duplicate
+            (23, 103, torch.randn(6, d, generator=gen).to(torch.bfloat16)),
+            (27, 107, torch.randn(6, d, generator=gen).to(torch.bfloat16)),  # tail_short
+            (50, 200, torch.randn(6, d, generator=gen).to(torch.bfloat16)),
+            (52, 202, torch.randn(6, d, generator=gen).to(torch.bfloat16)),
+            (12, 300, torch.randn(6, d, generator=gen).to(torch.bfloat16)),
+            (99, 999, torch.randn(6, d, generator=gen).to(torch.bfloat16)),  # unmatched
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_path = Path(tmp) / "frames.bin"
+            write_dfl2_frames(bin_path, raw_frames, hidden=d)
+            self.assertEqual(bin_path.stat().st_size, len(raw_frames) * record_bytes_for_hidden(d))
+
+            # Verify exact packed header byte layout on disk.
+            raw_bytes = bin_path.read_bytes()
+            magic, pos0, aid0 = DFL2_HEADER_STRUCT.unpack_from(raw_bytes, 0)
+            self.assertEqual((magic, pos0, aid0), (0x44464C32, 20, 100))
+
+            frames = read_dfl2_frames(bin_path, hidden=d)
+            self.assertEqual(tuple(frames["final_norm"].shape), (len(raw_frames), 6, d))
+            torch.testing.assert_close(frames["final_norm"][0], raw_frames[0][2], rtol=0, atol=0)
+
+            # Mode 1: Chronological cursor (no frame_start_idx/frame_end_idx).
+            paired_cursor = pair_frames_with_traces(frames, traces, dedupe=True)
+            self.assertEqual(paired_cursor["stats"]["pairing_mode"], "chronological_cursor")
+            self.assertEqual(paired_cursor["stats"]["matched_frames"], 5)
+            self.assertEqual(paired_cursor["stats"]["dropped_duplicate"], 1)
+            self.assertEqual(paired_cursor["stats"]["dropped_tail_short"], 1)
+            self.assertEqual(paired_cursor["stats"]["dropped_unmatched"], 1)
+            self.assertEqual(paired_cursor["stats"]["matched_traces"], 3)
+            # Check exact next-5 targets for t0 (pos 20 -> [101..105], pos 23 -> [104..108]).
+            s0 = paired_cursor["samples"][0]
+            self.assertEqual(s0["target_tokens"].tolist(), [[101, 102, 103, 104, 105], [104, 105, 106, 107, 108]])
+            # Check exact next-5 targets for t1 (pos 50 -> [201..205], pos 52 -> [203..207]).
+            s1 = paired_cursor["samples"][1]
+            self.assertEqual(s1["target_tokens"].tolist(), [[201, 202, 203, 204, 205], [203, 204, 205, 206, 207]])
+            # Check exact next-5 targets for t2 (pos 12 -> [301..305]).
+            s2 = paired_cursor["samples"][2]
+            self.assertEqual(s2["target_tokens"].tolist(), [[301, 302, 303, 304, 305]])
+
+            # Mode 2: Explicit frame_start_idx/frame_end_idx ranges.
+            ranged_traces = [
+                {**traces[0], "frame_start_idx": 0, "frame_end_idx": 4},
+                {**traces[1], "frame_start_idx": 4, "frame_end_idx": 6},
+                {**traces[2], "frame_start_idx": 6, "frame_end_idx": 8},
+            ]
+            paired_ranged = pair_frames_with_traces(frames, ranged_traces, dedupe=True)
+            self.assertEqual(paired_ranged["stats"]["pairing_mode"], "frame_ranges")
+            self.assertEqual(paired_ranged["stats"]["matched_frames"], 5)
+            self.assertEqual(paired_ranged["stats"]["dropped_tail_short"], 1)
+            self.assertEqual(paired_ranged["stats"]["dropped_unmatched"], 1)
+
+            # Verify bad magic raises and truncated tail respects allow_truncated.
+            trunc_path = Path(tmp) / "trunc.bin"
+            trunc_path.write_bytes(raw_bytes + b"\x00\x01\x02")
+            with self.assertRaises(ValueError):
+                read_dfl2_frames(trunc_path, hidden=d, allow_truncated=False)
+            ok_trunc = read_dfl2_frames(trunc_path, hidden=d, allow_truncated=True)
+            self.assertEqual(int(ok_trunc["anchor_pos"].shape[0]), len(raw_frames))
+
+            bad_magic_path = Path(tmp) / "bad_magic.bin"
+            bad_magic_path.write_bytes(b"\x00\x00\x00\x00" + raw_bytes[4:])
+            with self.assertRaises(ValueError):
+                read_dfl2_frames(bad_magic_path, hidden=d)
+
+    def test_collect_tensorfold_return_token_ids_and_disable_thinking(self):
+        seen_payloads: list[dict] = []
+
+        class TFHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                seen_payloads.append(payload)
+                body = json.dumps(
+                    {
+                        "choices": [{"message": {"role": "assistant", "content": "ignored_when_server_ids"}}],
+                        "usage": {"prompt_tokens": 42, "completion_tokens": 8},
+                        "tensorfold": {"token_ids": [10, 11, 12, 13, 14, 15, 16, 17]},
+                    }
+                ).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+
+        with socketserver.TCPServer(("127.0.0.1", 0), TFHandler) as srv:
+            port = srv.server_address[1]
+            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            try:
+                ds = collect_openai_traces(
+                    url=f"http://127.0.0.1:{port}",
+                    prompts=[{"id": "p0", "category": "code", "messages": [{"role": "user", "content": "hi"}]}],
+                    tokenizer=lambda s: [1, 2, 3],
+                    model="r24-30L-asym",
+                    return_token_ids=True,
+                    disable_thinking=True,
+                )
+            finally:
+                srv.shutdown()
+
+        self.assertTrue(seen_payloads[0]["return_token_ids"])
+        self.assertFalse(seen_payloads[0]["chat_template_kwargs"]["enable_thinking"])
+        self.assertNotIn("logprobs", seen_payloads[0])
+        tr = ds["traces"][0]
+        self.assertEqual(tr["token_ids_source"], "tensorfold")
+        self.assertEqual(tr["prompt_tokens"], 42)
+        self.assertEqual(tr["completion_ids"], [10, 11, 12, 13, 14, 15, 16, 17])
+        # Window 0 starts at anchor_pos = 42, anchor_id = 10, target = [11..15].
+        self.assertEqual(ds["windows"][0]["anchor_pos"], 42)
+        self.assertEqual(ds["windows"][0]["anchor_id"], 10)
+        self.assertEqual(ds["windows"][0]["target_tokens"], [11, 12, 13, 14, 15])
+
+    def test_prompt_split_zero_leakage_and_epoch_real_frame_training(self):
+        d, vocab = 32, 64
+        weights = _make_synthetic_weights(d=d, inter=32)
+        gen = torch.Generator().manual_seed(999)
+        embed = (torch.randn(vocab, d, generator=gen) * 0.5).to(torch.bfloat16)
+        head = (torch.randn(vocab, d, generator=gen) * 0.5).to(torch.bfloat16)
+
+        # Build 10 distinct prompts x 6 frames = 60 paired real frames.
+        samples = []
+        for p_idx in range(10):
+            m = 6
+            samples.append(
+                {
+                    "case": f"rich-prompt-{p_idx:02d}",
+                    "trace_id": f"rich-prompt-{p_idx:02d}",
+                    "category": "code_python" if p_idx % 2 == 0 else "prose_systems",
+                    "has_hidden_state": True,
+                    "has_target_tokens": True,
+                    "anchor_ids": torch.randint(0, vocab, (m,), generator=gen),
+                    "anchor_pos": torch.arange(20, 20 + m, dtype=torch.int64),
+                    "final_norm": torch.randn(m, 6, d, generator=gen).to(torch.bfloat16),
+                    "target_tokens": torch.randint(0, vocab, (m, 5), generator=gen),
+                }
+            )
+        paired_ds = {"kind": "paired_real_frames", "samples": samples}
+
+        train_ds, val_ds = split_dataset_by_prompt(paired_ds, val_fraction=0.2, seed=230621)
+        self.assertEqual(len(train_ds["prompt_ids"]), 8)
+        self.assertEqual(len(val_ds["prompt_ids"]), 2)
+        self.assertEqual(set(train_ds["prompt_ids"]) & set(val_ds["prompt_ids"]), set())
+
+        # Test epoch mini-batch training for both mlp-only (full + label smoothing + head KL) and parallel-1pass (LoRA).
+        for mode, adapter, ls, kl_w in (
+            ("mlp-only", "full", 0.05, 0.2),
+            ("parallel-1pass", "lora", 0.0, 0.0),
+        ):
+            res = distill_hidden_correction(
+                weights,
+                embed,
+                head,
+                paired_ds,
+                mode=mode,
+                adapter=adapter,
+                lora_rank=8,
+                lora_alpha=16.0,
+                epochs=4,
+                batch_size=12,
+                grad_accum=2,
+                val_fraction=0.2,
+                lr=5e-3,
+                warmup_steps=1,
+                label_smoothing=ls,
+                kl_weight=kl_w,
+                kl_topk=16,
+                device="cpu",
+                dtype="fp32",
+                log_every=0,
+            )
+            m = res["checkpoint"]["metrics"]
+            self.assertEqual(m["train_frames"], 48)
+            self.assertEqual(m["val_frames"], 12)
+            self.assertEqual(len(m["epoch_history"]), 4)
+            self.assertLess(m["final_loss"], m["initial_loss"], f"{mode}/{adapter} epoch loss did not decrease")
+            for ep in m["epoch_history"]:
+                self.assertEqual(len(ep["val_slot_acc"]), 5)
+                self.assertGreaterEqual(ep["val_expected_tau"], 1.0)
+                self.assertLessEqual(ep["val_expected_tau"], 6.0)
+
+            if mode == "parallel-1pass":
+                with tempfile.TemporaryDirectory() as tmp:
+                    tmp_path = Path(tmp)
+                    base_dir = _write_synthetic_hf_checkpoint(tmp_path / "base", weights)
+                    ckpt_p = save_distill_checkpoint(res["checkpoint"], tmp_path / "p1.pt")
+                    out_dir = tmp_path / "out_p1"
+                    info = export_checkpoint(base_model=base_dir, checkpoint_path=ckpt_p, out_dir=out_dir)
+                    self.assertTrue(info["mlp_only_hc"])
+                    self.assertTrue(info["parallel_1pass_hc"])
+                    cfg = json.loads((out_dir / "config.json").read_text(encoding="utf-8"))
+                    self.assertTrue(cfg["dfly_config"]["parallel_1pass_hc"])
 
 
 @unittest.skipUnless(

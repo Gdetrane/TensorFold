@@ -9,12 +9,23 @@ keeping the 3-layer MoE backbone frozen:
     frozen full DFly2 + `r24-30L-asym` targets.
   - `--mode parallel-1pass`: Distill a 1-pass parallel MLP-only `hidden_correction`
     where all 5 draft slots condition only on `anchor_ids` (zero serial steps).
+
+Supports two training drivers:
+  - Epoch mini-batch mode (`--epochs N --batch-size B --val-fraction 0.1`):
+    Designed for 6,000-10,000+ real paired `DFL2` frames (`pair_real_frames.py`). Splits
+    strictly by prompt (`trace_id`) with zero leakage, streams CPU->GPU mini-batches,
+    supports full-rank (`--adapter full`) or high-rank LoRA (`--lora-rank 128`), label
+    smoothing, optional frozen-DFly2-head KL distillation, and reports held-out
+    `val_top1`, `val_slot_acc[1..5]`, and `val_expected_tau` every epoch (saving best).
+  - Step mode (`--epochs 0 --steps S`):
+    Compact full-batch driver for small fixture sets (`dfly2_e2e_fixture`) and unit tests.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import math
+import random
 import sys
 import time
 from pathlib import Path
@@ -157,7 +168,7 @@ def hc_gated_block(
 
 
 class LoRALinear(nn.Module):
-    """Linear layer wrapping a frozen BF16 base weight with FP32 LoRA or FP32 full master weight."""
+    """Linear layer wrapping a frozen BF16 base weight with FP32 LoRA or full master weight."""
 
     def __init__(
         self,
@@ -168,6 +179,7 @@ class LoRALinear(nn.Module):
         dropout: float = 0.0,
         trainable: bool = True,
         compute_dtype: torch.dtype = torch.bfloat16,
+        master_dtype: torch.dtype = torch.float32,
     ):
         super().__init__()
         out_features, in_features = base_weight.shape
@@ -182,8 +194,7 @@ class LoRALinear(nn.Module):
         self.dropout = nn.Dropout(dropout) if dropout > 0.0 else nn.Identity()
 
         if trainable and self.rank == 0:
-            # Full fine-tune with FP32 master weights for stable AdamW updates.
-            self.weight = nn.Parameter(base_weight.detach().float().clone())
+            self.weight = nn.Parameter(base_weight.detach().to(master_dtype).clone())
             self.register_buffer("base_weight", None)
             self.lora_A = None
             self.lora_B = None
@@ -232,6 +243,7 @@ class GroupedLoRALinear(nn.Module):
         dropout: float = 0.0,
         trainable: bool = True,
         compute_dtype: torch.dtype = torch.bfloat16,
+        master_dtype: torch.dtype = torch.float32,
     ):
         super().__init__()
         total_out, in_dim = base_weight.shape
@@ -250,7 +262,7 @@ class GroupedLoRALinear(nn.Module):
 
         grouped = base_weight.detach().reshape(o_groups, self.out_per_group, in_dim)
         if trainable and self.rank == 0:
-            self.weight = nn.Parameter(grouped.float().clone())
+            self.weight = nn.Parameter(grouped.to(master_dtype).clone())
             self.register_buffer("base_weight", None)
             self.lora_A = None
             self.lora_B = None
@@ -306,6 +318,7 @@ class HiddenCorrectionModule(nn.Module):
         train_norms: bool = True,
         mlp_residual_boost: bool = False,
         compute_dtype: torch.dtype = torch.bfloat16,
+        master_dtype: torch.dtype = torch.float32,
     ):
         super().__init__()
         if mode not in MODES:
@@ -322,6 +335,7 @@ class HiddenCorrectionModule(nn.Module):
         self.train_norms = bool(train_norms)
         self.use_residual_boost = bool(mlp_residual_boost)
         self.compute_dtype = compute_dtype
+        self.master_dtype = master_dtype
 
         p = HC_PREFIX
         a = HC_ATTN_PREFIX
@@ -340,8 +354,8 @@ class HiddenCorrectionModule(nn.Module):
             self.orig_dtypes[k] = weights[k].dtype
 
         if train_norms:
-            self.hidden_norm = nn.Parameter(h_norm.float())
-            self.embed_norm = nn.Parameter(e_norm.float())
+            self.hidden_norm = nn.Parameter(h_norm.to(master_dtype))
+            self.embed_norm = nn.Parameter(e_norm.to(master_dtype))
         else:
             self.register_buffer("hidden_norm", h_norm.to(compute_dtype))
             self.register_buffer("embed_norm", e_norm.to(compute_dtype))
@@ -352,13 +366,13 @@ class HiddenCorrectionModule(nn.Module):
             dropout=lora_dropout,
             trainable=True,
             compute_dtype=compute_dtype,
+            master_dtype=master_dtype,
         )
         self.gate_proj = LoRALinear(weights[p + "gate_proj.weight"], **linear_kw)
         self.up_proj = LoRALinear(weights[p + "up_proj.weight"], **linear_kw)
         self.down_proj = LoRALinear(weights[p + "down_proj.weight"], **linear_kw)
 
         if self.use_residual_boost:
-            # Multiplicative per-channel boost initialized to 1.0; folds losslessly into down_proj.weight on export.
             self.residual_boost = nn.Parameter(torch.ones(self.hidden_size, dtype=torch.float32))
         else:
             self.residual_boost = None
@@ -397,8 +411,8 @@ class HiddenCorrectionModule(nn.Module):
             q_norm_w = weights[a + "q_norm.weight"].detach().clone()
             kv_norm_w = weights[a + "kv_norm.weight"].detach().clone()
             if train_norms:
-                self.q_norm = nn.Parameter(q_norm_w.float())
-                self.kv_norm = nn.Parameter(kv_norm_w.float())
+                self.q_norm = nn.Parameter(q_norm_w.to(master_dtype))
+                self.kv_norm = nn.Parameter(kv_norm_w.to(master_dtype))
             else:
                 self.register_buffer("q_norm", q_norm_w.to(compute_dtype))
                 self.register_buffer("kv_norm", kv_norm_w.to(compute_dtype))
@@ -412,7 +426,7 @@ class HiddenCorrectionModule(nn.Module):
             self.o_groups = 0
             self.rope_dim = 64
 
-    def _mlp_delta(self, hn: torch.Tensor, prev_emb: torch.Tensor) -> torch.Tensor:
+    def _mlp_delta(self, hn: torch.Tensor, prev_emb: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         en = rms_norm(prev_emb.to(hn.dtype), self.embed_norm, mla=False)
         inputs = torch.cat((hn, en), dim=-1)
         delta = self.down_proj(F.silu(self.gate_proj(inputs)) * self.up_proj(inputs))
@@ -431,10 +445,10 @@ class HiddenCorrectionModule(nn.Module):
         """Vectorized single-pass forward returning corrected hidden states for slots 1..5 `[B, 5, D]`."""
         h_c = h.to(self.compute_dtype)
         if self.mlp_only:
-            # No cross-slot attention: compute slots 1..5 directly (saves 17% compute).
             h_slots = h_c[:, 1:6]
             hn = rms_norm(h_slots, self.hidden_norm, mla=False)
-            delta, _ = self._mlp_delta(hn, prev_emb[:, 1:6])
+            emb_slots = prev_emb[:, 1:6] if prev_emb.size(1) == 6 else prev_emb
+            delta, _ = self._mlp_delta(hn, emb_slots)
             return h_slots + delta
 
         if cs is None or ctx is None:
@@ -487,8 +501,8 @@ class HiddenCorrectionModule(nn.Module):
         anchor_cpu = anchor_ids.to(embed_weight.device)
 
         if self.parallel_1pass:
-            prev_ids = anchor_cpu[:, None].expand(-1, 6)
-            prev_emb = embed_weight[prev_ids].to(device=device, dtype=self.compute_dtype)
+            anchor_emb = embed_weight[anchor_cpu].to(device=device, dtype=self.compute_dtype)
+            prev_emb = anchor_emb[:, None, :].expand(-1, 5, -1)
             corrected = self.forward_teacher_forced(h_c, prev_emb)
             logits = F.linear(corrected.to(head_weight.dtype), head_weight)
             tokens = logits.argmax(dim=-1)
@@ -606,6 +620,49 @@ class HiddenCorrectionModule(nn.Module):
         return sum(p.numel() for p in self.parameters() if p.requires_grad)
 
 
+def split_dataset_by_prompt(
+    dataset: Mapping[str, Any], *, val_fraction: float = 0.1, seed: int = 230621
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Deterministically split prompt-grouped samples into disjoint train and val datasets.
+
+    Guarantees zero prompt leakage between train and validation splits.
+    """
+    samples = [s for s in dataset["samples"] if int(s["anchor_ids"].numel()) > 0]
+    if val_fraction <= 0.0 or len(samples) < 2:
+        base = dict(dataset)
+        base["samples"] = samples
+        return base, base
+
+    # Group by trace_id (or case) to ensure every frame of a prompt stays on one side.
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for s in samples:
+        gid = str(s.get("trace_id") or s.get("case") or "group")
+        groups.setdefault(gid, []).append(s)
+
+    group_ids = sorted(groups)
+    if len(group_ids) < 2:
+        base = dict(dataset)
+        base["samples"] = samples
+        return base, base
+
+    rng = random.Random(seed)
+    rng.shuffle(group_ids)
+    n_val = max(1, min(len(group_ids) - 1, int(round(len(group_ids) * val_fraction))))
+    val_ids = set(group_ids[:n_val])
+
+    train_samples: list[dict[str, Any]] = []
+    val_samples: list[dict[str, Any]] = []
+    for gid in sorted(groups):
+        if gid in val_ids:
+            val_samples.extend(groups[gid])
+        else:
+            train_samples.extend(groups[gid])
+
+    train_ds = {**dict(dataset), "samples": train_samples, "split": "train", "prompt_ids": sorted(set(group_ids) - val_ids)}
+    val_ds = {**dict(dataset), "samples": val_samples, "split": "val", "prompt_ids": sorted(val_ids)}
+    return train_ds, val_ds
+
+
 def _synthesize_proxy_hidden(
     anchor_ids: torch.Tensor,
     embed_weight: torch.Tensor,
@@ -613,11 +670,10 @@ def _synthesize_proxy_hidden(
     dtype: torch.dtype,
 ) -> torch.Tensor:
     """Build deterministic proxy `final_norm` `[B, 6, D]` for token-only traces lacking hidden dumps."""
-    base = embed_weight[anchor_ids.to(embed_weight.device)].float()  # [B, D]
-    b, d = base.shape
+    base = embed_weight[anchor_ids.to(embed_weight.device)].float()
+    _, d = base.shape
     slots = torch.arange(6, dtype=torch.float32)
     freqs = torch.arange(d, dtype=torch.float32) / max(1, d)
-    # Deterministic slot-conditioned perturbation so slots 1..5 are distinct even without backbone replay.
     phase = slots[None, :, None] * (0.25 + freqs[None, None, :])
     h = base[:, None, :] + 0.05 * torch.sin(phase)
     if final_norm_weight is not None:
@@ -640,6 +696,8 @@ def _prepare_sample(
     need_teacher_hidden: bool,
     kl_topk: int,
     need_kl: bool,
+    rope_dim: int = 64,
+    head_dim: int = 512,
 ) -> dict[str, Any]:
     """Prepare one training/eval batch with optional precomputed teacher hidden states & top-K logits."""
     anchor_ids = sample["anchor_ids"].long()
@@ -655,20 +713,20 @@ def _prepare_sample(
 
     cs = None
     ctx = None
-    if need_ctx or (teacher_module is not None and not teacher_module.mlp_only):
-        rope_dim = teacher_module.rope_dim if teacher_module is not None else 64
+    has_ctx = "rings" in sample and "plane" in sample and "indices" in sample
+    if need_ctx or (teacher_module is not None and not teacher_module.mlp_only and has_ctx):
+        eff_rope_dim = teacher_module.rope_dim if teacher_module is not None else rope_dim
         pos_grid = anchor_pos.to(device)[:, None] + torch.arange(6, device=device)
-        cs = rope_cs(pos_grid, rope_dim=rope_dim)
-        if "rings" in sample and "plane" in sample and "indices" in sample:
+        cs = rope_cs(pos_grid, rope_dim=eff_rope_dim)
+        if has_ctx:
             ring_l2 = sample["rings"][2].to(device=device, dtype=compute_dtype)
             plane = sample["plane"].to(device=device, dtype=compute_dtype)
             idx_l2 = sample["indices"][2].to(device=device)
             ctx = context_keys_device(ring_l2, plane, idx_l2, anchor_pos.to(device))
         else:
-            # Empty context for token-only traces in `align` mode.
-            head_dim = teacher_module.head_dim if teacher_module is not None else 512
+            eff_head_dim = teacher_module.head_dim if teacher_module is not None else head_dim
             ctx = (
-                torch.zeros((b, 0, head_dim), device=device, dtype=compute_dtype),
+                torch.zeros((b, 0, eff_head_dim), device=device, dtype=compute_dtype),
                 torch.zeros((b, 0), device=device, dtype=torch.bool),
             )
 
@@ -683,10 +741,13 @@ def _prepare_sample(
         and sample["teacher_corr_out"] is not None
     ):
         teacher_corr = sample["teacher_corr_out"].to(device=device, dtype=compute_dtype)
-    elif (need_teacher_hidden or need_kl) and teacher_module is not None:
+    elif (need_teacher_hidden or need_kl) and teacher_module is not None and has_ctx:
         with torch.no_grad():
             prev_emb = embed_weight[prev_tf.to(embed_weight.device)].to(device=device, dtype=compute_dtype)
             teacher_corr = teacher_module.forward_teacher_forced(h, prev_emb, cs=cs, ctx=ctx).detach()
+    elif need_teacher_hidden or need_kl:
+        # For real DFL2 frames without context rings/plane, use frozen backbone final_norm[:, 1:6].
+        teacher_corr = h[:, 1:6].detach()
 
     teacher_kl_vals: torch.Tensor | None = None
     teacher_kl_idx: torch.Tensor | None = None
@@ -731,8 +792,9 @@ def compute_distill_loss(
     kl_weight: float = 0.5,
     kl_temp: float = 2.0,
     hidden_weight: float = 0.0,
+    label_smoothing: float = 0.0,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """Compute combined shifted CE + optional teacher KL + optional hidden-state MSE/cosine loss."""
+    """Compute combined shifted CE (with optional label smoothing) + teacher KL + hidden MSE/cosine loss."""
     total_loss = student_corr.new_zeros((), dtype=torch.float32)
     parts: dict[str, float] = {}
 
@@ -742,7 +804,11 @@ def compute_distill_loss(
         student_logits = F.linear(student_corr.to(head_weight.dtype), head_weight).float()
 
     if ce_weight > 0.0 and student_logits is not None:
-        ce = F.cross_entropy(student_logits.reshape(-1, student_logits.shape[-1]), target_tokens.reshape(-1))
+        ce = F.cross_entropy(
+            student_logits.reshape(-1, student_logits.shape[-1]),
+            target_tokens.reshape(-1),
+            label_smoothing=float(label_smoothing),
+        )
         total_loss = total_loss + ce_weight * ce
         parts["ce"] = float(ce.detach().item())
 
@@ -757,7 +823,6 @@ def compute_distill_loss(
         log_p_s = F.log_softmax(s_sub / t, dim=-1)
         p_t = F.softmax(t_sub / t, dim=-1)
         kl = F.kl_div(log_p_s, p_t, reduction="batchmean") * (t * t)
-        # Normalize per token slot (F.kl_div batchmean divides by dim 0 only).
         kl = kl / max(1, student_corr.shape[1])
         total_loss = total_loss + kl_weight * kl
         parts["kl"] = float(kl.detach().item())
@@ -783,10 +848,11 @@ def evaluate_prepared(
     embed_weight: torch.Tensor,
     head_weight: torch.Tensor,
 ) -> dict[str, Any]:
-    """Evaluate exact autoregressive (or 1-pass parallel) slot agreement and accepted-prefix tau."""
+    """Evaluate exact autoregressive (or 1-pass parallel) slot agreement, per-slot acc, and expected tau."""
     module.eval()
     matched_draft = matched_target = total_slots = 0
     total_anchors = emitted_target = 0
+    slot_hits = [0, 0, 0, 0, 0]
     cos_sum = 0.0
     cos_count = 0
     per_case: list[dict[str, Any]] = []
@@ -804,14 +870,17 @@ def evaluate_prepared(
         pred = res["draft_tokens"]
         draft_ref = item["draft_tokens"]
         target_ref = item["target_tokens"]
+        eq_target = pred == target_ref
         m_draft = int((pred == draft_ref).sum().item())
-        m_target = int((pred == target_ref).sum().item())
+        m_target = int(eq_target.sum().item())
         slots = int(pred.numel())
         matched_draft += m_draft
         matched_target += m_target
         total_slots += slots
+        for s_idx in range(5):
+            slot_hits[s_idx] += int(eq_target[:, s_idx].sum().item())
 
-        prefix_len = (pred == target_ref).long().cumprod(dim=1).sum(dim=1)
+        prefix_len = eq_target.long().cumprod(dim=1).sum(dim=1)
         emitted_target += int((1 + prefix_len).sum().item())
         total_anchors += int(pred.shape[0])
 
@@ -833,15 +902,110 @@ def evaluate_prepared(
             }
         )
 
+    tau = emitted_target / max(1, total_anchors)
+    slot_acc = [h / max(1, total_anchors) for h in slot_hits]
     return {
         "top1_draft": matched_draft,
         "top1_target": matched_target,
         "slots": total_slots,
+        "anchors": total_anchors,
         "agreement_draft": matched_draft / max(1, total_slots),
         "agreement_target": matched_target / max(1, total_slots),
-        "tau_emitted": emitted_target / max(1, total_anchors),
+        "val_top1": matched_target / max(1, total_slots),
+        "slot_acc": slot_acc,
+        "tau_emitted": tau,
+        "val_expected_tau": tau,
+        "mean_prefix": tau - 1.0,
         "hidden_cosine": (cos_sum / cos_count) if cos_count else None,
         "cases": per_case,
+    }
+
+
+def _flatten_real_frames(
+    samples: Sequence[Mapping[str, Any]],
+    embed_weight: torch.Tensor,
+    final_norm_weight: torch.Tensor | None,
+    compute_dtype: torch.dtype,
+) -> dict[str, torch.Tensor]:
+    """Flatten prompt-grouped frame samples into contiguous CPU tensors for fast mini-batching."""
+    anchor_list: list[torch.Tensor] = []
+    h_list: list[torch.Tensor] = []
+    target_list: list[torch.Tensor] = []
+    for s in samples:
+        if int(s["anchor_ids"].numel()) == 0:
+            continue
+        a = s["anchor_ids"].long().cpu()
+        t = s["target_tokens"].long().cpu()
+        if s.get("has_hidden_state", "final_norm" in s) and "final_norm" in s:
+            h = s["final_norm"].to(device="cpu", dtype=compute_dtype)
+        else:
+            h = _synthesize_proxy_hidden(a, embed_weight, final_norm_weight, compute_dtype).cpu()
+        anchor_list.append(a)
+        h_list.append(h)
+        target_list.append(t)
+    if not anchor_list:
+        raise ValueError("Dataset contains zero non-empty frame records.")
+    return {
+        "anchor_ids": torch.cat(anchor_list, dim=0),
+        "final_norm": torch.cat(h_list, dim=0),
+        "target_tokens": torch.cat(target_list, dim=0),
+    }
+
+
+@torch.no_grad()
+def evaluate_real_frames(
+    module: HiddenCorrectionModule,
+    flat: Mapping[str, torch.Tensor],
+    embed_weight: torch.Tensor,
+    head_weight: torch.Tensor,
+    *,
+    device: torch.device,
+    batch_size: int = 64,
+) -> dict[str, Any]:
+    """Batched held-out evaluation reporting exact `val_loss`, `val_top1`, `slot_acc[1..5]`, and `val_expected_tau`."""
+    module.eval()
+    n = int(flat["anchor_ids"].shape[0])
+    total_ce = 0.0
+    total_hits = 0
+    total_slots = 0
+    emitted_sum = 0
+    slot_hits = [0, 0, 0, 0, 0]
+
+    for start in range(0, n, batch_size):
+        end = min(n, start + batch_size)
+        a_b = flat["anchor_ids"][start:end]
+        h_b = flat["final_norm"][start:end].to(device=device, dtype=module.compute_dtype)
+        t_b = flat["target_tokens"][start:end].to(device=device)
+
+        res = module.generate(h_b, a_b, embed_weight, head_weight, return_logits=True)
+        logits = res["logits"].float()
+        pred = res["draft_tokens"]
+        bsz = end - start
+
+        ce = F.cross_entropy(logits.reshape(-1, logits.shape[-1]), t_b.reshape(-1), reduction="sum")
+        total_ce += float(ce.item())
+        eq = pred == t_b
+        total_hits += int(eq.sum().item())
+        total_slots += int(eq.numel())
+        for s_idx in range(5):
+            slot_hits[s_idx] += int(eq[:, s_idx].sum().item())
+        prefix_len = eq.long().cumprod(dim=1).sum(dim=1)
+        emitted_sum += int((1 + prefix_len).sum().item())
+
+    tau = emitted_sum / max(1, n)
+    slot_acc = [h / max(1, n) for h in slot_hits]
+    top1 = total_hits / max(1, total_slots)
+    return {
+        "anchors": n,
+        "slots": total_slots,
+        "top1_target": total_hits,
+        "val_loss": total_ce / max(1, total_slots),
+        "val_top1": top1,
+        "agreement_target": top1,
+        "slot_acc": slot_acc,
+        "tau_emitted": tau,
+        "val_expected_tau": tau,
+        "mean_prefix": tau - 1.0,
     }
 
 
@@ -868,12 +1032,20 @@ def distill_hidden_correction(
     lora_dropout: float = 0.0,
     train_norms: bool = True,
     mlp_residual_boost: bool = False,
+    bf16_master: bool = False,
     steps: int = 40,
+    epochs: int = 0,
+    batch_size: int = 64,
+    grad_accum: int = 1,
+    val_fraction: float = 0.0,
+    split_seed: int = 230621,
+    save_best: bool = True,
     lr: float = 1e-3,
     weight_decay: float = 0.01,
     warmup_steps: int = 5,
     grad_clip: float = 1.0,
     ce_weight: float = 1.0,
+    label_smoothing: float = 0.0,
     kl_weight: float | None = None,
     kl_temp: float = 2.0,
     kl_topk: int = 256,
@@ -888,13 +1060,25 @@ def distill_hidden_correction(
     torch.manual_seed(seed)
     dev = resolve_device(device) if isinstance(device, str) else device
     compute_dtype = resolve_dtype(dtype) if isinstance(dtype, str) else dtype
+    master_dtype = torch.bfloat16 if bf16_master else torch.float32
 
+    is_real_frame_ds = dataset.get("kind") == "paired_real_frames"
     if kl_weight is None:
-        kl_weight = 0.5
+        kl_weight = 0.0 if is_real_frame_ds else 0.5
     if hidden_weight is None:
-        hidden_weight = 1.0 if mode in ("mlp-only", "parallel-1pass") else 0.0
+        if is_real_frame_ds:
+            hidden_weight = 0.0
+        else:
+            hidden_weight = 1.0 if mode in ("mlp-only", "parallel-1pass") else 0.0
 
-    # Keep embed_weight on CPU for O(1) low-VRAM lookup; place head_weight on compute device.
+    # Prompt-level train/val split when requested and no explicit eval_dataset is supplied.
+    effective_val_frac = val_fraction
+    if eval_dataset is None and effective_val_frac > 0.0:
+        train_ds, eval_ds = split_dataset_by_prompt(dataset, val_fraction=effective_val_frac, seed=split_seed)
+    else:
+        train_ds = dataset
+        eval_ds = eval_dataset
+
     head_dev = head_weight.to(device=dev, dtype=compute_dtype)
     final_norm_w = weights.get("model.final_norm.weight") if hasattr(weights, "get") else None
     if final_norm_w is None and "model.final_norm.weight" in getattr(weights, "entries", {}):
@@ -910,19 +1094,185 @@ def distill_hidden_correction(
         train_norms=train_norms,
         mlp_residual_boost=mlp_residual_boost,
         compute_dtype=compute_dtype,
+        master_dtype=master_dtype,
     ).to(dev)
 
-    # Frozen full-HC teacher for KL and/or hidden-state supervision if needed.
+    # ---- Fast Epoch Mini-Batch Driver (for paired_real_frames / mlp-only / parallel-1pass) ----
+    if epochs > 0:
+        if not student.mlp_only:
+            raise ValueError("Epoch mini-batch real-frame mode (`epochs > 0`) supports `--mode mlp-only` and `--mode parallel-1pass`.")
+        train_flat = _flatten_real_frames(train_ds["samples"], embed_weight, final_norm_w, compute_dtype)
+        val_flat = (
+            _flatten_real_frames(eval_ds["samples"], embed_weight, final_norm_w, compute_dtype)
+            if eval_ds is not None
+            else train_flat
+        )
+        n_train = int(train_flat["anchor_ids"].shape[0])
+        n_val = int(val_flat["anchor_ids"].shape[0])
+        eff_bs = max(1, min(batch_size, n_train))
+        eff_accum = max(1, grad_accum)
+        micro_per_epoch = math.ceil(n_train / eff_bs)
+        opt_steps_per_epoch = max(1, math.ceil(micro_per_epoch / eff_accum))
+        total_opt_steps = max(1, epochs * opt_steps_per_epoch)
+
+        eval_before = evaluate_real_frames(student, val_flat, embed_weight, head_dev, device=dev, batch_size=eff_bs)
+        trainable_params = [p for p in student.parameters() if p.requires_grad]
+        adam_kw: dict[str, Any] = {"lr": lr, "weight_decay": weight_decay}
+        if bf16_master:
+            adam_kw["foreach"] = False
+        optimizer = torch.optim.AdamW(trainable_params, **adam_kw)
+
+        def epoch_lr_mult(step_idx: int) -> float:
+            if total_opt_steps <= 1:
+                return 1.0
+            if warmup_steps > 0 and step_idx < warmup_steps:
+                return float(step_idx + 1) / float(warmup_steps)
+            progress = float(step_idx - warmup_steps) / float(max(1, total_opt_steps - warmup_steps))
+            return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress)))
+
+        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, epoch_lr_mult)
+        gen = torch.Generator().manual_seed(seed)
+        loss_history: list[dict[str, float]] = []
+        epoch_history: list[dict[str, Any]] = []
+        best_val_tau = float(eval_before["val_expected_tau"])
+        best_state: dict[str, torch.Tensor] | None = None
+        best_epoch = 0
+        global_opt_step = 0
+        t_start = time.monotonic()
+
+        for epoch_idx in range(epochs):
+            student.train()
+            perm = torch.randperm(n_train, generator=gen)
+            epoch_loss_sum = 0.0
+            epoch_ce_sum = 0.0
+            epoch_kl_sum = 0.0
+            epoch_batches = 0
+            optimizer.zero_grad(set_to_none=True)
+
+            for b_idx, start in enumerate(range(0, n_train, eff_bs)):
+                idx = perm[start : min(n_train, start + eff_bs)]
+                a_b = train_flat["anchor_ids"].index_select(0, idx)
+                h_b = train_flat["final_norm"].index_select(0, idx).to(device=dev, dtype=compute_dtype)
+                t_b = train_flat["target_tokens"].index_select(0, idx).to(device=dev)
+
+                if student.parallel_1pass:
+                    anchor_emb = embed_weight[a_b].to(device=dev, dtype=compute_dtype)
+                    prev_emb = anchor_emb[:, None, :].expand(-1, 5, -1)
+                else:
+                    prev_ids = torch.cat((a_b[:, None], t_b[:, :4].cpu()), dim=1)
+                    prev_emb = embed_weight[prev_ids].to(device=dev, dtype=compute_dtype)
+
+                student_corr = student.forward_teacher_forced(h_b, prev_emb)
+
+                t_kl_vals = None
+                t_kl_idx = None
+                t_corr = h_b[:, 1:6].detach() if (kl_weight > 0.0 or hidden_weight > 0.0) else None
+                if kl_weight > 0.0 and t_corr is not None:
+                    with torch.no_grad():
+                        t_logits = F.linear(t_corr.to(head_dev.dtype), head_dev).float()
+                        if kl_topk > 0 and kl_topk < t_logits.shape[-1]:
+                            t_kl_vals, t_kl_idx = t_logits.topk(kl_topk, dim=-1)
+                        else:
+                            t_kl_vals = t_logits
+
+                loss, parts = compute_distill_loss(
+                    student_corr,
+                    t_b,
+                    head_dev,
+                    teacher_corr=t_corr,
+                    teacher_kl_vals=t_kl_vals,
+                    teacher_kl_idx=t_kl_idx,
+                    ce_weight=ce_weight,
+                    kl_weight=kl_weight,
+                    kl_temp=kl_temp,
+                    hidden_weight=hidden_weight,
+                    label_smoothing=label_smoothing,
+                )
+                (loss / eff_accum).backward()
+                epoch_loss_sum += parts["total"]
+                epoch_ce_sum += parts.get("ce", 0.0)
+                epoch_kl_sum += parts.get("kl", 0.0)
+                epoch_batches += 1
+
+                is_step = ((b_idx + 1) % eff_accum == 0) or (start + eff_bs >= n_train)
+                if is_step:
+                    if grad_clip > 0.0:
+                        torch.nn.utils.clip_grad_norm_(trainable_params, grad_clip)
+                    optimizer.step()
+                    scheduler.step()
+                    optimizer.zero_grad(set_to_none=True)
+                    global_opt_step += 1
+
+            train_loss = epoch_loss_sum / max(1, epoch_batches)
+            val_metrics = evaluate_real_frames(student, val_flat, embed_weight, head_dev, device=dev, batch_size=eff_bs)
+            ep_row = {
+                "epoch": epoch_idx + 1,
+                "lr": float(optimizer.param_groups[0]["lr"]),
+                "train_loss": train_loss,
+                "train_ce": epoch_ce_sum / max(1, epoch_batches),
+                "train_kl": epoch_kl_sum / max(1, epoch_batches),
+                "val_loss": val_metrics["val_loss"],
+                "val_top1": val_metrics["val_top1"],
+                "val_slot_acc": [round(x, 4) for x in val_metrics["slot_acc"]],
+                "val_expected_tau": val_metrics["val_expected_tau"],
+                "val_mean_prefix": val_metrics["mean_prefix"],
+            }
+            epoch_history.append(ep_row)
+            loss_history.append({"step": float(epoch_idx + 1), "total": train_loss, "ce": ep_row["train_ce"]})
+            if save_best and val_metrics["val_expected_tau"] >= best_val_tau:
+                best_val_tau = float(val_metrics["val_expected_tau"])
+                best_epoch = epoch_idx + 1
+                best_state = {k: v.detach().cpu().clone() for k, v in student.state_dict().items()}
+            if log_every > 0:
+                print(json.dumps(ep_row), flush=True)
+
+        if save_best and best_state is not None:
+            student.load_state_dict({k: v.to(dev) for k, v in best_state.items()})
+
+        elapsed_s = time.monotonic() - t_start
+        eval_after = evaluate_real_frames(student, val_flat, embed_weight, head_dev, device=dev, batch_size=eff_bs)
+        checkpoint_obj: dict[str, Any] = {
+            "format": "dfly2_distill_hc_v1",
+            "mode": mode,
+            "adapter": adapter,
+            "mlp_only": student.mlp_only,
+            "parallel_1pass": student.parallel_1pass,
+            "lora_rank": student.lora_rank,
+            "lora_alpha": student.lora_alpha,
+            "train_norms": train_norms,
+            "mlp_residual_boost": mlp_residual_boost,
+            "trainable_params": student.trainable_parameter_count(),
+            "merged_weights": student.merged_hf_weights(),
+            "adapter_state": student.compact_adapter_state(),
+            "metrics": {
+                "train_frames": n_train,
+                "val_frames": n_val,
+                "epochs": epochs,
+                "best_epoch": best_epoch,
+                "initial_loss": loss_history[0]["total"] if loss_history else None,
+                "final_loss": loss_history[-1]["total"] if loss_history else None,
+                "loss_history": loss_history,
+                "epoch_history": epoch_history,
+                "elapsed_s": round(elapsed_s, 3),
+                "eval_before": eval_before,
+                "eval_after": eval_after,
+            },
+        }
+        return {"module": student, "checkpoint": checkpoint_obj}
+
+    # ---- Step-Based Full-Batch Driver (fixtures / align / unit tests) ----
     need_teacher = (kl_weight > 0.0 or hidden_weight > 0.0)
     teacher: HiddenCorrectionModule | None = None
     if need_teacher:
-        # Instantiate frozen teacher if any sample lacks matching precomputed `teacher_corr_out`.
-        raw_samples = list(dataset["samples"])
-        if eval_dataset is not None:
-            raw_samples = raw_samples + list(eval_dataset["samples"])
+        raw_samples = list(train_ds["samples"])
+        if eval_ds is not None:
+            raw_samples = raw_samples + list(eval_ds["samples"])
         needs_teacher_fwd = any(
-            ("teacher_corr_out" not in s or s["teacher_corr_out"] is None)
-            or ("draft_tokens" in s and not torch.equal(s["target_tokens"].long(), s["draft_tokens"].long()))
+            ("rings" in s and "plane" in s and "indices" in s)
+            and (
+                ("teacher_corr_out" not in s or s["teacher_corr_out"] is None)
+                or ("draft_tokens" in s and not torch.equal(s["target_tokens"].long(), s["draft_tokens"].long()))
+            )
             for s in raw_samples
         )
         if needs_teacher_fwd:
@@ -938,6 +1288,8 @@ def distill_hidden_correction(
             for p in teacher.parameters():
                 p.requires_grad_(False)
 
+    eff_rope = student.rope_dim if not student.mlp_only else (teacher.rope_dim if teacher is not None else 64)
+    eff_hd = student.head_dim if not student.mlp_only else (teacher.head_dim if teacher is not None else 512)
     prepared_train = [
         _prepare_sample(
             s,
@@ -951,14 +1303,16 @@ def distill_hidden_correction(
             need_teacher_hidden=hidden_weight > 0.0,
             kl_topk=kl_topk,
             need_kl=kl_weight > 0.0,
+            rope_dim=eff_rope,
+            head_dim=eff_hd,
         )
-        for s in dataset["samples"]
+        for s in train_ds["samples"]
         if int(s["anchor_ids"].numel()) > 0
     ]
     if not prepared_train:
         raise ValueError("Training dataset contains zero non-empty samples.")
 
-    if eval_dataset is not None:
+    if eval_ds is not None:
         prepared_eval = [
             _prepare_sample(
                 s,
@@ -972,14 +1326,15 @@ def distill_hidden_correction(
                 need_teacher_hidden=True,
                 kl_topk=kl_topk,
                 need_kl=False,
+                rope_dim=eff_rope,
+                head_dim=eff_hd,
             )
-            for s in eval_dataset["samples"]
+            for s in eval_ds["samples"]
             if int(s["anchor_ids"].numel()) > 0
         ]
     else:
         prepared_eval = prepared_train
 
-    # Free teacher weights once teacher targets are cached.
     del teacher
 
     eval_before = evaluate_prepared(student, prepared_eval, embed_weight, head_dev)
@@ -995,7 +1350,7 @@ def distill_hidden_correction(
         return 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress)))
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_multiplier)
-    loss_history: list[dict[str, float]] = []
+    loss_history = []
     t_start = time.monotonic()
 
     student.train()
@@ -1020,6 +1375,7 @@ def distill_hidden_correction(
                 kl_weight=kl_weight,
                 kl_temp=kl_temp,
                 hidden_weight=hidden_weight,
+                label_smoothing=label_smoothing,
             )
             (loss / n_items).backward()
             for k, v in parts.items():
@@ -1038,7 +1394,7 @@ def distill_hidden_correction(
     elapsed_s = time.monotonic() - t_start
     eval_after = evaluate_prepared(student, prepared_eval, embed_weight, head_dev)
 
-    checkpoint_obj: dict[str, Any] = {
+    checkpoint_obj = {
         "format": "dfly2_distill_hc_v1",
         "mode": mode,
         "adapter": adapter,
@@ -1087,7 +1443,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--dataset",
         type=Path,
         default=DEFAULT_FIXTURE_ROOT,
-        help="Training dataset (.pt, .jsonl, or fixture directory).",
+        help="Training dataset (.pt paired frames, .jsonl, or fixture directory).",
     )
     parser.add_argument("--eval-dataset", type=Path, help="Optional separate eval dataset / fixture directory.")
     parser.add_argument("--mode", choices=MODES, default="mlp-only")
@@ -1097,12 +1453,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--lora-dropout", type=float, default=0.0)
     parser.add_argument("--no-train-norms", action="store_true")
     parser.add_argument("--mlp-residual-boost", action="store_true")
-    parser.add_argument("--steps", type=int, default=40)
+    parser.add_argument("--bf16-master", action="store_true", help="Keep master weights in BF16 (half optimizer RAM).")
+    parser.add_argument("--steps", type=int, default=40, help="Gradient steps (used when --epochs 0).")
+    parser.add_argument("--epochs", type=int, default=0, help="Epoch mini-batch training (>0 for paired real frames).")
+    parser.add_argument("--batch-size", type=int, default=64, help="Mini-batch size in frames (for --epochs > 0).")
+    parser.add_argument("--grad-accum", type=int, default=1, help="Gradient accumulation steps (for --epochs > 0).")
+    parser.add_argument(
+        "--val-fraction",
+        type=float,
+        default=None,
+        help="Prompt-level held-out validation fraction (default: 0.1 when --epochs > 0 else 0.0).",
+    )
+    parser.add_argument("--split-seed", type=int, default=230621)
+    parser.add_argument("--no-save-best", action="store_true", help="Keep final epoch weights instead of best val tau.")
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--weight-decay", type=float, default=0.01)
     parser.add_argument("--warmup-steps", type=int, default=5)
     parser.add_argument("--grad-clip", type=float, default=1.0)
     parser.add_argument("--ce-weight", type=float, default=1.0)
+    parser.add_argument("--label-smoothing", type=float, default=0.0)
     parser.add_argument("--kl-weight", type=float, default=None)
     parser.add_argument("--kl-temp", type=float, default=2.0)
     parser.add_argument("--kl-topk", type=int, default=256)
@@ -1119,6 +1488,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     target = target_weights(args.target)
     train_ds = load_trace_dataset(args.dataset)
     eval_ds = load_trace_dataset(args.eval_dataset) if args.eval_dataset is not None else None
+    val_frac = (0.1 if args.epochs > 0 else 0.0) if args.val_fraction is None else args.val_fraction
 
     result = distill_hidden_correction(
         w,
@@ -1132,12 +1502,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         lora_dropout=args.lora_dropout,
         train_norms=not args.no_train_norms,
         mlp_residual_boost=args.mlp_residual_boost,
+        bf16_master=args.bf16_master,
         steps=args.steps,
+        epochs=args.epochs,
+        batch_size=args.batch_size,
+        grad_accum=args.grad_accum,
+        val_fraction=val_frac,
+        split_seed=args.split_seed,
+        save_best=not args.no_save_best,
         lr=args.lr,
         weight_decay=args.weight_decay,
         warmup_steps=args.warmup_steps,
         grad_clip=args.grad_clip,
         ce_weight=args.ce_weight,
+        label_smoothing=args.label_smoothing,
         kl_weight=args.kl_weight,
         kl_temp=args.kl_temp,
         kl_topk=args.kl_topk,
@@ -1162,11 +1540,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         "elapsed_s": ckpt["metrics"]["elapsed_s"],
         "eval_before": {
             k: ckpt["metrics"]["eval_before"][k]
-            for k in ("top1_target", "slots", "agreement_target", "tau_emitted", "hidden_cosine")
+            for k in ("top1_target", "slots", "agreement_target", "slot_acc", "val_expected_tau")
+            if k in ckpt["metrics"]["eval_before"]
         },
         "eval_after": {
             k: ckpt["metrics"]["eval_after"][k]
-            for k in ("top1_target", "slots", "agreement_target", "tau_emitted", "hidden_cosine")
+            for k in ("top1_target", "slots", "agreement_target", "slot_acc", "val_expected_tau")
+            if k in ckpt["metrics"]["eval_after"]
         },
     }
     print(json.dumps(summary, indent=2))

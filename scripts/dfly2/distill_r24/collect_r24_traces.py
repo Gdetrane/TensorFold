@@ -1326,7 +1326,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.limit is not None:
             prompts = prompts[: args.limit]
 
-    tokenizer = LocalTokenizer(args.tokenizer)
+    try:
+        tokenizer = LocalTokenizer(args.tokenizer)
+    except Exception:
+        if args.no_return_token_ids:
+            raise
+        tokenizer = lambda _text: []
     api_key = load_key_file(args.key_file)
     dataset = collect_openai_traces(
         url=args.url,

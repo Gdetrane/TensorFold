@@ -45,6 +45,38 @@ comptime {
 /// A window of the pending row and the drafter's block: the widest one the gates checked row for row.
 pub const window_rows = 6;
 
+const SuffixFill = struct {
+    rows: usize = 0,
+    match: usize = 8,
+    const max_match = 16;
+    // Both the target and the drafter scatter ahead into positional rings.
+    // Within their slack, a rejected suffix cannot alias any visible past row.
+    const max_width = @min(draft.ring_extra, @import("prompt.zig").ring_extra, round.default_rows);
+
+    fn parse(rows: ?[]const u8, match: ?[]const u8) !SuffixFill {
+        const n = try std.fmt.parseInt(usize, rows orelse "0", 10);
+        if (n == 0) return .{};
+        const k = try std.fmt.parseInt(usize, match orelse "8", 10);
+        if (n > max_width or k == 0 or k > max_match) return error.BadSuffixFill;
+        return .{ .rows = n, .match = k };
+    }
+
+    // Match [context suffix ending at pending, entire held DSpark trunk].
+    // Return only historical successors. A divergent sibling would alias the
+    // trunk's ring slot and the ratio-2 compressor's positional store.
+    fn tail(f: SuffixFill, context: []const u32, trunk: []const u32, room: usize) []const u32 {
+        const limit = @min(f.rows, room) -| (1 + trunk.len);
+        if (limit == 0 or trunk.len == 0 or context.len <= f.match + trunk.len) return &.{};
+        var needle: [max_match + draft.max_block]u32 = undefined;
+        @memcpy(needle[0..f.match], context[context.len - f.match ..]);
+        const len = f.match + trunk.len;
+        @memcpy(needle[f.match..len], trunk);
+        const at = std.mem.lastIndexOf(u32, context[0 .. context.len - 1], needle[0..len]) orelse return &.{};
+        const start = at + len;
+        return context[start..][0..@min(limit, context.len - start)];
+    }
+};
+
 /// The image rows a fill_images frame carries at most.
 pub const image_piece = 32 << 10;
 
@@ -158,6 +190,32 @@ pub const Reader = struct {
 /// refuses a round naming a reused extent).
 pub const Win = struct { slot: usize, base: usize, end: usize, start: usize, absorb: bool, ids: []const i32, part: i64 = -1, gen: u64 = 0 };
 
+// For graph replay, group multi-stream packs up to 16 rows into widths
+// 4/8/12/16. Append at most three causal successors of the LAST window.
+// The lane core never sees them and DSpark never absorbs their taps.
+const graph_pad_ids: [3]i32 = @splat(0);
+
+fn graphPadding(wins: []const Win, bound: usize, cap: usize) ?Win {
+    if (wins.len < 2 or wins.len == max_streams) return null;
+    var rows: usize = 0;
+    var deepest: usize = 0;
+    for (wins) |w| {
+        rows += w.ids.len;
+        deepest = @max(deepest, w.start + w.ids.len);
+    }
+    const width = std.mem.alignForward(usize, rows, 4);
+    if (width == rows or width > @min(bound, round.default_rows)) return null;
+    const last = wins[wins.len - 1];
+    const n = width - rows;
+    const start = last.start + last.ids.len;
+    // Keep every real row's context bucket, the compressor's final scratch
+    // pair and the past window read by the earliest row, including ring wrap.
+    if (last.ids.len + n > @import("prompt.zig").ring_extra or
+        start + n > (last.end - last.base) -| 2 or
+        start + n > @min(cap, round.bucketFor(deepest, cap))) return null;
+    return .{ .slot = last.slot, .base = last.base, .end = last.end, .start = start, .ids = graph_pad_ids[0..n], .absorb = false };
+}
+
 /// The rows of a round (round.Rows' slices point here).
 pub const Built = struct {
     ids: [max_rows]i64 = undefined,
@@ -192,9 +250,16 @@ pub const Built = struct {
                 b.ends[b.r + j] = @intCast(w.end);
                 b.parts[b.r + j] = w.part;
             }
-            b.wins[i] = .{ .row = b.r, .n = w.ids.len, .seq = seq.items[0 .. w.start + w.ids.len] };
+            b.wins[i] = .{ .row = b.r, .n = w.ids.len, .seq = &.{} };
             b.absorb[i] = w.absorb;
             b.r += w.ids.len;
+        }
+        // A padding window can grow the preceding stream's allocation.
+        // Bind all Engram slices after the last resize, on both ranks.
+        for (wins, b.wins[0..wins.len]) |w, *built_win| {
+            const end = w.start + w.ids.len;
+            if (end > seqs[w.slot].items.len) return error.BadRound;
+            built_win.seq = seqs[w.slot].items[0..end];
         }
         const R = b.r;
         return .{ .ids = b.ids[0..R], .pos = b.pos[0..R], .slots = b.slots[0..R], .bases = b.bases[0..R], .ends = b.ends[0..R], .windows = b.wins[0..b.n], .parts = b.parts[0..R] };
@@ -399,6 +464,18 @@ const Lane = struct {
     held: [draft.max_block]u32 = undefined,
     confs: [draft.max_block]f32 = undefined,
     nheld: usize = 0,
+    suffix_count: usize = 0,
+    // While a longer trunk-confirmed proposal is queued, a plain copy (which
+    // the core considers first) would hide it. Resume that proposer when the
+    // window is consumed, the stream is cancelled, or its prompt is replaced.
+    deferred_copy: ?lanes.proposer.Proposer = null,
+
+    fn resumeCopy(l: *Lane, s: *lanes.Stream) void {
+        if (l.deferred_copy) |copy| {
+            s.proposer = copy;
+            l.deferred_copy = null;
+        }
+    }
 };
 
 extern "c" fn exp(x: f64) f64;
@@ -457,6 +534,7 @@ pub const Lanes = struct {
     draft_cal: f64 = 0.0, // TF_DS_T25_DRAFT_CAL: the weight of a round in each stream's draft-survival calibration (0: off)
     cal_log: u32 = 0, // TF_DS_T25_CAL_LOG: every n-th calibrated verify of a stream prints to stderr (0: off)
     no_copies: bool = false, // TF_DS_NO_COPIES=1: a drafted stream proposes no suffix-lookup copy windows
+    suffix_fill: SuffixFill = .{},
     drawn: [ring]u32 = undefined,
     next: u64 = 0,
     snaps: std.ArrayList(*Snap) = .empty, // kept prompt states, oldest first
@@ -473,6 +551,10 @@ pub const Lanes = struct {
 
     pub fn init(gpa: std.mem.Allocator, m: *Model) Lanes {
         var ln: Lanes = .{ .gpa = gpa, .m = m, .peer = if (m.world > 1) m.peer() else null };
+        ln.suffix_fill = SuffixFill.parse(getenv("TF_DS_FILL_LANES"), getenv("TF_DS_FILL_MATCH")) catch blk: {
+            std.log.warn("invalid TF_DS_FILL_LANES (0..{d}) or TF_DS_FILL_MATCH (1..{d}); suffix extension disabled", .{ SuffixFill.max_width, SuffixFill.max_match });
+            break :blk .{};
+        };
         // the round costs by rows: ROUND_MS[min(rows, len) - 1] (the served table, or TF_DS_ROUND_MS)
         const t = m.draft_costs.verify;
         // DSpark emits all proposals in one pass. When calibrated, charge it once
@@ -499,19 +581,25 @@ pub const Lanes = struct {
         self.wire.deinit(self.gpa);
     }
 
+    const base_vtable: be.Backend.VTable = .{
+        .prefill = prefillFn,
+        .prefill_part = prefillPartFn,
+        .first = firstFn,
+        .queue = queueFn,
+        .read = readFn,
+        .verify = verifyFn,
+        .keep = keepFn,
+        .draft = draftFn,
+        .probabilities = probabilitiesFn,
+        .release = releaseFn,
+    };
+    const fill_vtable = blk: {
+        var v = base_vtable;
+        v.tree = suffixFn;
+        break :blk v;
+    };
     pub fn backend(self: *Lanes) be.Backend {
-        return .{ .ptr = self, .vtable = &.{
-            .prefill = prefillFn,
-            .prefill_part = prefillPartFn,
-            .first = firstFn,
-            .queue = queueFn,
-            .read = readFn,
-            .verify = verifyFn,
-            .keep = keepFn,
-            .draft = draftFn,
-            .probabilities = probabilitiesFn,
-            .release = releaseFn,
-        } };
+        return .{ .ptr = self, .vtable = if (self.suffix_fill.rows != 0) &fill_vtable else &base_vtable };
     }
 
     /// The facts the round loop reads: windows of the pending row and up to the drafter's block, several streams'
@@ -890,6 +978,7 @@ pub const Lanes = struct {
         const kv = self.kv;
         if (kv == null and m.kvs != null) return error.KvShardNotStarted; // (startKv at open)
         if (self.streams.fetchRemove(s)) |old| {
+            if (old.value.deferred_copy) |copy| s.proposer = copy;
             self.used[old.value.slot] = false;
             if (kv) |k| try k.release(old.value.id);
         }
@@ -1070,16 +1159,24 @@ pub const Lanes = struct {
         var ids: [max_streams][max_rows]i32 = undefined;
         var wins: [max_streams]Win = undefined;
         try self.roundWins(windows, &ids, &wins);
+        var physical = windows.len;
+        if (m.graphs != null and m.graphs.?.x4_opt and self.kv == null and self.spill == null) {
+            if (graphPadding(wins[0..physical], m.eng.round_rows, m.request_cap)) |pad| {
+                wins[physical] = pad;
+                physical += 1;
+            }
+        }
         const t0 = m.now();
         if (try self.begin(.verify)) {
-            try self.wire.int(gpa, u32, @intCast(windows.len));
-            for (wins[0..windows.len]) |w| try writeWin(&self.wire, gpa, w, self.kv != null);
+            try self.wire.int(gpa, u32, @intCast(physical));
+            for (wins[0..physical]) |w| try writeWin(&self.wire, gpa, w, self.kv != null);
             try self.flush();
         }
         const t1 = m.now();
         if (self.spill) |t| for (wins[0..windows.len]) |w| t.bump(w.base + w.start, w.base + w.start + w.ids.len);
-        const rows = try self.built.build(gpa, &self.seqs, wins[0..windows.len]);
-        try m.verify(rows, self.built.absorb[0..windows.len]);
+        const rows = try self.built.build(gpa, &self.seqs, wins[0..physical]);
+        const logical_rows = if (physical == windows.len) rows.ids.len else self.built.wins[windows.len].row;
+        try m.verify(rows, self.built.absorb[0..physical]);
         const t2 = m.now();
         // every row greedy: the device's argmax (R tokens back); else the logits for the host's draws
         var greedy = true;
@@ -1088,8 +1185,8 @@ pub const Lanes = struct {
                 greedy = false;
             };
         }
-        const tokens: []const u32 = if (greedy) try m.roundArgmax(rows.ids.len) else &.{};
-        const logits: []const f32 = if (greedy) &.{} else try m.roundLogits(rows.ids.len);
+        const tokens: []const u32 = if (greedy) try m.roundArgmax(logical_rows) else &.{};
+        const logits: []const f32 = if (greedy) &.{} else try m.roundLogits(logical_rows);
         if (m.ringFailed()) return error.RingFailed; // (robustness: a graph's collect gave up on a dead peer's flags)
         const t3 = m.now();
         defer if (self.prof) |*p| {
@@ -1100,7 +1197,7 @@ pub const Lanes = struct {
             p.logits += t3 - t2;
             p.sample += m.now() - t3;
             p.rounds += 1;
-            p.rows += rows.ids.len;
+            p.rows += logical_rows;
         };
         const V = m.vocab;
         for (windows, out, 0..) |w, *o, k| {
@@ -1110,6 +1207,7 @@ pub const Lanes = struct {
             @memcpy(o.drafts[0..w.held], l.held[0..w.held]);
             @memcpy(o.drafts[w.held..][0..w.tokens.len], w.tokens);
             l.nheld = 0;
+            l.suffix_count = 0;
         }
     }
 
@@ -1117,10 +1215,14 @@ pub const Lanes = struct {
     /// row, held drafts and host drafts), then the planner's round (kvRound: its frames go out before the verify's).
     fn roundWins(self: *Lanes, windows: []const be.Window, ids: *[max_streams][max_rows]i32, wins: *[max_streams]Win) !void {
         for (windows, 0..) |w, k| {
-            if (w.parents != null) return error.TreesNotBuilt;
+            if (w.parents) |parents| {
+                if (parents.len != w.rows() or !lanes.accept.isChain(parents)) return error.NonLinearVerifyWindow;
+            }
             const l = self.streams.getPtr(w.stream) orelse return error.UnknownStream;
+            l.resumeCopy(w.stream);
             const rows = w.rows();
-            if (rows > window_rows) return error.WindowTooWide;
+            if (rows > @max(window_rows, self.suffix_fill.rows)) return error.WindowTooWide;
+            if (w.positions.len != rows) return error.PositionMismatch;
             const start: usize = @intCast(w.stream.cache_len);
             for (w.positions, 0..) |p, r| if (p != start + 1 + r) return error.PositionMismatch;
             if (w.held > l.nheld) return error.HeldMismatch;
@@ -1135,9 +1237,10 @@ pub const Lanes = struct {
     /// The caches are positional: the next window starts at the stream's new length and writes over the rows past it.
     fn keepFn(ptr: *anyopaque, windows: []const be.Window, paths: []const []const u32) anyerror!void {
         _ = ptr;
-        for (windows, paths) |_, path| {
+        for (windows, paths) |w, path| {
             if (path.len == 0) return error.EmptyPath;
-            for (path, 0..) |r, i| if (r != i) return error.TreesNotBuilt;
+            if (path.len > w.rows()) return error.BadVerifyPath;
+            for (path, 0..) |r, i| if (r != i) return error.NonLinearVerifyWindow;
         }
     }
 
@@ -1159,6 +1262,7 @@ pub const Lanes = struct {
             if (r.lanes != null or r.early) return error.TreesNotBuilt;
             const l = self.streams.getPtr(r.stream) orelse return error.UnknownStream;
             l.nheld = 0;
+            l.suffix_count = 0;
             if (r.depth == 0) continue;
             if (n == max_streams) return error.TooManyStreams;
             if (r.position != r.stream.cache_len + 1) return error.PositionMismatch;
@@ -1205,13 +1309,41 @@ pub const Lanes = struct {
     fn probabilitiesFn(ptr: *anyopaque, s: *lanes.Stream, out: []f64) anyerror!bool {
         const self = of(ptr);
         const l = self.streams.getPtr(s) orelse return false;
-        if (out.len > l.nheld) return false;
+        if (out.len > l.nheld + l.suffix_count) return false;
         if (self.fix_k) |k| {
             for (out, 0..) |*o, j| o.* = if (j < k) 1.0 else 0.0;
             return true;
         }
-        survivals(l.confs[0..out.len], out);
+        const head = @min(out.len, l.nheld);
+        survivals(l.confs[0..head], out[0..head]);
+        // The planner's copy prior for each historical successor, conditional
+        // on the whole preceding chain landing. Preserve the actual head odds.
+        var survival: f64 = if (head == 0) 1 else out[head - 1];
+        for (out[head..]) |*p| {
+            survival *= 0.94;
+            p.* = survival;
+        }
         return true;
+    }
+
+    // The core's host-drafts hook can return a linear chain. It allocates,
+    // samples and accounts for these proposals exactly like an ordinary window.
+    fn suffixFn(ptr: *anyopaque, s: *lanes.Stream, gpa: std.mem.Allocator) anyerror!?lanes.stream.Held {
+        const self = of(ptr);
+        if (s.finished or s.force.items.len != 0 or s.pending == null) return null;
+        const l = self.streams.getPtr(s) orelse return error.UnknownStream;
+        const trunk = l.held[0..l.nheld];
+        const context = s.context.items;
+        if (context.len == 0 or context[context.len - 1] != s.pending.?) return null;
+        const tail = self.suffix_fill.tail(context, trunk, @intCast(@max(0, s.draftRoom())));
+        if (tail.len == 0) return null;
+        const tokens = try std.mem.concat(gpa, u32, &.{ trunk, tail });
+        l.suffix_count = tail.len;
+        if (tokens.len >= window_rows and s.proposer != null) {
+            l.deferred_copy = s.proposer;
+            s.proposer = null;
+        }
+        return .{ .tokens = tokens, .count = @intCast(tokens.len) };
     }
 
     /// Whether a kept state still restores for a prompt of `len` tokens: live, not stale, a chunk end before the
@@ -1472,6 +1604,7 @@ pub const Lanes = struct {
             if (self.kv) |k| k.forgetKey(@intFromPtr(s)); // (a request that never placed: its refusal record goes)
             return;
         };
+        if (kv.value.deferred_copy) |copy| s.proposer = copy;
         self.used[kv.value.slot] = false;
         if (self.kv) |k| k.release(kv.value.id) catch |err| std.log.err("dsv41: the parts' planner kept a released stream: {s}", .{@errorName(err)});
     }
@@ -1807,6 +1940,32 @@ pub fn followWith(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower) !vo
 /// followWith, with `fx` for the pair's one rank_wire Follower's hello instead of its default: the spill side's full
 /// fingerprint when the tier is on, else (TF_DS_KV_SHARD alone) round 2's shard-only hello (kv_lanes.Follower.exchange).
 pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx: ?fingerprint.Exchange) !void {
+    // Sample the verify-only curve in the profiler's existing synchronized
+    // interval. Concurrency alone does not identify a point on this curve.
+    const sample_costs = m.prof and std.mem.eql(u8, getenv("TF_DS_DRAFT_OPT") orelse "0", "1");
+    var warm_rounds: u64 = 0;
+    var warm_enqueue: u64 = 0;
+    var graph_rounds: u64 = 0;
+    if (m.prof) if (m.graphs) |*g| {
+        g.profile_io = m.io;
+        g.capture_ns = 0;
+        g.captures = 0;
+    };
+    defer if (m.prof) {
+        if (m.graphs) |*g| {
+            std.log.info("rank {d} verify graphs: {d}/{d} rounds fully replayed, {d} stretch captures ({d:.2} ms total), warm enqueue {d:.2} ms/round", .{
+                m.rank,                                                                                      warm_rounds, graph_rounds, g.captures, @as(f64, @floatFromInt(g.capture_ns)) / 1e6,
+                @as(f64, @floatFromInt(warm_enqueue)) / @as(f64, @floatFromInt(@max(1, warm_rounds))) / 1e6,
+            });
+            if (m.eh) |eh| {
+                const ms = @as(f64, @floatFromInt(@max(1, graph_rounds))) * 1e6;
+                std.log.info("rank {d} host Engram decode {d:.3} ms/round, direct upload {d:.3} ms/round", .{
+                    m.rank, @as(f64, @floatFromInt(eh.t_decode)) / ms, @as(f64, @floatFromInt(eh.t_upload)) / ms,
+                });
+            }
+            g.profile_io = null;
+        }
+    };
     const peer = m.peer();
     const buf = try gpa.alloc(u8, (m.pool_cap + 1) * 4 + (1 << 16));
     defer gpa.free(buf);
@@ -1927,8 +2086,20 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
                 }
                 const rows = try built.build(gpa, &seqs, wins[0..nw]);
                 if (spill) |sd| for (wins[0..nw]) |w| sd.bump(w.base + w.start, w.base + w.start + w.ids.len);
-                m.verify(rows, built.absorb[0..nw]) catch |err| try roundRefused(err);
+                const captures_before = if (m.prof and m.graphs != null) m.graphs.?.captures else 0;
+                m.verify(rows, built.absorb[0..nw]) catch |err| {
+                    try roundRefused(err);
+                    continue;
+                };
                 if (m.prof) {
+                    if (m.graphs) |g| {
+                        graph_rounds += 1;
+                        if (g.captures == captures_before) {
+                            warm_rounds += 1;
+                            warm_enqueue += m.t_enqueue;
+                            if (sample_costs) std.log.info("draft verify cost: rows={d} bucket={d} forward_ns={d}", .{ rows.ids.len, m.rd.bucket, m.t_forward });
+                        }
+                    }
                     follow_prof.rounds += 1;
                     follow_prof.enqueue += m.t_enqueue;
                     follow_prof.forward += m.t_forward;
@@ -2731,4 +2902,144 @@ test "a calibrated DSpark pass is charged once per drafted window" {
     m.dr = null;
     const plain = Lanes.init(std.testing.allocator, &m);
     for (plain.wc, 0..) |c, i| try std.testing.expectEqual(draft.r23_round_ms[i], c.ms);
+}
+
+test "suffix fill matches pending context AND the whole head, within both budgets" {
+    const off = try SuffixFill.parse(null, null);
+    try std.testing.expectEqual(@as(usize, 0), off.rows);
+    try std.testing.expectEqual(@as(usize, 8), (try SuffixFill.parse("16", null)).match);
+    try std.testing.expectError(error.BadSuffixFill, SuffixFill.parse("17", null));
+    try std.testing.expectError(error.BadSuffixFill, SuffixFill.parse("16", "0"));
+    try std.testing.expectError(error.BadSuffixFill, SuffixFill.parse("16", "17"));
+    const f = try SuffixFill.parse("6", "2");
+    const ctx = [_]u32{ 8, 9, 1, 2, 3, 4, 8, 9, 1, 5, 6, 8, 9 };
+    // Skip the more recent divergent trunk (1,5), then cap to three copied rows.
+    try std.testing.expectEqualSlices(u32, &.{ 3, 4, 8 }, f.tail(&ctx, &.{ 1, 2 }, 20));
+    try std.testing.expectEqualSlices(u32, &.{3}, f.tail(&ctx, &.{ 1, 2 }, 4));
+    for ([_][]const u32{ &.{}, &.{ 1, 7 } }) |trunk| try std.testing.expectEqual(0, f.tail(&ctx, trunk, 20).len);
+    try std.testing.expectEqual(0, f.tail(&ctx, &.{ 1, 2 }, 3).len);
+    try std.testing.expectEqual(0, off.tail(&ctx, &.{ 1, 2 }, 20).len);
+    try std.testing.expectEqual(0, f.tail(ctx[0..1], &.{1}, 20).len);
+}
+
+test "a suffix proposal travels through the lane planner, keyed draws and prefix keep" {
+    const a = std.testing.allocator;
+    var m: Model = undefined;
+    m.dr = null;
+    var ln = testLanes(&m);
+    defer ln.streams.deinit(a);
+    try std.testing.expect(ln.backend().vtable.tree == null);
+    ln.suffix_fill = try SuffixFill.parse("12", "2");
+    var lookup = try lanes.SuffixLookup.init(a, .{ .ngram = 2, .min_match = 2 });
+    defer lookup.deinit();
+    var s = try lanes.Stream.init(a, .{ .id = "suffix", .prompt = &.{ 7, 8, 1, 2, 3, 4, 5, 6, 7 }, .max_new = 30, .proposer = lookup.proposer() });
+    defer s.deinit(a);
+    _ = try s.commit(a, &.{8});
+    s.pending = 8;
+    s.cache_len = s.context.items.len - 1;
+    var lane: Lane = .{ .slot = 0, .base = 0, .end = 1024, .nheld = 2 };
+    lane.held[0..2].* = .{ 1, 2 };
+    lane.confs[0..2].* = .{ 1, 0 };
+    try ln.streams.put(a, &s, lane);
+    const backend = ln.backend();
+    try std.testing.expectEqual(5, (try s.proposer.?.propose(s.context.items, 5)).len);
+    s.next = (try backend.vtable.tree.?(backend.ptr, &s, a)).?;
+    try std.testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4, 5, 6, 7, 8 }, s.next.?.tokens.?);
+    var odds: [8]f64 = undefined;
+    try std.testing.expect(try backend.vtable.probabilities.?(backend.ptr, &s, &odds));
+    var head: [2]f64 = undefined;
+    survivals(lane.confs[0..2], &head);
+    try std.testing.expectEqualSlices(f64, &head, odds[0..2]);
+    try std.testing.expectEqual(head[1] * 0.94, odds[2]);
+
+    var cfg = try lanes.Config.init(a, .{ .exact_width = 6 }, 16, 15);
+    defer cfg.deinit(a);
+    cfg.enter_match = 2;
+    var clock: lanes.fake.FixedClock = .{};
+    var engine = lanes.Engine.init(a, &cfg, backend, clock.clock());
+    defer engine.deinit();
+    const plan = try lanes.windows.plan(&engine, &s, null);
+    const w = try lanes.windows.build(&engine, plan, false);
+    try std.testing.expectEqual(@as(usize, 9), w.rows());
+    try std.testing.expect(w.parents == null);
+    var ids: [max_streams][max_rows]i32 = undefined;
+    var wins: [max_streams]Win = undefined;
+    try ln.roundWins(&.{w}, &ids, &wins);
+    try std.testing.expectEqual(lookup.proposer().ptr, s.proposer.?.ptr);
+    try std.testing.expectEqualSlices(i32, &.{ 8, 1, 2, 3, 4, 5, 6, 7, 8 }, wins[0].ids);
+
+    const tokens = try lanes.windows.tokens(&engine, w, .{ .drafts = &.{}, .sampled = &.{} });
+    const parents = try lanes.windows.rowParents(&engine, w);
+    for ([_]?lanes.Sampling{ null, .{ .seed = 907, .temperature = 1.0, .top_k = 9 } }) |sample| {
+        // Force a rejection at every possible depth and a fully accepted run.
+        // Compare the committed target draws to serial calls at the same positions.
+        for (0..w.rows()) |cut| {
+            var picks: [9]u32 = undefined;
+            var serial: [9]u32 = undefined;
+            for (w.positions, 0..) |position, i| {
+                var logits: [9]f32 = @splat(-80);
+                if (i == cut or i + 1 == tokens.len) {
+                    logits[0..2].* = .{ 2, 2 };
+                    // Both plausible picks differ from the actual proposal at the cut.
+                    if (i + 1 < tokens.len) logits[tokens[i + 1]] = -80;
+                } else logits[tokens[i + 1]] = 80;
+                picks[i] = try draw(&logits, position, sample);
+                serial[i] = try draw(&logits, s.cache_len + 1 + i, sample);
+            }
+            const path = try lanes.accept.acceptPath(a, tokens, parents, &picks);
+            defer a.free(path);
+            try std.testing.expectEqual(cut + 1, path.len);
+            try backend.keep(&.{w}, &.{path});
+            try std.testing.expectEqualSlices(u32, serial[0..cut], tokens[1..][0..cut]);
+            try std.testing.expectEqual(serial[cut], picks[path[path.len - 1]]);
+        }
+    }
+    // A genuine sibling must never reach ring scatter.
+    var tree = w;
+    tree.parents = &.{ -1, 0, 0, 2, 3, 4, 5, 6, 7 };
+    try std.testing.expectError(error.NonLinearVerifyWindow, ln.roundWins(&.{tree}, &ids, &wins));
+    // Cancel with the proposal still queued, before verify restored the lookup.
+    s.next = (try backend.vtable.tree.?(backend.ptr, &s, a)).?;
+    try std.testing.expect(s.proposer == null);
+    backend.release(&s);
+    try std.testing.expectEqual(lookup.proposer().ptr, s.proposer.?.ptr);
+}
+
+test "graph padding stays within the bucket and extent and never absorbs synthetic rows" {
+    const a = std.testing.allocator;
+    var seqs: [max_streams]std.ArrayList(i32) = @splat(.empty);
+    defer for (&seqs) |*s| s.deinit(a);
+    const tokens = [_]i32{ 10, 11, 12, 13, 14, 15 };
+    var wins: [3]Win = undefined;
+    wins[0] = .{ .slot = 1, .base = 2048, .end = 4096, .start = 0, .ids = tokens[0..4], .absorb = true };
+    wins[1] = .{ .slot = 0, .base = 0, .end = 2048, .start = 143, .ids = tokens[0..5], .absorb = true };
+    try seqs[0].appendNTimes(a, 91, 143);
+    var b: Built = .{};
+    for (1..5) |n| {
+        wins[1].ids = tokens[0..n];
+        if (n == 4) {
+            try std.testing.expect(graphPadding(wins[0..2], 16, 2048) == null);
+            continue;
+        }
+        wins[2] = graphPadding(wins[0..2], 16, 2048).?;
+        const rows = try b.build(a, &seqs, &wins);
+        try std.testing.expectEqual(8, rows.ids.len);
+        try std.testing.expectEqualSlices(i64, &.{ 10, 11, 12, 13 }, rows.ids[0..4]);
+        try std.testing.expectEqualSlices(i32, tokens[0..n], b.wins[1].seq[143..]);
+        try std.testing.expectEqualSlices(bool, &.{ true, true, false }, b.absorb[0..3]);
+        for (rows.pos[4..], 143..) |pos, expected| try std.testing.expectEqual(@as(i64, @intCast(expected)), pos);
+    }
+    // Resume after accepting just the pending token, across the 144-row wrap.
+    wins[1].start = 144;
+    wins[1].ids = tokens[4..];
+    const next = try b.build(a, &seqs, wins[1..2]);
+    try std.testing.expectEqualSlices(i64, &.{ 14, 15 }, next.ids);
+    try std.testing.expectEqualSlices(i32, &.{ 10, 14, 15 }, next.windows.?[0].seq[143..]);
+    try std.testing.expect(graphPadding(wins[0..1], 16, 2048) == null);
+    try std.testing.expect(graphPadding(wins[0..2], 6, 2048) == null);
+    wins[1].end = 148;
+    try std.testing.expect(graphPadding(wins[0..2], 16, 2048) == null);
+    wins[1].end = 2048;
+    wins[1].start = 1022;
+    try std.testing.expect(graphPadding(wins[0..2], 16, 2048) == null);
 }

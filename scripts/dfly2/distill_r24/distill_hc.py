@@ -223,10 +223,10 @@ class LoRALinear(nn.Module):
     def merged_weight(self, dtype: torch.dtype | None = None) -> torch.Tensor:
         target_dtype = self.orig_dtype if dtype is None else dtype
         if self.weight is not None:
-            return self.weight.detach().to(target_dtype)
-        w = self.base_weight.detach().float()
+            return self.weight.detach().cpu().to(target_dtype)
+        w = self.base_weight.detach().cpu().float()
         if self.lora_A is not None and self.lora_B is not None:
-            w = w + (self.lora_B.detach().float() @ self.lora_A.detach().float()) * self.scaling
+            w = w + (self.lora_B.detach().cpu().float() @ self.lora_A.detach().cpu().float()) * self.scaling
         return w.to(target_dtype)
 
 

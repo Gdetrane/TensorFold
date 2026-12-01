@@ -404,6 +404,334 @@ static void test_dflash_rms() {
     }
 }
 
+static int rms_lanes_ref(int width, int rows) {
+    int dim0 = width / 4;
+    int d0 = 1;
+    while (d0 * 2 <= dim0 && d0 * 2 <= 512) d0 *= 2;
+    int d1 = 1;
+    while (d1 * 2 <= rows && d1 * 2 <= 512) d1 *= 2;
+    int bw = std::min(d0, 32);
+    int bh = std::min(d1, 512 / bw);
+    return std::min(d0, 512 / bh);
+}
+
+static void test_step_input() {
+    constexpr int width = 5120, vocab = 64, max_n = 4;
+    constexpr float eps = 1e-20f;
+    auto table = bf_random(vocab * width, 2.f);
+    auto pred = bf_random(max_n * 6 * width, 2.f);
+    auto wn = bf_random(width, 1.f);
+    auto we = bf_random(width, 1.f);
+    Vec<int64_t> rope(max_n * 6);
+    for (int i = 0; i < max_n * 6; ++i) rope[i] = 1000 + i * 3;
+    Device<B> dtable(table), dpred(pred), dwn(wn), dwe(we);
+    Device<int64_t> drope(rope);
+    Device<uint32_t> invalid(1);
+
+    // 1) Normal mode (jacobi=0) across n=1,4 and all 3 prebatch/joined configurations.
+    for (int n : {1, 4}) {
+        int lanes = rms_lanes_ref(width, n);
+        Device<B> dnorm_h(6 * n * width);
+        replay([&] {
+            tf_dfly_dflash_slot_norm_kernel<<<dim3(n, 6), lanes, 0, stream>>>(
+                dpred.p, dwn.p, dnorm_h.p, width, 6 * width, eps);
+        });
+        auto norm_h_ref = dnorm_h.read();
+        for (int slot : {0, 1, 3, 5}) {
+            Vec<int64_t> prev(n);
+            for (int r = 0; r < n; ++r) prev[r] = (r * 13 + slot * 7) % vocab;
+            Device<int64_t> dprev(prev), dpos(n);
+            Vec<B> gathered_emb(n * width);
+            for (int r = 0; r < n; ++r)
+                std::copy_n(table.begin() + prev[r] * width, width, gathered_emb.begin() + r * width);
+            Device<B> dgemb(gathered_emb), ref_emb(n * width), ref_h(n * width);
+            replay([&] {
+                tf_dfly_dflash_rmsnorm_kernel<<<n, lanes, 0, stream>>>(dgemb.p, dwe.p, ref_emb.p, width, width, width, eps, 0);
+                tf_dfly_dflash_rmsnorm_kernel<<<n, lanes, 0, stream>>>(dpred.p + slot * width, dwn.p, ref_h.p, width, 6 * width, width, eps, 0);
+            });
+            auto want_emb = ref_emb.read();
+            auto want_h = ref_h.read();
+            Vec<B> want_joined(n * 2 * width);
+            for (int r = 0; r < n; ++r) {
+                std::copy_n(want_h.begin() + r * width, width, want_joined.begin() + 2 * r * width);
+                std::copy_n(want_emb.begin() + r * width, width, want_joined.begin() + (2 * r + 1) * width);
+            }
+            for (int mode = 0; mode < 3; ++mode) {
+                const bool use_norm_h = (mode != 2);
+                const bool use_joined = (mode != 0);
+                Device<B> out_emb(n * width), out_joined(n * 2 * width);
+                invalid.write(Vec<uint32_t>{0});
+                replay([&] {
+                    tf_dfly_step_input_kernel<<<dim3(n, use_joined ? 2 : 1), lanes, 0, stream>>>(
+                        dtable.p, vocab, dprev.p, drope.p, dpos.p, dpred.p,
+                        use_norm_h ? dnorm_h.p : nullptr, dwn.p, dwe.p,
+                        out_emb.p, use_joined ? out_joined.p : nullptr, invalid.p,
+                        width, slot, 0, eps);
+                });
+                auto got_pos = dpos.read();
+                bool pos_ok = invalid.read()[0] == 0;
+                for (int r = 0; r < n; ++r) pos_ok &= (got_pos[r] == rope[r * 6 + slot]);
+                require(pos_ok, "step_input pos/valid n=" + std::to_string(n) + " slot=" + std::to_string(slot));
+                bits("step_input emb n=" + std::to_string(n) + " slot=" + std::to_string(slot) + " m=" + std::to_string(mode),
+                     out_emb.read(), want_emb);
+                if (use_joined) {
+                    bits("step_input joined n=" + std::to_string(n) + " slot=" + std::to_string(slot) + " m=" + std::to_string(mode),
+                         out_joined.read(), want_joined);
+                }
+            }
+        }
+    }
+
+    // 2) Jacobi mode (jacobi=1) across m=1..5: must be bit-exact with serial n=1!
+    int solo_lanes = rms_lanes_ref(width, 1);
+    Device<B> dnorm_h1(6 * width);
+    replay([&] {
+        tf_dfly_dflash_slot_norm_kernel<<<dim3(1, 6), solo_lanes, 0, stream>>>(
+            dpred.p, dwn.p, dnorm_h1.p, width, 6 * width, eps);
+    });
+    for (int slot : {1, 2, 4, 5}) {
+        for (int m : {1, 2, 3, 4, 5}) {
+            if (slot == 5 && m > 1) continue;
+            Vec<int64_t> prev(m);
+            for (int r = 0; r < m; ++r) prev[r] = (slot * 11 + r * 9) % vocab;
+            Device<int64_t> dprev(prev), dpos(m);
+            Vec<B> want_emb(m * width), want_joined(m * 2 * width);
+            for (int r = 0; r < m; ++r) {
+                int s = slot + (r != 0);
+                Device<B> row_e(Vec<B>(table.begin() + prev[r] * width, table.begin() + (prev[r] + 1) * width));
+                Device<B> out_e(width), out_h(width);
+                replay([&] {
+                    tf_dfly_dflash_rmsnorm_kernel<<<1, solo_lanes, 0, stream>>>(row_e.p, dwe.p, out_e.p, width, width, width, eps, 0);
+                    tf_dfly_dflash_rmsnorm_kernel<<<1, solo_lanes, 0, stream>>>(dpred.p + s * width, dwn.p, out_h.p, width, 6 * width, width, eps, 0);
+                });
+                auto re = out_e.read(), rh = out_h.read();
+                std::copy_n(re.begin(), width, want_emb.begin() + r * width);
+                std::copy_n(rh.begin(), width, want_joined.begin() + 2 * r * width);
+                std::copy_n(re.begin(), width, want_joined.begin() + (2 * r + 1) * width);
+            }
+            for (int use_norm_h : {0, 1}) {
+                Device<B> out_emb(m * width), out_joined(m * 2 * width);
+                invalid.write(Vec<uint32_t>{0});
+                replay([&] {
+                    tf_dfly_step_input_kernel<<<dim3(m, 2), solo_lanes, 0, stream>>>(
+                        dtable.p, vocab, dprev.p, drope.p, dpos.p, dpred.p,
+                        use_norm_h ? dnorm_h1.p : nullptr, dwn.p, dwe.p,
+                        out_emb.p, out_joined.p, invalid.p, width, slot, 1, eps);
+                });
+                auto got_pos = dpos.read();
+                bool pos_ok = invalid.read()[0] == 0;
+                for (int r = 0; r < m; ++r) pos_ok &= (got_pos[r] == rope[slot + (r != 0)]);
+                require(pos_ok, "step_input jacobi pos slot=" + std::to_string(slot) + " m=" + std::to_string(m));
+                bits("step_input jacobi emb slot=" + std::to_string(slot) + " m=" + std::to_string(m) + " nh=" + std::to_string(use_norm_h),
+                     out_emb.read(), want_emb);
+                bits("step_input jacobi joined slot=" + std::to_string(slot) + " m=" + std::to_string(m) + " nh=" + std::to_string(use_norm_h),
+                     out_joined.read(), want_joined);
+            }
+        }
+    }
+    // Out-of-bounds token flags invalid.
+    Device<int64_t> bad_prev(Vec<int64_t>{vocab}), dpos1(1);
+    Device<B> out1(width);
+    invalid.write(Vec<uint32_t>{0});
+    replay([&] {
+        tf_dfly_step_input_kernel<<<dim3(1, 1), solo_lanes, 0, stream>>>(
+            dtable.p, vocab, bad_prev.p, drope.p, dpos1.p, dpred.p,
+            nullptr, dwn.p, dwe.p, out1.p, nullptr, invalid.p, width, 1, 1, eps);
+    });
+    require(invalid.read()[0] == 1u, "step_input rejects out-of-range token");
+}
+
+static void test_jacobi_gated() {
+    constexpr int max_m = 5, slots = 6;
+    auto q = bf_random(max_m * 32 * 512, 1.f);
+    auto cache = bf_random(slots * 512, 1.f);
+    auto bkeys = bf_random(max_m * 512, 1.f);
+    auto ctx = bf_random(max_m * 32 * 512, 0.5f);
+    auto gates_bf = bf_random(max_m * 32, 1.f);
+    Vec<float> gates_f32(max_m * 32), rel(32 * 16), bias(32 * 16), sink(32);
+    for (auto& g : gates_f32) g = uniform(1.f);
+    for (auto& b : rel) b = uniform(2.f);
+    for (auto& b : bias) b = uniform(1.f);
+    for (auto& s : sink) s = uniform(2.f);
+    Vec<B> gates_rounded(max_m * 32);
+    for (size_t i = 0; i < gates_f32.size(); ++i) gates_rounded[i] = __float2bfloat16_rn(gates_f32[i]);
+
+    Device<B> dq(q), dcache(cache), dbkeys(bkeys), dctx(ctx), dgbf(gates_bf), dgrnd(gates_rounded);
+    Device<float> dgf32(gates_f32), drel(rel), dbias(bias), dsink(sink);
+    for (uint8_t alive_v : {uint8_t(0), uint8_t(1)}) {
+        Device<uint8_t> dalive(Vec<uint8_t>{alive_v});
+        for (int slot : {1, 2, 4}) {
+            for (int m : {1, 2, 3, 4, 5}) {
+                for (int gf32 : {0, 1, 2}) {
+                    Device<B> got(m * 32 * 512);
+                    const void* gptr = gf32 ? static_cast<const void*>(dgf32.p) : static_cast<const void*>(dgbf.p);
+                    replay([&] {
+                        tf_dfly_jacobi_gated_kernel<<<dim3(m, 32), 128, 0, stream>>>(
+                            dq.p, dcache.p, dctx.p, dalive.p, drel.p, dsink.p,
+                            gptr, dbias.p, got.p, slots, slot, gf32, dbkeys.p);
+                    });
+                    // Build serial n=1 oracle for each row r in 0..m-1!
+                    Vec<B> want(m * 32 * 512);
+                    for (int r = 0; r < m; ++r) {
+                        int eff_slot = slot + (r != 0);
+                        Vec<B> row_cache = cache;
+                        std::copy_n(bkeys.begin(), 512, row_cache.begin() + slot * 512);
+                        if (r != 0) std::copy_n(bkeys.begin() + r * 512, 512, row_cache.begin() + (slot + 1) * 512);
+                        Device<B> drc(row_cache), row_out(32 * 512);
+                        const void* rgptr = (gf32 == 1) ? static_cast<const void*>(dgf32.p + r * 32)
+                                          : (gf32 == 2) ? static_cast<const void*>(dgrnd.p + r * 32)
+                                                        : static_cast<const void*>(dgbf.p + r * 32);
+                        replay([&] {
+                            tf_dfly_gated_block_attn_kernel<<<dim3(1, 32), 128, 0, stream>>>(
+                                dq.p + r * 32 * 512, drc.p, dctx.p + r * 32 * 512, dalive.p,
+                                drel.p, dsink.p, rgptr, dbias.p, row_out.p, slots, eff_slot, gf32 == 1 ? 1 : 0);
+                        });
+                        auto ro = row_out.read();
+                        std::copy(ro.begin(), ro.end(), want.begin() + r * 32 * 512);
+                    }
+                    bits("jacobi_gated alive=" + std::to_string(alive_v) + " slot=" + std::to_string(slot) +
+                         " m=" + std::to_string(m) + " gf32=" + std::to_string(gf32), got.read(), want);
+                }
+            }
+        }
+    }
+}
+
+static void test_jacobi_w8_half() {
+    constexpr int half_k = 5120, max_m = 5;
+    for (int width : {512, 1280}) {
+        for (int gs : {0, 32, 128}) {
+            Vec<int8_t> w(size_t(width) * 2 * half_k);
+            for (auto& q : w) q = int8_t((rng() % 255) - 127);
+            int nscales = gs ? (2 * half_k) / gs : 1;
+            Vec<float> scales(size_t(width) * nscales);
+            for (auto& s : scales) s = uniform(0.05f);
+            auto x = bf_random(max_m * half_k, 1.f);
+            Vec<float> lanes(2 * width * 32);
+            for (auto& v : lanes) v = uniform(1.f);
+
+            Device<int8_t> dw(w);
+            Device<float> dsc(scales), dlanes(lanes);
+            Device<B> dx(x);
+
+            for (int m : {1, 2, 3, 4, 5}) {
+                Device<B> got(m * width);
+                replay([&] {
+                    tf_dfly_jacobi_w8_half_kernel<<<dim3(width / 4, (m + 3) / 4), 128, 0, stream>>>(
+                        dx.p, dw.p, dsc.p, dlanes.p, got.p, m, width, gs);
+                });
+                Vec<B> want(m * width);
+                for (int r = 0; r < m; ++r) {
+                    Device<B> row_out(width);
+                    const float* rlanes = dlanes.p + (r == 0 ? 0 : 1) * width * 32;
+                    replay([&] {
+                        tf_dfly_correction_w8_half_kernel<<<dim3(width / 4, 1), 128, 0, stream>>>(
+                            dx.p + r * half_k, dw.p, dsc.p, const_cast<float*>(rlanes), row_out.p, 1, width, gs);
+                    });
+                    auto ro = row_out.read();
+                    std::copy(ro.begin(), ro.end(), want.begin() + r * width);
+                }
+                bits("jacobi_w8_half w=" + std::to_string(width) + " gs=" + std::to_string(gs) +
+                     " m=" + std::to_string(m), got.read(), want);
+            }
+        }
+    }
+}
+
+static void test_jacobi_prebatch_and_epilogue() {
+    constexpr int mlp_w = 2560, bg_w = 32, hidden = 5120;
+    Vec<float> gh(2 * mlp_w), uh(2 * mlp_w), bgh(2 * bg_w);
+    for (auto& v : gh) v = uniform(2.f);
+    for (auto& v : uh) v = uniform(2.f);
+    for (auto& v : bgh) v = uniform(2.f);
+    Device<float> dgh(gh), duh(uh), dbgh(bgh);
+    for (int m : {1, 2, 3, 4, 5}) {
+        Device<float> og(m * mlp_w), ou(m * mlp_w), obg(m * bg_w);
+        replay([&] {
+            tf_dfly_jacobi_prebatch_kernel<<<dim3((mlp_w + 255) / 256, m), 256, 0, stream>>>(
+                dgh.p, duh.p, dbgh.p, og.p, ou.p, obg.p, mlp_w, bg_w);
+        });
+        Vec<float> wg(m * mlp_w), wu(m * mlp_w), wbg(m * bg_w);
+        for (int r = 0; r < m; ++r) {
+            int s = r == 0 ? 0 : 1;
+            std::copy_n(gh.begin() + s * mlp_w, mlp_w, wg.begin() + r * mlp_w);
+            std::copy_n(uh.begin() + s * mlp_w, mlp_w, wu.begin() + r * mlp_w);
+            std::copy_n(bgh.begin() + s * bg_w, bg_w, wbg.begin() + r * bg_w);
+        }
+        bits("jacobi_prebatch gate m=" + std::to_string(m), og.read(), wg);
+        bits("jacobi_prebatch up m=" + std::to_string(m), ou.read(), wu);
+        bits("jacobi_prebatch bg m=" + std::to_string(m), obg.read(), wbg);
+
+        // Correction epilogue with pred_stride = -1 vs serial n = 1
+        Vec<float> g0(m * hidden), g1(m * hidden);
+        for (auto& v : g0) v = uniform(2.f);
+        for (auto& v : g1) v = uniform(2.f);
+        auto pred = bf_random(2 * hidden, 2.f);
+        Device<float> dg0(g0), dg1(g1);
+        Device<B> dpred(pred), got(m * hidden);
+        replay([&] {
+            tf_dfly_correction_epilogue_kernel<<<dim3(hidden / 256, m), 256, 0, stream>>>(
+                dg0.p, dg1.p, dpred.p, got.p, hidden, -1);
+        });
+        Vec<B> want(m * hidden);
+        for (int r = 0; r < m; ++r) {
+            Device<B> ro(hidden);
+            replay([&] {
+                tf_dfly_correction_epilogue_kernel<<<dim3(hidden / 256, 1), 256, 0, stream>>>(
+                    dg0.p + r * hidden, dg1.p + r * hidden, dpred.p + (r == 0 ? 0 : 1) * hidden, ro.p, hidden, hidden);
+            });
+            auto rv = ro.read();
+            std::copy(rv.begin(), rv.end(), want.begin() + r * hidden);
+        }
+        bits("jacobi_epilogue m=" + std::to_string(m), got.read(), want);
+    }
+}
+
+static void test_jacobi_topk() {
+    for (int vocab : {64640, 16409, 3}) {
+        Vec<float> logits(vocab);
+        for (auto& v : logits) v = uniform(12.f);
+        if (vocab > 1000) {
+            // Exact ties, same-thread cluster (contiguous float4), +INF, -INF, NaN
+            logits[100] = 25.0f;
+            logits[101] = 25.0f;
+            logits[102] = 25.0f;
+            logits[103] = 24.5f;
+            logits[1000] = 25.0f;
+            logits[7] = NAN;
+            logits[vocab - 1] = -INFINITY;
+        }
+        Device<float> dl(logits);
+        Vec<int> order;
+        for (int i = 0; i < vocab; ++i)
+            if (!std::isnan(logits[i])) order.push_back(i);
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+            return logits[a] > logits[b];
+        });
+        for (int rank : {0, 1}) {
+            int base = rank * vocab;
+            for (int k : {1, 2, 3, 4}) {
+                Device<DFlyTop1> out(k);
+                replay([&] {
+                    tf_dfly_jacobi_topk_kernel<<<1, 256, 0, stream>>>(dl.p, out.p, vocab, base, k);
+                });
+                auto got = out.read();
+                bool ok = true;
+                for (int j = 0; j < k; ++j) {
+                    if (j < int(order.size())) {
+                        ok &= (got[j].global_id == base + order[j]) && (got[j].maximum == logits[order[j]]) &&
+                              (got[j].lse == 0.f) && (got[j].reserved == 0);
+                    } else {
+                        ok &= (got[j].global_id == -1) && (got[j].maximum == -INFINITY) && (got[j].reserved == 0);
+                    }
+                }
+                require(ok, "jacobi_topk vocab=" + std::to_string(vocab) + " rank=" + std::to_string(rank) +
+                            " k=" + std::to_string(k));
+            }
+        }
+    }
+}
+
 static void test_buckets() {
     for (int r : {6, 12, 24, 96}) {
         int k = r == 96 ? 6 : 3, pairs = r * k, stride = k + 1;
@@ -1786,6 +2114,11 @@ int main(int argc, char** argv) {
         test_linear_add();
         test_silu_add();
         test_dflash_rms();
+        test_step_input();
+        test_jacobi_gated();
+        test_jacobi_w8_half();
+        test_jacobi_prebatch_and_epilogue();
+        test_jacobi_topk();
         std::printf("%d checks passed, %d failed\n", passed, failed);
     } else
         return 2;

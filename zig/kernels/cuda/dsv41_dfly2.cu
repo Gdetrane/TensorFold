@@ -79,6 +79,13 @@ __global__ void tf_dfly_jacobi_w8_half_kernel(const __nv_bfloat16* x, const int8
     const float* scales, float* lanes, __nv_bfloat16* out, int rows, int width, int group_size);
 __global__ void tf_dfly_correction_epilogue_kernel(const float* g0, const float* g1,
     const __nv_bfloat16* predicted, __nv_bfloat16* out, int width, int pred_stride);
+__global__ void tf_dfly_parallel_input_kernel(const __nv_bfloat16* table, int vocab,
+    const int64_t* anchors, int anchor_stride, const __nv_bfloat16* pred,
+    const __nv_bfloat16* wn, const __nv_bfloat16* we, __nv_bfloat16* normalized_h,
+    __nv_bfloat16* embedding, __nv_bfloat16* joined, uint32_t* invalid,
+    int width, int steps, float eps);
+__global__ void tf_dfly_parallel_epilogue_kernel(const float* g0, const float* g1,
+    const __nv_bfloat16* pred, __nv_bfloat16* out, int width, int steps);
 }
 
 namespace dfly {
@@ -683,6 +690,49 @@ extern "C" __global__ void tf_dfly_correction_epilogue_kernel(const float* g0, c
     const __nv_bfloat16 sum = __float2bfloat16_rn(__fadd_rn(g0[i], g1[i]));
     out[i] = __float2bfloat16_rn(__fadd_rn(__bfloat162float(sum),
                                            __bfloat162float(predicted[(pred_stride < 0 ? min(int(blockIdx.y),1)*width : int(blockIdx.y)*pred_stride) + col])));
+}
+
+// Fused 1-pass parallel MLP input preparation:
+// Row layout is [stream, k] (row = stream * steps + k, slot = k + 1, 0 <= k < steps).
+// grid=(n * steps, 2), block=Exact.rmsLanes(width, n * steps).
+extern "C" __global__ void __launch_bounds__(512)
+tf_dfly_parallel_input_kernel(const __nv_bfloat16* table, int vocab,
+        const int64_t* anchors, int anchor_stride, const __nv_bfloat16* pred,
+        const __nv_bfloat16* wn, const __nv_bfloat16* we, __nv_bfloat16* normalized_h,
+        __nv_bfloat16* embedding, __nv_bfloat16* joined, uint32_t* invalid,
+        int width, int steps, float eps) {
+    const int row = blockIdx.x;
+    const int stream = row / steps;
+    const int slot = (row % steps) + 1;
+    const int norm_rows = gridDim.x;
+    if (blockIdx.y == 0) {
+        const int64_t token = anchors[stream * anchor_stride];
+        if (token < 0 || token >= vocab) {
+            if (!threadIdx.x) atomicExch(invalid, 1u);
+            return;
+        }
+        dflash_rmsnorm(table + token * width, we, embedding + row * width, width, eps, 0,
+                       norm_rows, joined ? joined + (2 * row + 1) * width : nullptr);
+    } else {
+        auto* dst = normalized_h ? (normalized_h + row * width) : (joined + 2 * row * width);
+        dflash_rmsnorm(pred + (stream * 6 + slot) * width, wn, dst, width, eps, 0, norm_rows);
+    }
+}
+
+// Residual add for 1-pass parallel MLP: row = stream * steps + k adds pred[stream, k + 1].
+// grid=(ceil(width/256), n * steps), block=256.
+extern "C" __global__ void __launch_bounds__(256)
+tf_dfly_parallel_epilogue_kernel(const float* g0, const float* g1,
+        const __nv_bfloat16* pred, __nv_bfloat16* out, int width, int steps) {
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= width) return;
+    const int row = blockIdx.y;
+    const int stream = row / steps;
+    const int slot = (row % steps) + 1;
+    const int i = row * width + col;
+    const __nv_bfloat16 sum = __float2bfloat16_rn(__fadd_rn(g0[i], g1[i]));
+    out[i] = __float2bfloat16_rn(__fadd_rn(__bfloat162float(sum),
+                                           __bfloat162float(pred[(stream * 6 + slot) * width + col])));
 }
 
 // Positive binary64 arithmetic for the host stop rule. choose_token clamps

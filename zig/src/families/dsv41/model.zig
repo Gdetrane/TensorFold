@@ -251,6 +251,7 @@ pub const Model = struct {
         var jacobi_k: u8 = 0;
         var fuse_step = false;
         var skip_hc_attn = false;
+        var parallel_1pass = false;
         var early_exit: dfly2.EarlyExit = .{};
         var dfly_side = false;
         var step_overlap = false;
@@ -278,7 +279,8 @@ pub const Model = struct {
             jacobi_k = try dfly2.parseJacobi(envOf("TF_DS_DFLY2_JACOBI"));
             fuse_step = try envSwitch("TF_DS_DFLY2_FUSE_STEP", false);
             skip_hc_attn = try envSwitch("TF_DS_DFLY2_SKIP_HC_ATTN", false);
-            m.dfly_digest = std.hash.Wyhash.hash(m.dfly_digest, &.{ jacobi_k, @intFromBool(fuse_step), @intFromBool(skip_hc_attn) });
+            parallel_1pass = try envSwitch("TF_DS_DFLY2_PARALLEL_1PASS", false);
+            m.dfly_digest = std.hash.Wyhash.hash(m.dfly_digest, &.{ jacobi_k, @intFromBool(fuse_step), @intFromBool(skip_hc_attn), @intFromBool(parallel_1pass) });
             const early_exit_p = try envFloat("TF_DS_DFLY2_EARLY_EXIT_P", 0);
             early_exit = try dfly2.EarlyExit.init(envOf("TF_DS_DFLY2_EARLY_EXIT_MODE"), early_exit_p, try envFloat("TF_DS_DFLY2_EARLY_EXIT_P_X4", early_exit_p));
             if (try envSwitch("TF_DS_DFLY2_COND_GRAPH", true) and dfly_graphs and early_exit.enabled() and o.rdma_devices != null)
@@ -609,7 +611,7 @@ pub const Model = struct {
             const w = try weights.loadDFly(&dfly_shard.?, &m.w, d, dfly_prebatch);
             const need_w8 = dfly_shard.?.quant_w8a16 != .none or (@hasField(weights.DFlyShard, "quant_eh_proj") and dfly_shard.?.quant_eh_proj != .none);
             const w8_image = if (need_w8) try readDFlyFatbin(a, io, dfly_dir, o.kit_dir, "dsv41_w8a16.fatbin") else null;
-            m.dfly = try dfly2.Drafter.init(gpa, &m.eng, &m.arena, cfg, w, o.streams, early_exit, jacobi_k, fuse_step, try readDFlyFatbin(a, io, dfly_dir, o.kit_dir, "dsv41_mxfp4_moe.fatbin"), try readDFlyFatbin(a, io, dfly_dir, o.kit_dir, "dsv41_dfly2.fatbin"), w8_image);
+            m.dfly = try dfly2.Drafter.init(gpa, &m.eng, &m.arena, cfg, w, o.streams, early_exit, jacobi_k, fuse_step, parallel_1pass, try readDFlyFatbin(a, io, dfly_dir, o.kit_dir, "dsv41_mxfp4_moe.fatbin"), try readDFlyFatbin(a, io, dfly_dir, o.kit_dir, "dsv41_dfly2.fatbin"), w8_image);
             m.dfly.?.conditional = cond_graph;
             if (cond_graph != null) m.dfly.?.decision = try m.dfly.?.k.attention.function("tf_dfly_early_exit_kernel");
             m.dfly.?.fast_head = fast_head;
@@ -624,10 +626,17 @@ pub const Model = struct {
             if (o.rank == 0) if (std.c.getenv("TF_DS_DFLY2_CAL_LOG")) |log_path| {
                 m.dfly.?.calibration_log = try dfly2.CalibrationLog.open(io, log_path);
             };
+            if (o.rank == 0) if (std.c.getenv("TF_DS_DFLY2_DUMP_FRAMES")) |dump_path| {
+                const max_frames: u64 = if (envOf("TF_DS_DFLY2_DUMP_MAX")) |v|
+                    std.fmt.parseInt(u64, v, 10) catch return error.BadDFlySetting
+                else
+                    10000;
+                m.dfly.?.frame_dumper = try dfly2.FrameDumper.open(gpa, io, dump_path, max_frames);
+            };
             m.dfly.?.confidence = try envSwitch("TF_DS_DFLY2_CONF", true);
             m.dfly.?.conf_a = try envFloat("TF_DS_DFLY2_CONF_A", 1);
             m.dfly.?.conf_b = try envFloat("TF_DS_DFLY2_CONF_B", 0);
-            std.log.info("dfly2: rank {d} loaded from {s} (block_size={d}, top_k={d}, fixed_ms={d:.2}, step_ms={d:.2}, confidence={}, graphs={}, conditional_graph={}, grouped_moe={s}, quant_w8a16={s}, prebatch={}, early_exit_mode={s}, early_exit_p={d}, early_exit_p_x4={d}, fast_head={}, side={}, step_overlap={}, jacobi={d}, fuse_step={}, skip_hc_attn={}, max_steps_x4={d}, profile={}, digest={x:0>16})", .{ o.rank, dfly_dir, DFlyConfig.block_size, cfg.draft_top_k, m.draft_fixed_ms, m.draft_ms, m.dfly.?.confidence, dfly_graphs, cond_graph != null, @tagName(grouped_moe), @tagName(dfly_shard.?.quant_w8a16), dfly_prebatch, @tagName(early_exit.mode), early_exit.solo_p, early_exit.batch_p, m.dfly.?.fast_head != null, dfly_side, step_overlap, jacobi_k, fuse_step, skip_hc_attn, max_steps_x4, m.dfly.?.profile != null, m.dfly_digest });
+            std.log.info("dfly2: rank {d} loaded from {s} (block_size={d}, top_k={d}, fixed_ms={d:.2}, step_ms={d:.2}, confidence={}, graphs={}, conditional_graph={}, grouped_moe={s}, quant_w8a16={s}, prebatch={}, early_exit_mode={s}, early_exit_p={d}, early_exit_p_x4={d}, fast_head={}, side={}, step_overlap={}, jacobi={d}, fuse_step={}, skip_hc_attn={}, parallel_1pass={}, dump_frames={}, max_steps_x4={d}, profile={}, digest={x:0>16})", .{ o.rank, dfly_dir, DFlyConfig.block_size, cfg.draft_top_k, m.draft_fixed_ms, m.draft_ms, m.dfly.?.confidence, dfly_graphs, cond_graph != null, @tagName(grouped_moe), @tagName(dfly_shard.?.quant_w8a16), dfly_prebatch, @tagName(early_exit.mode), early_exit.solo_p, early_exit.batch_p, m.dfly.?.fast_head != null, dfly_side, step_overlap, jacobi_k, fuse_step, skip_hc_attn, parallel_1pass, m.dfly.?.frame_dumper != null, max_steps_x4, m.dfly.?.profile != null, m.dfly_digest });
         }
         if (m.draft_kind == .dspark) {
             m.dpool = try draft.Pool.init(&m.eng, &m.arena, m.streams);

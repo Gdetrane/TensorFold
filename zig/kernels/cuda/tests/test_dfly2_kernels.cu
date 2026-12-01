@@ -732,6 +732,103 @@ static void test_jacobi_topk() {
     }
 }
 
+static void test_parallel_1pass() {
+    constexpr int width = 5120, vocab = 64;
+    constexpr float eps = 1e-20f;
+    auto table = bf_random(vocab * width, 2.f);
+    auto wn = bf_random(width, 1.f);
+    auto we = bf_random(width, 1.f);
+    Device<B> dtable(table), dwn(wn), dwe(we);
+    Device<uint32_t> invalid(1);
+
+    for (int n : {1, 4}) {
+        auto pred = bf_random(n * 6 * width, 2.f);
+        Device<B> dpred(pred);
+        Vec<int64_t> ids(n * 6, 0);
+        for (int s = 0; s < n; ++s) ids[s * 6] = (s * 17 + 5) % vocab;
+        Device<int64_t> dids(ids);
+
+        for (int steps : {3, 5}) {
+            const int total = n * steps;
+            const int lanes = rms_lanes_ref(width, total);
+            // Reference via standard tf_dfly_dflash_rmsnorm_kernel at rows = total
+            Vec<B> emb_src(total * width), h_src(total * width);
+            for (int r = 0; r < total; ++r) {
+                int s = r / steps, slot = (r % steps) + 1;
+                std::copy_n(table.begin() + ids[s * 6] * width, width, emb_src.begin() + r * width);
+                std::copy_n(pred.begin() + (s * 6 + slot) * width, width, h_src.begin() + r * width);
+            }
+            Device<B> demb_src(emb_src), dh_src(h_src), ref_emb(total * width), ref_h(total * width);
+            replay([&] {
+                tf_dfly_dflash_rmsnorm_kernel<<<total, lanes, 0, stream>>>(demb_src.p, dwe.p, ref_emb.p, width, width, width, eps, 0);
+                tf_dfly_dflash_rmsnorm_kernel<<<total, lanes, 0, stream>>>(dh_src.p, dwn.p, ref_h.p, width, width, width, eps, 0);
+            });
+            auto want_emb = ref_emb.read();
+            auto want_h = ref_h.read();
+            Vec<B> want_joined(total * 2 * width);
+            for (int r = 0; r < total; ++r) {
+                std::copy_n(want_h.begin() + r * width, width, want_joined.begin() + 2 * r * width);
+                std::copy_n(want_emb.begin() + r * width, width, want_joined.begin() + (2 * r + 1) * width);
+            }
+
+            // Prebatch mode (normalized_h != null, joined == null)
+            Device<B> out_h(total * width), out_emb(total * width);
+            invalid.write(Vec<uint32_t>{0});
+            replay([&] {
+                tf_dfly_parallel_input_kernel<<<dim3(total, 2), lanes, 0, stream>>>(
+                    dtable.p, vocab, dids.p, 6, dpred.p, dwn.p, dwe.p,
+                    out_h.p, out_emb.p, nullptr, invalid.p, width, steps, eps);
+            });
+            require(invalid.read()[0] == 0u, "parallel_input prebatch valid n=" + std::to_string(n) + " s=" + std::to_string(steps));
+            bits("parallel_input prebatch h n=" + std::to_string(n) + " s=" + std::to_string(steps), out_h.read(), want_h);
+            bits("parallel_input prebatch e n=" + std::to_string(n) + " s=" + std::to_string(steps), out_emb.read(), want_emb);
+
+            // Non-prebatch mode (normalized_h == null, joined != null)
+            Device<B> out_joined(total * 2 * width);
+            invalid.write(Vec<uint32_t>{0});
+            replay([&] {
+                tf_dfly_parallel_input_kernel<<<dim3(total, 2), lanes, 0, stream>>>(
+                    dtable.p, vocab, dids.p, 6, dpred.p, dwn.p, dwe.p,
+                    nullptr, out_emb.p, out_joined.p, invalid.p, width, steps, eps);
+            });
+            require(invalid.read()[0] == 0u, "parallel_input joined valid n=" + std::to_string(n) + " s=" + std::to_string(steps));
+            bits("parallel_input joined n=" + std::to_string(n) + " s=" + std::to_string(steps), out_joined.read(), want_joined);
+
+            // Parallel epilogue bit-exact vs serial correction_epilogue
+            Vec<float> g0(total * width), g1(total * width);
+            for (auto& v : g0) v = uniform(2.f);
+            for (auto& v : g1) v = uniform(2.f);
+            Device<float> dg0(g0), dg1(g1);
+            Device<B> got_ep(total * width);
+            replay([&] {
+                tf_dfly_parallel_epilogue_kernel<<<dim3(width / 256, total), 256, 0, stream>>>(
+                    dg0.p, dg1.p, dpred.p, got_ep.p, width, steps);
+            });
+            Vec<B> want_ep(total * width);
+            for (int r = 0; r < total; ++r) {
+                int s = r / steps, slot = (r % steps) + 1;
+                Device<B> row_out(width);
+                replay([&] {
+                    tf_dfly_correction_epilogue_kernel<<<dim3(width / 256, 1), 256, 0, stream>>>(
+                        dg0.p + r * width, dg1.p + r * width, dpred.p + (s * 6 + slot) * width, row_out.p, width, width);
+                });
+                auto ro = row_out.read();
+                std::copy(ro.begin(), ro.end(), want_ep.begin() + r * width);
+            }
+            bits("parallel_epilogue n=" + std::to_string(n) + " s=" + std::to_string(steps), got_ep.read(), want_ep);
+        }
+    }
+    // Out-of-range anchor flags invalid
+    Device<int64_t> bad_ids(Vec<int64_t>{vocab, 0, 0, 0, 0, 0});
+    Device<B> p1(6 * width), oh1(width), oe1(width);
+    invalid.write(Vec<uint32_t>{0});
+    replay([&] {
+        tf_dfly_parallel_input_kernel<<<dim3(1, 2), rms_lanes_ref(width, 1), 0, stream>>>(
+            dtable.p, vocab, bad_ids.p, 6, p1.p, dwn.p, dwe.p, oh1.p, oe1.p, nullptr, invalid.p, width, 1, eps);
+    });
+    require(invalid.read()[0] == 1u, "parallel_input rejects out-of-range anchor");
+}
+
 static void test_buckets() {
     for (int r : {6, 12, 24, 96}) {
         int k = r == 96 ? 6 : 3, pairs = r * k, stride = k + 1;
@@ -2119,6 +2216,7 @@ int main(int argc, char** argv) {
         test_jacobi_w8_half();
         test_jacobi_prebatch_and_epilogue();
         test_jacobi_topk();
+        test_parallel_1pass();
         std::printf("%d checks passed, %d failed\n", passed, failed);
     } else
         return 2;

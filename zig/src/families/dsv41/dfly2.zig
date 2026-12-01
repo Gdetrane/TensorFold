@@ -340,7 +340,7 @@ pub const ConditionalGraph = struct {
     }
 };
 
-const PassMode = enum { whole, segmented, conditional, jacobi };
+const PassMode = enum { whole, segmented, conditional, jacobi, parallel };
 
 const DFlyPassGraphs = struct {
     const Key = struct {
@@ -362,6 +362,15 @@ const DFlyPassGraphs = struct {
                 .streams = 1,
                 .steps = @intCast(m),
                 .segment = @intCast(16 + slot * 2 + @intFromBool(want_topk)),
+                .shard_mode = shard_mode,
+            };
+        }
+
+        fn forParallel(n: usize, steps: usize, shard_mode: u8) Key {
+            return .{
+                .streams = @intCast(n),
+                .steps = @intCast(steps),
+                .segment = 32,
                 .shard_mode = shard_mode,
             };
         }
@@ -692,6 +701,9 @@ pub const Drafter = struct {
     step_input: ?cuda.Function = null,
     fuse_step: bool = false,
     skip_hc_attn: bool = false,
+    parallel_1pass: bool = false,
+    parallel_input: ?cuda.Function = null,
+    parallel_epilogue: ?cuda.Function = null,
     jacobi: ?Jacobi = null,
     solo_math: bool = false, // active only while emitting a speculative group
     max_steps_x4: usize = steps_max,
@@ -745,13 +757,15 @@ pub const Drafter = struct {
     early_exit: EarlyExit = .{},
     counts: [draft.max_streams]usize = undefined,
     calibration_log: ?CalibrationLog = null,
+    frame_dumper: ?FrameDumper = null,
     raw_probs: [draft.max_streams][steps_max]f32 = undefined,
     confidence: bool = true,
     conf_a: f64 = 1,
     conf_b: f64 = 0,
     probe: ?Probe = null,
 
-    pub fn init(gpa: std.mem.Allocator, e: *const Engine, a: *prompt.Arena, cfg: C, w: weights.DFlyWeights, slots: usize, early_exit: EarlyExit, jacobi_k: u8, fuse_step: bool, moe_image: []const u8, attn_image: []const u8, w8_image: ?[]const u8) !Drafter {
+    pub fn init(gpa: std.mem.Allocator, e: *const Engine, a: *prompt.Arena, cfg: C, w: weights.DFlyWeights, slots: usize, early_exit: EarlyExit, jacobi_k: u8, fuse_step: bool, parallel_1pass: bool, moe_image: []const u8, attn_image: []const u8, w8_image: ?[]const u8) !Drafter {
+        comptime std.debug.assert(draft.max_streams * steps_max <= 32);
         var k = try mx.Kernels.load(e.d, moe_image, attn_image, w8_image);
         errdefer k.unload();
         var log: [2048]u8 = undefined;
@@ -768,7 +782,8 @@ pub const Drafter = struct {
         const ones = try a.take(h_bytes);
         const unit: [hidden]u16 = @splat(0x3f80);
         try prompt.upload(e, ones, &unit, h_bytes);
-        const m = @max(slots, @as(usize, jacobi_k) + 1);
+        const jm: usize = @as(usize, jacobi_k) + 1;
+        const m = @max(@max(slots, jm), if (parallel_1pass) slots * steps_max else 0);
         const gate_bytes = @max(inter * r * 2, 2560 * m * @as(usize, if (w.prebatch) 4 else 2));
         var pre_h: [split_projections.len]u64 = @splat(0);
         if (w.prebatch) {
@@ -788,14 +803,17 @@ pub const Drafter = struct {
             .w = w,
             .step_input = if (fuse_step or jacobi_k != 0) try k.attention.function("tf_dfly_step_input_kernel") else null,
             .fuse_step = fuse_step,
+            .parallel_1pass = parallel_1pass,
+            .parallel_input = if (parallel_1pass) try k.attention.function("tf_dfly_parallel_input_kernel") else null,
+            .parallel_epilogue = if (parallel_1pass) try k.attention.function("tf_dfly_parallel_epilogue_kernel") else null,
             .jacobi = if (jacobi_k != 0) .{
                 .k = jacobi_k,
                 .gated = try k.attention.function("tf_dfly_jacobi_gated_kernel"),
                 .half = try k.attention.function("tf_dfly_jacobi_w8_half_kernel"),
                 .topk = try k.attention.function("tf_dfly_jacobi_topk_kernel"),
                 .prebatch = try k.attention.function("tf_dfly_jacobi_prebatch_kernel"),
-                .partials = if (w.prebatch) .{ try a.take(m * 2560 * 4), try a.take(m * 2560 * 4) } else .{ 0, 0 },
-                .gate = if (w.prebatch) try a.take(m * heads * 4) else 0,
+                .partials = if (w.prebatch) .{ try a.take(jm * 2560 * 4), try a.take(jm * 2560 * 4) } else .{ 0, 0 },
+                .gate = if (w.prebatch) try a.take(jm * heads * 4) else 0,
                 .shortlist = try a.take(jacobi_max * 16),
                 .gathered = try a.take(2 * jacobi_max * 16),
                 .host_prev = jacobi_prev.?,
@@ -876,6 +894,7 @@ pub const Drafter = struct {
         if (dr.fast_head) |*h| h.module.unload();
         if (dr.profile) |*p| p.deinit();
         if (dr.calibration_log) |log| log.close();
+        if (dr.frame_dumper) |*dumper| dumper.close();
         if (dr.side) |*side| {
             side.blas.close();
             side.sync.deinit();
@@ -1423,6 +1442,78 @@ pub const Drafter = struct {
         } else try dr.jacobiStep(timed, e, ch, cs, ring, slot, m, want_topk);
     }
 
+    /// 1-pass parallel MLP hidden_correction matching Track 4's `parallel-1pass` formulation:
+    /// broadcasts `anchor_id` to all `steps` slots (zero serial loop, zero HC attention),
+    /// runs one batched `M = n * steps` MLP + epilogue + LM head pass in a single CUDA graph.
+    fn parallelBody(dr: *Drafter, comptime timed: bool, e: *const Engine, ch: *const prompt.Chunk, cs: *const prompt.Caches, rings: []const u64, n: usize, steps: usize) !void {
+        const w = dr.w;
+        const total_rows = n * steps;
+        try prompt.fill(e, ch.wlo, 0, 8);
+        try dr.fusion(e, ch, n);
+        if (timed) try dr.markFixed(e.s, .backbone_start);
+        try dr.backbone(e, ch, cs, rings, n);
+        if (timed) {
+            try dr.markFixed(e.s, .backbone_end);
+            try dr.markFixed(e.s, .seed_end);
+            try dr.markStep(e.s, 1, .correction);
+        }
+        const lanes = @import("exact.zig").rmsLanes(hidden, total_rows);
+        try mx.run(dr.parallel_input.?, e.s, total_rows, 2, @intCast(lanes), 0, .{
+            e.w.embed,
+            @as(i32, @intCast(e.c.vocab)),
+            dr.coord(.ids),
+            @as(i32, block),
+            dr.pred,
+            w.hidden_norm,
+            w.embed_norm,
+            if (w.prebatch) dr.normalized_h else @as(u64, 0),
+            dr.embedding,
+            if (w.prebatch) @as(u64, 0) else dr.inputs,
+            ch.invalid,
+            @as(i32, hidden),
+            @as(i32, @intCast(steps)),
+            dr.cfg.eps,
+        });
+        if (w.prebatch) {
+            try dr.linearDense(e.s, e.blas, dr.normalized_h, w.gate_proj, dr.pre_h[@backingInt(Projection.gate)], total_rows, hidden, 2560, true);
+            try dr.linearDense(e.s, e.blas, dr.normalized_h, w.up_proj, dr.pre_h[@backingInt(Projection.up)], total_rows, hidden, 2560, true);
+            try dr.gateUpSilu(e.s, e.blas, dr.embedding, w.gate_proj.embeddingHalf(2560, hidden), w.up_proj.embeddingHalf(2560, hidden), dr.pre_h[@backingInt(Projection.gate)], dr.pre_h[@backingInt(Projection.up)], dr.act, total_rows, hidden, 2560, false);
+        } else {
+            try dr.gateUpSilu(e.s, e.blas, dr.inputs, w.gate_proj, w.up_proj, 0, 0, dr.act, total_rows, 2 * hidden, 2560, false);
+        }
+        try dr.linearDense(e.s, e.blas, dr.act, w.down_proj, ch.pa, total_rows, 2560, hidden, true);
+        try e.gatherF32(ch.pa, ch.ga, total_rows * hidden);
+        try mx.run(dr.parallel_epilogue.?, e.s, hidden / 256, total_rows, 256, 0, .{
+            ch.ga,
+            ch.ga + total_rows * hidden * 4,
+            dr.pred,
+            ch.x,
+            @as(i32, hidden),
+            @as(i32, @intCast(steps)),
+        });
+        if (timed) try dr.markStep(e.s, 1, .head);
+        if (dr.fast_head) |*head| {
+            try head.evalTop1(e.s, ch.x, total_rows, dr.best);
+        } else {
+            const vocab = e.w.head.n;
+            try prompt.grouped(e, ch, total_rows, &.{e.w.head}, &.{ch.x}, &.{hidden}, &.{dr.logits}, &.{vocab}, &.{.f32});
+            try mx.run(dr.k.top1, e.s, total_rows, 1, 256, 0, .{ dr.logits, dr.best, @as(i32, @intCast(vocab)), @as(i32, @intCast(e.comm.rank)) });
+        }
+        try e.gatherF32(dr.best, dr.gathered, total_rows * 4);
+        try mx.run(dr.choose, e.s, 1, 1, 32, 0, .{ dr.gathered, dr.prev, dr.result, dr.result + total_rows * 8, @as(u32, 1), @as(u32, @intCast(total_rows)) });
+        if (timed) try dr.markStep(e.s, 1, .end);
+        try e.d.check(e.d.api.cuMemcpyDtoHAsync_v2(dr.host_result.bytes.ptr, dr.result, total_rows * 12, e.s.handle), "cuMemcpyDtoHAsync");
+        if (timed) try dr.markFixed(e.s, .readback_end);
+    }
+
+    fn launchParallel(dr: *Drafter, comptime timed: bool, e: *const Engine, ch: *const prompt.Chunk, cs: *const prompt.Caches, rings: []const u64, n: usize, steps: usize) !void {
+        if (dr.use_graphs and dr.probe == null) {
+            const key = DFlyPassGraphs.Key.forParallel(n, steps, if (e.kv) |kv| @backingInt(kv.mode) else 0);
+            const use = try dr.graphs.run(e.s, key, parallelBody, .{ dr, timed, e, ch, cs, rings, n, steps });
+            if (timed) dr.profile.?.graph(use);
+        } else try dr.parallelBody(timed, e, ch, cs, rings, n, steps);
+    }
+
     fn markFixed(dr: *const Drafter, s: cuda.Stream, point: Profile.Fixed) !void {
         const p = &dr.profile.?;
         try p.mark(s, p.fixed(point), dr.use_graphs and dr.probe == null);
@@ -1535,7 +1626,9 @@ pub const Drafter = struct {
         // Each conditional body contains two gathers. The RDMA transport uses
         // device kernels. Inter-node NCCL can also capture host proxy callbacks,
         // which CUDA disallows inside an IF body.
-        const mode: PassMode = if (n == 1 and dr.jacobi != null and dr.probe == null and steps >= 2)
+        const mode: PassMode = if (dr.parallel_1pass and dr.probe == null)
+            .parallel
+        else if (n == 1 and dr.jacobi != null and dr.probe == null and steps >= 2)
             .jacobi
         else if (!allow_exit or dr.early_exit.threshold(n) == 0)
             .whole
@@ -1544,7 +1637,39 @@ pub const Drafter = struct {
             .conditional
         else
             .segmented;
-        if (mode == .jacobi) {
+        if (mode == .parallel) {
+            try dr.launchParallel(timed, e, ch, cs, rings, n, steps);
+            try e.s.synchronize();
+            if (e.ring) |ring_comm| if (ring_comm.failure() != null) return error.RingFailed;
+            const count = n * steps;
+            const ids = std.mem.bytesAsSlice(i64, host[0 .. count * 8]);
+            const probs = std.mem.bytesAsSlice(f32, host[count * 8 ..][0 .. count * 4]);
+            if (allow_exit and dr.early_exit.threshold(n) > 0) {
+                var survival: [draft.max_streams]f64 = @splat(1);
+                @memset(dr.counts[0..n], 0);
+                for (0..n) |i| @memset(&dr.confs[i], 0);
+                for (0..steps) |k| {
+                    var col_ids: [draft.max_streams]i64 = undefined;
+                    var col_probs: [draft.max_streams]f32 = undefined;
+                    for (0..n) |i| {
+                        col_ids[i] = ids[i * steps + k];
+                        col_probs[i] = probs[i * steps + k];
+                    }
+                    if (dr.recordStep(survival[0..n], col_ids[0..n], col_probs[0..n], k)) break;
+                }
+            } else {
+                if (dr.calibration_log != null) for (0..n) |i| {
+                    @memcpy(dr.raw_probs[i][0..steps], probs[i * steps ..][0..steps]);
+                };
+                @memset(dr.counts[0..n], steps);
+                for (0..n) |i| for (0..steps) |k| dr.saveToken(i, k, ids[i * steps + k], probs[i * steps + k]);
+            }
+            var max_count: usize = 0;
+            for (dr.counts[0..n]) |c| max_count = @max(max_count, c);
+            if (n == 1) if (dr.frame_dumper) |*dumper| try dumper.record(e, dr.pred, q0[0], tokens[0]);
+            if (timed) try dr.profile.?.finishDetailed(1, max_count, steps, .parallel, 1, 1, 0, 0);
+            return;
+        } else if (mode == .jacobi) {
             try dr.launchPass(timed, e, ch, cs, rings, 1, steps, 0);
             var cursor: JacobiCursor = .{ .prev = tokens[0] };
             var survival: [1]f64 = .{1};
@@ -1626,6 +1751,7 @@ pub const Drafter = struct {
                     cursor.num_guesses = 0;
                 }
             }
+            if (dr.frame_dumper) |*dumper| try dumper.record(e, dr.pred, q0[0], tokens[0]);
             if (timed) try dr.profile.?.finishJacobi(ran_steps, dr.counts[0], steps, ran_mask, last_slot, jacobi_hits, jacobi_skips);
             return;
         } else if (mode == .conditional) {
@@ -1665,6 +1791,7 @@ pub const Drafter = struct {
             @memset(dr.counts[0..n], steps);
             for (0..n) |i| for (0..steps) |k| dr.saveToken(i, k, ids[i * steps + k], probs[i * steps + k]);
         }
+        if (n == 1) if (dr.frame_dumper) |*dumper| try dumper.record(e, dr.pred, q0[0], tokens[0]);
         if (timed) try dr.profile.?.finish(ran, steps, mode);
     }
 
@@ -1724,6 +1851,73 @@ pub const CalibrationLog = struct {
             if (!accepted) break;
         }
         return out.buffered();
+    }
+};
+
+/// Rank-0-only binary dumper of real backbone `final_norm` frames (`DFL2`, 61,456 B/record).
+/// Format (little-endian, packed):
+///   [0..4)     u32 magic = 0x44464C32 ("DFL2")
+///   [4..12)    i64 anchor_pos (0-based token index where seq[anchor_pos] == anchor_id)
+///   [12..16)   i32 anchor_id
+///   [16..61456) bf16[6, 5120] final_norm
+pub const FrameDumper = struct {
+    pub const magic: u32 = 0x44464C32;
+    pub const header_bytes: usize = 16;
+    pub const payload_bytes: usize = block * h_bytes;
+    pub const record_bytes: usize = header_bytes + payload_bytes;
+
+    comptime {
+        std.debug.assert(record_bytes == 61456);
+    }
+
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    file: std.Io.File,
+    max_records: u64,
+    written: u64 = 0,
+    buf: []u8,
+
+    pub fn open(gpa: std.mem.Allocator, io: std.Io, path: [*:0]const u8, max_records: u64) !FrameDumper {
+        if (max_records == 0) return error.BadDFlySetting;
+        const fd = std.c.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, @as(c_uint, 0o600));
+        if (fd < 0) return error.OpenFrameDump;
+        errdefer _ = std.c.close(fd);
+        const buf = try gpa.alloc(u8, record_bytes);
+        return .{ .gpa = gpa, .io = io, .file = .{ .handle = fd, .flags = .{ .nonblocking = false } }, .max_records = max_records, .buf = buf };
+    }
+
+    pub fn formatHeader(dst: *[header_bytes]u8, anchor_pos: i64, anchor_id: i32) void {
+        std.mem.writeInt(u32, dst[0..4], magic, .little);
+        std.mem.writeInt(i64, dst[4..12], anchor_pos, .little);
+        std.mem.writeInt(i32, dst[12..16], anchor_id, .little);
+    }
+
+    pub fn writeRecord(dumper: *FrameDumper, anchor_pos: i64, anchor_id: i32, payload: []const u8) !void {
+        if (dumper.written >= dumper.max_records) return;
+        if (payload.len != payload_bytes) return error.BadFramePayload;
+        formatHeader(dumper.buf[0..header_bytes], anchor_pos, anchor_id);
+        @memcpy(dumper.buf[header_bytes..], payload);
+        try dumper.file.writeStreamingAll(dumper.io, dumper.buf);
+        dumper.written += 1;
+        if (dumper.written == dumper.max_records) {
+            std.log.info("dfly2: frame dumper reached max_records={d}", .{dumper.max_records});
+        }
+    }
+
+    pub fn record(dumper: *FrameDumper, e: *const Engine, pred: u64, anchor_pos: i64, anchor_id: i64) !void {
+        if (dumper.written >= dumper.max_records) return;
+        formatHeader(dumper.buf[0..header_bytes], anchor_pos, @intCast(anchor_id));
+        try e.d.check(e.d.api.cuMemcpyDtoH_v2(dumper.buf[header_bytes..].ptr, pred, payload_bytes), "cuMemcpyDtoH(frame_dump)");
+        try dumper.file.writeStreamingAll(dumper.io, dumper.buf);
+        dumper.written += 1;
+        if (dumper.written == dumper.max_records) {
+            std.log.info("dfly2: frame dumper reached max_records={d}", .{dumper.max_records});
+        }
+    }
+
+    pub fn close(dumper: *FrameDumper) void {
+        dumper.file.close(dumper.io);
+        dumper.gpa.free(dumper.buf);
     }
 };
 
@@ -3044,4 +3238,66 @@ test "Self-Jacobi cursor transitions, KV slot writes, and early exit match seria
             }
         }
     }
+}
+
+test "parallel 1-pass graph keys are distinct and DFL2 frame dumper writes exact 61456-byte packed records" {
+    // 1) Parallel graph key uniqueness & non-collision with whole/segmented/jacobi
+    for ([_]usize{ 1, 4 }) |n| {
+        for ([_]usize{ 3, 5 }) |steps| {
+            const pk = DFlyPassGraphs.Key.forParallel(n, steps, 0);
+            try std.testing.expect(!std.meta.eql(pk, DFlyPassGraphs.Key.forPass(n, steps, null, 0, true)));
+            try std.testing.expect(!std.meta.eql(pk, DFlyPassGraphs.Key.forParallel(n, steps, 1)));
+            if (n == 1) try std.testing.expect(!std.meta.eql(pk, DFlyPassGraphs.Key.forJacobi(1, steps, false, 0)));
+        }
+    }
+    try std.testing.expect(!std.meta.eql(DFlyPassGraphs.Key.forParallel(1, 5, 0), DFlyPassGraphs.Key.forParallel(4, 5, 0)));
+    try std.testing.expect(!std.meta.eql(DFlyPassGraphs.Key.forParallel(4, 3, 0), DFlyPassGraphs.Key.forParallel(4, 5, 0)));
+
+    // 2) FrameDumper exact 61,456-byte DFL2 record layout & max_records cap
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    const path = try std.fmt.allocPrintSentinel(a, "{s}/frames.bin", .{dir}, 0);
+    defer a.free(path);
+
+    try std.testing.expectError(error.BadDFlySetting, FrameDumper.open(a, io, path, 0));
+
+    const payload0 = try a.alloc(u8, FrameDumper.payload_bytes);
+    defer a.free(payload0);
+    const payload1 = try a.alloc(u8, FrameDumper.payload_bytes);
+    defer a.free(payload1);
+    @memset(payload0, 0x3c);
+    @memset(payload1, 0x5a);
+    payload0[0] = 0x11;
+    payload1[FrameDumper.payload_bytes - 1] = 0x99;
+
+    {
+        var dumper = try FrameDumper.open(a, io, path, 2);
+        defer dumper.close();
+        try dumper.writeRecord(42, 12345, payload0);
+        try dumper.writeRecord(47, 67890, payload1);
+        // 3rd record must be silently ignored once max_records is reached.
+        try dumper.writeRecord(52, 99999, payload0);
+        try std.testing.expectEqual(@as(u64, 2), dumper.written);
+    }
+
+    const raw = try tmp.dir.readFileAlloc(io, "frames.bin", a, .limited(3 * FrameDumper.record_bytes));
+    defer a.free(raw);
+    try std.testing.expectEqual(@as(usize, 2 * FrameDumper.record_bytes), raw.len);
+
+    // Check record 0
+    try std.testing.expectEqual(FrameDumper.magic, std.mem.readInt(u32, raw[0..4], .little));
+    try std.testing.expectEqual(@as(i64, 42), std.mem.readInt(i64, raw[4..12], .little));
+    try std.testing.expectEqual(@as(i32, 12345), std.mem.readInt(i32, raw[12..16], .little));
+    try std.testing.expectEqualSlices(u8, payload0, raw[16..FrameDumper.record_bytes]);
+
+    // Check record 1
+    const r1 = raw[FrameDumper.record_bytes..];
+    try std.testing.expectEqual(FrameDumper.magic, std.mem.readInt(u32, r1[0..4], .little));
+    try std.testing.expectEqual(@as(i64, 47), std.mem.readInt(i64, r1[4..12], .little));
+    try std.testing.expectEqual(@as(i32, 67890), std.mem.readInt(i32, r1[12..16], .little));
+    try std.testing.expectEqualSlices(u8, payload1, r1[16..FrameDumper.record_bytes]);
 }

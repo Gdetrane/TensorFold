@@ -430,7 +430,8 @@ __global__ void checkRows(Args a, const float* ref, int* bad) {
 }
 
 template<int K2>
-static void lanes(cudaLibrary_t lib, const void* fn, int k, int n, const std::vector<int>& rows, bool from_file) {
+static void lanes(cudaLibrary_t lib, const void* fn, int k, int n, const std::vector<int>& rows, bool from_file,
+                  cudaLibrary_t candidate) {
     int max_m = *std::max_element(rows.begin(), rows.end()), os = n + 2;
     Buffer<uint32_t> words(size_t(k) * n * K2 / 64);
     Buffer<half> plain(size_t(k) * n), x(size_t(max_m) * k), sv(n);
@@ -462,13 +463,29 @@ static void lanes(cudaLibrary_t lib, const void* fn, int k, int n, const std::ve
     CUDA(cudaDeviceSynchronize());
     if (bad[0]) { fprintf(stderr, "lane fragment differs from dense3 unpack\n"); exit(1); }
     const int shared = Lay<K2, Tile>::SMEM;
+    if (candidate) {
+        cudaKernel_t fallback;
+        CUDA(cudaLibraryGetKernel(&fallback, candidate, ("dsv41_pfdense_lanes_k" + std::to_string(K2)).c_str()));
+        fn = fallback;
+    }
     CUDA(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, shared));
+    const bool narrow = (k == 5120 && (n == 512 || n == 1280)) || (k == 4096 && n == 1024);
+    const bool wide = (k == 1280 && n == 16384) || (k == 4096 && n == 5120);
+    cudaKernel_t direct = nullptr;
+    if (candidate && (narrow || wide)) {
+        const char* prefix = narrow ? "dsv41_pfdense_narrow_k" : "dsv41_pfdense_wide_k";
+        CUDA(cudaLibraryGetKernel(&direct, candidate, (prefix + std::to_string(K2)).c_str()));
+    }
     for (int m : rows) {
+        const bool use_direct = direct && m >= 256;
+        const int bm = use_direct && narrow ? Narrow::BM : Tile::BM;
+        const int bytes = use_direct ? (narrow ? std::max(Lay<K2, Narrow>::RING, Lay<K2, Narrow>::EPI)
+                                                : std::max(Lay<K2, Wide>::RING, Lay<K2, Wide>::EPI)) : shared;
         for (int ty : {OUT_BF16, OUT_F32}) {
             Args a{x.p, words.p, sk, sn, sv.p, nullptr, out.p, os, m, k, n, 8, ty};
             void* args[] = {&a};
             CUDA(cudaMemset(out.p, 0xa5, size_t(m + 1) * os * (ty == OUT_F32 ? 4 : 2)));
-            CUDA(cudaLaunchKernel(fn, ((m + 127) / 128) * (n / 128), 256, args, shared, nullptr));
+            CUDA(cudaLaunchKernel(use_direct ? direct : fn, ((m + bm - 1) / bm) * (n / 128), 256, args, bytes, nullptr));
             checkRows<<<dim3((os + 255) / 256, m + 1), 256>>>(a, ref.p, bad.p);
             CUDA(cudaDeviceSynchronize());
             if (bad[0]) { fprintf(stderr, "output/padding mismatch M=%d type=%d\n", m, ty); exit(1); }
@@ -479,24 +496,30 @@ static void lanes(cudaLibrary_t lib, const void* fn, int k, int n, const std::ve
 
 int main(int argc, char** argv) {
     if (argc > 1) {
-        if (argc < 7) { fprintf(stderr, "parity DENSE3.fatbin K2 K N {random|stdin} M...\n"); return 2; }
+        if (argc < 7) { fprintf(stderr, "parity DENSE3.fatbin K2 K N {random|stdin} [--v2 IMAGE] M...\n"); return 2; }
         cudaLibrary_t lib;
         CUDA(cudaLibraryLoadFromFile(&lib, argv[1], nullptr, nullptr, 0, nullptr, nullptr, 0));
         int k = atoi(argv[3]), n = atoi(argv[4]);
         bool from_file = !strcmp(argv[5], "stdin");
         if ((!from_file && strcmp(argv[5], "random")) || k <= 0 || k % 128 || n <= 0 || n % 128) return 2;
         std::vector<int> rows;
-        for (int i = 6; i < argc; ++i) {
+        cudaLibrary_t candidate = nullptr;
+        if (!strcmp(argv[6], "--v2")) {
+            if (argc < 9) return 2;
+            CUDA(cudaLibraryLoadFromFile(&candidate, argv[7], nullptr, nullptr, 0, nullptr, nullptr, 0));
+        }
+        for (int i = candidate ? 8 : 6; i < argc; ++i) {
             int m = atoi(argv[i]);
             if (m < ref_rows) return 2;
             rows.push_back(m);
         }
         switch (atoi(argv[2])) {
-#define CHECK(K2) case K2: lanes<K2>(lib, (const void*)dsv41_pfdense_lanes_k##K2, k, n, rows, from_file); break;
+#define CHECK(K2) case K2: lanes<K2>(lib, (const void*)dsv41_pfdense_lanes_k##K2, k, n, rows, from_file, candidate); break;
             CHECK(6) CHECK(8) CHECK(10) CHECK(12) CHECK(16)
 #undef CHECK
             default: return 2;
         }
+        if (candidate) CUDA(cudaLibraryUnload(candidate));
         CUDA(cudaLibraryUnload(lib));
         return 0;
     }

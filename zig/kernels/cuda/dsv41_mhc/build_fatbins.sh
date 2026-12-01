@@ -4,7 +4,7 @@ src=$(dirname "$0")
 out=${1:-build/mhc}
 arch=${2:-sm_121}
 mkdir -p "$out"
-for unit in mhc_cuda mhc_pf; do
+for unit in mhc_cuda mhc_pf mhc_pf_v2; do
     image=$out/dsv41_${unit%_cuda}.fatbin
     nvcc -O3 -frandom-seed="$unit" --std=c++17 -arch="$arch" --fatbin -Xptxas=-v "$src/$unit.cu" -o "$image" 2>&1 | tee "$image.ptxas"
     cuobjdump --dump-resource-usage "$image" > "$image.resources"

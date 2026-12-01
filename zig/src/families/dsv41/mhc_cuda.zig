@@ -1,5 +1,6 @@
-//! Optional r24 mHC images. Each boundary consumes the previous post/comb and overwrites
-//! them only after all its row's posted stream blocks have retired.
+//! Optional TP2 mHC images. V2 uses the existing TF_DS_MHC_PF=1 model gate.
+//! Set TF_DS_MHC_PF_V2=1 and point TF_DS_MHC_PF_FATBIN at dsv41_mhc_pf_v2.fatbin.
+//! Its second grid overwrites post/comb after the first grid consumes the prior coefficients.
 const std = @import("std");
 const cuda = @import("cuda");
 const Config = @import("config.zig").Config;
@@ -63,11 +64,21 @@ pub const Kind = enum { decode, prefill };
 const max_decode_rows = 16;
 const prefill_tile_rows = 8;
 
-/// Decode uses a three-word slot per row. Prefill shares a slot across an eight-row tile.
+// The startup switch selects both the image ABI and its arena footprint.
+fn prefillV2() bool {
+    const v = std.c.getenv("TF_DS_MHC_PF_V2") orelse return false;
+    return std.mem.eql(u8, std.mem.span(v), "1");
+}
+
 pub fn counterBytes(kind: Kind, capacity: usize) usize {
+    return counterStorage(kind, capacity, kind == .prefill and prefillV2());
+}
+
+/// Only r24's last-arrival kernels use tickets. The v2 passes use stream order.
+fn counterStorage(kind: Kind, capacity: usize, v2: bool) usize {
     const slots: usize = switch (kind) {
         .decode => @min(capacity, max_decode_rows),
-        .prefill => std.math.divCeil(usize, capacity, prefill_tile_rows) catch unreachable,
+        .prefill => if (v2) 0 else std.math.divCeil(usize, capacity, prefill_tile_rows) catch unreachable,
     };
     return slots * 3 * @sizeOf(u32);
 }
@@ -77,9 +88,10 @@ test "mHC counter storage covers all supported row and tile indices" {
         const slots: usize = if (capacity < 16) capacity else 16;
         try std.testing.expectEqual(slots * 12, counterBytes(.decode, capacity));
     }
-    try std.testing.expectEqual(32 * 12, counterBytes(.prefill, 256));
-    try std.testing.expectEqual(33 * 12, counterBytes(.prefill, 257));
-    try std.testing.expectEqual(256 * 12, counterBytes(.prefill, 2048));
+    try std.testing.expectEqual(32 * 12, counterStorage(.prefill, 256, false));
+    try std.testing.expectEqual(33 * 12, counterStorage(.prefill, 257, false));
+    try std.testing.expectEqual(256 * 12, counterStorage(.prefill, 2048, false));
+    try std.testing.expectEqual(0, counterStorage(.prefill, 2048, true));
 }
 
 pub fn supported(kind: Kind, rows: usize) bool {
@@ -93,10 +105,17 @@ pub const Kernels = struct {
     module: cuda.Module,
     site: cuda.Function,
     coef: ?cuda.Function,
+    finish: ?cuda.Function = null,
 
     pub fn load(d: *const cuda.Driver, image: []const u8, kind: Kind) !Kernels {
         var m = try cuda.Module.load(d, image);
         errdefer m.unload();
+        if (kind == .prefill and prefillV2()) return .{
+            .module = m,
+            .site = try m.function("prefill_tile_v2"),
+            .finish = try m.function("prefill_finish_v2"),
+            .coef = null,
+        };
         return .{
             .module = m,
             .site = try m.function(if (kind == .decode) "boundary_kernel" else "prefill_kernel"),
@@ -107,6 +126,12 @@ pub const Kernels = struct {
     pub fn run(k: Kernels, s: cuda.Stream, args: Args) !void {
         var a: cuda.Args = .{};
         a.add(args);
+        if (k.finish) |finish| {
+            const rows: u32 = @intCast(args.rows);
+            const tiles = std.math.divCeil(u32, rows, prefill_tile_rows) catch unreachable;
+            try cuda.launch.launch(k.site, .{ .grid = .{ .x = tiles, .y = 10 }, .block = .{ .x = 256 } }, s, &a);
+            return cuda.launch.launch(finish, .{ .grid = .{ .x = rows }, .block = .{ .x = 256 } }, s, &a);
+        }
         const prefill = k.coef == null;
         const bm: u32 = if (prefill) prefill_tile_rows else if (args.rows >= 8) 2 else 1;
         const blocks: u32 = if (prefill) 40 + prefill_tile_rows else 40 + 8 * bm;

@@ -11,9 +11,12 @@ import hashlib
 import json
 import math
 import struct
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import pack_twostage_head as packer
 from inspect_checkpoint import shard_entries
@@ -281,6 +284,91 @@ class Packing(unittest.TestCase):
                         )
                         self.assertEqual(e["low"].read(), bytes([255 if rank == 0 else 0]) * 32)
                         self.assertEqual("high" in e, bits == 3)
+
+    def test_v2_shortlist_and_prefix(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d)
+            # 4 rows (2 per rank in source), distinct values per row
+            vals = [0x3F80, 0x4000, 0xC000, 0xBF80]  # 1.0, 2.0, -2.0, -1.0
+            raw = b"".join(struct.pack("<H", v) * 128 for v in vals)
+            h = json.dumps(
+                {"head.weight": {"dtype": "BF16", "shape": [4, 128], "data_offsets": [0, len(raw)]}}
+            ).encode()
+            h += b" " * (-len(h) % 8)
+            path = out / "source.st"
+            path.write_bytes(struct.pack("<Q", len(h)) + h + raw)
+
+            # Pack a 2-token v2 shortlist in reverse preference order [3, 1] -> rank0 gets [3], rank1 gets [1]
+            packer.pack(path, path, out, 2, 16, "w8", rows=2, width=128, token_ids=[3, 1], prefix="head_s32k")
+            metas = []
+            for rank, expected_id in enumerate((3, 1)):
+                shard = out / f"head_s32k_rank{rank}.safetensors"
+                with shard.open("rb") as f:
+                    hlen = struct.unpack("<Q", f.read(8))[0]
+                    meta = json.loads(f.read(hlen))["__metadata__"]
+                metas.append(meta)
+                self.assertEqual(meta["format"], "dfly2-twostage-v2")
+                self.assertEqual(meta["rank"], str(rank))
+                self.assertEqual(meta["k"], "16")
+                e = shard_entries(shard, validate=False)
+                self.assertEqual(e["token_ids"].dtype, "I32")
+                self.assertEqual(e["token_ids"].shape, (1,))
+                self.assertEqual(struct.unpack("<i", e["token_ids"].read()), (expected_id,))
+                # Row 3 is -1.0 -> negative INT8 (-127 = 129 unsigned), row 1 is +2.0 -> +127
+                self.assertEqual(e["rescore"].read(), bytes([129 if rank == 0 else 127]) * 128)
+            self.assertEqual(metas[0]["pair_id"], metas[1]["pair_id"])
+
+            # Validation guards
+            with self.assertRaises(ValueError):
+                packer.pack(path, path, out, 2, 16, "w8", rows=2, width=128, token_ids=[0, 1, 2])
+            with self.assertRaises(ValueError):
+                packer.pack(path, path, out, 2, 16, "w8", rows=2, width=128, token_ids=[1, 1])
+            with self.assertRaises(ValueError):
+                packer.pack(path, path, out, 2, 16, "w8", rows=2, width=128, token_ids=[0, 4])
+            with self.assertRaises(ValueError):
+                packer.pack(path, path, out, 2, 16, "w8", rows=2, width=128, prefix="../bad")
+
+    def test_rank_vocab_and_read_ids(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            tok_path = tmp / "tokenizer.json"
+            # Base tokens: 0..3; merge 1 = "ab" (id 4, ASCII); merge 2 = "ä¸" (id 5, non-ASCII byte);
+            # merge 3 = "cd" (id 6, ASCII); added special "<think>" (id 8); placeholder (id 9).
+            spec = {
+                "model": {
+                    "type": "BPE",
+                    "vocab": {"a": 0, "b": 1, "c": 2, "d": 3, "ab": 4, "ä¸": 5, "cd": 6},
+                    "merges": ["a b", "ä ¸", "c d"],
+                },
+                "added_tokens": [
+                    {"id": 8, "content": "<think>", "special": False},
+                    {"id": 9, "content": "<｜place▁holder▁no▁0｜>", "special": True},
+                ],
+            }
+            tok_path.write_text(json.dumps(spec))
+            # Pure BPE + non-placeholder specials prioritized before merges; placeholder last.
+            ids_plain = packer.rank_vocab(16, 8, tokenizer=tok_path)
+            self.assertEqual(ids_plain[:5], [0, 1, 2, 3, 8])
+            self.assertEqual(ids_plain[5:], [4, 5, 6])
+            self.assertNotIn(9, ids_plain)
+
+            # With non_ascii_penalty=3.0, ASCII merge "cd" (rank 3) beats non-ASCII merge "ä¸" (rank 2*3=6).
+            ids_ascii = packer.rank_vocab(16, 8, tokenizer=tok_path, non_ascii_penalty=3.0)
+            self.assertEqual(ids_ascii[5:], [4, 6, 5])
+
+            # Corpus frequencies override merge rank.
+            freq_path = tmp / "freq.json"
+            freq_path.write_text(json.dumps({"6": 50, "5": 10}))
+            ids_freq = packer.rank_vocab(16, 6, tokenizer=tok_path, frequencies=freq_path)
+            self.assertEqual(ids_freq[:2], [6, 5])
+
+            # read_ids supports both JSON arrays and whitespace-separated ints.
+            p_json = tmp / "ids.json"
+            p_json.write_text("[10, 2, 7]")
+            self.assertEqual(packer.read_ids(p_json), [10, 2, 7])
+            p_txt = tmp / "ids.txt"
+            p_txt.write_text("10 2\n7\n")
+            self.assertEqual(packer.read_ids(p_txt), [10, 2, 7])
 
 
 if __name__ == "__main__":

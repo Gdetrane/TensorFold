@@ -43,7 +43,16 @@ template <typename T> void compare(const Buffer<T> &b, const std::vector<T> &ref
         }
 }
 
-static void check(int rows, int width, bool mixed) {
+struct Image {
+    const void *gu = (const void *)dsv41_x3pf_gu, *down = (const void *)dsv41_x3pf_down;
+};
+
+template <typename... Ts> static void launch(const void *kernel, dim3 grid, Ts... args) {
+    void *params[] = {&args...};
+    CUDA(cudaLaunchKernel(kernel, grid, 128, params, 0, nullptr));
+}
+
+static void check(const std::vector<Image> &images, int rows, int width, bool mixed, bool all_bits = false) {
     constexpr int d = 5120, e = 385, slots = 7;
     const int p = rows * slots, maxu = std::min(p, e), maxm = (rows + 31) / 32 * 32;
     const int ng = (p + maxu * 63) / 64, nd = (p + maxu * 31) / 32;
@@ -76,9 +85,10 @@ static void check(int rows, int width, bool mixed) {
     Buffer<half> xg(size_t(p) * d), xu(xg.n), xd(size_t(p) * width);
     // Representative trellises are shared among expert IDs to fit the workstation GPU.
     // Each projection has independent data and width tables; the shared slot is always K2=8.
-    const int widths[] = {4, 6, 8, 10, 12};
+    const std::vector<int> widths = all_bits ? std::vector<int>{2, 3, 8, 4, 5, 6, 7, 9, 10, 11, 12}
+                                             : std::vector<int>{4, 6, 8, 10, 12};
     const size_t stride = size_t(d) * width * 12 / 64;
-    Buffer<uint32_t> words(3 * 5 * stride);
+    Buffer<uint32_t> words(3 * widths.size() * stride);
     std::vector<uint32_t> hw(words.n);
     for (auto &v : hw)
         v = rng();
@@ -89,8 +99,8 @@ static void check(int rows, int width, bool mixed) {
     std::vector<int> hb(3 * e);
     for (int m = 0; m < 3; ++m)
         for (int id = 0; id < e; ++id) {
-            int table = id == e - 1 ? 2 : mixed ? (id + m) % 5 : 0;
-            ht[m * e + id] = reinterpret_cast<int64_t>(words.ptr + (m * 5 + table) * stride);
+            int table = id == e - 1 ? 2 : mixed ? (id + m) % widths.size() : 0;
+            ht[m * e + id] = reinterpret_cast<int64_t>(words.ptr + (m * widths.size() + table) * stride);
             hb[m * e + id] = widths[table];
         }
     tables.set(ht);
@@ -98,7 +108,7 @@ static void check(int rows, int width, bool mixed) {
     const int hi = mixed ? 16 : 10; // exl3_experts.range
     std::vector<float> gate_ref, down_ref, output_ref;
     std::vector<half> rotated_ref;
-    auto forward = [&](bool candidate, bool inspect) {
+    auto forward = [&](const Image *candidate, bool inspect) {
         group_count_kernel<<<e, 256>>>(picks.ptr, counts.ptr, p);
         group_place_kernel<<<e, 256>>>(picks.ptr, counts.ptr, ids.ptr, count.ptr, members.ptr, p, slots, e, maxm);
         work_list_kernel<<<1, 1024>>>(counts.ptr, ids.ptr, count.ptr, maxu, work_g.ptr, 64, ng, work_d.ptr, 32, nd,
@@ -109,7 +119,7 @@ static void check(int rows, int width, bool mixed) {
     xg.ptr, xu.ptr, tables.ptr, tables.ptr + e, bits.ptr, bits.ptr + e, ids.ptr, count.ptr, members.ptr, z.ptr,   \
         d, width, p, 4, 4, maxm, slots, ng, work_g.ptr
         if (candidate)
-            dsv41_x3pf_gu<<<dim3(2, width / 64, ng * 2), 128>>>(GU_ARGS);
+            launch(candidate->gu, dim3(2, width / 64, ng * 2), GU_ARGS);
         else if (hi == 10)
             served::grouped_mma_kernel<2, 2, 10, true, 4><<<dim3(1, width / 64, ng * 2), 256>>>(GU_ARGS);
         else
@@ -133,7 +143,7 @@ static void check(int rows, int width, bool mixed) {
     xd.ptr, xd.ptr, tables.ptr + 2 * e, tables.ptr + 2 * e, bits.ptr + 2 * e, bits.ptr + 2 * e, ids.ptr,          \
         count.ptr, members.ptr, z.ptr, width, d, p, 1, maxm, slots, nd, work_d.ptr
         if (candidate)
-            dsv41_x3pf_down<<<dim3(1, d / 64, nd), 128>>>(DOWN_ARGS);
+            launch(candidate->down, dim3(1, d / 64, nd), DOWN_ARGS);
         else if (width == 2304) {
             // The unsharded down has 36 K tiles per chain. The served Python path
             // uses the 64-row MMA work list here, shared with gate/up.
@@ -155,7 +165,7 @@ static void check(int rows, int width, bool mixed) {
                                                                  nullptr, out.ptr, p, d, 1, e, slots, 0);
         CUDA(cudaGetLastError());
     };
-    forward(false, true);
+    forward(nullptr, true);
     output_ref = read(out, out.n);
     for (float v : output_ref)
         if (!std::isfinite(v)) {
@@ -169,20 +179,23 @@ static void check(int rows, int width, bool mixed) {
             exit(1);
         }
     }
-    CUDA(cudaMemset(z.ptr, 0xff, z.n * sizeof(float)));
-    CUDA(cudaMemset(xd.ptr, 0xff, xd.n * sizeof(half)));
-    CUDA(cudaMemset(out.ptr, 0xff, out.n * sizeof(float)));
-    forward(true, true);
-    compare(out, output_ref, "out");
+    for (const Image &image : images) {
+        CUDA(cudaMemset(z.ptr, 0xff, z.n * sizeof(float)));
+        CUDA(cudaMemset(xd.ptr, 0xff, xd.n * sizeof(half)));
+        CUDA(cudaMemset(out.ptr, 0xff, out.n * sizeof(float)));
+        forward(&image, true);
+        compare(out, output_ref, "out");
+    }
     cudaEvent_t start, stop;
     CUDA(cudaEventCreate(&start));
     CUDA(cudaEventCreate(&stop));
-    std::vector<float> ts[2];
+    const int variants = 1 + images.size();
+    std::vector<std::vector<float>> ts(variants);
     for (int pair = 0; pair < 5; ++pair)
-        for (int j = 0; j < 2; ++j) {
-            int v = (pair + j) % 2;
+        for (int j = 0; j < variants; ++j) {
+            int v = (pair + j) % variants;
             CUDA(cudaEventRecord(start));
-            forward(v, false);
+            forward(v ? &images[v - 1] : nullptr, false);
             CUDA(cudaEventRecord(stop));
             CUDA(cudaEventSynchronize(stop));
             float ms;
@@ -192,18 +205,35 @@ static void check(int rows, int width, bool mixed) {
     for (auto &t : ts)
         std::sort(t.begin(), t.end());
     printf("R=%d I=%d %s outputs=%zu bit_mismatches=0 max_abs=0 cosine=1 feature_argmax=%d/%d baseline_ms=%.3f "
-           "x3pf_ms=%.3f\n",
-           rows, width, mixed ? "K2=4/6/8/10/12" : "K2=4/8", out.n, rows, rows, ts[0][2], ts[1][2]);
+           "x3pf_ms=%.3f",
+           rows, width, all_bits ? "K2=2..12" : mixed ? "K2=4/6/8/10/12" : "K2=4/8", out.n, rows, rows, ts[0][2], ts[1][2]);
+    if (images.size() == 2) printf(" v2_ms=%.3f speedup=%.3f", ts[2][2], ts[1][2] / ts[2][2]);
+    puts("");
     fflush(stdout);
     CUDA(cudaEventDestroy(start));
     CUDA(cudaEventDestroy(stop));
 }
 
-int main() {
+int main(int argc, char **argv) {
+    if (argc != 1 && argc != 3) { fprintf(stderr, "usage: check_x3pf [V1.fatbin V2.fatbin]\n"); return 2; }
+    std::vector<Image> images;
+    std::vector<cudaLibrary_t> libs;
+    for (int i = 1; i < argc; ++i) {
+        cudaLibrary_t lib;
+        cudaKernel_t gu, down;
+        CUDA(cudaLibraryLoadFromFile(&lib, argv[i], nullptr, nullptr, 0, nullptr, nullptr, 0));
+        CUDA(cudaLibraryGetKernel(&gu, lib, "dsv41_x3pf_gu"));
+        CUDA(cudaLibraryGetKernel(&down, lib, "dsv41_x3pf_down"));
+        images.push_back({gu, down});
+        libs.push_back(lib);
+    }
+    if (images.empty()) images.emplace_back();
+    check(images, 65, 1152, true, true);
     for (int r : {64, 256, 512, 2048})
-        check(r, 1152, false);
+        check(images, r, 1152, false);
     for (int r : {64, 256, 512, 2048})
-        check(r, 1152, true);
+        check(images, r, 1152, true);
     for (int r : {64, 256, 512, 2048})
-        check(r, 2304, true);
+        check(images, r, 2304, true);
+    for (auto lib : libs) CUDA(cudaLibraryUnload(lib));
 }

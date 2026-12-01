@@ -190,6 +190,32 @@ pub const Reader = struct {
 /// refuses a round naming a reused extent).
 pub const Win = struct { slot: usize, base: usize, end: usize, start: usize, absorb: bool, ids: []const i32, part: i64 = -1, gen: u64 = 0 };
 
+// For graph replay, group multi-stream packs up to 16 rows into widths
+// 4/8/12/16. Append at most three causal successors of the LAST window.
+// The lane core never sees them and DSpark never absorbs their taps.
+const graph_pad_ids: [3]i32 = @splat(0);
+
+fn graphPadding(wins: []const Win, bound: usize, cap: usize) ?Win {
+    if (wins.len < 2 or wins.len == max_streams) return null;
+    var rows: usize = 0;
+    var deepest: usize = 0;
+    for (wins) |w| {
+        rows += w.ids.len;
+        deepest = @max(deepest, w.start + w.ids.len);
+    }
+    const width = std.mem.alignForward(usize, rows, 4);
+    if (width == rows or width > @min(bound, round.default_rows)) return null;
+    const last = wins[wins.len - 1];
+    const n = width - rows;
+    const start = last.start + last.ids.len;
+    // Keep every real row's context bucket, the compressor's final scratch
+    // pair and the past window read by the earliest row, including ring wrap.
+    if (last.ids.len + n > @import("prompt.zig").ring_extra or
+        start + n > (last.end - last.base) -| 2 or
+        start + n > @min(cap, round.bucketFor(deepest, cap))) return null;
+    return .{ .slot = last.slot, .base = last.base, .end = last.end, .start = start, .ids = graph_pad_ids[0..n], .absorb = false };
+}
+
 /// The rows of a round (round.Rows' slices point here).
 pub const Built = struct {
     ids: [max_rows]i64 = undefined,
@@ -224,9 +250,16 @@ pub const Built = struct {
                 b.ends[b.r + j] = @intCast(w.end);
                 b.parts[b.r + j] = w.part;
             }
-            b.wins[i] = .{ .row = b.r, .n = w.ids.len, .seq = seq.items[0 .. w.start + w.ids.len] };
+            b.wins[i] = .{ .row = b.r, .n = w.ids.len, .seq = &.{} };
             b.absorb[i] = w.absorb;
             b.r += w.ids.len;
+        }
+        // A padding window can grow the preceding stream's allocation.
+        // Bind all Engram slices after the last resize, on both ranks.
+        for (wins, b.wins[0..wins.len]) |w, *built_win| {
+            const end = w.start + w.ids.len;
+            if (end > seqs[w.slot].items.len) return error.BadRound;
+            built_win.seq = seqs[w.slot].items[0..end];
         }
         const R = b.r;
         return .{ .ids = b.ids[0..R], .pos = b.pos[0..R], .slots = b.slots[0..R], .bases = b.bases[0..R], .ends = b.ends[0..R], .windows = b.wins[0..b.n], .parts = b.parts[0..R] };
@@ -1126,16 +1159,24 @@ pub const Lanes = struct {
         var ids: [max_streams][max_rows]i32 = undefined;
         var wins: [max_streams]Win = undefined;
         try self.roundWins(windows, &ids, &wins);
+        var physical = windows.len;
+        if (m.graphs != null and m.graphs.?.x4_opt and self.kv == null and self.spill == null) {
+            if (graphPadding(wins[0..physical], m.eng.round_rows, m.request_cap)) |pad| {
+                wins[physical] = pad;
+                physical += 1;
+            }
+        }
         const t0 = m.now();
         if (try self.begin(.verify)) {
-            try self.wire.int(gpa, u32, @intCast(windows.len));
-            for (wins[0..windows.len]) |w| try writeWin(&self.wire, gpa, w, self.kv != null);
+            try self.wire.int(gpa, u32, @intCast(physical));
+            for (wins[0..physical]) |w| try writeWin(&self.wire, gpa, w, self.kv != null);
             try self.flush();
         }
         const t1 = m.now();
         if (self.spill) |t| for (wins[0..windows.len]) |w| t.bump(w.base + w.start, w.base + w.start + w.ids.len);
-        const rows = try self.built.build(gpa, &self.seqs, wins[0..windows.len]);
-        try m.verify(rows, self.built.absorb[0..windows.len]);
+        const rows = try self.built.build(gpa, &self.seqs, wins[0..physical]);
+        const logical_rows = if (physical == windows.len) rows.ids.len else self.built.wins[windows.len].row;
+        try m.verify(rows, self.built.absorb[0..physical]);
         const t2 = m.now();
         // every row greedy: the device's argmax (R tokens back); else the logits for the host's draws
         var greedy = true;
@@ -1144,8 +1185,8 @@ pub const Lanes = struct {
                 greedy = false;
             };
         }
-        const tokens: []const u32 = if (greedy) try m.roundArgmax(rows.ids.len) else &.{};
-        const logits: []const f32 = if (greedy) &.{} else try m.roundLogits(rows.ids.len);
+        const tokens: []const u32 = if (greedy) try m.roundArgmax(logical_rows) else &.{};
+        const logits: []const f32 = if (greedy) &.{} else try m.roundLogits(logical_rows);
         if (m.ringFailed()) return error.RingFailed; // (robustness: a graph's collect gave up on a dead peer's flags)
         const t3 = m.now();
         defer if (self.prof) |*p| {
@@ -1156,7 +1197,7 @@ pub const Lanes = struct {
             p.logits += t3 - t2;
             p.sample += m.now() - t3;
             p.rounds += 1;
-            p.rows += rows.ids.len;
+            p.rows += logical_rows;
         };
         const V = m.vocab;
         for (windows, out, 0..) |w, *o, k| {
@@ -1899,6 +1940,32 @@ pub fn followWith(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower) !vo
 /// followWith, with `fx` for the pair's one rank_wire Follower's hello instead of its default: the spill side's full
 /// fingerprint when the tier is on, else (TF_DS_KV_SHARD alone) round 2's shard-only hello (kv_lanes.Follower.exchange).
 pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx: ?fingerprint.Exchange) !void {
+    // Sample the verify-only curve in the profiler's existing synchronized
+    // interval. Concurrency alone does not identify a point on this curve.
+    const sample_costs = m.prof and std.mem.eql(u8, getenv("TF_DS_DRAFT_OPT") orelse "0", "1");
+    var warm_rounds: u64 = 0;
+    var warm_enqueue: u64 = 0;
+    var graph_rounds: u64 = 0;
+    if (m.prof) if (m.graphs) |*g| {
+        g.profile_io = m.io;
+        g.capture_ns = 0;
+        g.captures = 0;
+    };
+    defer if (m.prof) {
+        if (m.graphs) |*g| {
+            std.log.info("rank {d} verify graphs: {d}/{d} rounds fully replayed, {d} stretch captures ({d:.2} ms total), warm enqueue {d:.2} ms/round", .{
+                m.rank,                                                                                      warm_rounds, graph_rounds, g.captures, @as(f64, @floatFromInt(g.capture_ns)) / 1e6,
+                @as(f64, @floatFromInt(warm_enqueue)) / @as(f64, @floatFromInt(@max(1, warm_rounds))) / 1e6,
+            });
+            if (m.eh) |eh| {
+                const ms = @as(f64, @floatFromInt(@max(1, graph_rounds))) * 1e6;
+                std.log.info("rank {d} host Engram decode {d:.3} ms/round, direct upload {d:.3} ms/round", .{
+                    m.rank, @as(f64, @floatFromInt(eh.t_decode)) / ms, @as(f64, @floatFromInt(eh.t_upload)) / ms,
+                });
+            }
+            g.profile_io = null;
+        }
+    };
     const peer = m.peer();
     const buf = try gpa.alloc(u8, (m.pool_cap + 1) * 4 + (1 << 16));
     defer gpa.free(buf);
@@ -2019,8 +2086,20 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
                 }
                 const rows = try built.build(gpa, &seqs, wins[0..nw]);
                 if (spill) |sd| for (wins[0..nw]) |w| sd.bump(w.base + w.start, w.base + w.start + w.ids.len);
-                m.verify(rows, built.absorb[0..nw]) catch |err| try roundRefused(err);
+                const captures_before = if (m.prof and m.graphs != null) m.graphs.?.captures else 0;
+                m.verify(rows, built.absorb[0..nw]) catch |err| {
+                    try roundRefused(err);
+                    continue;
+                };
                 if (m.prof) {
+                    if (m.graphs) |g| {
+                        graph_rounds += 1;
+                        if (g.captures == captures_before) {
+                            warm_rounds += 1;
+                            warm_enqueue += m.t_enqueue;
+                            if (sample_costs) std.log.info("draft verify cost: rows={d} bucket={d} forward_ns={d}", .{ rows.ids.len, m.rd.bucket, m.t_forward });
+                        }
+                    }
                     follow_prof.rounds += 1;
                     follow_prof.enqueue += m.t_enqueue;
                     follow_prof.forward += m.t_forward;
@@ -2924,4 +3003,43 @@ test "a suffix proposal travels through the lane planner, keyed draws and prefix
     try std.testing.expect(s.proposer == null);
     backend.release(&s);
     try std.testing.expectEqual(lookup.proposer().ptr, s.proposer.?.ptr);
+}
+
+test "graph padding stays within the bucket and extent and never absorbs synthetic rows" {
+    const a = std.testing.allocator;
+    var seqs: [max_streams]std.ArrayList(i32) = @splat(.empty);
+    defer for (&seqs) |*s| s.deinit(a);
+    const tokens = [_]i32{ 10, 11, 12, 13, 14, 15 };
+    var wins: [3]Win = undefined;
+    wins[0] = .{ .slot = 1, .base = 2048, .end = 4096, .start = 0, .ids = tokens[0..4], .absorb = true };
+    wins[1] = .{ .slot = 0, .base = 0, .end = 2048, .start = 143, .ids = tokens[0..5], .absorb = true };
+    try seqs[0].appendNTimes(a, 91, 143);
+    var b: Built = .{};
+    for (1..5) |n| {
+        wins[1].ids = tokens[0..n];
+        if (n == 4) {
+            try std.testing.expect(graphPadding(wins[0..2], 16, 2048) == null);
+            continue;
+        }
+        wins[2] = graphPadding(wins[0..2], 16, 2048).?;
+        const rows = try b.build(a, &seqs, &wins);
+        try std.testing.expectEqual(8, rows.ids.len);
+        try std.testing.expectEqualSlices(i64, &.{ 10, 11, 12, 13 }, rows.ids[0..4]);
+        try std.testing.expectEqualSlices(i32, tokens[0..n], b.wins[1].seq[143..]);
+        try std.testing.expectEqualSlices(bool, &.{ true, true, false }, b.absorb[0..3]);
+        for (rows.pos[4..], 143..) |pos, expected| try std.testing.expectEqual(@as(i64, @intCast(expected)), pos);
+    }
+    // Resume after accepting just the pending token, across the 144-row wrap.
+    wins[1].start = 144;
+    wins[1].ids = tokens[4..];
+    const next = try b.build(a, &seqs, wins[1..2]);
+    try std.testing.expectEqualSlices(i64, &.{ 14, 15 }, next.ids);
+    try std.testing.expectEqualSlices(i32, &.{ 10, 14, 15 }, next.windows.?[0].seq[143..]);
+    try std.testing.expect(graphPadding(wins[0..1], 16, 2048) == null);
+    try std.testing.expect(graphPadding(wins[0..2], 6, 2048) == null);
+    wins[1].end = 148;
+    try std.testing.expect(graphPadding(wins[0..2], 16, 2048) == null);
+    wins[1].end = 2048;
+    wins[1].start = 1022;
+    try std.testing.expect(graphPadding(wins[0..2], 16, 2048) == null);
 }

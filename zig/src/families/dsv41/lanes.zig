@@ -45,6 +45,38 @@ comptime {
 /// A window of the pending row and the drafter's block: the widest one the gates checked row for row.
 pub const window_rows = 6;
 
+const SuffixFill = struct {
+    rows: usize = 0,
+    match: usize = 8,
+    const max_match = 16;
+    // Both the target and the drafter scatter ahead into positional rings.
+    // Within their slack, a rejected suffix cannot alias any visible past row.
+    const max_width = @min(draft.ring_extra, @import("prompt.zig").ring_extra, round.default_rows);
+
+    fn parse(rows: ?[]const u8, match: ?[]const u8) !SuffixFill {
+        const n = try std.fmt.parseInt(usize, rows orelse "0", 10);
+        if (n == 0) return .{};
+        const k = try std.fmt.parseInt(usize, match orelse "8", 10);
+        if (n > max_width or k == 0 or k > max_match) return error.BadSuffixFill;
+        return .{ .rows = n, .match = k };
+    }
+
+    // Match [context suffix ending at pending, entire held DSpark trunk].
+    // Return only historical successors. A divergent sibling would alias the
+    // trunk's ring slot and the ratio-2 compressor's positional store.
+    fn tail(f: SuffixFill, context: []const u32, trunk: []const u32, room: usize) []const u32 {
+        const limit = @min(f.rows, room) -| (1 + trunk.len);
+        if (limit == 0 or trunk.len == 0 or context.len <= f.match + trunk.len) return &.{};
+        var needle: [max_match + draft.max_block]u32 = undefined;
+        @memcpy(needle[0..f.match], context[context.len - f.match ..]);
+        const len = f.match + trunk.len;
+        @memcpy(needle[f.match..len], trunk);
+        const at = std.mem.lastIndexOf(u32, context[0 .. context.len - 1], needle[0..len]) orelse return &.{};
+        const start = at + len;
+        return context[start..][0..@min(limit, context.len - start)];
+    }
+};
+
 /// The image rows a fill_images frame carries at most.
 pub const image_piece = 32 << 10;
 
@@ -399,6 +431,18 @@ const Lane = struct {
     held: [draft.max_block]u32 = undefined,
     confs: [draft.max_block]f32 = undefined,
     nheld: usize = 0,
+    suffix_count: usize = 0,
+    // While a longer trunk-confirmed proposal is queued, a plain copy (which
+    // the core considers first) would hide it. Resume that proposer when the
+    // window is consumed, the stream is cancelled, or its prompt is replaced.
+    deferred_copy: ?lanes.proposer.Proposer = null,
+
+    fn resumeCopy(l: *Lane, s: *lanes.Stream) void {
+        if (l.deferred_copy) |copy| {
+            s.proposer = copy;
+            l.deferred_copy = null;
+        }
+    }
 };
 
 extern "c" fn exp(x: f64) f64;
@@ -457,6 +501,7 @@ pub const Lanes = struct {
     draft_cal: f64 = 0.0, // TF_DS_T25_DRAFT_CAL: the weight of a round in each stream's draft-survival calibration (0: off)
     cal_log: u32 = 0, // TF_DS_T25_CAL_LOG: every n-th calibrated verify of a stream prints to stderr (0: off)
     no_copies: bool = false, // TF_DS_NO_COPIES=1: a drafted stream proposes no suffix-lookup copy windows
+    suffix_fill: SuffixFill = .{},
     drawn: [ring]u32 = undefined,
     next: u64 = 0,
     snaps: std.ArrayList(*Snap) = .empty, // kept prompt states, oldest first
@@ -473,6 +518,10 @@ pub const Lanes = struct {
 
     pub fn init(gpa: std.mem.Allocator, m: *Model) Lanes {
         var ln: Lanes = .{ .gpa = gpa, .m = m, .peer = if (m.world > 1) m.peer() else null };
+        ln.suffix_fill = SuffixFill.parse(getenv("TF_DS_FILL_LANES"), getenv("TF_DS_FILL_MATCH")) catch blk: {
+            std.log.warn("invalid TF_DS_FILL_LANES (0..{d}) or TF_DS_FILL_MATCH (1..{d}); suffix extension disabled", .{ SuffixFill.max_width, SuffixFill.max_match });
+            break :blk .{};
+        };
         // the round costs by rows: ROUND_MS[min(rows, len) - 1] (the served table, or TF_DS_ROUND_MS)
         const t = m.draft_costs.verify;
         // DSpark emits all proposals in one pass. When calibrated, charge it once
@@ -499,19 +548,25 @@ pub const Lanes = struct {
         self.wire.deinit(self.gpa);
     }
 
+    const base_vtable: be.Backend.VTable = .{
+        .prefill = prefillFn,
+        .prefill_part = prefillPartFn,
+        .first = firstFn,
+        .queue = queueFn,
+        .read = readFn,
+        .verify = verifyFn,
+        .keep = keepFn,
+        .draft = draftFn,
+        .probabilities = probabilitiesFn,
+        .release = releaseFn,
+    };
+    const fill_vtable = blk: {
+        var v = base_vtable;
+        v.tree = suffixFn;
+        break :blk v;
+    };
     pub fn backend(self: *Lanes) be.Backend {
-        return .{ .ptr = self, .vtable = &.{
-            .prefill = prefillFn,
-            .prefill_part = prefillPartFn,
-            .first = firstFn,
-            .queue = queueFn,
-            .read = readFn,
-            .verify = verifyFn,
-            .keep = keepFn,
-            .draft = draftFn,
-            .probabilities = probabilitiesFn,
-            .release = releaseFn,
-        } };
+        return .{ .ptr = self, .vtable = if (self.suffix_fill.rows != 0) &fill_vtable else &base_vtable };
     }
 
     /// The facts the round loop reads: windows of the pending row and up to the drafter's block, several streams'
@@ -890,6 +945,7 @@ pub const Lanes = struct {
         const kv = self.kv;
         if (kv == null and m.kvs != null) return error.KvShardNotStarted; // (startKv at open)
         if (self.streams.fetchRemove(s)) |old| {
+            if (old.value.deferred_copy) |copy| s.proposer = copy;
             self.used[old.value.slot] = false;
             if (kv) |k| try k.release(old.value.id);
         }
@@ -1110,6 +1166,7 @@ pub const Lanes = struct {
             @memcpy(o.drafts[0..w.held], l.held[0..w.held]);
             @memcpy(o.drafts[w.held..][0..w.tokens.len], w.tokens);
             l.nheld = 0;
+            l.suffix_count = 0;
         }
     }
 
@@ -1117,10 +1174,14 @@ pub const Lanes = struct {
     /// row, held drafts and host drafts), then the planner's round (kvRound: its frames go out before the verify's).
     fn roundWins(self: *Lanes, windows: []const be.Window, ids: *[max_streams][max_rows]i32, wins: *[max_streams]Win) !void {
         for (windows, 0..) |w, k| {
-            if (w.parents != null) return error.TreesNotBuilt;
+            if (w.parents) |parents| {
+                if (parents.len != w.rows() or !lanes.accept.isChain(parents)) return error.NonLinearVerifyWindow;
+            }
             const l = self.streams.getPtr(w.stream) orelse return error.UnknownStream;
+            l.resumeCopy(w.stream);
             const rows = w.rows();
-            if (rows > window_rows) return error.WindowTooWide;
+            if (rows > @max(window_rows, self.suffix_fill.rows)) return error.WindowTooWide;
+            if (w.positions.len != rows) return error.PositionMismatch;
             const start: usize = @intCast(w.stream.cache_len);
             for (w.positions, 0..) |p, r| if (p != start + 1 + r) return error.PositionMismatch;
             if (w.held > l.nheld) return error.HeldMismatch;
@@ -1135,9 +1196,10 @@ pub const Lanes = struct {
     /// The caches are positional: the next window starts at the stream's new length and writes over the rows past it.
     fn keepFn(ptr: *anyopaque, windows: []const be.Window, paths: []const []const u32) anyerror!void {
         _ = ptr;
-        for (windows, paths) |_, path| {
+        for (windows, paths) |w, path| {
             if (path.len == 0) return error.EmptyPath;
-            for (path, 0..) |r, i| if (r != i) return error.TreesNotBuilt;
+            if (path.len > w.rows()) return error.BadVerifyPath;
+            for (path, 0..) |r, i| if (r != i) return error.NonLinearVerifyWindow;
         }
     }
 
@@ -1159,6 +1221,7 @@ pub const Lanes = struct {
             if (r.lanes != null or r.early) return error.TreesNotBuilt;
             const l = self.streams.getPtr(r.stream) orelse return error.UnknownStream;
             l.nheld = 0;
+            l.suffix_count = 0;
             if (r.depth == 0) continue;
             if (n == max_streams) return error.TooManyStreams;
             if (r.position != r.stream.cache_len + 1) return error.PositionMismatch;
@@ -1205,13 +1268,41 @@ pub const Lanes = struct {
     fn probabilitiesFn(ptr: *anyopaque, s: *lanes.Stream, out: []f64) anyerror!bool {
         const self = of(ptr);
         const l = self.streams.getPtr(s) orelse return false;
-        if (out.len > l.nheld) return false;
+        if (out.len > l.nheld + l.suffix_count) return false;
         if (self.fix_k) |k| {
             for (out, 0..) |*o, j| o.* = if (j < k) 1.0 else 0.0;
             return true;
         }
-        survivals(l.confs[0..out.len], out);
+        const head = @min(out.len, l.nheld);
+        survivals(l.confs[0..head], out[0..head]);
+        // The planner's copy prior for each historical successor, conditional
+        // on the whole preceding chain landing. Preserve the actual head odds.
+        var survival: f64 = if (head == 0) 1 else out[head - 1];
+        for (out[head..]) |*p| {
+            survival *= 0.94;
+            p.* = survival;
+        }
         return true;
+    }
+
+    // The core's host-drafts hook can return a linear chain. It allocates,
+    // samples and accounts for these proposals exactly like an ordinary window.
+    fn suffixFn(ptr: *anyopaque, s: *lanes.Stream, gpa: std.mem.Allocator) anyerror!?lanes.stream.Held {
+        const self = of(ptr);
+        if (s.finished or s.force.items.len != 0 or s.pending == null) return null;
+        const l = self.streams.getPtr(s) orelse return error.UnknownStream;
+        const trunk = l.held[0..l.nheld];
+        const context = s.context.items;
+        if (context.len == 0 or context[context.len - 1] != s.pending.?) return null;
+        const tail = self.suffix_fill.tail(context, trunk, @intCast(@max(0, s.draftRoom())));
+        if (tail.len == 0) return null;
+        const tokens = try std.mem.concat(gpa, u32, &.{ trunk, tail });
+        l.suffix_count = tail.len;
+        if (tokens.len >= window_rows and s.proposer != null) {
+            l.deferred_copy = s.proposer;
+            s.proposer = null;
+        }
+        return .{ .tokens = tokens, .count = @intCast(tokens.len) };
     }
 
     /// Whether a kept state still restores for a prompt of `len` tokens: live, not stale, a chunk end before the
@@ -1472,6 +1563,7 @@ pub const Lanes = struct {
             if (self.kv) |k| k.forgetKey(@intFromPtr(s)); // (a request that never placed: its refusal record goes)
             return;
         };
+        if (kv.value.deferred_copy) |copy| s.proposer = copy;
         self.used[kv.value.slot] = false;
         if (self.kv) |k| k.release(kv.value.id) catch |err| std.log.err("dsv41: the parts' planner kept a released stream: {s}", .{@errorName(err)});
     }
@@ -2731,4 +2823,105 @@ test "a calibrated DSpark pass is charged once per drafted window" {
     m.dr = null;
     const plain = Lanes.init(std.testing.allocator, &m);
     for (plain.wc, 0..) |c, i| try std.testing.expectEqual(draft.r23_round_ms[i], c.ms);
+}
+
+test "suffix fill matches pending context AND the whole head, within both budgets" {
+    const off = try SuffixFill.parse(null, null);
+    try std.testing.expectEqual(@as(usize, 0), off.rows);
+    try std.testing.expectEqual(@as(usize, 8), (try SuffixFill.parse("16", null)).match);
+    try std.testing.expectError(error.BadSuffixFill, SuffixFill.parse("17", null));
+    try std.testing.expectError(error.BadSuffixFill, SuffixFill.parse("16", "0"));
+    try std.testing.expectError(error.BadSuffixFill, SuffixFill.parse("16", "17"));
+    const f = try SuffixFill.parse("6", "2");
+    const ctx = [_]u32{ 8, 9, 1, 2, 3, 4, 8, 9, 1, 5, 6, 8, 9 };
+    // Skip the more recent divergent trunk (1,5), then cap to three copied rows.
+    try std.testing.expectEqualSlices(u32, &.{ 3, 4, 8 }, f.tail(&ctx, &.{ 1, 2 }, 20));
+    try std.testing.expectEqualSlices(u32, &.{3}, f.tail(&ctx, &.{ 1, 2 }, 4));
+    for ([_][]const u32{ &.{}, &.{ 1, 7 } }) |trunk| try std.testing.expectEqual(0, f.tail(&ctx, trunk, 20).len);
+    try std.testing.expectEqual(0, f.tail(&ctx, &.{ 1, 2 }, 3).len);
+    try std.testing.expectEqual(0, off.tail(&ctx, &.{ 1, 2 }, 20).len);
+    try std.testing.expectEqual(0, f.tail(ctx[0..1], &.{1}, 20).len);
+}
+
+test "a suffix proposal travels through the lane planner, keyed draws and prefix keep" {
+    const a = std.testing.allocator;
+    var m: Model = undefined;
+    m.dr = null;
+    var ln = testLanes(&m);
+    defer ln.streams.deinit(a);
+    try std.testing.expect(ln.backend().vtable.tree == null);
+    ln.suffix_fill = try SuffixFill.parse("12", "2");
+    var lookup = try lanes.SuffixLookup.init(a, .{ .ngram = 2, .min_match = 2 });
+    defer lookup.deinit();
+    var s = try lanes.Stream.init(a, .{ .id = "suffix", .prompt = &.{ 7, 8, 1, 2, 3, 4, 5, 6, 7 }, .max_new = 30, .proposer = lookup.proposer() });
+    defer s.deinit(a);
+    _ = try s.commit(a, &.{8});
+    s.pending = 8;
+    s.cache_len = s.context.items.len - 1;
+    var lane: Lane = .{ .slot = 0, .base = 0, .end = 1024, .nheld = 2 };
+    lane.held[0..2].* = .{ 1, 2 };
+    lane.confs[0..2].* = .{ 1, 0 };
+    try ln.streams.put(a, &s, lane);
+    const backend = ln.backend();
+    try std.testing.expectEqual(5, (try s.proposer.?.propose(s.context.items, 5)).len);
+    s.next = (try backend.vtable.tree.?(backend.ptr, &s, a)).?;
+    try std.testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4, 5, 6, 7, 8 }, s.next.?.tokens.?);
+    var odds: [8]f64 = undefined;
+    try std.testing.expect(try backend.vtable.probabilities.?(backend.ptr, &s, &odds));
+    var head: [2]f64 = undefined;
+    survivals(lane.confs[0..2], &head);
+    try std.testing.expectEqualSlices(f64, &head, odds[0..2]);
+    try std.testing.expectEqual(head[1] * 0.94, odds[2]);
+
+    var cfg = try lanes.Config.init(a, .{ .exact_width = 6 }, 16, 15);
+    defer cfg.deinit(a);
+    cfg.enter_match = 2;
+    var clock: lanes.fake.FixedClock = .{};
+    var engine = lanes.Engine.init(a, &cfg, backend, clock.clock());
+    defer engine.deinit();
+    const plan = try lanes.windows.plan(&engine, &s, null);
+    const w = try lanes.windows.build(&engine, plan, false);
+    try std.testing.expectEqual(@as(usize, 9), w.rows());
+    try std.testing.expect(w.parents == null);
+    var ids: [max_streams][max_rows]i32 = undefined;
+    var wins: [max_streams]Win = undefined;
+    try ln.roundWins(&.{w}, &ids, &wins);
+    try std.testing.expectEqual(lookup.proposer().ptr, s.proposer.?.ptr);
+    try std.testing.expectEqualSlices(i32, &.{ 8, 1, 2, 3, 4, 5, 6, 7, 8 }, wins[0].ids);
+
+    const tokens = try lanes.windows.tokens(&engine, w, .{ .drafts = &.{}, .sampled = &.{} });
+    const parents = try lanes.windows.rowParents(&engine, w);
+    for ([_]?lanes.Sampling{ null, .{ .seed = 907, .temperature = 1.0, .top_k = 9 } }) |sample| {
+        // Force a rejection at every possible depth and a fully accepted run.
+        // Compare the committed target draws to serial calls at the same positions.
+        for (0..w.rows()) |cut| {
+            var picks: [9]u32 = undefined;
+            var serial: [9]u32 = undefined;
+            for (w.positions, 0..) |position, i| {
+                var logits: [9]f32 = @splat(-80);
+                if (i == cut or i + 1 == tokens.len) {
+                    logits[0..2].* = .{ 2, 2 };
+                    // Both plausible picks differ from the actual proposal at the cut.
+                    if (i + 1 < tokens.len) logits[tokens[i + 1]] = -80;
+                } else logits[tokens[i + 1]] = 80;
+                picks[i] = try draw(&logits, position, sample);
+                serial[i] = try draw(&logits, s.cache_len + 1 + i, sample);
+            }
+            const path = try lanes.accept.acceptPath(a, tokens, parents, &picks);
+            defer a.free(path);
+            try std.testing.expectEqual(cut + 1, path.len);
+            try backend.keep(&.{w}, &.{path});
+            try std.testing.expectEqualSlices(u32, serial[0..cut], tokens[1..][0..cut]);
+            try std.testing.expectEqual(serial[cut], picks[path[path.len - 1]]);
+        }
+    }
+    // A genuine sibling must never reach ring scatter.
+    var tree = w;
+    tree.parents = &.{ -1, 0, 0, 2, 3, 4, 5, 6, 7 };
+    try std.testing.expectError(error.NonLinearVerifyWindow, ln.roundWins(&.{tree}, &ids, &wins));
+    // Cancel with the proposal still queued, before verify restored the lookup.
+    s.next = (try backend.vtable.tree.?(backend.ptr, &s, a)).?;
+    try std.testing.expect(s.proposer == null);
+    backend.release(&s);
+    try std.testing.expectEqual(lookup.proposer().ptr, s.proposer.?.ptr);
 }

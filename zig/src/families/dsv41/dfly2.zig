@@ -778,7 +778,7 @@ pub const Drafter = struct {
         errdefer host_inputs.free();
         @memset(host_inputs.bytes, 0);
         const mapped = early_exit.enabled() or jacobi_k != 0;
-        const result_bytes = @max(slots * steps_max * 12 + (slots + 1) * 4, if (jacobi_k > 0) Jacobi.host_offset + jacobi_max * 2 * @sizeOf(JacobiScore) else 0);
+        const result_bytes = @max(slots * steps_max * 12 + (slots + 1) * 4, if (jacobi_k > 0) @as(usize, Jacobi.host_offset + jacobi_max * 2 * @sizeOf(JacobiScore)) else @as(usize, 0));
         var host_result = if (mapped) try cuda.HostBuffer.allocMapped(e.d, result_bytes) else try cuda.HostBuffer.alloc(e.d, slots * steps_max * 12);
         errdefer host_result.free();
         var jacobi_prev = if (jacobi_k != 0) try cuda.HostBuffer.alloc(e.d, (1 + jacobi_max) * 8) else null;

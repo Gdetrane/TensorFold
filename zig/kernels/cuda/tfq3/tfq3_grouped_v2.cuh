@@ -28,6 +28,10 @@ __device__ __forceinline__ void ldw_half(const uint32_t* __restrict__ w_s, uint3
 // The v2 launch ABI reserves three 64x64 half tiles. Reuse the beginning for
 // two activation buffers, then for the 8 KiB FWHT slab even on a 16-row tile.
 constexpr uint32_t kArenaHalfs = 3u * 64u * 64u;
+// The M48 two-stage ring and the FWHT epilogue slab alias the same arena.
+template <int MS>
+constexpr int narrow_arena_halfs = MS == 3 ? 2 * 48 * 64 : 4096;
+
 template <int MS>
 constexpr int kAChunksPerThread = (MS * 16 * 8 + 255) / 256;
 
@@ -223,7 +227,7 @@ __device__ __forceinline__ void park_ms_v2(const float (&acc)[MS][8], int ms, ui
     }
 }
 
-template <uint32_t BITS, int MS, bool SMALL_LUT>
+template <uint32_t BITS, int MS, bool SMALL_LUT, bool M48 = false>
 __device__ void gu_impl_v2(const uint32_t* __restrict__ W, const __half* __restrict__ scales, const Tfq3ExpertMeta& em,
                            const Tfq3Tables* __restrict__ T, const __half* __restrict__ X_rot,
                            const uint32_t* __restrict__ pair_src, const Tfq3Tile& tl, __half* __restrict__ act_rot,
@@ -232,9 +236,15 @@ __device__ void gu_impl_v2(const uint32_t* __restrict__ W, const __half* __restr
     if constexpr (MS == 4 && SMALL_LUT) {
         if (tl.nb <= 16u)
             return gu_impl_v2<BITS, 1, SMALL_LUT>(W, scales, em, T, X_rot, pair_src, tl, act_rot, dims, inter, top_k, lim, act_mode, smem);
+    } else if constexpr (M48 && MS == 3) {
+        if (tl.nb <= 16u)
+            return gu_impl_v2<BITS, 1, SMALL_LUT, true>(W, scales, em, T, X_rot, pair_src, tl, act_rot, dims, inter, top_k, lim, act_mode, smem);
+        if (tl.nb <= 32u)
+            return gu_impl_v2<BITS, 2, SMALL_LUT, true>(W, scales, em, T, X_rot, pair_src, tl, act_rot, dims, inter, top_k, lim, act_mode, smem);
     }
+    constexpr int arena = M48 ? narrow_arena_halfs<MS> : kArenaHalfs;
     __half* a_ring = reinterpret_cast<__half*>(smem);
-    __nv_bfloat16* gate = reinterpret_cast<__nv_bfloat16*>(a_ring + kArenaHalfs);
+    __nv_bfloat16* gate = reinterpret_cast<__nv_bfloat16*>(a_ring + arena);
     uint32_t* lut = reinterpret_cast<uint32_t*>(gate + MS * 16 * 128);
     uint2* c64 = reinterpret_cast<uint2*>(lut + (SMALL_LUT ? 256 : 1024));
     float* f = reinterpret_cast<float*>(smem);  // 8,192 B epilogue slab overlaid on a_ring (24,576 B)
@@ -261,34 +271,38 @@ __device__ void gu_impl_v2(const uint32_t* __restrict__ W, const __half* __restr
         uint32_t soff = pass == 0u ? em.gate_sc_off : em.up_sc_off;
         const uint32_t* w_s = W + woff + static_cast<uint64_t>(strip) * n_bc * (BITS * 2u) * 32ull;
         const __half* sc0 = scales + soff + static_cast<uint64_t>(rb) * n_bc;
-        kloop_v2<BITS, MS>(w_s, sc0, n_bc, lut, c64, src_off, X_rot, tid, lane, a_ring, nb, acc);
+        kloop_v2<BITS, MS>(w_s, sc0, n_bc, lut, c64, src_off, X_rot, tid, lane, a_ring, M48 ? MS * 16u : nb, acc);
 #pragma unroll 1
         for (int ms = 0; ms < MS; ++ms) {
-            if (static_cast<uint32_t>(ms) * 16u >= nb) break;
+            if (!M48 && static_cast<uint32_t>(ms) * 16u >= nb) break;
             park_ms_v2<MS>(acc, ms, sg, lane, f);
             __syncthreads();
             for (uint32_t m = sg; m < 16u; m += 8u) {
                 uint32_t mm = static_cast<uint32_t>(ms) * 16u + m;
                 if (mm >= nb) break;
+                // Read laneid here to keep the FWHT predicates and sign hashes out
+                // of the MMA loop's live register set on sm_121.
+                uint32_t ep_lane = lane;
+                if constexpr (M48) asm volatile("mov.u32 %0, %%laneid;" : "=r"(ep_lane));
                 const float* ys = f + m * 128u;
-                float4 v = make_float4(ys[lane], ys[lane + 32u], ys[lane + 64u], ys[lane + 96u]);
-                tfq3_fwht128_simd4(v, lane);
-                v.x *= tfq3_sgn(0x9E3779B9u, r0 + lane + 0u);  v.y *= tfq3_sgn(0x9E3779B9u, r0 + lane + 32u);
-                v.z *= tfq3_sgn(0x9E3779B9u, r0 + lane + 64u); v.w *= tfq3_sgn(0x9E3779B9u, r0 + lane + 96u);
+                float4 v = make_float4(ys[ep_lane], ys[ep_lane + 32u], ys[ep_lane + 64u], ys[ep_lane + 96u]);
+                tfq3_fwht128_simd4(v, ep_lane);
+                v.x *= tfq3_sgn(0x9E3779B9u, r0 + ep_lane + 0u);  v.y *= tfq3_sgn(0x9E3779B9u, r0 + ep_lane + 32u);
+                v.z *= tfq3_sgn(0x9E3779B9u, r0 + ep_lane + 64u); v.w *= tfq3_sgn(0x9E3779B9u, r0 + ep_lane + 96u);
                 __nv_bfloat16* gp = gate + mm * 128u;
                 if (pass == 0u) {
-                    gp[lane] = __float2bfloat16(v.x); gp[lane + 32u] = __float2bfloat16(v.y);
-                    gp[lane + 64u] = __float2bfloat16(v.z); gp[lane + 96u] = __float2bfloat16(v.w);
+                    gp[ep_lane] = __float2bfloat16(v.x); gp[ep_lane + 32u] = __float2bfloat16(v.y);
+                    gp[ep_lane + 64u] = __float2bfloat16(v.z); gp[ep_lane + 96u] = __float2bfloat16(v.w);
                 } else {
                     float4 z;
-                    z.x = tfq3_glu(__bfloat162float(gp[lane + 0u]),  v.x, lim, act_mode) * tfq3_sgn(0x12345678u, r0 + lane + 0u);
-                    z.y = tfq3_glu(__bfloat162float(gp[lane + 32u]), v.y, lim, act_mode) * tfq3_sgn(0x12345678u, r0 + lane + 32u);
-                    z.z = tfq3_glu(__bfloat162float(gp[lane + 64u]), v.z, lim, act_mode) * tfq3_sgn(0x12345678u, r0 + lane + 64u);
-                    z.w = tfq3_glu(__bfloat162float(gp[lane + 96u]), v.w, lim, act_mode) * tfq3_sgn(0x12345678u, r0 + lane + 96u);
-                    tfq3_fwht128_simd4(z, lane);
+                    z.x = tfq3_glu(__bfloat162float(gp[ep_lane + 0u]),  v.x, lim, act_mode) * tfq3_sgn(0x12345678u, r0 + ep_lane + 0u);
+                    z.y = tfq3_glu(__bfloat162float(gp[ep_lane + 32u]), v.y, lim, act_mode) * tfq3_sgn(0x12345678u, r0 + ep_lane + 32u);
+                    z.z = tfq3_glu(__bfloat162float(gp[ep_lane + 64u]), v.z, lim, act_mode) * tfq3_sgn(0x12345678u, r0 + ep_lane + 64u);
+                    z.w = tfq3_glu(__bfloat162float(gp[ep_lane + 96u]), v.w, lim, act_mode) * tfq3_sgn(0x12345678u, r0 + ep_lane + 96u);
+                    tfq3_fwht128_simd4(z, ep_lane);
                     __half* dst = act_rot + static_cast<uint64_t>(tl.p0 + mm) * inter + r0;
-                    dst[lane + 0u] = __float2half(z.x);  dst[lane + 32u] = __float2half(z.y);
-                    dst[lane + 64u] = __float2half(z.z); dst[lane + 96u] = __float2half(z.w);
+                    dst[ep_lane + 0u] = __float2half(z.x);  dst[ep_lane + 32u] = __float2half(z.y);
+                    dst[ep_lane + 64u] = __float2half(z.z); dst[ep_lane + 96u] = __float2half(z.w);
                 }
             }
             __syncthreads();
@@ -296,7 +310,7 @@ __device__ void gu_impl_v2(const uint32_t* __restrict__ W, const __half* __restr
     }
 }
 
-template <uint32_t BITS, int MS, bool SMALL_LUT>
+template <uint32_t BITS, int MS, bool SMALL_LUT, bool M48 = false>
 __device__ void down_impl_v2(const uint32_t* __restrict__ W, const __half* __restrict__ scales, const Tfq3ExpertMeta& em,
                              const Tfq3Tables* __restrict__ T, const __half* __restrict__ act_rot,
                              const uint32_t* __restrict__ pair_src, const Tfq3Tile& tl, void* __restrict__ ey,
@@ -305,9 +319,15 @@ __device__ void down_impl_v2(const uint32_t* __restrict__ W, const __half* __res
     if constexpr (MS == 4 && SMALL_LUT) {
         if (tl.nb <= 16u)
             return down_impl_v2<BITS, 1, SMALL_LUT>(W, scales, em, T, act_rot, pair_src, tl, ey, dims, inter, top_k, out_slot_stride, out_f32, smem);
+    } else if constexpr (M48 && MS == 3) {
+        if (tl.nb <= 16u)
+            return down_impl_v2<BITS, 1, SMALL_LUT, true>(W, scales, em, T, act_rot, pair_src, tl, ey, dims, inter, top_k, out_slot_stride, out_f32, smem);
+        if (tl.nb <= 32u)
+            return down_impl_v2<BITS, 2, SMALL_LUT, true>(W, scales, em, T, act_rot, pair_src, tl, ey, dims, inter, top_k, out_slot_stride, out_f32, smem);
     }
+    constexpr int arena = M48 ? narrow_arena_halfs<MS> : kArenaHalfs;
     __half* a_ring = reinterpret_cast<__half*>(smem);
-    uint32_t* lut = reinterpret_cast<uint32_t*>(a_ring + kArenaHalfs);
+    uint32_t* lut = reinterpret_cast<uint32_t*>(a_ring + arena);
     uint2* c64 = reinterpret_cast<uint2*>(lut + (SMALL_LUT ? 256 : 1024));
     float* f = reinterpret_cast<float*>(smem);
     const uint32_t rb = blockIdx.x, r0 = rb * 128u, n_bc = inter >> 7, nb = tl.nb;
@@ -329,10 +349,10 @@ __device__ void down_impl_v2(const uint32_t* __restrict__ W, const __half* __res
     const uint32_t* w_s = W + em.down_word_off + static_cast<uint64_t>(strip) * n_bc * (BITS * 2u) * 32ull;
     const __half* sc0 = scales + em.down_sc_off + static_cast<uint64_t>(rb) * n_bc;
     float acc[MS][8];
-    kloop_v2<BITS, MS>(w_s, sc0, n_bc, lut, c64, src_off, act_rot, tid, lane, a_ring, nb, acc);
+    kloop_v2<BITS, MS>(w_s, sc0, n_bc, lut, c64, src_off, act_rot, tid, lane, a_ring, M48 ? MS * 16u : nb, acc);
 #pragma unroll 1
     for (int ms = 0; ms < MS; ++ms) {
-        if (static_cast<uint32_t>(ms) * 16u >= nb) break;
+        if (!M48 && static_cast<uint32_t>(ms) * 16u >= nb) break;
         park_ms_v2<MS>(acc, ms, sg, lane, f);
         __syncthreads();
         for (uint32_t m = sg; m < 16u; m += 8u) {
@@ -374,11 +394,18 @@ __device__ void dequant_f16_impl(const uint32_t* __restrict__ W, const __half* _
     const __half* sc0 = scales + static_cast<uint64_t>(rb_in) * n_bc;
     uint32_t st = tfq3_init_st<BITS>(w_s, bc0, lane);
     const int2 home = tfq3_frag_home(lane);
-    __half* my_tile = s_tile[sg];
     const uint32_t row_base = (rb_out * 8u + sg) * 16u;
-    const uint32_t wr_r = lane >> 1, wr_c = (lane & 1u) << 3;
 
     auto flush16 = [&](__half2 q0a, __half2 q0b, __half2 q1a, __half2 q1b, __half2 sv, uint32_t col) {
+#if TFQ3_V4_SHARED
+        // Four packed lanes cover a 32-byte sector in each of two output rows.
+        // Store their eight bytes directly instead of transposing via shared memory.
+        __half* dst0 = dst + static_cast<uint64_t>(row_base + home.y) * k_cols + col + home.x;
+        *reinterpret_cast<uint2*>(dst0) = make_uint2(h2u(__hmul2(q0a, sv)), h2u(__hmul2(q0b, sv)));
+        *reinterpret_cast<uint2*>(dst0 + 8ull * k_cols) = make_uint2(h2u(__hmul2(q1a, sv)), h2u(__hmul2(q1b, sv)));
+#else
+        __half* my_tile = s_tile[sg];
+        const uint32_t wr_r = lane >> 1, wr_c = (lane & 1u) << 3;
         __half2* p0 = reinterpret_cast<__half2*>(my_tile + home.y * 16 + home.x);
         __half2* p1 = reinterpret_cast<__half2*>(my_tile + (home.y + 8) * 16 + home.x);
         p0[0] = __hmul2(q0a, sv); p0[1] = __hmul2(q0b, sv);
@@ -387,6 +414,7 @@ __device__ void dequant_f16_impl(const uint32_t* __restrict__ W, const __half* _
         uint4 v = *reinterpret_cast<const uint4*>(my_tile + wr_r * 16u + wr_c);
         *reinterpret_cast<uint4*>(dst + static_cast<uint64_t>(row_base + wr_r) * k_cols + col + wr_c) = v;
         __syncwarp();
+#endif
     };
 
     for (uint32_t bc = bc0; bc < bc1; ++bc) {
@@ -441,6 +469,43 @@ __device__ void dequant_f16_impl(const uint32_t* __restrict__ W, const __half* _
 }  // namespace tfq3_v2
 
 extern "C" {
+
+#if TFQ3_V4_GROUPED
+// Up to 48 pairs per tile, using only the populated 16-row MMA subtiles.
+__global__ void __launch_bounds__(256, 2) tf_dsv41_tfq3_gp_gu_m48(
+    const uint32_t* __restrict__ W, const __half* __restrict__ scales, const Tfq3ExpertMeta* __restrict__ metas,
+    const Tfq3Tables* __restrict__ T, const __half* __restrict__ X_rot, const uint32_t* __restrict__ pair_src,
+    const Tfq3Tile* __restrict__ tiles, const uint32_t* __restrict__ n_tiles, __half* __restrict__ act_rot,
+    uint32_t dims, uint32_t inter, uint32_t top_k, float lim, uint32_t act_mode
+) {
+    if (blockIdx.y >= n_tiles[0]) return;
+    extern __shared__ __align__(16) unsigned char sm[];
+    Tfq3Tile tl = tiles[blockIdx.y];
+    Tfq3ExpertMeta em = metas[tl.expert];
+    const uint32_t bits = em.b_bits;
+    if (bits == 2u)
+        tfq3_v2::gu_impl_v2<2u, 3, true, true>(W, scales, em, T, X_rot, pair_src, tl, act_rot, dims, inter, top_k, lim, act_mode, sm);
+    else if (bits == 3u)
+        tfq3_v2::gu_impl_v2<3u, 3, true, true>(W, scales, em, T, X_rot, pair_src, tl, act_rot, dims, inter, top_k, lim, act_mode, sm);
+}
+
+__global__ void __launch_bounds__(256, 2) tf_dsv41_tfq3_gp_down_m48(
+    const uint32_t* __restrict__ W, const __half* __restrict__ scales, const Tfq3ExpertMeta* __restrict__ metas,
+    const Tfq3Tables* __restrict__ T, const __half* __restrict__ act_rot, const uint32_t* __restrict__ pair_src,
+    const Tfq3Tile* __restrict__ tiles, const uint32_t* __restrict__ n_tiles, void* __restrict__ ey,
+    uint32_t dims, uint32_t inter, uint32_t top_k, uint32_t out_slot_stride, uint32_t out_f32
+) {
+    if (blockIdx.y >= n_tiles[0]) return;
+    extern __shared__ __align__(16) unsigned char sm[];
+    Tfq3Tile tl = tiles[blockIdx.y];
+    Tfq3ExpertMeta em = metas[tl.expert];
+    const uint32_t bits = tfq3_down_bits(em);
+    if (bits == 2u)
+        tfq3_v2::down_impl_v2<2u, 3, true, true>(W, scales, em, T, act_rot, pair_src, tl, ey, dims, inter, top_k, out_slot_stride, out_f32, sm);
+    else if (bits == 3u)
+        tfq3_v2::down_impl_v2<3u, 3, true, true>(W, scales, em, T, act_rot, pair_src, tl, ey, dims, inter, top_k, out_slot_stride, out_f32, sm);
+}
+#endif
 
 // Opt 1a: 3-bit specialized BM=64 (MS=4) grouped gate/up (2 blocks/SM, 42,496 B smem).
 __global__ void __launch_bounds__(256, 2) tf_dsv41_tfq3_gp_gu_b3(

@@ -11,7 +11,7 @@ names=(pfdense x3ld)
 if (( $# > 1 )); then names=("${@:2}"); fi
 for name in "${names[@]}"; do
     case "$name" in
-        pfdense|x3pf) unit=$name ;;
+        pfdense|pfdense_v2|x3pf) unit=$name ;;
         x3ld) unit=x3ld_epi ;;
         router_gemv) unit=../dsv41_router/router_gemv ;;
         *) echo "Unknown kernel $name" >&2; exit 1 ;;

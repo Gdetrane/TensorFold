@@ -12,9 +12,36 @@ const weights = @import("weights.zig");
 
 pub const DType = exl3_linear.DType;
 
-// dsv41_exl3_opt/pfdense.cu uses upstream cfg 0 for both packed layouts.
 const fused_widths = [_]u32{ 6, 8, 10, 12, 16 };
 const FusedFuncs = [fused_widths.len]cuda.Function;
+const Tile = enum {
+    legacy,
+    narrow,
+    wide,
+
+    fn select(k: u32, n: u32, m: usize) Tile {
+        if (m < 256) return .legacy;
+        return switch (n) {
+            512, 1280 => if (k == 5120) .narrow else .legacy,
+            1024 => if (k == 4096) .narrow else .legacy,
+            5120 => if (k == 4096) .wide else .legacy,
+            16384 => if (k == 1280) .wide else .legacy,
+            else => .legacy,
+        };
+    }
+
+    fn rows(t: Tile) usize {
+        return if (t == .narrow) 64 else 128;
+    }
+
+    fn shared(t: Tile, k2: u32) u32 {
+        return switch (t) {
+            .legacy => sharedBytes(k2),
+            .narrow => 2 * (64 * 64 * 2 + 512 * k2),
+            .wide => @max(128 * 128 * 2, 3 * (128 * 32 * 2 + 256 * k2)),
+        };
+    }
+};
 const DenseArgs = extern struct {
     xh: u64,
     words: u64,
@@ -50,6 +77,7 @@ pub const Kernels = struct {
     fused_module: ?cuda.Module = null,
     fused: ?FusedFuncs = null,
     fused_lanes: ?FusedFuncs = null,
+    direct: ?struct { narrow: FusedFuncs, wide: FusedFuncs } = null,
     unpack: [17][3]?cuda.Function = @splat(@splat(null)),
 
     /// linear.cu's cubin (the one with unpack_kernel): kernels found by name, since the anonymous namespace's hash
@@ -75,11 +103,11 @@ pub const Kernels = struct {
         return k;
     }
 
-    fn loadFuncs(module: cuda.Module, comptime prefix: []const u8) !FusedFuncs {
+    fn loadFuncs(module: cuda.Module, comptime prefix: []const u8, tile: Tile) !FusedFuncs {
         var funcs: FusedFuncs = undefined;
         inline for (fused_widths, 0..) |w, j| {
             funcs[j] = try module.function(std.fmt.comptimePrint(prefix ++ "{d}", .{w}));
-            if (sharedBytes(w) > 48 * 1024) try funcs[j].allowDynamicShared(sharedBytes(w));
+            if (tile.shared(w) > 48 * 1024) try funcs[j].allowDynamicShared(tile.shared(w));
         }
         return funcs;
     }
@@ -87,8 +115,22 @@ pub const Kernels = struct {
     pub fn loadFused(k: *Kernels, image: []const u8, lanes: bool) !void {
         var module = try cuda.Module.load(k.module.d, image);
         errdefer module.unload();
-        const strips = try loadFuncs(module, "dsv41_pfdense_k");
-        k.fused_lanes = if (lanes) try loadFuncs(module, "dsv41_pfdense_lanes_k") else null;
+        const strips = try loadFuncs(module, "dsv41_pfdense_k", .legacy);
+        const legacy_lanes = if (lanes) try loadFuncs(module, "dsv41_pfdense_lanes_k", .legacy) else null;
+        // The v2 fatbin carries its own extra symbols. Old kits and renamed
+        // images use the same path-based override without a filename contract.
+        if (lanes) {
+            var probe: cuda.abi.Function = null;
+            const result = module.d.api.cuModuleGetFunction(&probe, module.handle, "dsv41_pfdense_narrow_k6");
+            if (result != cuda.abi.error_not_found) {
+                try module.d.check(result, "cuModuleGetFunction");
+                k.direct = .{
+                    .narrow = try loadFuncs(module, "dsv41_pfdense_narrow_k", .narrow),
+                    .wide = try loadFuncs(module, "dsv41_pfdense_wide_k", .wide),
+                };
+            }
+        }
+        k.fused_lanes = legacy_lanes;
         k.fused = strips;
         k.fused_module = module;
     }
@@ -175,10 +217,16 @@ pub fn matmul(k: *const Kernels, t: tri.Tri, ws: Workspace, l: weights.Linear, x
                 .n = @intCast(l.n),
                 .out_type = if (out_type == .bf16) 1 else 2,
             });
-            return cuda.launch.launch(funcs[j], .{
-                .grid = .{ .x = @intCast(((m + 127) / 128) * (l.n / 128)) },
+            const tile: Tile = if (l.lanes and k.direct != null) Tile.select(l.k, l.n, m) else .legacy;
+            const func = switch (tile) {
+                .legacy => funcs[j],
+                .narrow => k.direct.?.narrow[j],
+                .wide => k.direct.?.wide[j],
+            };
+            return cuda.launch.launch(func, .{
+                .grid = .{ .x = @intCast(((m + tile.rows() - 1) / tile.rows()) * (l.n / 128)) },
                 .block = .{ .x = 256 },
-                .shared = sharedBytes(l.k2),
+                .shared = tile.shared(l.k2),
             }, t.stream, &args);
         }
     }
@@ -226,4 +274,14 @@ test "fused prefill selects supported widths in both layouts and aligned output 
     try std.testing.expect(fusedIndex(l, 16, 4, .bf16, 1536) != null);
     try std.testing.expect(fusedIndex(l, 16, 8, .bf16, 1281) == null);
     try std.testing.expectEqual(@as(u32, 53248), sharedBytes(16));
+}
+
+test "direct lanes grid and dynamic shared memory follow the selected CUDA tile" {
+    try std.testing.expectEqual(Tile.legacy, Tile.select(5120, 512, 255));
+    try std.testing.expectEqual(Tile.legacy, Tile.select(5120, 64640, 2048));
+    try std.testing.expectEqual(Tile.legacy, Tile.select(5120, 5120, 2048));
+    try std.testing.expectEqual(@as(usize, 64), Tile.select(5120, 1280, 2048).rows());
+    try std.testing.expectEqual(@as(u32, 22528), Tile.narrow.shared(6));
+    try std.testing.expectEqual(@as(u32, 32768), Tile.wide.shared(6));
+    try std.testing.expectEqual(@as(u32, 36864), Tile.select(1280, 16384, 2048).shared(16));
 }

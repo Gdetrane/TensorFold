@@ -45,6 +45,8 @@ struct Lay {
 };
 
 using Tile = Cfg<128, 2, 4, 2, 3>;  // upstream cfg 0
+using Narrow = Cfg<64, 1, 8, 4, 2>;
+using Wide = Cfg<128, 1, 8, 2, 3>;
 
 // -- small device helpers -----------------------------------------------------------------------------------------
 __device__ __forceinline__ void cp_async16(void* smem, const void* gmem, bool ok) { tf_common::cp16z(smem, gmem, ok); }
@@ -155,7 +157,7 @@ __device__ __forceinline__ void store2(const Args& a, long long row, int col, fl
 }
 
 // -- the kernel -----------------------------------------------------------------------------------------------------
-template <int K2, class C, bool Lanes>
+template <int K2, class C, bool Lanes, bool Direct = false>
 __device__ __forceinline__ void pfd_kernel(const Args a) {
     using L = Lay<K2, C>;
     constexpr int BM = C::BM, KS = C::KS, NST = C::NST, CPR = C::CPR, LDA = C::LDA, MT = C::MT, NT = C::NT;
@@ -208,17 +210,23 @@ __device__ __forceinline__ void pfd_kernel(const Args a) {
             for (int c = 0; c < 4; ++c) acc[i][j][c] = 0.f;
 
     // prologue: W(0) in slot NST - 1 (free until iteration 0 refills it), then groups G_s = {A(s), W(s + 1)}
-    load_w(0, NST - 1);
-    cp_commit();
+    if constexpr (!Direct) {
+        load_w(0, NST - 1);
+        cp_commit();
+    }
 #pragma unroll
     for (int s = 0; s < NST - 1; ++s) {
         if (s < S) load_a(s);
-        if (s + 1 < S) load_w(s + 1, s);
+        if constexpr (Direct) {
+            if (s < S) load_w(s, s);
+        } else if (s + 1 < S) load_w(s + 1, s);
         cp_commit();
     }
-    cp_wait<NST - 1>();
-    bar_sync();
-    decode_stage<K2, C, Lanes>(words_of(NST - 1), bbuf(0), warp, lane);
+    if constexpr (!Direct) {
+        cp_wait<NST - 1>();
+        bar_sync();
+        decode_stage<K2, C, Lanes>(words_of(NST - 1), bbuf(0), warp, lane);
+    }
 
 #pragma unroll 1
     for (int s = 0; s < S; ++s) {
@@ -227,12 +235,14 @@ __device__ __forceinline__ void pfd_kernel(const Args a) {
         {
             const int f = s + NST - 1;                       // refill the slot iteration s - 1 used
             if (f < S) load_a(f);
-            if (f + 1 < S) load_w(f + 1, f % NST);
+            if constexpr (Direct) {
+                if (f < S) load_w(f, f % NST);
+            } else if (f + 1 < S) load_w(f + 1, f % NST);
             cp_commit();
         }
-        if (s + 1 < S) decode_stage<K2, C, Lanes>(words_of(s % NST), bbuf((s + 1) & 1), warp, lane);
+        if constexpr (!Direct)
+            if (s + 1 < S) decode_stage<K2, C, Lanes>(words_of(s % NST), bbuf((s + 1) & 1), warp, lane);
         const half* A = reinterpret_cast<const half*>(smem + (s % NST) * L::STAGE);
-        const uint4* D = bbuf(s & 1);
 #pragma unroll
         for (int kk = 0; kk < KS; ++kk) {
             uint32_t af[MT][4];
@@ -243,7 +253,14 @@ __device__ __forceinline__ void pfd_kernel(const Args a) {
             }
 #pragma unroll
             for (int nt = 0; nt < NT; ++nt) {
-                const uint4 bb = D[(kk * 8 + wn * NT + nt) * 32 + lane];
+                const int ti = kk * 8 + wn * NT + nt;
+                uint4 bb;
+                if constexpr (Direct) {
+                    // This warp owns the full M extent of one n16, so no
+                    // other warp needs its decoded B fragment.
+                    static_assert(Lanes && C::WM == 1 && C::WN == 8);
+                    bb = frag_lanes<K2>(words_of(s % NST), ti, lane);
+                } else bb = bbuf(s & 1)[ti * 32 + lane];
                 const uint32_t b0[2] = {bb.x, bb.y}, b1[2] = {bb.z, bb.w};
 #pragma unroll
                 for (int mt = 0; mt < MT; ++mt) {
@@ -256,10 +273,11 @@ __device__ __forceinline__ void pfd_kernel(const Args a) {
     cp_wait<0>();
     bar_sync();                                              // the ring and the B buffers become the epilogue's planes
 
-    // Both warp rows publish half their accumulator tiles per round. Two warps share
-    // each 16-row group's Hadamard, leaving both barriers uniform across the CTA.
-    static_assert(C::WM == 2 && C::WN == 4 && MT == 4);
-    constexpr int round_tiles = MT / 2, n8 = 8;
+    // Each warp row publishes half its accumulator tiles per round. Divide the
+    // n8 Hadamard outputs among the warps assigned to each published m16.
+    constexpr int round_tiles = MT / 2;
+    static_assert(MT % 2 == 0 && C::WN % round_tiles == 0);
+    constexpr int parts = C::WN / round_tiles, n8 = 16 / parts;
     __nv_bfloat16* Et = reinterpret_cast<__nv_bfloat16*>(smem);
     __nv_bfloat16* Er = Et + C::EPR * 128;
 #pragma unroll
@@ -283,7 +301,7 @@ __device__ __forceinline__ void pfd_kernel(const Args a) {
             }
         bar_sync();
         const uint32_t P = had_base(lane);
-        const int group = wn / 2, part = wn % 2;
+        const int group = wn / parts, part = wn % parts;
         float y[n8][4] = {};
 #pragma unroll
         for (int q = 0; q < 16; ++q) {  // one chain: all top k16 steps, then all residual steps

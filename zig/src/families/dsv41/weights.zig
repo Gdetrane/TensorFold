@@ -1050,6 +1050,11 @@ pub const QuantW8A16 = enum {
     }
 };
 
+pub const QuantEhProj = enum {
+    none,
+    w8_g128_tp2_out,
+};
+
 pub const DenseWeight = union(enum) {
     bf16: u64,
     w8a16: @import("mxfp4.zig").W8A16,
@@ -1101,6 +1106,9 @@ pub const DFlyWeights = struct {
     enorm: u64,
     hnorm: u64,
     fusion_proj: u64,
+    // Optional TP2 output-row-sharded W8A16 G128 fusion projection ([2560, 10240] I8 + [2560, 80] F32).
+    // When non-null, fusion_proj is 0 and rank 0 owns rows [0..2560), rank 1 owns rows [2560..5120).
+    fusion_proj_w8a16: ?@import("mxfp4.zig").W8A16 = null,
     fusion_gate: u64,
     hidden_norm: u64,
     embed_norm: u64,
@@ -1257,6 +1265,20 @@ pub const DFlyLoader = struct {
         };
     }
 
+    pub fn fusionProj(l: DFlyLoader, mode: QuantEhProj, rows: usize, k: usize) !struct { bf16: u64, w8a16: ?@import("mxfp4.zig").W8A16 } {
+        return switch (mode) {
+            .none => .{ .bf16 = try l.tensor("mtp_fusion.eh_proj.weight", .bf16, &.{ rows, k }), .w8a16 = null },
+            .w8_g128_tp2_out => .{
+                .bf16 = 0,
+                .w8a16 = .{
+                    .qweight = try l.tensor("mtp_fusion.eh_proj.qweight", .i8, &.{ rows / 2, k }),
+                    .scale = try l.tensor("mtp_fusion.eh_proj.scale", .f32, &.{ rows / 2, k / 128 }),
+                    .group_size = 128,
+                },
+            },
+        };
+    }
+
     fn mix(l: DFlyLoader, comptime prefix: []const u8) ![3]u64 {
         return .{ try l.tensor(prefix ++ "_fn", .f32, &.{ 24, 20480 }), try l.tensor(prefix ++ "_scale", .f32, &.{3}), try l.tensor(prefix ++ "_base", .f32, &.{24}) };
     }
@@ -1266,19 +1288,20 @@ pub const DFlyShard = struct {
     file: st.File,
     split_wh_we: bool,
     quant_w8a16: QuantW8A16,
+    quant_eh_proj: QuantEhProj = .none,
 
     pub fn open(gpa: std.mem.Allocator, io: std.Io, path: []const u8, rank: u32) !DFlyShard {
         var file = try st.File.open(gpa, io, path);
         errdefer file.close(io);
         const layout = try shardLayout(gpa, file.map.memory[8..file.data], rank);
-        return .{ .file = file, .split_wh_we = layout.split, .quant_w8a16 = layout.quant };
+        return .{ .file = file, .split_wh_we = layout.split, .quant_w8a16 = layout.quant, .quant_eh_proj = layout.eh_proj };
     }
 };
 
-const ShardLayout = struct { split: bool, quant: QuantW8A16 };
+const ShardLayout = struct { split: bool, quant: QuantW8A16, eh_proj: QuantEhProj };
 
 fn shardLayout(gpa: std.mem.Allocator, json: []const u8, rank: u32) !ShardLayout {
-    const Header = struct { __metadata__: struct { model: []const u8, tp_rank: []const u8, tp_size: []const u8, split_wh_we: []const u8, quant_w8a16: []const u8 = "none", w8a16_group_size: ?[]const u8 = null } };
+    const Header = struct { __metadata__: struct { model: []const u8, tp_rank: []const u8, tp_size: []const u8, split_wh_we: []const u8, quant_w8a16: []const u8 = "none", w8a16_group_size: ?[]const u8 = null, quant_eh_proj: []const u8 = "none" } };
     var header = try std.json.parseFromSlice(Header, gpa, json, .{ .ignore_unknown_fields = true });
     defer header.deinit();
     const meta = header.value.__metadata__;
@@ -1291,7 +1314,8 @@ fn shardLayout(gpa: std.mem.Allocator, json: []const u8, rank: u32) !ShardLayout
         const group = std.fmt.parseUnsigned(u32, text, 10) catch return error.BadDFlyShard;
         if (quant != .none and group != quant.groupSize()) return error.BadDFlyShard;
     }
-    return .{ .split = split_file, .quant = quant };
+    const eh_proj = std.meta.stringToEnum(QuantEhProj, meta.quant_eh_proj) orelse return error.BadDFlyShard;
+    return .{ .split = split_file, .quant = quant, .eh_proj = eh_proj };
 }
 
 test "prebatch default comes from the validated rank shard header" {
@@ -1342,6 +1366,57 @@ test "DFly shard metadata selects the BF16 or W8A16 dense tensors in each scope"
     }
     try std.testing.expectError(error.BadDFlyShard, shardLayout(a, prefix ++ "\"quant_w8a16\":\"hc_g128\",\"w8a16_group_size\":\"32\"}}", 0));
     try std.testing.expectError(error.BadDFlyShard, shardLayout(a, prefix ++ "\"quant_w8a16\":\"all_g64\"}}", 0));
+}
+
+test "DFly shard metadata and loader support optional TP2 output-sharded W8A16 eh_proj" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    const filename = try std.fs.path.join(a, &.{ path, "rank0.safetensors" });
+    defer a.free(filename);
+
+    const legacy_hdr =
+        \\{"__metadata__":{"model":"DFly2-B6","tp_rank":"0","tp_size":"2","split_wh_we":"false"},
+        \\"model.mtp_fusion.eh_proj.weight":{"dtype":"BF16","shape":[4,256],"data_offsets":[0,2048]}}
+    ;
+    {
+        var file: [8 + legacy_hdr.len + 2048]u8 = @splat(0);
+        std.mem.writeInt(u64, file[0..8], legacy_hdr.len, .little);
+        @memcpy(file[8..][0..legacy_hdr.len], legacy_hdr);
+        try tmp.dir.writeFile(io, .{ .sub_path = "rank0.safetensors", .data = &file });
+        var shard_file = try DFlyShard.open(a, io, filename, 0);
+        defer shard_file.file.close(io);
+        try std.testing.expectEqual(QuantEhProj.none, shard_file.quant_eh_proj);
+        const loader = DFlyLoader.init(&shard_file, null, null, &.{}, false);
+        const fp = try loader.fusionProj(shard_file.quant_eh_proj, 4, 256);
+        try std.testing.expectEqual(@as(u64, 0), fp.bf16);
+        try std.testing.expect(fp.w8a16 == null);
+    }
+
+    const quant_hdr =
+        \\{"__metadata__":{"model":"DFly2-B6","tp_rank":"0","tp_size":"2","split_wh_we":"false","quant_eh_proj":"w8_g128_tp2_out"},
+        \\"model.mtp_fusion.eh_proj.qweight":{"dtype":"I8","shape":[2,256],"data_offsets":[0,512]},
+        \\"model.mtp_fusion.eh_proj.scale":{"dtype":"F32","shape":[2,2],"data_offsets":[512,528]}}
+    ;
+    {
+        var file: [8 + quant_hdr.len + 528]u8 = @splat(0);
+        std.mem.writeInt(u64, file[0..8], quant_hdr.len, .little);
+        @memcpy(file[8..][0..quant_hdr.len], quant_hdr);
+        try tmp.dir.writeFile(io, .{ .sub_path = "rank0.safetensors", .data = &file });
+        var shard_file = try DFlyShard.open(a, io, filename, 0);
+        defer shard_file.file.close(io);
+        try std.testing.expectEqual(QuantEhProj.w8_g128_tp2_out, shard_file.quant_eh_proj);
+        const loader = DFlyLoader.init(&shard_file, null, null, &.{}, false);
+        const fp = try loader.fusionProj(shard_file.quant_eh_proj, 4, 256);
+        try std.testing.expectEqual(@as(u64, 0), fp.bf16);
+        try std.testing.expectEqual(@as(u32, 128), fp.w8a16.?.group_size);
+    }
+
+    const bad_meta = "{\"__metadata__\":{\"model\":\"DFly2-B6\",\"tp_rank\":\"0\",\"tp_size\":\"2\",\"split_wh_we\":\"false\",\"quant_eh_proj\":\"w8_col\"}}";
+    try std.testing.expectError(error.BadDFlyShard, shardLayout(a, bad_meta, 0));
 }
 
 test "prebatched embedding matrix offsets preserve per-row and grouped scales" {
@@ -1398,7 +1473,9 @@ pub fn loadDFly(shard: *const DFlyShard, owner: ?*Weights, d: ?*const cuda.Drive
     w.enorm = try l.tensor("mtp_fusion.enorm.weight", .bf16, &.{5120});
     w.hnorm = try l.tensor("mtp_fusion.hnorm.weight", .bf16, &.{5120});
     w.fusion_gate = try l.tensor("mtp_fusion.gate", .bf16, &.{5120});
-    w.fusion_proj = try l.tensor("mtp_fusion.eh_proj.weight", .bf16, &.{ 5120, 10240 });
+    const fp = try l.fusionProj(shard.quant_eh_proj, 5120, 10240);
+    w.fusion_proj = fp.bf16;
+    w.fusion_proj_w8a16 = fp.w8a16;
     var p = l;
     p.prefix = "model.hidden_correction.";
     w.hidden_norm = try p.tensor("hidden_norm.weight", .bf16, &.{5120});

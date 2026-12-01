@@ -616,7 +616,7 @@ void gate_up_case(int k, int n, int rows, int group, bool bench, bool tc = false
 void check_gate_up() {
     for (int group : {0,32,128}) for (int m : {1,2,3,4,5,6,12,24})
         gate_up_case(640,35,m,group,false);
-    for (int n : {1152,2560}) for (int group : {32,128}) for (int m : {1,2,4})
+    for (int n : {1152,2560}) for (int group : {32,128}) for (int m : {1,2,3,4,5,6})
         gate_up_case(5120,n,m,group,false);
     for (int m : {12,16,24,33}) {
         gate_up_case(640,35,m,128,false,true,true);

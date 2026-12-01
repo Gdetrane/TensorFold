@@ -340,7 +340,7 @@ pub const ConditionalGraph = struct {
     }
 };
 
-const PassMode = enum { whole, segmented, conditional };
+const PassMode = enum { whole, segmented, conditional, jacobi };
 
 const DFlyPassGraphs = struct {
     const Key = struct {
@@ -355,6 +355,15 @@ const DFlyPassGraphs = struct {
             // A segmented step always writes one column, independent of depth.
             const depth = if (slot == null or (slot.? == 0 and prebatch)) steps else 0;
             return .{ .streams = @intCast(n), .steps = @intCast(depth), .segment = @intCast(slot orelse block), .shard_mode = shard_mode };
+        }
+
+        fn forJacobi(slot: usize, m: usize, want_topk: bool, shard_mode: u8) Key {
+            return .{
+                .streams = 1,
+                .steps = @intCast(m),
+                .segment = @intCast(16 + slot * 2 + @intFromBool(want_topk)),
+                .shard_mode = shard_mode,
+            };
         }
     };
     const Use = enum { hit, miss };
@@ -412,6 +421,8 @@ const Profile = struct {
         exits: usize = 0,
         steps: usize = 0,
         phase_rounds: usize = 0,
+        jacobi_hits: usize = 0,
+        jacobi_skips: usize = 0,
     } = .{},
 
     fn init(d: *const cuda.Driver) !Profile {
@@ -451,6 +462,15 @@ const Profile = struct {
     }
 
     fn finish(p: *Profile, ran: usize, requested: usize, mode: PassMode) !void {
+        const mask: u8 = if (ran > 0) (@as(u8, 1) << @intCast(ran)) - 1 else 0;
+        try p.finishDetailed(ran, ran, requested, mode, mask, ran, 0, 0);
+    }
+
+    fn finishJacobi(p: *Profile, ran_steps: usize, produced: usize, requested: usize, ran_mask: u8, last_slot: usize, jacobi_hits: usize, jacobi_skips: usize) !void {
+        try p.finishDetailed(ran_steps, produced, requested, .jacobi, ran_mask, last_slot, jacobi_hits, jacobi_skips);
+    }
+
+    fn finishDetailed(p: *Profile, ran_steps: usize, produced: usize, requested: usize, mode: PassMode, ran_mask: u8, last_slot: usize, jacobi_hits: usize, jacobi_skips: usize) !void {
         // The caller has already synchronized for the token readback. The total
         // includes gaps between launches. Stage sums cover only the recorded work.
         const elapsed = cuda.Event.elapsedMs;
@@ -459,20 +479,23 @@ const Profile = struct {
             w.phase_rounds += 1;
             w.backbone_ms += try elapsed(p.fixed(.backbone_start), p.fixed(.backbone_end));
             w.correction_ms += try elapsed(p.fixed(.backbone_end), p.fixed(.seed_end));
-            for (1..ran + 1) |slot| {
+            for (1..steps_max + 1) |slot| {
+                if ((ran_mask & (@as(u8, 1) << @intCast(slot - 1))) == 0) continue;
                 w.correction_ms += try elapsed(p.stepEvent(slot, .correction), p.stepEvent(slot, .head));
                 w.head_ms += try elapsed(p.stepEvent(slot, .head), p.stepEvent(slot, .end));
             }
         }
-        const end = if (mode == .segmented) p.stepEvent(ran, .end) else p.fixed(.readback_end);
+        const end = if (mode == .segmented or mode == .jacobi) p.stepEvent(last_slot, .end) else p.fixed(.readback_end);
         w.total_ms += try elapsed(p.fixed(.total_start), end);
-        w.steps += ran;
-        w.exits += @intFromBool(ran < requested);
+        w.steps += ran_steps;
+        w.exits += @intFromBool(produced < requested);
+        w.jacobi_hits += jacobi_hits;
+        w.jacobi_skips += jacobi_skips;
         p.rounds += 1;
         if (p.rounds % 50 == 0) {
             const phase_n: f64 = if (w.phase_rounds > 0) @floatFromInt(w.phase_rounds) else std.math.nan(f64);
-            std.log.info("dfly2 profile rounds={d} window=50 backbone_ms={d:.3} correction_steps_ms={d:.3} lm_head_top1_gather_ms={d:.3} total_draft_ms={d:.3} graph_hits={d} graph_misses={d} early_exits={d} avg_steps_run={d:.2} phase_rounds={d}", .{
-                p.rounds, w.backbone_ms / phase_n, w.correction_ms / phase_n, w.head_ms / phase_n, w.total_ms / 50, w.hits, w.misses, w.exits, @as(f64, @floatFromInt(w.steps)) / 50, w.phase_rounds,
+            std.log.info("dfly2 profile rounds={d} window=50 backbone_ms={d:.3} correction_steps_ms={d:.3} lm_head_top1_gather_ms={d:.3} total_draft_ms={d:.3} graph_hits={d} graph_misses={d} early_exits={d} avg_steps_run={d:.2} jacobi_hits={d} jacobi_skips={d} phase_rounds={d}", .{
+                p.rounds, w.backbone_ms / phase_n, w.correction_ms / phase_n, w.head_ms / phase_n, w.total_ms / 50, w.hits, w.misses, w.exits, @as(f64, @floatFromInt(w.steps)) / 50, w.jacobi_hits, w.jacobi_skips, w.phase_rounds,
             });
             w.* = .{};
         }
@@ -586,6 +609,71 @@ pub const EarlyExit = struct {
     }
 };
 
+pub fn parseJacobi(value: ?[]const u8) !u8 {
+    const k = std.fmt.parseInt(u8, value orelse "0", 10) catch return error.BadDFlySetting;
+    return switch (k) {
+        0, 1, 2, 3, 4 => k,
+        else => error.BadDFlySetting,
+    };
+}
+
+const jacobi_max = 4;
+const JacobiScore = extern struct { score: f32, id: i32, unused: [2]u32 };
+
+// The two local lists are descending by score, then ascending by global ID.
+// Read the same rank-ordered gather on both ranks before choosing a branch.
+fn mergeGuesses(dst: []i64, lists: []align(1) const JacobiScore) usize {
+    var at = [2]usize{ 0, dst.len };
+    for (dst, 0..) |*guess, i| {
+        const a = lists[at[0]];
+        const b = lists[at[1]];
+        const rank: usize = @intFromBool(a.id < 0 or (b.id >= 0 and
+            (b.score > a.score or (b.score == a.score and b.id < a.id))));
+        const id = lists[at[rank]].id;
+        if (id < 0) return i;
+        guess.* = id;
+        at[rank] += 1;
+    }
+    return dst.len;
+}
+
+const JacobiCursor = struct {
+    slot: usize = 1,
+    prev: i64,
+    guesses: [jacobi_max]i64 = undefined,
+    num_guesses: usize = 0,
+
+    fn inputs(c: JacobiCursor, steps: usize, ids: *[1 + jacobi_max]i64) usize {
+        ids[0] = c.prev;
+        if (c.slot == steps) return 1;
+        if (c.num_guesses == 0) {
+            ids[1] = c.prev;
+            return 2;
+        }
+        @memcpy(ids[1..][0..c.num_guesses], c.guesses[0..c.num_guesses]);
+        return c.num_guesses + 1;
+    }
+
+    fn winner(predecessors: []const i64, exact: i64) ?usize {
+        return 1 + (std.mem.indexOfScalar(i64, predecessors[1..], exact) orelse return null);
+    }
+};
+
+const Jacobi = struct {
+    k: u8,
+    gated: cuda.Function,
+    half: cuda.Function,
+    topk: cuda.Function,
+    prebatch: cuda.Function,
+    partials: [2]u64,
+    gate: u64,
+    shortlist: u64,
+    gathered: u64,
+    host_prev: cuda.HostBuffer,
+
+    const host_offset = 64; // aligned, after at most five IDs (40B) and five probabilities (20B)
+};
+
 pub const Drafter = struct {
     cfg: C,
     w: weights.DFlyWeights,
@@ -601,6 +689,11 @@ pub const Drafter = struct {
     decision: ?cuda.Function = null,
     survival: u64,
     step_overlap: bool = true,
+    step_input: ?cuda.Function = null,
+    fuse_step: bool = false,
+    skip_hc_attn: bool = false,
+    jacobi: ?Jacobi = null,
+    solo_math: bool = false, // active only while emitting a speculative group
     max_steps_x4: usize = steps_max,
     qkv_prebatch: ?QkvPrebatch,
     target: Target,
@@ -658,7 +751,7 @@ pub const Drafter = struct {
     conf_b: f64 = 0,
     probe: ?Probe = null,
 
-    pub fn init(gpa: std.mem.Allocator, e: *const Engine, a: *prompt.Arena, cfg: C, w: weights.DFlyWeights, slots: usize, early_exit: EarlyExit, moe_image: []const u8, attn_image: []const u8, w8_image: ?[]const u8) !Drafter {
+    pub fn init(gpa: std.mem.Allocator, e: *const Engine, a: *prompt.Arena, cfg: C, w: weights.DFlyWeights, slots: usize, early_exit: EarlyExit, jacobi_k: u8, fuse_step: bool, moe_image: []const u8, attn_image: []const u8, w8_image: ?[]const u8) !Drafter {
         var k = try mx.Kernels.load(e.d, moe_image, attn_image, w8_image);
         errdefer k.unload();
         var log: [2048]u8 = undefined;
@@ -675,7 +768,8 @@ pub const Drafter = struct {
         const ones = try a.take(h_bytes);
         const unit: [hidden]u16 = @splat(0x3f80);
         try prompt.upload(e, ones, &unit, h_bytes);
-        const gate_bytes = @max(inter * r * 2, 2560 * slots * @as(usize, if (w.prebatch) 4 else 2));
+        const m = @max(slots, @as(usize, jacobi_k) + 1);
+        const gate_bytes = @max(inter * r * 2, 2560 * m * @as(usize, if (w.prebatch) 4 else 2));
         var pre_h: [split_projections.len]u64 = @splat(0);
         if (w.prebatch) {
             for (split_projections) |p| pre_h[@backingInt(p)] = try a.take(steps_max * slots * p.width() * 4);
@@ -683,11 +777,29 @@ pub const Drafter = struct {
         var host_inputs = try cuda.HostBuffer.alloc(e.d, @typeInfo(Coord).@"enum".field_names.len * r * 8);
         errdefer host_inputs.free();
         @memset(host_inputs.bytes, 0);
-        var host_result = if (early_exit.enabled()) try cuda.HostBuffer.allocMapped(e.d, slots * steps_max * 12 + (slots + 1) * 4) else try cuda.HostBuffer.alloc(e.d, slots * steps_max * 12);
+        const mapped = early_exit.enabled() or jacobi_k != 0;
+        const result_bytes = @max(slots * steps_max * 12 + (slots + 1) * 4, if (jacobi_k > 0) Jacobi.host_offset + jacobi_max * 2 * @sizeOf(JacobiScore) else 0);
+        var host_result = if (mapped) try cuda.HostBuffer.allocMapped(e.d, result_bytes) else try cuda.HostBuffer.alloc(e.d, slots * steps_max * 12);
         errdefer host_result.free();
+        var jacobi_prev = if (jacobi_k != 0) try cuda.HostBuffer.alloc(e.d, (1 + jacobi_max) * 8) else null;
+        errdefer if (jacobi_prev) |*b| b.free();
         return .{
             .cfg = cfg,
             .w = w,
+            .step_input = if (fuse_step or jacobi_k != 0) try k.attention.function("tf_dfly_step_input_kernel") else null,
+            .fuse_step = fuse_step,
+            .jacobi = if (jacobi_k != 0) .{
+                .k = jacobi_k,
+                .gated = try k.attention.function("tf_dfly_jacobi_gated_kernel"),
+                .half = try k.attention.function("tf_dfly_jacobi_w8_half_kernel"),
+                .topk = try k.attention.function("tf_dfly_jacobi_topk_kernel"),
+                .prebatch = try k.attention.function("tf_dfly_jacobi_prebatch_kernel"),
+                .partials = if (w.prebatch) .{ try a.take(m * 2560 * 4), try a.take(m * 2560 * 4) } else .{ 0, 0 },
+                .gate = if (w.prebatch) try a.take(m * heads * 4) else 0,
+                .shortlist = try a.take(jacobi_max * 16),
+                .gathered = try a.take(2 * jacobi_max * 16),
+                .host_prev = jacobi_prev.?,
+            } else null,
             .k = k,
             .glue = glue,
             .gain = try glue.function("gain"),
@@ -709,29 +821,29 @@ pub const Drafter = struct {
             .target = try Target.init(e, a, slots),
             .slots = slots,
             .embedding = try a.take(r * h_bytes),
-            .inputs = try a.take(slots * 2 * h_bytes),
+            .inputs = try a.take(m * 2 * h_bytes),
             .pred = try a.take(r * h_bytes),
             .gate = try a.take(gate_bytes),
             .up = try a.take(gate_bytes),
             .shared_act = try a.take(r * inter * 2),
             .normalized_h = if (w.prebatch) try a.take(r * h_bytes) else 0,
-            .act = try a.take(@max(r * cfg.draft_top_k * inter, 2560 * slots) * 2),
+            .act = try a.take(@max(r * cfg.draft_top_k * inter, 2560 * m) * 2),
             .moe_work = try a.take(r * cfg.draft_top_k * 8),
             .moe_partial = try a.take(r * cfg.draft_top_k * hidden * 4),
             .pre_h = pre_h,
             .keys = try a.take(r * hd * 2),
             .cache = try a.take(slots * block * hd * 2),
-            .gate_logits = try a.take(slots * heads * 2),
+            .gate_logits = try a.take(m * heads * 2),
             .parts = .{ .pm = try a.take(r * heads * splits * 4), .pl = try a.take(r * heads * splits * 4), .po = try a.take(r * heads * splits * hd * 4) },
-            .logits = try a.take(slots * e.w.head.n * 4),
-            .best = try a.take(slots * 16),
-            .gathered = try a.take(slots * 2 * 16),
+            .logits = try a.take(@max(m, if (e.w.head.plain != 0) @min(e.plain_rows, e.round_rows) else 0) * e.w.head.n * 4),
+            .best = try a.take(m * 16),
+            .gathered = try a.take(m * 2 * 16),
             .survival = if (early_exit.enabled()) try a.take(slots * 8) else 0,
             .result = try a.take(slots * steps_max * 12),
             .positions = try a.take(host_inputs.bytes.len),
             .host_inputs = host_inputs,
             .host_result = host_result,
-            .step_result = if (early_exit.enabled()) try host_result.device() else 0,
+            .step_result = if (mapped) try host_result.device() else 0,
             .early_exit = early_exit,
             .graphs = .{ .gpa = gpa },
             .snapshots = try a.take(slots * snapshot_bytes),
@@ -739,7 +851,7 @@ pub const Drafter = struct {
             .vl_ids = try a.take(slots * (cfg.draft_top_k + 1) * 4),
             .vl_weights = try a.take(slots * (cfg.draft_top_k + 1) * 4),
             .image_routes = try glue.function("image_routes"),
-            .prev = try a.take(slots * 8),
+            .prev = try a.take(m * 8),
             .row_ids = row_ids,
             .alive = try a.take(slots),
             .indices = try a.take(r * idx_bytes),
@@ -768,6 +880,7 @@ pub const Drafter = struct {
             side.blas.close();
             side.sync.deinit();
         }
+        if (dr.jacobi) |*j| j.host_prev.free();
         dr.host_result.free();
         dr.host_inputs.free();
         dr.glue.unload();
@@ -818,10 +931,32 @@ pub const Drafter = struct {
         const r = n * block;
         try e.ops.gatherRows(e.s, e.w.embed, e.c.vocab, dr.coord(.ids), dr.embedding, h_bytes, r, ch.invalid);
         try e.ops.gatherRows(e.s, dr.target.data, dr.slots, dr.coord(.slots), dr.snapshots, snapshot_bytes, n, ch.invalid);
-        try e.ops.copyRows(e.s, dr.snapshots, snapshot_bytes, ch.x, h_bytes, h_bytes, n);
-        try dr.normalizedPair(e, dr.embedding, block * hidden, dr.w.enorm, ch.x, hidden, dr.w.hnorm, n);
-        try e.blas.linearBf16(dr.inputs, dr.w.fusion_proj, ch.x, n, 2 * hidden, hidden);
-        try mx.run(dr.k.fuse, e.s, hidden / 256, n, 256, 0, .{ dr.embedding, ch.x, dr.w.fusion_gate, @as(i32, hidden) });
+        if (dr.fuse_step) {
+            try dr.normalizedPair(e, dr.embedding, block * hidden, dr.w.enorm, dr.snapshots, snapshot_bytes / 2, dr.w.hnorm, n);
+        } else {
+            try e.ops.copyRows(e.s, dr.snapshots, snapshot_bytes, ch.x, h_bytes, h_bytes, n);
+            try dr.normalizedPair(e, dr.embedding, block * hidden, dr.w.enorm, ch.x, hidden, dr.w.hnorm, n);
+        }
+        var fused: u64 = ch.x;
+        if (@hasField(weights.DFlyWeights, "fusion_proj_w8a16")) {
+            if (dr.w.fusion_proj_w8a16) |q| {
+                const half = hidden / 2;
+                try dr.k.w8a16.?.project(.linear, e.s, dr.inputs, q, 0, ch.pa, n, 2 * hidden, half, false);
+                try e.gatherF32(ch.pa, ch.ga, n * (half / 2));
+                if (n == 1) {
+                    fused = ch.ga;
+                } else {
+                    const half_bytes = half * 2;
+                    try e.ops.copyRows(e.s, ch.ga, half_bytes, ch.x, h_bytes, half_bytes, n);
+                    try e.ops.copyRows(e.s, ch.ga + n * half_bytes, half_bytes, ch.x + half_bytes, h_bytes, half_bytes, n);
+                }
+            } else {
+                try e.blas.linearBf16(dr.inputs, dr.w.fusion_proj, ch.x, n, 2 * hidden, hidden);
+            }
+        } else {
+            try e.blas.linearBf16(dr.inputs, dr.w.fusion_proj, ch.x, n, 2 * hidden, hidden);
+        }
+        try mx.run(dr.k.fuse, e.s, hidden / 256, n, 256, 0, .{ dr.embedding, fused, dr.w.fusion_gate, @as(i32, hidden) });
         try Probe.check(dr.probe, .fusion, 0, dr.embedding, r * h_bytes);
         try basic.embedInit(e.t, dr.embedding, dr.row_ids, ch.h, ch.pre, r, hidden, 4);
     }
@@ -845,7 +980,15 @@ pub const Drafter = struct {
 
     fn linearDense(dr: *const Drafter, s: cuda.Stream, blas: *const Blas, x: u64, w: weights.DenseWeight, out: u64, rows: usize, k: usize, n: usize, out_f32: bool) !void {
         switch (w) {
-            .bf16 => |ptr| if (out_f32) try blas.linearBf16ToF32(x, ptr, out, rows, k, n) else try blas.linearBf16(x, ptr, out, rows, k, n),
+            .bf16 => |ptr| {
+                const batch = if (dr.solo_math) 1 else rows;
+                var r: usize = 0;
+                while (r < rows) : (r += batch) {
+                    const in = x + r*k*2;
+                    if (out_f32) try blas.linearBf16ToF32(in, ptr, out+r*n*4, batch,k,n)
+                    else try blas.linearBf16(in, ptr, out+r*n*2, batch,k,n);
+                }
+            },
             .w8a16 => |q| try dr.k.w8a16.?.project(.linear, s, x, q, 0, out, rows, k, n, out_f32),
         }
     }
@@ -854,8 +997,8 @@ pub const Drafter = struct {
     /// to siluMul. W8A16 folds the hidden partial into its BF16 epilogue.
     fn linearDenseAdd(dr: *const Drafter, s: cuda.Stream, blas: *const Blas, x: u64, w: weights.DenseWeight, pre_h: u64, out: u64, rows: usize, k: usize, n: usize) !u64 {
         switch (w) {
-            .bf16 => |ptr| {
-                try blas.linearBf16ToF32(x, ptr, out, rows, k, n);
+            .bf16 => {
+                try dr.linearDense(s, blas, x, w, out, rows, k, n, true);
                 return pre_h;
             },
             .w8a16 => |q| {
@@ -867,19 +1010,31 @@ pub const Drafter = struct {
 
     fn woAStrided(dr: *const Drafter, s: cuda.Stream, blas: *const Blas, x: u64, w: weights.DenseWeight, out: u64, rows: usize) !void {
         switch (w) {
-            .bf16 => |ptr| try blas.linearBf16StridedBatched(x, ptr, out, rows, 4096, 1024, 4),
+            .bf16 => |ptr| {
+                const batch = if (dr.solo_math) 1 else rows;
+                var r: usize = 0;
+                while (r < rows) : (r += batch)
+                    try blas.linearBf16StridedBatched(x+r*heads*hd*2, ptr, out+r*4096*2,batch,4096,1024,4);
+            },
             .w8a16 => |q| try dr.k.w8a16.?.project(.wo_a, s, x, q, 0, out, rows, 4096, 1024, false),
         }
     }
 
     fn finishQuery(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, w: weights.DFlyAttention, pos: u64, rows: usize) !void {
-        try e.exact.rmsNorm(e.s, ch.qa, 1280, w.q_norm, ch.qr, 1280, rows, 1280, dr.cfg.eps);
+        // The x1 norm's reduction tree can differ at four query rows.
+        const batch = if (dr.solo_math) 1 else rows;
+        var r: usize = 0;
+        while (r < rows) : (r += batch)
+            try e.exact.rmsNorm(e.s, ch.qa+r*1280*2, 1280, w.q_norm, ch.qr+r*1280*2, 1280, batch, 1280, dr.cfg.eps);
         try dr.linearDense(e.s, e.blas, ch.qr, w.wq_b, ch.q, rows, 1280, heads * hd, false);
         try norm.ropeHeads(e.t, ch.q, e.compressed.cos, e.compressed.sin, pos, 64, false, rows, heads, hd);
     }
 
     fn finishKey(dr: *Drafter, e: *const Engine, ch: *const prompt.Chunk, w: weights.DFlyAttention, pos: u64, rows: usize, keys: u64) !void {
-        try e.exact.rmsNorm(e.s, ch.y, hd, w.kv_norm, keys, hd, rows, hd, dr.cfg.eps);
+        const batch = if (dr.solo_math) 1 else rows;
+        var r: usize = 0;
+        while (r < rows) : (r += batch)
+            try e.exact.rmsNorm(e.s, ch.y + r * hd * 2, hd, w.kv_norm, keys + r * hd * 2, hd, batch, hd, dr.cfg.eps);
         try norm.ropeHeads(e.t, keys, e.compressed.cos, e.compressed.sin, pos, 64, false, rows, 1, hd);
     }
 
@@ -990,13 +1145,14 @@ pub const Drafter = struct {
         const stream = if (side) |sd| sd.sync.s else e.s;
         const blas = if (side) |*sd| &sd.blas else e.blas;
         for (split_projections) |p| {
+            if (dr.skip_hc_attn and p == .block_gate) continue;
             try dr.linearDense(stream, blas, dr.normalized_h + n * h_bytes, p.matrix(&dr.w), dr.pre_h[@backingInt(p)], n * steps, hidden, p.width(), true);
         }
         if (side) |sd| try sd.sync.join.record(sd.sync.s);
-        if (dr.qkv_prebatch) |qk| {
+        if (!dr.skip_hc_attn) if (dr.qkv_prebatch) |qk| {
             try qk.project(e.s, dr.normalized_h, dr.w.attention.kv_in, qk.kv_lanes, 0, n * (steps + 1), hd);
             try qk.project(e.s, dr.normalized_h + n * h_bytes, dr.w.attention.q_in, qk.q_lanes, 0, n * steps, 1280);
-        }
+        };
     }
 
     fn partial(dr: *const Drafter, p: Projection, slot: usize, n: usize) u64 {
@@ -1025,61 +1181,118 @@ pub const Drafter = struct {
     fn stepMlp(dr: *const Drafter, s: cuda.Stream, blas: *const Blas, out: u64, n: usize, slot: usize) !void {
         const w = dr.w;
         if (w.prebatch) {
-            try dr.gateUpSilu(s, blas, dr.embedding, w.gate_proj.embeddingHalf(2560, hidden), w.up_proj.embeddingHalf(2560, hidden), dr.partial(.gate, slot, n), dr.partial(.up, slot, n), dr.act, n, hidden, 2560, false);
+            try dr.gateUpSilu(s, blas, dr.embedding, w.gate_proj.embeddingHalf(2560, hidden), w.up_proj.embeddingHalf(2560, hidden), if (dr.solo_math) dr.jacobi.?.partials[0] else dr.partial(.gate, slot, n), if (dr.solo_math) dr.jacobi.?.partials[1] else dr.partial(.up, slot, n), dr.act, n, hidden, 2560, false);
         } else {
             try dr.gateUpSilu(s, blas, dr.inputs, w.gate_proj, w.up_proj, 0, 0, dr.act, n, 2 * hidden, 2560, false);
         }
         try dr.linearDense(s, blas, dr.act, w.down_proj, out, n, 2560, hidden, true);
     }
 
+    /// Fuses down_proj FP32 output directly onto `accum` (`ch.pa`) when side-stream overlap is inactive.
+    fn stepMlpAdd(dr: *const Drafter, s: cuda.Stream, blas: *const Blas, accum: u64, n: usize, slot: usize) !void {
+        const w = dr.w;
+        if (w.prebatch) {
+            try dr.gateUpSilu(s, blas, dr.embedding, w.gate_proj.embeddingHalf(2560, hidden), w.up_proj.embeddingHalf(2560, hidden), if (dr.solo_math) dr.jacobi.?.partials[0] else dr.partial(.gate, slot, n), if (dr.solo_math) dr.jacobi.?.partials[1] else dr.partial(.up, slot, n), dr.act, n, hidden, 2560, false);
+        } else {
+            try dr.gateUpSilu(s, blas, dr.inputs, w.gate_proj, w.up_proj, 0, 0, dr.act, n, 2 * hidden, 2560, false);
+        }
+        try dr.k.w8a16.?.project(.linear_add, s, dr.act, w.down_proj.w8a16, accum, accum, n, 2560, hidden, true);
+    }
+
+    fn stepInput(dr: *const Drafter, e: *const Engine, ch: *const prompt.Chunk, pos: u64, rows: usize, slot: usize, jacobi: bool) !void {
+        const w = dr.w;
+        const need_joined = !w.prebatch or (!dr.skip_hc_attn and dr.qkv_prebatch == null);
+        const norm_rows: usize = if (jacobi) 1 else rows;
+        const lanes = @import("exact.zig").rmsLanes(hidden, norm_rows);
+        try mx.run(dr.step_input.?, e.s, rows, if (need_joined) 2 else 1, @intCast(lanes), 0, .{
+            e.w.embed,
+            @as(i32, @intCast(e.c.vocab)),
+            dr.prev,
+            dr.coord(.rope),
+            pos,
+            dr.pred,
+            if (w.prebatch) dr.normalized_h else @as(u64, 0),
+            w.hidden_norm,
+            w.embed_norm,
+            dr.embedding,
+            if (need_joined) dr.inputs else @as(u64, 0),
+            ch.invalid,
+            @as(i32, hidden),
+            @as(i32, @intCast(slot)),
+            @as(i32, @intFromBool(jacobi)),
+            dr.cfg.eps,
+        });
+    }
+
     fn step(dr: *Drafter, comptime timed: bool, e: *const Engine, ch: *const prompt.Chunk, cs: *const prompt.Caches, ring: u64, n: usize, slot: usize, steps: usize, output: PassMode) !void {
         const w = dr.w;
+        if (dr.skip_hc_attn and slot == 0) return;
         if (timed and slot != 0) try dr.markStep(e.s, slot, .correction);
         const pos = dr.coord(.step);
-        try e.ops.copyRows(e.s, dr.coord(.rope) + slot * 8, block * 8, pos, 8, 8, n);
-        try e.ops.gatherRows(e.s, e.w.embed, e.c.vocab, dr.prev, dr.embedding, h_bytes, n, ch.invalid);
         const predicted = dr.pred + slot * h_bytes;
-        if (w.prebatch) {
-            try dr.dflashNorm(e, dr.embedding, hidden, w.embed_norm, dr.embedding, hidden, n);
-            if (dr.qkv_prebatch == null) {
-                try e.ops.copyRows(e.s, dr.normalized_h + slot * n * h_bytes, h_bytes, dr.inputs, 2 * h_bytes, h_bytes, n);
-                try e.ops.copyRows(e.s, dr.embedding, h_bytes, dr.inputs + h_bytes, 2 * h_bytes, h_bytes, n);
-            }
-        } else try dr.normalizedPair(e, predicted, block * hidden, w.hidden_norm, dr.embedding, hidden, w.embed_norm, n);
-        const side = if (slot != 0 and dr.step_overlap) dr.side else null;
-        if (side) |sd| {
-            try sd.sync.fork.record(e.s);
-            try sd.sync.s.wait(sd.sync.fork);
-            try dr.stepMlp(sd.sync.s, &sd.blas, ch.pm, n, slot);
-            try sd.sync.join.record(sd.sync.s);
+        if (dr.fuse_step) {
+            try dr.stepInput(e, ch, pos, n, slot, false);
+        } else {
+            try e.ops.copyRows(e.s, dr.coord(.rope) + slot * 8, block * 8, pos, 8, 8, n);
+            try e.ops.gatherRows(e.s, e.w.embed, e.c.vocab, dr.prev, dr.embedding, h_bytes, n, ch.invalid);
+            if (w.prebatch) {
+                try dr.dflashNorm(e, dr.embedding, hidden, w.embed_norm, dr.embedding, hidden, n);
+                if (!dr.skip_hc_attn and dr.qkv_prebatch == null) {
+                    try e.ops.copyRows(e.s, dr.normalized_h + slot * n * h_bytes, h_bytes, dr.inputs, 2 * h_bytes, h_bytes, n);
+                    try e.ops.copyRows(e.s, dr.embedding, h_bytes, dr.inputs + h_bytes, 2 * h_bytes, h_bytes, n);
+                }
+            } else try dr.normalizedPair(e, predicted, block * hidden, w.hidden_norm, dr.embedding, hidden, w.embed_norm, n);
         }
-        if (dr.qkv_prebatch) |qk| {
-            try qk.project(e.s, dr.embedding, w.attention.kv_in, qk.kv_lanes + slot * n * hd * 32 * 4, ch.y, n, hd);
-        } else try dr.linearDense(e.s, e.blas, dr.inputs, w.attention.kv_in, ch.y, n, 2 * hidden, hd, false);
-        const cache_slot = dr.cache + slot * hd * 2;
-        try dr.finishKey(e, ch, w.attention, pos, n, if (n == 1) cache_slot else dr.keys);
-        if (n > 1) try e.ops.copyRows(e.s, dr.keys, hd * 2, cache_slot, block * hd * 2, hd * 2, n);
-        if (slot == 0) return;
-        const comp: attn.Comp = .{ .fp4 = if (e.kv != null) .{ .codes = dr.fc, .scales = dr.fs } else .{ .codes = cs.comp_codes[20], .scales = cs.comp_scales[20] } };
-        var a = dr.attentionArgs(e, ch, ring, comp, w.attention.sink, n);
-        a.idx = dr.normalized_idx;
-        a.pos = ch.vis;
-        a.wbase = ch.groups;
-        a.cbase = ch.gpos;
-        if (dr.qkv_prebatch) |qk| {
-            try qk.project(e.s, dr.embedding, w.attention.q_in, qk.q_lanes + (slot - 1) * n * 1280 * 32 * 4, ch.qa, n, 1280);
-        } else try dr.linearDense(e.s, e.blas, dr.inputs, w.attention.q_in, ch.qa, n, 2 * hidden, 1280, false);
-        try dr.finishQuery(e, ch, w.attention, pos, n);
-        try attn.sparseAttn(e.t, a);
-        if (w.prebatch) {
-            const gate_logits = dr.partial(.block_gate, slot, n);
-            try e.blas.linearBf16AccF32(dr.embedding, w.block_gate + heads * h_bytes, gate_logits, n, hidden, heads, 1);
-            try e.ops.toBf16(e.s, gate_logits, dr.gate_logits, n * heads);
-        } else try e.blas.linearBf16(dr.inputs, w.block_gate, dr.gate_logits, n, 2 * hidden, heads);
-        try mx.run(dr.k.gated, e.s, n, heads, 128, 0, .{ ch.q, dr.cache, ch.o, dr.alive, w.block_rel_bias, w.block_sink, dr.gate_logits, w.block_gate_bias, ch.o, @as(i32, block), @as(i32, @intCast(slot)), @as(i32, 0) });
-        try dr.projectOut(e, ch, w.attention, pos, n);
-        if (side) |sd| try e.s.wait(sd.sync.join) else try dr.stepMlp(e.s, e.blas, ch.pm, n, slot);
-        try e.blas.addF32(ch.pm, ch.pa, n * hidden);
+        if (dr.skip_hc_attn) {
+            try dr.stepMlp(e.s, e.blas, ch.pa, n, slot);
+        } else {
+            const side = if (slot != 0 and dr.step_overlap) dr.side else null;
+            if (side) |sd| {
+                try sd.sync.fork.record(e.s);
+                try sd.sync.s.wait(sd.sync.fork);
+                try dr.stepMlp(sd.sync.s, &sd.blas, ch.pm, n, slot);
+                try sd.sync.join.record(sd.sync.s);
+            }
+            if (dr.qkv_prebatch) |qk| {
+                try qk.project(e.s, dr.embedding, w.attention.kv_in, qk.kv_lanes + slot * n * hd * 32 * 4, ch.y, n, hd);
+            } else try dr.linearDense(e.s, e.blas, dr.inputs, w.attention.kv_in, ch.y, n, 2 * hidden, hd, false);
+            const cache_slot = dr.cache + slot * hd * 2;
+            try dr.finishKey(e, ch, w.attention, pos, n, if (n == 1) cache_slot else dr.keys);
+            if (n > 1) try e.ops.copyRows(e.s, dr.keys, hd * 2, cache_slot, block * hd * 2, hd * 2, n);
+            if (slot == 0) return;
+            const comp: attn.Comp = .{ .fp4 = if (e.kv != null) .{ .codes = dr.fc, .scales = dr.fs } else .{ .codes = cs.comp_codes[20], .scales = cs.comp_scales[20] } };
+            var a = dr.attentionArgs(e, ch, ring, comp, w.attention.sink, n);
+            a.idx = dr.normalized_idx;
+            a.pos = ch.vis;
+            a.wbase = ch.groups;
+            a.cbase = ch.gpos;
+            if (dr.qkv_prebatch) |qk| {
+                try qk.project(e.s, dr.embedding, w.attention.q_in, qk.q_lanes + (slot - 1) * n * 1280 * 32 * 4, ch.qa, n, 1280);
+            } else try dr.linearDense(e.s, e.blas, dr.inputs, w.attention.q_in, ch.qa, n, 2 * hidden, 1280, false);
+            try dr.finishQuery(e, ch, w.attention, pos, n);
+            try attn.sparseAttn(e.t, a);
+            var gate_buf = dr.gate_logits;
+            var gate_f32: i32 = 0;
+            if (w.prebatch) {
+                const gate_logits = dr.partial(.block_gate, slot, n);
+                try e.blas.linearBf16AccF32(dr.embedding, w.block_gate + heads * h_bytes, gate_logits, n, hidden, heads, 1);
+                if (dr.fuse_step) {
+                    gate_buf = gate_logits;
+                    gate_f32 = 2;
+                } else try e.ops.toBf16(e.s, gate_logits, dr.gate_logits, n * heads);
+            } else try e.blas.linearBf16(dr.inputs, w.block_gate, dr.gate_logits, n, 2 * hidden, heads);
+            try mx.run(dr.k.gated, e.s, n, heads, 128, 0, .{ ch.q, dr.cache, ch.o, dr.alive, w.block_rel_bias, w.block_sink, gate_buf, w.block_gate_bias, ch.o, @as(i32, block), @as(i32, @intCast(slot)), gate_f32 });
+            try dr.projectOut(e, ch, w.attention, pos, n);
+            if (side) |sd| {
+                try e.s.wait(sd.sync.join);
+                try e.blas.addF32(ch.pm, ch.pa, n * hidden);
+            } else if (dr.fuse_step and w.down_proj == .w8a16) {
+                try dr.stepMlpAdd(e.s, e.blas, ch.pa, n, slot);
+            } else {
+                try dr.stepMlp(e.s, e.blas, ch.pm, n, slot);
+                try e.blas.addF32(ch.pm, ch.pa, n * hidden);
+            }
+        }
         try e.gatherF32(ch.pa, ch.ga, n * hidden);
         try mx.run(dr.k.correction_epilogue, e.s, hidden / 256, n, 256, 0, .{ ch.ga, ch.ga + n * hidden * 4, predicted, ch.x, @as(i32, hidden), @as(i32, block * hidden) });
         try Probe.check(dr.probe, .correction, slot - 1, ch.x, n * h_bytes);
@@ -1097,6 +1310,117 @@ pub const Drafter = struct {
         const out = if (output == .segmented) dr.step_result else dr.result;
         try mx.run(dr.choose, e.s, 1, 1, 32, 0, .{ dr.gathered, dr.prev, out + k * 8, out + n * stride * 8 + k * 4, @as(u32, @intCast(stride)), @as(u32, @intCast(n)) });
         if (timed) try dr.markStep(e.s, slot, .end);
+    }
+
+    fn jacobiStep(dr: *Drafter, comptime timed: bool, e: *const Engine, ch: *const prompt.Chunk, cs: *const prompt.Caches, ring: u64, slot: usize, m: usize, want_topk: bool) !void {
+        const j = dr.jacobi.?;
+        const w = dr.w;
+        dr.solo_math = true;
+        defer dr.solo_math = false;
+        if (timed) try dr.markStep(e.s, slot, .correction);
+        const pos = dr.coord(.step);
+        try dr.stepInput(e, ch, pos, m, slot, true);
+        if (w.prebatch) {
+            try mx.run(j.prebatch, e.s, (2560 + 255) / 256, m, 256, 0, .{
+                dr.partial(.gate, slot, 1),
+                dr.partial(.up, slot, 1),
+                dr.partial(.block_gate, slot, 1),
+                j.partials[0],
+                j.partials[1],
+                j.gate,
+                @as(i32, 2560),
+                @as(i32, heads),
+            });
+        }
+        if (dr.skip_hc_attn) {
+            try dr.stepMlp(e.s, e.blas, ch.pa, m, slot);
+        } else {
+            const side = if (dr.step_overlap) dr.side else null;
+            if (side) |sd| {
+                try sd.sync.fork.record(e.s);
+                try sd.sync.s.wait(sd.sync.fork);
+                try dr.stepMlp(sd.sync.s, &sd.blas, ch.pm, m, slot);
+                try sd.sync.join.record(sd.sync.s);
+            }
+            if (dr.qkv_prebatch) |qk| {
+                const kw = w.attention.kv_in.w8a16;
+                try mx.run(j.half, e.s, hd / 4, (m + 3) / 4, 128, 0, .{ dr.embedding, kw.qweight, kw.scale, qk.kv_lanes + slot * hd * 32 * 4, ch.y, @as(i32, @intCast(m)), @as(i32, hd), @as(i32, @intCast(kw.group_size)) });
+            } else try dr.linearDense(e.s, e.blas, dr.inputs, w.attention.kv_in, ch.y, m, 2 * hidden, hd, false);
+            try dr.finishKey(e, ch, w.attention, pos, m, dr.keys);
+            // Commit row 0's exact key for `slot`; `dr.keys[1..m]` stay live for gated attn and hit promotion.
+            try copy(e, dr.cache + slot * hd * 2, dr.keys, hd * 2);
+            const comp: attn.Comp = .{ .fp4 = if (e.kv != null) .{ .codes = dr.fc, .scales = dr.fs } else .{ .codes = cs.comp_codes[20], .scales = cs.comp_scales[20] } };
+            const a = dr.attentionArgs(e, ch, ring, comp, w.attention.sink, m);
+            if (dr.qkv_prebatch) |qk| {
+                const qw = w.attention.q_in.w8a16;
+                try mx.run(j.half, e.s, 1280 / 4, (m + 3) / 4, 128, 0, .{ dr.embedding, qw.qweight, qw.scale, qk.q_lanes + (slot - 1) * 1280 * 32 * 4, ch.qa, @as(i32, @intCast(m)), @as(i32, 1280), @as(i32, @intCast(qw.group_size)) });
+            } else try dr.linearDense(e.s, e.blas, dr.inputs, w.attention.q_in, ch.qa, m, 2 * hidden, 1280, false);
+            try dr.finishQuery(e, ch, w.attention, pos, m);
+            try attn.sparseAttn(e.t, a);
+            var gate_buf = dr.gate_logits;
+            var gate_f32: i32 = 0;
+            if (w.prebatch) {
+                for (0..m) |r| {
+                    try e.blas.linearBf16AccF32(dr.embedding + r * h_bytes, w.block_gate + heads * h_bytes, j.gate + r * heads * 4, 1, hidden, heads, 1);
+                }
+                gate_buf = j.gate;
+                gate_f32 = 2;
+            } else {
+                for (0..m) |r| {
+                    try e.blas.linearBf16(dr.inputs + r * 2 * h_bytes, w.block_gate, dr.gate_logits + r * heads * 2, 1, 2 * hidden, heads);
+                }
+            }
+            try mx.run(j.gated, e.s, m, heads, 128, 0, .{ ch.q, dr.cache, ch.o, dr.alive, w.block_rel_bias, w.block_sink, gate_buf, w.block_gate_bias, ch.o, @as(i32, block), @as(i32, @intCast(slot)), gate_f32, dr.keys });
+            try dr.projectOut(e, ch, w.attention, pos, m);
+            if (side) |sd| {
+                try e.s.wait(sd.sync.join);
+                try e.blas.addF32(ch.pm, ch.pa, m * hidden);
+            } else if (dr.fuse_step and w.down_proj == .w8a16) {
+                try dr.stepMlpAdd(e.s, e.blas, ch.pa, m, slot);
+            } else {
+                try dr.stepMlp(e.s, e.blas, ch.pm, m, slot);
+                try e.blas.addF32(ch.pm, ch.pa, m * hidden);
+            }
+        }
+        try e.gatherF32(ch.pa, ch.ga, m * hidden);
+        try mx.run(dr.k.correction_epilogue, e.s, hidden / 256, m, 256, 0, .{ ch.ga, ch.ga + m * hidden * 4, dr.pred + slot * h_bytes, ch.x, @as(i32, hidden), @as(i32, -1) });
+        if (timed) try dr.markStep(e.s, slot, .head);
+        var produced_topk = false;
+        if (dr.fast_head) |*head| {
+            if (want_topk and m >= 2 and @hasDecl(@TypeOf(head.*), "evalTop1WithRow1TopK")) {
+                try head.evalTop1WithRow1TopK(e.s, ch.x, m, dr.best, j.k, j.shortlist);
+                produced_topk = true;
+            } else {
+                try head.evalTop1(e.s, ch.x, m, dr.best);
+                if (want_topk and m >= 2 and @hasDecl(@TypeOf(head.*), "evalTopK")) {
+                    try head.evalTopK(e.s, ch.x + h_bytes, j.k, j.shortlist);
+                    produced_topk = true;
+                }
+            }
+        } else {
+            const vocab = e.w.head.n;
+            try prompt.grouped(e, ch, m, &.{e.w.head}, &.{ch.x}, &.{hidden}, &.{dr.logits}, &.{vocab}, &.{.f32});
+            try mx.run(dr.k.top1, e.s, m, 1, 256, 0, .{ dr.logits, dr.best, @as(i32, @intCast(vocab)), @as(i32, @intCast(e.comm.rank)) });
+            if (want_topk and m >= 2) {
+                try mx.run(j.topk, e.s, 1, 1, 256, 0, .{ dr.logits + vocab * 4, j.shortlist, @as(i32, @intCast(vocab)), @as(i32, @intCast(e.comm.rank * vocab)), @as(i32, j.k) });
+                produced_topk = true;
+            }
+        }
+        try e.gatherF32(dr.best, dr.gathered, m * 4);
+        try mx.run(dr.choose, e.s, 1, 1, 32, 0, .{ dr.gathered, dr.prev, dr.step_result, dr.step_result + m * 8, @as(u32, 1), @as(u32, @intCast(m)) });
+        if (produced_topk) {
+            try e.gatherF32(j.shortlist, j.gathered, @as(usize, j.k) * 4);
+            try copy(e, dr.step_result + Jacobi.host_offset, j.gathered, @as(usize, j.k) * 2 * @sizeOf(JacobiScore));
+        }
+        if (timed) try dr.markStep(e.s, slot, .end);
+    }
+
+    fn launchJacobi(dr: *Drafter, comptime timed: bool, e: *const Engine, ch: *const prompt.Chunk, cs: *const prompt.Caches, ring: u64, slot: usize, m: usize, want_topk: bool) !void {
+        if (dr.use_graphs and dr.probe == null) {
+            const key = DFlyPassGraphs.Key.forJacobi(slot, m, want_topk, if (e.kv) |kv| @backingInt(kv.mode) else 0);
+            const use = try dr.graphs.run(e.s, key, jacobiStep, .{ dr, timed, e, ch, cs, ring, slot, m, want_topk });
+            if (timed) dr.profile.?.graph(use);
+        } else try dr.jacobiStep(timed, e, ch, cs, ring, slot, m, want_topk);
     }
 
     fn markFixed(dr: *const Drafter, s: cuda.Stream, point: Profile.Fixed) !void {
@@ -1211,14 +1535,100 @@ pub const Drafter = struct {
         // Each conditional body contains two gathers. The RDMA transport uses
         // device kernels. Inter-node NCCL can also capture host proxy callbacks,
         // which CUDA disallows inside an IF body.
-        const mode: PassMode = if (!allow_exit or dr.early_exit.threshold(n) == 0)
+        const mode: PassMode = if (n == 1 and dr.jacobi != null and dr.probe == null and steps >= 2)
+            .jacobi
+        else if (!allow_exit or dr.early_exit.threshold(n) == 0)
             .whole
         else if (dr.conditional != null and dr.use_graphs and dr.probe == null and
             e.ring != null and n * hidden * 4 <= e.ring.?.s.max_bytes)
             .conditional
         else
             .segmented;
-        if (mode == .conditional) {
+        if (mode == .jacobi) {
+            try dr.launchPass(timed, e, ch, cs, rings, 1, steps, 0);
+            var cursor: JacobiCursor = .{ .prev = tokens[0] };
+            var survival: [1]f64 = .{1};
+            const do_exit = allow_exit and dr.early_exit.threshold(1) > 0;
+            dr.counts[0] = 0;
+            @memset(&dr.confs[0], 0);
+            var ran_steps: usize = 0;
+            var ran_mask: u8 = 0;
+            var last_slot: usize = 1;
+            var jacobi_hits: usize = 0;
+            var jacobi_skips: usize = 0;
+            const j = dr.jacobi.?;
+            const host_prev = j.host_prev.slice(i64);
+            const has_head_topk = if (dr.fast_head) |*head|
+                @hasDecl(@TypeOf(head.*), "evalTop1WithRow1TopK") or @hasDecl(@TypeOf(head.*), "evalTopK")
+            else
+                true;
+            while (cursor.slot <= steps) {
+                var in_ids: [1 + jacobi_max]i64 = undefined;
+                const m = cursor.inputs(steps, &in_ids);
+                const slot = cursor.slot;
+                const want_topk = slot + 1 < steps and m >= 2;
+                @memcpy(host_prev[0..m], in_ids[0..m]);
+                try prompt.upload(e, dr.prev, host_prev.ptr, m * 8);
+                try dr.launchJacobi(timed, e, ch, cs, rings[36], slot, m, want_topk);
+                try e.s.synchronize();
+                if (e.ring) |ring_comm| if (ring_comm.failure() != null) return error.RingFailed;
+                ran_steps += 1;
+                ran_mask |= @as(u8, 1) << @intCast(slot - 1);
+                last_slot = slot;
+
+                const out_ids = std.mem.bytesAsSlice(i64, host[0 .. m * 8]);
+                const out_probs = std.mem.bytesAsSlice(f32, host[m * 8 ..][0 .. m * 4]);
+                const exact_tok = out_ids[0];
+                const exact_prob = out_probs[0];
+                if (do_exit) {
+                    if (dr.recordStep(&survival, &.{exact_tok}, &.{exact_prob}, slot - 1)) break;
+                } else {
+                    if (dr.calibration_log != null) dr.raw_probs[0][slot - 1] = exact_prob;
+                    dr.saveToken(0, slot - 1, exact_tok, exact_prob);
+                    dr.counts[0] = slot;
+                }
+
+                if (m >= 2) {
+                    if (JacobiCursor.winner(in_ids[0..m], exact_tok)) |win_row| {
+                        jacobi_hits += 1;
+                        jacobi_skips += 1;
+                        const tok2 = out_ids[win_row];
+                        const prob2 = out_probs[win_row];
+                        if (do_exit) {
+                            if (dr.recordStep(&survival, &.{tok2}, &.{prob2}, slot)) break;
+                        } else {
+                            if (dr.calibration_log != null) dr.raw_probs[0][slot] = prob2;
+                            dr.saveToken(0, slot, tok2, prob2);
+                            dr.counts[0] = slot + 1;
+                        }
+                        if (!dr.skip_hc_attn and slot + 2 <= steps) {
+                            try copy(e, dr.cache + (slot + 1) * hd * 2, dr.keys + win_row * hd * 2, hd * 2);
+                        }
+                        cursor.slot = slot + 2;
+                        cursor.prev = tok2;
+                        cursor.num_guesses = 0;
+                        continue;
+                    }
+                }
+
+                cursor.slot = slot + 1;
+                cursor.prev = exact_tok;
+                if (want_topk) {
+                    if (has_head_topk) {
+                        const k_len: usize = j.k;
+                        const lists = std.mem.bytesAsSlice(JacobiScore, host[Jacobi.host_offset..][0 .. 2 * k_len * @sizeOf(JacobiScore)]);
+                        cursor.num_guesses = mergeGuesses(cursor.guesses[0..k_len], lists);
+                    } else {
+                        cursor.guesses[0] = out_ids[1];
+                        cursor.num_guesses = 1;
+                    }
+                } else {
+                    cursor.num_guesses = 0;
+                }
+            }
+            if (timed) try dr.profile.?.finishJacobi(ran_steps, dr.counts[0], steps, ran_mask, last_slot, jacobi_hits, jacobi_skips);
+            return;
+        } else if (mode == .conditional) {
             const use = try dr.launchConditional(e, ch, cs, rings, n, steps);
             if (timed) {
                 dr.profile.?.graph(use);
@@ -1503,11 +1913,17 @@ fn replayFixture(m: *@import("model.zig").Model, f: Fixture, b: usize, length: u
             // the same resident weights, including every confidence bit.
             const qk = dr.qkv_prebatch;
             const overlap = dr.step_overlap;
+            const jac = dr.jacobi;
+            const fuse = dr.fuse_step;
             defer dr.qkv_prebatch = qk;
             defer dr.step_overlap = overlap;
+            defer dr.jacobi = jac;
+            defer dr.fuse_step = fuse;
             if (graphs) {
                 dr.qkv_prebatch = null;
                 dr.step_overlap = false;
+                dr.jacobi = null;
+                dr.fuse_step = false;
             }
             try m.pass(anchors, pos, slots[0..b], steps, false);
         }
@@ -2426,6 +2842,206 @@ test "conditional sum cutoff matches rounded segmented mean at adjacent binary64
             const rows: f64 = @floatFromInt(n);
             try std.testing.expect(@as(f64, @bitCast(cutoff)) / rows >= threshold);
             try std.testing.expect(@as(f64, @bitCast(cutoff - 1)) / rows < threshold);
+        }
+    }
+}
+
+test "Target accepts extended suffix-fill verify windows up to max_window" {
+    var t: Target = .{ .slots = 2, .data = 0, .previous = 0 };
+    const win_len: usize = 12;
+    comptime std.debug.assert(win_len > block and win_len <= Target.max_window);
+    var ids: [win_len]i64 = undefined;
+    var pos: [win_len]i64 = undefined;
+    var slots: [win_len]i64 = undefined;
+    var bases: [win_len]i64 = undefined;
+    for (0..win_len) |i| {
+        ids[i] = @intCast(100 + i);
+        pos[i] = @intCast(500 + i);
+        slots[i] = 1;
+        bases[i] = 2048;
+    }
+    const wins = [_]round.Window{.{ .row = 0, .n = win_len, .seq = &.{} }};
+    const rows: round.Rows = .{ .ids = &ids, .pos = &pos, .slots = &slots, .bases = &bases, .windows = &wins };
+    try t.verified(rows, &.{true});
+    for (0..win_len) |i| {
+        try std.testing.expectEqual(@as(?usize, i), t.windows[1].offset(501 + @as(i64, @intCast(i))));
+    }
+    try std.testing.expectEqual(@as(?usize, null), t.windows[1].offset(500));
+    try std.testing.expectEqual(@as(?usize, null), t.windows[1].offset(501 + win_len));
+}
+
+test "Self-Jacobi config parsing, TP2 shortlist merge, and graph keys are deterministic" {
+    try std.testing.expectEqual(@as(u8, 0), try parseJacobi(null));
+    for ([_][]const u8{ "0", "1", "2", "3", "4" }, [_]u8{ 0, 1, 2, 3, 4 }) |text, want| {
+        try std.testing.expectEqual(want, try parseJacobi(text));
+    }
+    for ([_][]const u8{ "5", "-1", "abc", "" }) |bad| {
+        try std.testing.expectError(error.BadDFlySetting, parseJacobi(bad));
+    }
+
+    // TP2 shortlist merge: descending score, ascending global ID on ties, negative IDs skipped.
+    const lists = [_]JacobiScore{
+        .{ .score = 5.0, .id = 10, .unused = .{ 0, 0 } },
+        .{ .score = 3.0, .id = 20, .unused = .{ 0, 0 } },
+        .{ .score = 1.0, .id = 30, .unused = .{ 0, 0 } },
+        .{ .score = 5.0, .id = 70000, .unused = .{ 0, 0 } }, // exact tie with id=10 -> id=10 wins
+        .{ .score = 4.0, .id = 70001, .unused = .{ 0, 0 } },
+        .{ .score = -1.0, .id = -1, .unused = .{ 0, 0 } },
+    };
+    var dst: [3]i64 = undefined;
+    try std.testing.expectEqual(@as(usize, 3), mergeGuesses(&dst, &lists));
+    try std.testing.expectEqualSlices(i64, &.{ 10, 70000, 70001 }, &dst);
+
+    // Graph keys for Jacobi never collide with whole/segmented/conditional keys.
+    const whole = DFlyPassGraphs.Key.forPass(1, 5, null, 0, true);
+    for (1..steps_max + 1) |slot| {
+        for (1..jacobi_max + 2) |m| {
+            const k0 = DFlyPassGraphs.Key.forJacobi(slot, m, false, 0);
+            const k1 = DFlyPassGraphs.Key.forJacobi(slot, m, true, 0);
+            try std.testing.expect(!std.meta.eql(k0, k1));
+            try std.testing.expect(!std.meta.eql(k0, whole));
+            try std.testing.expect(!std.meta.eql(k0, DFlyPassGraphs.Key.forPass(1, 5, slot, 0, true)));
+        }
+    }
+}
+
+test "Self-Jacobi cursor transitions, KV slot writes, and early exit match serial DFly2 bit-for-bit" {
+    // Deterministic synthetic token oracle where exact_tok(slot, prev) and raw_prob(slot, prev)
+    // depend strictly on (slot, prev) and the cached keys in slots 0..slot-1.
+    const Oracle = struct {
+        fn eval(slot: usize, prev: i64, cache: *const [block]i64, hit_pattern: u8) struct { tok: i64, prob: f32, key: i64 } {
+            var h: i64 = @as(i64, @intCast(slot)) * 131 + prev * 17;
+            for (0..slot) |j| h = h * 31 + cache[j];
+            const key = h ^ 0x5a5a;
+            const tok: i64 = if ((hit_pattern & (@as(u8, 1) << @intCast(slot - 1))) != 0)
+                @mod(prev + @as(i64, @intCast(slot)), 7) + 100
+            else
+                @as(i64, @intCast(@mod(@abs(h), 97))) + 200;
+            const prob: f32 = switch (slot) {
+                1 => 0.80,
+                2 => 0.75,
+                3 => 0.50,
+                4 => 0.40,
+                else => 0.90,
+            };
+            return .{ .tok = tok, .prob = prob, .key = key };
+        }
+    };
+
+    for ([_]u8{ 0b00000, 0b00010, 0b01010, 0b11111, 0b00101 }) |pattern| {
+        for ([_]f64{ 0.0, 0.25, 0.55 }) |exit_p| {
+            for (1..steps_max + 1) |steps| {
+                const anchor: i64 = 100;
+                // 1) Serial reference
+                var ser_dr: Drafter = undefined;
+                ser_dr.early_exit = .{ .mode = .expected, .solo_p = exit_p, .batch_p = exit_p };
+                ser_dr.calibration_log = null;
+                ser_dr.conf_a = 1;
+                ser_dr.conf_b = 0;
+                ser_dr.counts = @splat(0);
+                ser_dr.confs = @splat(@splat(0));
+                var ser_cache: [block]i64 = @splat(-1);
+                ser_cache[0] = anchor * 7 + 3;
+                var ser_prev = anchor;
+                var ser_surv = [1]f64{1};
+                for (1..steps + 1) |slot| {
+                    const r = Oracle.eval(slot, ser_prev, &ser_cache, pattern);
+                    ser_cache[slot] = r.key;
+                    ser_prev = r.tok;
+                    if (exit_p > 0) {
+                        if (ser_dr.recordStep(&ser_surv, &.{r.tok}, &.{r.prob}, slot - 1)) break;
+                    } else {
+                        ser_dr.saveToken(0, slot - 1, r.tok, r.prob);
+                        ser_dr.counts[0] = slot;
+                    }
+                }
+
+                // 2) Self-Jacobi execution across K = 1..4
+                for (1..jacobi_max + 1) |k| {
+                    var jac_dr: Drafter = undefined;
+                    jac_dr.early_exit = .{ .mode = .expected, .solo_p = exit_p, .batch_p = exit_p };
+                    jac_dr.calibration_log = null;
+                    jac_dr.conf_a = 1;
+                    jac_dr.conf_b = 0;
+                    jac_dr.counts = @splat(0);
+                    jac_dr.confs = @splat(@splat(0));
+                    var jac_cache: [block]i64 = @splat(-1);
+                    jac_cache[0] = anchor * 7 + 3;
+                    var cursor: JacobiCursor = .{ .prev = anchor };
+                    var jac_surv = [1]f64{1};
+                    var ran_steps: usize = 0;
+                    var jac_hits: usize = 0;
+                    while (cursor.slot <= steps) {
+                        var in_ids: [1 + jacobi_max]i64 = undefined;
+                        const m = cursor.inputs(steps, &in_ids);
+                        const slot = cursor.slot;
+                        ran_steps += 1;
+
+                        // Row 0: exact slot with cache[0..slot-1]
+                        const r0 = Oracle.eval(slot, in_ids[0], &jac_cache, pattern);
+                        jac_cache[slot] = r0.key;
+                        // Rows 1..m-1: speculative slot+1 using cache[0..slot-1] + r0.key at slot
+                        var branch_toks: [1 + jacobi_max]i64 = undefined;
+                        var branch_probs: [1 + jacobi_max]f32 = undefined;
+                        var branch_keys: [1 + jacobi_max]i64 = undefined;
+                        branch_toks[0] = r0.tok;
+                        branch_probs[0] = r0.prob;
+                        branch_keys[0] = r0.key;
+                        for (1..m) |row| {
+                            const br = Oracle.eval(slot + 1, in_ids[row], &jac_cache, pattern);
+                            branch_toks[row] = br.tok;
+                            branch_probs[row] = br.prob;
+                            branch_keys[row] = br.key;
+                        }
+
+                        if (exit_p > 0) {
+                            if (jac_dr.recordStep(&jac_surv, &.{r0.tok}, &.{r0.prob}, slot - 1)) break;
+                        } else {
+                            jac_dr.saveToken(0, slot - 1, r0.tok, r0.prob);
+                            jac_dr.counts[0] = slot;
+                        }
+
+                        if (m >= 2) {
+                            if (JacobiCursor.winner(in_ids[0..m], r0.tok)) |win_row| {
+                                jac_hits += 1;
+                                if (exit_p > 0) {
+                                    if (jac_dr.recordStep(&jac_surv, &.{branch_toks[win_row]}, &.{branch_probs[win_row]}, slot)) break;
+                                } else {
+                                    jac_dr.saveToken(0, slot, branch_toks[win_row], branch_probs[win_row]);
+                                    jac_dr.counts[0] = slot + 1;
+                                }
+                                if (slot + 2 <= steps) jac_cache[slot + 1] = branch_keys[win_row];
+                                cursor.slot = slot + 2;
+                                cursor.prev = branch_toks[win_row];
+                                cursor.num_guesses = 0;
+                                continue;
+                            }
+                        }
+
+                        cursor.slot = slot + 1;
+                        cursor.prev = r0.tok;
+                        if (slot + 1 < steps and m >= 2) {
+                            // Provide top-K guesses anchored around row 1's prediction (including true hit on pattern bits).
+                            cursor.guesses[0] = branch_toks[1];
+                            for (1..k) |gi| cursor.guesses[gi] = branch_toks[1] + @as(i64, @intCast(gi));
+                            cursor.num_guesses = k;
+                        } else {
+                            cursor.num_guesses = 0;
+                        }
+                    }
+
+                    // Bit-exact match on counts, every token, every confidence bit, and step savings invariant!
+                    const reached = ser_dr.counts[0];
+                    try std.testing.expectEqual(reached, jac_dr.counts[0]);
+                    try std.testing.expectEqualSlices(i64, ser_dr.drafts[0][0..reached], jac_dr.drafts[0][0..reached]);
+                    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(ser_dr.confs[0][0..steps]), std.mem.sliceAsBytes(jac_dr.confs[0][0..steps]));
+                    try std.testing.expect(ran_steps + jac_hits == reached or (jac_hits > 0 and ran_steps < reached));
+                    for (0..reached) |slot_idx| {
+                        // Every slot consumed by subsequent slots must match serial KV cache key!
+                        if (slot_idx < reached - 1) try std.testing.expectEqual(ser_cache[slot_idx + 1], jac_cache[slot_idx + 1]);
+                    }
+                }
+            }
         }
     }
 }

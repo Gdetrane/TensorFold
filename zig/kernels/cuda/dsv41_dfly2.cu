@@ -59,6 +59,26 @@ __global__ void tf_dfly_silu_mul_add_kernel(const void* gate_we,const void* up_w
     const float* up_wh,void* out,int32_t width,int32_t we_f32,int32_t bounded,int32_t out_f32);
 __global__ void tf_dfly_dflash_rmsnorm_kernel(const __nv_bfloat16* x,const __nv_bfloat16* gain,
     __nv_bfloat16* out,int32_t width,int32_t ldx,int32_t ldo,float eps,int32_t unit_offset);
+__global__ void tf_dfly_dflash_slot_norm_kernel(const __nv_bfloat16* x, const __nv_bfloat16* gain,
+    __nv_bfloat16* out, int width, int ldx, float eps);
+__global__ void tf_dfly_step_input_kernel(const __nv_bfloat16* table, int vocab, const int64_t* prev,
+    const int64_t* rope, int64_t* pos, const __nv_bfloat16* pred,
+    const __nv_bfloat16* normalized_h, const __nv_bfloat16* wn, const __nv_bfloat16* we,
+    __nv_bfloat16* embedding, __nv_bfloat16* joined, uint32_t* invalid,
+    int width, int slot, int jacobi, float eps);
+__global__ void tf_dfly_jacobi_gated_kernel(const __nv_bfloat16* q, const __nv_bfloat16* cache,
+    const __nv_bfloat16* ctx_read, const uint8_t* alive, const float* rel_bias,
+    const float* sink, const void* gate_logits, const float* gate_bias,
+    __nv_bfloat16* out, int32_t max_slots, int32_t slot_s, int32_t gate_f32, const __nv_bfloat16* keys);
+__global__ void tf_dfly_jacobi_topk_kernel(const float* logits, DFlyTop1* out, int vocab, int base, int k);
+__global__ void tf_dfly_jacobi_prebatch_kernel(const float* gate_h, const float* up_h, const float* bg_h,
+    float* gate_out, float* up_out, float* bg_out, int32_t mlp_width, int32_t bg_width);
+__global__ void tf_dfly_correction_w8_half_kernel(const __nv_bfloat16* x, const int8_t* w,
+    const float* scales, float* lanes, __nv_bfloat16* out, int rows, int width, int group_size);
+__global__ void tf_dfly_jacobi_w8_half_kernel(const __nv_bfloat16* x, const int8_t* w,
+    const float* scales, float* lanes, __nv_bfloat16* out, int rows, int width, int group_size);
+__global__ void tf_dfly_correction_epilogue_kernel(const float* g0, const float* g1,
+    const __nv_bfloat16* predicted, __nv_bfloat16* out, int width, int pred_stride);
 }
 
 namespace dfly {
@@ -95,7 +115,8 @@ __device__ __forceinline__ void store_four(__nv_bfloat16* dst, BFloat4 values) {
 }
 
 // One warp per key, 16 coalesced reads per lane. q is already RoPE-transformed.
-__device__ __forceinline__ void block_logits(const __nv_bfloat16* q, const __nv_bfloat16* keys, int last_slot,
+template<class Key>
+__device__ __forceinline__ void block_logits(const __nv_bfloat16* q, Key key, int last_slot,
                                              float* logits, const float* rel_bias) {
     int lane = threadIdx.x % 32, j = threadIdx.x / 32;
     auto store = [&](int slot, float dot) {
@@ -110,8 +131,8 @@ __device__ __forceinline__ void block_logits(const __nv_bfloat16* q, const __nv_
 #pragma unroll
         for (int d = lane; d < hd; d += 32) {
             float v = __bfloat162float(q[d]);
-            lo = fmaf(v, __bfloat162float(keys[j * hd + d]), lo);
-            hi = fmaf(v, __bfloat162float(keys[(j + 4) * hd + d]), hi);
+            lo = fmaf(v, __bfloat162float(key(j)[d]), lo);
+            hi = fmaf(v, __bfloat162float(key(j + 4)[d]), hi);
         }
         store(j, lo);
         store(j + 4, hi);
@@ -119,7 +140,7 @@ __device__ __forceinline__ void block_logits(const __nv_bfloat16* q, const __nv_
         float dot = 0.f;
 #pragma unroll
         for (int d = lane; d < hd; d += 32)
-            dot = fmaf(__bfloat162float(q[d]), __bfloat162float(keys[j * hd + d]), dot);
+            dot = fmaf(__bfloat162float(q[d]), __bfloat162float(key(j)[d]), dot);
         store(j, dot);
     }
     __syncthreads();
@@ -183,7 +204,7 @@ extern "C" __global__ void __maxnreg__(40)
     const __nv_bfloat16* keys = kv_blk + (row / 6) * 6 * 512;
     __shared__ float block[6], part[32], inv;
     __shared__ int all_eight_present;
-    dfly::block_logits(q + qbase, keys, 5, block, nullptr);
+    dfly::block_logits(q + qbase, [&](int j) { return keys + j * 512; }, 5, block, nullptr);
     if (lane < 32) {
         float mass = lane < splits ? pl[base + lane * 16] : 0.f;
         float m = mass > 0.f ? pm[base + lane * 16] : -CUDART_INF_F;
@@ -231,15 +252,20 @@ extern "C" __global__ void __maxnreg__(40)
     dfly::store_four(out + qbase + d, result);
 }
 
-extern "C" __global__ void __maxnreg__(40)
-    tf_dfly_gated_block_attn_kernel(const __nv_bfloat16* q, const __nv_bfloat16* cache,
+static __device__ __forceinline__ void gated_block(const __nv_bfloat16* q, const __nv_bfloat16* cache,
                                     const __nv_bfloat16* ctx_read, const uint8_t* alive, const float* rel_bias,
                                     const float* sink, const void* gate_logits, const float* gate_bias,
-                                    __nv_bfloat16* out, int32_t max_slots, int32_t slot_s, int32_t gate_f32) {
+                                    __nv_bfloat16* out, int32_t max_slots, int32_t slot_s, int32_t gate_f32, const __nv_bfloat16* branch_keys) {
     int row = blockIdx.x, head = blockIdx.y, h = row * 32 + head, lane = threadIdx.x;
-    const __nv_bfloat16* keys = cache + row * max_slots * 512;
+    // keys[0] is the current exact key. Only the candidate's final key is private.
+    const int cursor = slot_s;
+    if (branch_keys && row) ++slot_s;
+    auto key = [&](int j) {
+        if (branch_keys && j >= cursor) return branch_keys + (j == cursor ? 0 : row) * 512;
+        return cache + ((branch_keys ? 0 : row * max_slots) + j) * 512;
+    };
     __shared__ float weights[6], gate;
-    dfly::block_logits(q + h * 512, keys, slot_s, weights, rel_bias + head * 16);
+    dfly::block_logits(q + h * 512, key, slot_s, weights, rel_bias + head * 16);
     if (lane < 32) {
         float b = lane <= slot_s ? weights[lane] : -CUDART_INF_F;
         float peak = dfly::warp_max(fmaxf(b, sink[head]));
@@ -250,6 +276,7 @@ extern "C" __global__ void __maxnreg__(40)
         if (lane == 0) {
             float g = gate_f32 ? static_cast<const float*>(gate_logits)[h]
                                : __bfloat162float(static_cast<const __nv_bfloat16*>(gate_logits)[h]);
+            if (gate_f32 == 2) g = __bfloat162float(__float2bfloat16_rn(g));
             gate = tanhf(g + gate_bias[head * 16 + slot_s]);
         }
     }
@@ -257,15 +284,31 @@ extern "C" __global__ void __maxnreg__(40)
     const int d = 4 * lane;
     float raw[4] = {};
     for (int j = 0; j <= slot_s; ++j) {
-        auto v = dfly::load_four<dfly::BFloat4>(keys + j * 512 + d);
+        auto v = dfly::load_four<dfly::BFloat4>(key(j) + d);
 #pragma unroll
         for (int i = 0; i < 4; ++i) raw[i] = fmaf(weights[j], __bfloat162float(v.v[i]), raw[i]);
     }
     dfly::BFloat4 ctx = {}, result;
-    if (alive[row]) ctx = dfly::load_four<dfly::BFloat4>(ctx_read + h * 512 + d);
+    if (alive[branch_keys ? 0 : row]) ctx = dfly::load_four<dfly::BFloat4>(ctx_read + h * 512 + d);
 #pragma unroll
     for (int i = 0; i < 4; ++i) result.v[i] = __float2bfloat16_rn(fmaf(raw[i], gate, __bfloat162float(ctx.v[i])));
     dfly::store_four(out + h * 512 + d, result);
+}
+
+extern "C" __global__ void __maxnreg__(40)
+    tf_dfly_gated_block_attn_kernel(const __nv_bfloat16* q, const __nv_bfloat16* cache,
+                                    const __nv_bfloat16* ctx_read, const uint8_t* alive, const float* rel_bias,
+                                    const float* sink, const void* gate_logits, const float* gate_bias,
+                                    __nv_bfloat16* out, int32_t max_slots, int32_t slot_s, int32_t gate_f32) {
+    gated_block(q, cache, ctx_read, alive, rel_bias, sink, gate_logits, gate_bias, out, max_slots, slot_s, gate_f32, nullptr);
+}
+
+extern "C" __global__ void __maxnreg__(40)
+    tf_dfly_jacobi_gated_kernel(const __nv_bfloat16* q, const __nv_bfloat16* cache,
+                                    const __nv_bfloat16* ctx_read, const uint8_t* alive, const float* rel_bias,
+                                    const float* sink, const void* gate_logits, const float* gate_bias,
+                                    __nv_bfloat16* out, int32_t max_slots, int32_t slot_s, int32_t gate_f32, const __nv_bfloat16* keys) {
+    gated_block(q, cache, ctx_read, alive, rel_bias, sink, gate_logits, gate_bias, out, max_slots, slot_s, gate_f32, keys);
 }
 
 extern "C" __global__ void __launch_bounds__(256)
@@ -371,9 +414,9 @@ tf_dfly_silu_mul_add_kernel(const void* gate_we,const void* up_we,const float* g
 }
 
 static __device__ __forceinline__ void dflash_rmsnorm(const __nv_bfloat16* x,const __nv_bfloat16* gain,__nv_bfloat16* out,
-                              int32_t width,int32_t ldx,int32_t ldo,float eps,int32_t unit_offset) {
+                              int32_t width,float eps,int32_t unit_offset,int norm_rows,__nv_bfloat16* duplicate=nullptr) {
     int lane=threadIdx.x;
-    const auto* row=x+size_t(blockIdx.x)*ldx;
+    const auto* row=x;
     __shared__ float fold[512];
     float sums[4]={};
     // Match tf_ds_rms_norm_kernel's vectorized PyTorch mean, including its
@@ -395,7 +438,7 @@ static __device__ __forceinline__ void dflash_rmsnorm(const __nv_bfloat16* x,con
     if (lane<32) {
         for (int delta=16; delta; delta/=2) sum+=__shfl_down_sync(0xffffffff,sum,delta);
         if (lane==0) {
-            float factor=float(gridDim.x)/float(gridDim.x*width);
+            float factor=float(norm_rows)/float(norm_rows*width);
             fold[0]=rsqrtf(__fadd_rn(__fmul_rn(sum,factor),eps));
         }
     }
@@ -405,14 +448,16 @@ static __device__ __forceinline__ void dflash_rmsnorm(const __nv_bfloat16* x,con
         float unit=__bfloat162float(__float2bfloat16_rn(__bfloat162float(row[c])*inv));
         float w=__bfloat162float(gain[c]);
         if (unit_offset) w=__bfloat162float(__float2bfloat16_rn(1.f+w));
-        out[size_t(blockIdx.x)*ldo+c]=__float2bfloat16_rn(unit*w);
+        auto value=__float2bfloat16_rn(unit*w);
+        out[c]=value;
+        if (duplicate) duplicate[c]=value;
     }
 }
 
 extern "C" __global__ void __launch_bounds__(512)
 tf_dfly_dflash_rmsnorm_kernel(const __nv_bfloat16* x,const __nv_bfloat16* gain,__nv_bfloat16* out,
                               int32_t width,int32_t ldx,int32_t ldo,float eps,int32_t unit_offset) {
-    dflash_rmsnorm(x, gain, out, width, ldx, ldo, eps, unit_offset);
+    dflash_rmsnorm(x + size_t(blockIdx.x)*ldx, gain, out + size_t(blockIdx.x)*ldo, width, eps, unit_offset, gridDim.x);
 }
 
 // grid=(streams,requested slots). gridDim.x and the lane tree stay identical
@@ -420,8 +465,144 @@ tf_dfly_dflash_rmsnorm_kernel(const __nv_bfloat16* x,const __nv_bfloat16* gain,_
 extern "C" __global__ void __launch_bounds__(512)
 tf_dfly_dflash_slot_norm_kernel(const __nv_bfloat16* x, const __nv_bfloat16* gain,
         __nv_bfloat16* out, int width, int ldx, float eps) {
-    dflash_rmsnorm(x + size_t(blockIdx.y) * width, gain,
-                  out + size_t(blockIdx.y) * gridDim.x * width, width, ldx, width, eps, 0);
+    dflash_rmsnorm(x + size_t(blockIdx.x)*ldx + size_t(blockIdx.y)*width, gain,
+                  out + (size_t(blockIdx.y)*gridDim.x + blockIdx.x)*width, width, eps, 0, gridDim.x);
+}
+
+// One CTA per (row, input half). The branch batch uses the serial x1 norm tree.
+extern "C" __global__ void __launch_bounds__(512)
+tf_dfly_step_input_kernel(const __nv_bfloat16* table, int vocab, const int64_t* prev,
+        const int64_t* rope, int64_t* pos, const __nv_bfloat16* pred,
+        const __nv_bfloat16* normalized_h, const __nv_bfloat16* wn, const __nv_bfloat16* we,
+        __nv_bfloat16* embedding, __nv_bfloat16* joined, uint32_t* invalid,
+        int width, int slot, int jacobi, float eps) {
+    const int row = blockIdx.x, stream = jacobi ? 0 : row;
+    const int s = slot + (jacobi && row != 0), src = stream * 6 + s;
+    const int norm_rows = jacobi ? 1 : gridDim.x;
+    if (blockIdx.y == 0) {
+        if (!threadIdx.x) pos[row] = rope[src];
+        const int64_t token = prev[row];
+        if (token < 0 || token >= vocab) {
+            if (!threadIdx.x) atomicExch(invalid, 1u);
+            return;
+        }
+        dflash_rmsnorm(table + token*width, we, embedding + row*width, width, eps, 0,
+                       norm_rows, joined ? joined + (2*row+1)*width : nullptr);
+    } else {
+        auto* dst = joined + 2*row*width;
+        if (normalized_h) {
+            const auto* h = normalized_h + (s*norm_rows + stream)*width;
+            if (((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(h)) & 15) == 0 && (width & 7) == 0) {
+                auto* dst4 = reinterpret_cast<uint4*>(dst);
+                const auto* src4 = reinterpret_cast<const uint4*>(h);
+                const int vecs = width / 8;
+                for (int i=threadIdx.x; i<vecs; i+=blockDim.x) dst4[i] = src4[i];
+            } else {
+                for (int i=threadIdx.x; i<width; i+=blockDim.x) dst[i] = h[i];
+            }
+        } else {
+            dflash_rmsnorm(pred + src*width, wn, dst, width, eps, 0, norm_rows);
+        }
+    }
+}
+
+// Broadcast prebatched FP32 hidden partials for a Jacobi batch without mutating pre_h.
+// Row 0 reads slot s (index 0); rows 1..m-1 read slot s+1 (index 1).
+// grid=(ceil(mlp_width/256), m), block=256.
+extern "C" __global__ void __launch_bounds__(256)
+tf_dfly_jacobi_prebatch_kernel(const float* gate_h, const float* up_h, const float* bg_h,
+                               float* gate_out, float* up_out, float* bg_out,
+                               int32_t mlp_width, int32_t bg_width) {
+    const int row = blockIdx.y;
+    const int src_row = row == 0 ? 0 : 1;
+    const int col = blockIdx.x * 256 + threadIdx.x;
+    if (col < mlp_width) {
+        const int src = src_row * mlp_width + col;
+        const int dst = row * mlp_width + col;
+        gate_out[dst] = gate_h[src];
+        up_out[dst] = up_h[src];
+    }
+    if (blockIdx.x == 0 && threadIdx.x < bg_width) {
+        bg_out[row * bg_width + threadIdx.x] = bg_h[src_row * bg_width + threadIdx.x];
+    }
+}
+
+// Single-pass deterministic top-k (1 <= k <= 4) over resident local logits.
+// Descending by logit, ascending by global ID on ties; NaNs are ignored.
+extern "C" __global__ void __launch_bounds__(256)
+tf_dfly_jacobi_topk_kernel(const float* logits, DFlyTop1* out, int vocab, int base, int k) {
+    if (k <= 0) return;
+    if (k > 4) k = 4;
+    float v0 = -CUDART_INF_F, v1 = -CUDART_INF_F, v2 = -CUDART_INF_F, v3 = -CUDART_INF_F;
+    int i0 = INT32_MAX, i1 = INT32_MAX, i2 = INT32_MAX, i3 = INT32_MAX;
+    auto better = [](float a, int ia, float b, int ib) {
+        return a > b || (a == b && ia < ib);
+    };
+    auto insert = [&](float v, int idx) {
+        if (isnan(v) || !better(v, idx, v3, i3)) return;
+        if (better(v, idx, v0, i0)) {
+            v3 = v2; i3 = i2;
+            v2 = v1; i2 = i1;
+            v1 = v0; i1 = i0;
+            v0 = v;  i0 = idx;
+        } else if (better(v, idx, v1, i1)) {
+            v3 = v2; i3 = i2;
+            v2 = v1; i2 = i1;
+            v1 = v;  i1 = idx;
+        } else if (better(v, idx, v2, i2)) {
+            v3 = v2; i3 = i2;
+            v2 = v;  i2 = idx;
+        } else {
+            v3 = v;  i3 = idx;
+        }
+    };
+    const int t = threadIdx.x, lane = t % 32, warp = t / 32;
+    const int prefix = min(vocab, int((-reinterpret_cast<uintptr_t>(logits) & 15) / sizeof(float)));
+    if (t < prefix) insert(logits[t], t);
+    const int vectors = (vocab - prefix) / 4;
+    const auto* packed = reinterpret_cast<const float4*>(logits + prefix);
+    for (int i = t; i < vectors; i += 256) {
+        const float4 v = packed[i];
+        const int idx = prefix + 4 * i;
+        insert(v.x, idx);
+        insert(v.y, idx + 1);
+        insert(v.z, idx + 2);
+        insert(v.w, idx + 3);
+    }
+    const int tail = prefix + 4 * vectors + t;
+    if (tail < vocab) insert(logits[tail], tail);
+
+    __shared__ float maxima[8];
+    __shared__ int ids[8], winner;
+    for (int j = 0; j < k; ++j) {
+        const float peak = dfly::warp_max(v0);
+        int wid = (i0 != INT32_MAX && v0 == peak) ? i0 : INT32_MAX;
+        for (int d = 16; d; d >>= 1) wid = min(wid, __shfl_xor_sync(0xffffffff, wid, d));
+        if (!lane) {
+            maxima[warp] = peak;
+            ids[warp] = wid;
+        }
+        __syncthreads();
+        if (!warp) {
+            const float wb = lane < 8 ? maxima[lane] : -CUDART_INF_F;
+            const int wi = lane < 8 ? ids[lane] : INT32_MAX;
+            const float gpeak = dfly::warp_max(wb);
+            int gid = (wi != INT32_MAX && wb == gpeak) ? wi : INT32_MAX;
+            for (int d = 16; d; d >>= 1) gid = min(gid, __shfl_xor_sync(0xffffffff, gid, d));
+            if (!lane) {
+                winner = gid;
+                out[j] = {gid == INT32_MAX ? -CUDART_INF_F : gpeak, gid == INT32_MAX ? -1 : base + gid, 0.f, 0};
+            }
+        }
+        __syncthreads();
+        if (i0 == winner && winner != INT32_MAX) {
+            v0 = v1; i0 = i1;
+            v1 = v2; i1 = i2;
+            v2 = v3; i2 = i3;
+            v3 = -CUDART_INF_F; i3 = INT32_MAX;
+        }
+        __syncthreads();
+    }
 }
 
 // Resume the existing 10240-column W8 dot at its 5120-column tile boundary.
@@ -429,7 +610,7 @@ tf_dfly_dflash_slot_norm_kernel(const __nv_bfloat16* x, const __nv_bfloat16* gai
 // move the warp shuffle tree before the embedding FMAs and change BF16 ties.
 struct alignas(16) CorrectionPacket { uint32_t words[4]; };
 
-template<int Rows, bool Finish>
+template<int Rows, bool Finish, bool Branch=false>
 __device__ __forceinline__ void correction_half(const __nv_bfloat16* x, const int8_t* w,
         const float* scales, float* lanes, __nv_bfloat16* out, int rows, int width, int group_size) {
     constexpr int half_k = 5120;
@@ -442,7 +623,7 @@ __device__ __forceinline__ void correction_half(const __nv_bfloat16* x, const in
     if constexpr (Finish) {
 #pragma unroll
         for (int r = 0; r < Rows; ++r)
-            if (first + r < rows) total[r] = lanes[((first + r) * width + channel) * 32 + lane];
+            if (first + r < rows) total[r] = lanes[((Branch ? min(1,first+r) : first+r) * width + channel) * 32 + lane];
     }
     for (int col = lane * 16; col < half_k; col += 512) {
         const auto codes = *reinterpret_cast<const CorrectionPacket*>(w + channel * 2 * half_k + offset + col);
@@ -487,6 +668,12 @@ extern "C" __global__ void tf_dfly_correction_w8_half_kernel(const __nv_bfloat16
     else correction_half<4, true>(x, w, scales, lanes, out, rows, width, group_size);
 }
 
+// Row zero resumes slot s; all other rows resume the same hidden half for s+1.
+extern "C" __global__ void tf_dfly_jacobi_w8_half_kernel(const __nv_bfloat16* x, const int8_t* w,
+        const float* scales, float* lanes, __nv_bfloat16* out, int rows, int width, int group_size) {
+    correction_half<4,true,true>(x,w,scales,lanes,out,rows,width,group_size);
+}
+
 // One grid row per stream. predicted points at this slot in [streams,6,hidden].
 extern "C" __global__ void tf_dfly_correction_epilogue_kernel(const float* g0, const float* g1,
         const __nv_bfloat16* predicted, __nv_bfloat16* out, int width, int pred_stride) {
@@ -495,7 +682,7 @@ extern "C" __global__ void tf_dfly_correction_epilogue_kernel(const float* g0, c
     const int i = blockIdx.y * width + col;
     const __nv_bfloat16 sum = __float2bfloat16_rn(__fadd_rn(g0[i], g1[i]));
     out[i] = __float2bfloat16_rn(__fadd_rn(__bfloat162float(sum),
-                                           __bfloat162float(predicted[blockIdx.y * pred_stride + col])));
+                                           __bfloat162float(predicted[(pred_stride < 0 ? min(int(blockIdx.y),1)*width : int(blockIdx.y)*pred_stride) + col])));
 }
 
 // Positive binary64 arithmetic for the host stop rule. choose_token clamps

@@ -105,8 +105,8 @@ pub const Head = struct {
         var token_ids_tensor: ?st.Tensor = null;
         if (is_v2) {
             const tids = file.get("token_ids") orelse return error.MissingHeadTensor;
-            if (tids.dtype != .i32 or tids.shape.len != 1) return error.BadHeadTensor;
-            vocab_rank = @intCast(tids.shape[0]);
+            if (tids.dtype != .i32 or tids.rank != 1) return error.BadHeadTensor;
+            vocab_rank = tids.shape[0];
             try validateTokenIds(tids.bytes, vocab_rank);
             token_ids_tensor = tids;
         }

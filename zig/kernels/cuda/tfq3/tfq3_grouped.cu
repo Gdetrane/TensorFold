@@ -197,32 +197,6 @@ __device__ __forceinline__ void tfq3t_q8(const Tfq3Tab& tb, uint32_t& st, uint32
     else { if (tb.lut) tfq3s_q8_5b(st, a, b, tb.lut, tb.c64, q0a, q0b, q1a, q1b); else tfq3_q8_5b(st, a, b, tb.T, q0a, q0b, q1a, q1b); }
 }
 
-template <uint32_t BITS>
-__device__ __forceinline__ void tfq3t_load(const Tfq3Tables* __restrict__ T, uint32_t* lut, uint2* c64, uint32_t tid) {
-    const uint32_t* src = BITS == 2u ? T->lut2_u32 : (BITS == 3u ? T->lut3_u32 : (BITS == 4u ? T->lut4_u32 : T->lut5_u32));
-    const uint2* csrc = BITS == 2u ? T->c64_2 : (BITS == 3u ? T->c64_3 : (BITS == 4u ? T->c64_4 : T->c64_5));
-    constexpr uint32_t n = (BITS == 2u || BITS == 3u) ? 256u : 1024u;
-    for (uint32_t i = tid; i < n; i += 256u) lut[i] = src[i];
-    if (tid < 64u) c64[tid] = csrc[tid];
-}
-
-template <uint32_t BITS>
-__device__ __forceinline__ void tfq3g_ldw(const uint32_t* __restrict__ w_s, uint32_t bc, uint32_t lane, uint32_t (&w)[BITS * 2u]) {
-    if constexpr (BITS == 2u) {
-        const uint4* p = reinterpret_cast<const uint4*>(w_s + static_cast<uint64_t>(bc) * 4ull * 32ull);
-        uint4 v = __ldg(&p[lane]);
-        w[0] = v.x; w[1] = v.y; w[2] = v.z; w[3] = v.w;
-    } else if constexpr (BITS == 4u) {
-        const uint4* p = reinterpret_cast<const uint4*>(w_s + static_cast<uint64_t>(bc) * 8ull * 32ull);
-        uint4 v0 = __ldg(&p[lane]), v1 = __ldg(&p[32u + lane]);
-        w[0] = v0.x; w[1] = v0.y; w[2] = v0.z; w[3] = v0.w; w[4] = v1.x; w[5] = v1.y; w[6] = v1.z; w[7] = v1.w;
-    } else {
-        const uint32_t* p = w_s + static_cast<uint64_t>(bc) * (BITS * 2u) * 32ull + lane;
-        #pragma unroll
-        for (uint32_t i = 0u; i < BITS * 2u; ++i) w[i] = __ldg(&p[i * 32u]);
-    }
-}
-
 template <uint32_t BITS, int MS, int ABL = 0>
 __device__ __forceinline__ void tfq3g_bc_w(
     const uint32_t (&w)[BITS * 2u], const __half* __restrict__ sc0, uint32_t bc, const Tfq3Tab& T,
@@ -317,12 +291,12 @@ __device__ __forceinline__ void tfq3gp_kloop(
     uint32_t wc[BITS * 2u], wn[BITS * 2u];
     tfq3gp_issue_a<MS>(src, base, 0u, tid, a0);
     tf_common::cp_commit();
-    tfq3g_ldw<BITS>(w_s, 0u, lane, wc);
+    tfq3_load_words<BITS>(w_s, 0u, lane, wc);
     for (uint32_t bc = 0u; bc < n_bc; ++bc) {
         __half* cur = (bc & 1u) ? a1 : a0;
         if (bc + 1u < n_bc) {
             tfq3gp_issue_a<MS>(src, base, bc + 1u, tid, (bc & 1u) ? a0 : a1);
-            tfq3g_ldw<BITS>(w_s, bc + 1u, lane, wn);
+            tfq3_load_words<BITS>(w_s, bc + 1u, lane, wn);
         }
         tf_common::cp_commit();
         tf_common::cp_wait<1>();

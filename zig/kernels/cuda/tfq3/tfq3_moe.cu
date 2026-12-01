@@ -17,6 +17,56 @@ __device__ __forceinline__ void tfq3_mv1_dispatch(
     }
 }
 
+#if TFQ3_V4_SLOT
+// Keep v3's scalar FMA and lane-reduction order. Gate and up consume the
+// same four activations before advancing, with both codebooks in CTA memory.
+template <uint32_t BITS, int PROJS>
+__device__ __forceinline__ void slot_mv(const uint32_t* const (&weights)[PROJS],
+                                       const __half* const (&scales)[PROJS], uint32_t n_bc,
+                                       const Tfq3Tables* tables, const __half* xr, uint32_t lane,
+                                       int2 home, float (&acc)[PROJS][2], uint32_t* lut, uint2* c64) {
+    tfq3t_load<BITS>(tables, lut, c64, threadIdx.x);
+    __syncthreads();
+    uint32_t seed[PROJS];
+#pragma unroll
+    for (int p = 0; p < PROJS; ++p) {
+        seed[p] = tfq3_init_st<BITS>(weights[p], 0, lane);
+        acc[p][0] = acc[p][1] = 0.f;
+    }
+    for (uint32_t bc = 0; bc < n_bc; ++bc) {
+        uint32_t words[PROJS][BITS * 2];
+        float sums[PROJS][2] = {};
+#pragma unroll
+        for (int p = 0; p < PROJS; ++p)
+            tfq3_load_words<BITS>(weights[p], bc, lane, words[p]);
+#pragma unroll
+        for (uint32_t j = 0; j < 8; ++j) {
+#pragma unroll
+            for (int p = 0; p < PROJS; ++p) {
+                __half2 a, b, c, d;
+                tfq3_decode_mma<BITS>(words[p], seed[p], j, lut, c64, a, b, c, d);
+                tfq3_dot1_acc(a, b, c, d, xr, bc * 128 + j * 16 + home.x, sums[p][0], sums[p][1]);
+            }
+        }
+#pragma unroll
+        for (int p = 0; p < PROJS; ++p) {
+            seed[p] = words[p][BITS * 2 - 1];
+            const float scale = __half2float(__ldg(scales[p] + bc));
+            acc[p][0] = fmaf(sums[p][0], scale, acc[p][0]);
+            acc[p][1] = fmaf(sums[p][1], scale, acc[p][1]);
+        }
+    }
+#pragma unroll
+    for (int p = 0; p < PROJS; ++p) {
+#pragma unroll
+        for (int y = 0; y < 2; ++y) {
+            acc[p][y] += __shfl_xor_sync(0xffffffffu, acc[p][y], 1);
+            acc[p][y] += __shfl_xor_sync(0xffffffffu, acc[p][y], 8);
+        }
+    }
+}
+#endif
+
 extern "C" {
 
 __global__ void tf_tfq3_moe_gu_swiglu(
@@ -53,8 +103,22 @@ __global__ void tf_tfq3_moe_gu_swiglu(
 
     __shared__ float tg_g[128], tg_u[128];
     float g0, g1, u0, u1;
-    tfq3_mv1_dispatch(bits, wg, sg_p, n_bc, T, xr, lane, home, g0, g1);
-    tfq3_mv1_dispatch(bits, wu, su_p, n_bc, T, xr, lane, home, u0, u1);
+#if TFQ3_V4_SLOT
+    __shared__ uint32_t lut[256];
+    __shared__ uint2 c64[64];
+    if (bits == 2 || bits == 3) {
+        const uint32_t* w[] = {wg, wu};
+        const __half* sc[] = {sg_p, su_p};
+        float acc[2][2];
+        if (bits == 2) slot_mv<2>(w, sc, n_bc, T, xr, lane, home, acc, lut, c64);
+        else slot_mv<3>(w, sc, n_bc, T, xr, lane, home, acc, lut, c64);
+        g0 = acc[0][0]; g1 = acc[0][1]; u0 = acc[1][0]; u1 = acc[1][1];
+    } else
+#endif
+    {
+        tfq3_mv1_dispatch(bits, wg, sg_p, n_bc, T, xr, lane, home, g0, g1);
+        tfq3_mv1_dispatch(bits, wu, su_p, n_bc, T, xr, lane, home, u0, u1);
+    }
     if ((lane & 9u) == 0u) {
         uint32_t idx = sg * 16u + home.y;
         tg_g[idx] = g0; tg_g[idx + 8u] = g1;
@@ -112,7 +176,19 @@ __global__ void tf_tfq3_moe_down(
 
     __shared__ float tg_y[128];
     float a0, a1;
-    tfq3_mv1_dispatch(bits, wd, sd_p, n_bc, T, ar, lane, home, a0, a1);
+#if TFQ3_V4_SLOT
+    __shared__ uint32_t lut[256];
+    __shared__ uint2 c64[64];
+    if (bits == 2 || bits == 3) {
+        const uint32_t* w[] = {wd};
+        const __half* sc[] = {sd_p};
+        float acc[1][2];
+        if (bits == 2) slot_mv<2>(w, sc, n_bc, T, ar, lane, home, acc, lut, c64);
+        else slot_mv<3>(w, sc, n_bc, T, ar, lane, home, acc, lut, c64);
+        a0 = acc[0][0]; a1 = acc[0][1];
+    } else
+#endif
+        tfq3_mv1_dispatch(bits, wd, sd_p, n_bc, T, ar, lane, home, a0, a1);
     if ((lane & 9u) == 0u) {
         uint32_t idx = sg * 16u + home.y;
         tg_y[idx] = a0; tg_y[idx + 8u] = a1;

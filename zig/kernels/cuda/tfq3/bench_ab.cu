@@ -1,8 +1,8 @@
 // Standalone A/B of two unified TFQ3 images on one device, with identical packed inputs.
 // Build each revision of ../dsv41_tfq3.cu with nvcc -O3 --use_fast_math -std=c++17 -arch=sm_75 --fatbin.
-// nvcc -O3 -std=c++17 -arch=sm_75 bench_ab.cu -lcuda -o bench_ab
-// ./bench_ab v2.fatbin v3.fatbin pw_v3_tables.bin 5120 1152 2 3 48 grouped 64,128,256,512 64
-// Timed CSV columns: D,I,GU bits,down bits,routed experts,path,rows,compared bytes,samples,v2 ms,v3 ms.
+// nvcc -O3 -std=c++17 -arch=sm_75 bench_ab.cu -lcuda -lcublas -o bench_ab
+// ./bench_ab baseline.fatbin candidate.fatbin pw_v3_tables.bin 5120 1152 2 3 48 grouped 64,128,256,512 64
+// Timed CSV columns: D,I,GU bits,down bits,routed experts,path,rows,compared bytes,samples,baseline ms,candidate ms.
 // Use exports with zero samples for the other kernels: D,I,GU bits,down bits,rows,symbol,compared bytes.
 #include "tfq3_common.cuh"
 #include <algorithm>
@@ -10,6 +10,7 @@
 #include <chrono>
 #include <climits>
 #include <cmath>
+#include <cublas_v2.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -17,6 +18,7 @@
 #include <cuda_runtime.h>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <random>
 #include <sstream>
 #include <string>
@@ -26,6 +28,12 @@
 static void check(cudaError_t e) {
     if (e != cudaSuccess) {
         fprintf(stderr, "%s\n", cudaGetErrorString(e));
+        exit(1);
+    }
+}
+static void check(cublasStatus_t status) {
+    if (status != CUBLAS_STATUS_SUCCESS) {
+        fprintf(stderr, "cuBLAS: %s\n", cublasGetStatusString(status));
         exit(1);
     }
 }
@@ -39,11 +47,19 @@ static void check(CUresult e) {
 }
 
 struct Buffer {
-    void *ptr;
+    void *ptr = nullptr;
     size_t bytes;
-    explicit Buffer(size_t size) : bytes(size) { check(cudaMalloc(&ptr, size)); }
+    void *host = nullptr;
+    explicit Buffer(size_t size, bool host_weights = false) : bytes(size) {
+        if (host_weights) {
+            check(cudaHostAlloc(&host, size, cudaHostAllocMapped));
+            check(cudaHostGetDevicePointer(&ptr, host, 0));
+        } else if (size) {
+            check(cudaMalloc(&ptr, size));
+        }
+    }
     Buffer(const Buffer &) = delete;
-    ~Buffer() { check(cudaFree(ptr)); }
+    ~Buffer() { check(host ? cudaFreeHost(host) : cudaFree(ptr)); }
     void fill(int byte) const { check(cudaMemset(ptr, byte, bytes)); }
     void upload(const void *data) const { check(cudaMemcpy(ptr, data, bytes, cudaMemcpyHostToDevice)); }
     std::vector<unsigned char> read() const {
@@ -56,15 +72,27 @@ struct Buffer {
 struct Image {
     CUmodule module;
     std::map<std::string, CUfunction> kernels;
-    explicit Image(const char *path) { check(cuModuleLoad(&module, path)); }
+    bool m48;
+    explicit Image(const char *path) {
+        check(cuModuleLoad(&module, path));
+        unsigned count;
+        check(cuModuleGetFunctionCount(&count, module));
+        std::vector<CUfunction> functions(count);
+        check(cuModuleEnumerateFunctions(functions.data(), count, module));
+        for (auto f : functions) {
+            const char *name;
+            check(cuFuncGetName(&name, f));
+            kernels.emplace(name, f);
+        }
+        m48 = kernels.count("tf_dsv41_tfq3_gp_gu_m48") && kernels.count("tf_dsv41_tfq3_gp_down_m48");
+    }
     ~Image() { check(cuModuleUnload(module)); }
     template <class... Args>
     void launch(const std::string &name, dim3 grid, unsigned threads, unsigned smem, Args... args) {
         auto it = kernels.find(name);
         if (it == kernels.end()) {
-            CUfunction f;
-            check(cuModuleGetFunction(&f, module, name.c_str()));
-            it = kernels.emplace(name, f).first;
+            fprintf(stderr, "missing kernel %s\n", name.c_str());
+            exit(1);
         }
         void *params[] = {static_cast<void *>(&args)...};
         check(cuLaunchKernel(it->second, grid.x, grid.y, grid.z, threads, 1, 1, smem, nullptr, params, nullptr));
@@ -79,35 +107,45 @@ __global__ void flush_l2(uint32_t *buf, size_t count) {
 static size_t word_count(unsigned d, unsigned inter, unsigned bits) { return size_t(d) * inter * bits / 32; }
 
 struct Layer {
-    unsigned d, inter, gu, dn, experts;
+    unsigned d, inter, gu, dn, experts, resident;
+    std::vector<Tfq3ExpertMeta> meta;
     Buffer tables, metas, words, scales;
-    Layer(const char *table_path, unsigned d, unsigned inter, unsigned gu, unsigned dn, unsigned experts)
-        : d(d), inter(inter), gu(gu), dn(dn), experts(experts), tables(16384),
+    Layer(const char *table_path, unsigned d, unsigned inter, unsigned gu, unsigned dn, unsigned experts, unsigned max_active, bool mixed, bool host_weights)
+        : d(d), inter(inter), gu(gu), dn(dn), experts(experts), resident(std::min(experts, max_active)),
+          meta(resident + 1), tables(16384),
           metas((experts + 1) * sizeof(Tfq3ExpertMeta)),
-          words(4 * (experts * word_count(d, inter, 2 * gu + dn) + word_count(d, inter, 12))),
-          scales((experts + 1) * 3 * (d / 128) * (inter / 128) * sizeof(__half)) {
+          words(4 * (resident * word_count(d, inter, 2 * gu + dn) + word_count(d, inter, 12)), host_weights),
+          scales((resident + 1) * 3 * (d / 128) * (inter / 128) * sizeof(__half)) {
         std::vector<char> table(tables.bytes);
         if (!std::ifstream(table_path, std::ios::binary).read(table.data(), table.size())) {
             fprintf(stderr, "cannot read PWV3 codebook\n");
             exit(1);
         }
+        // Old PWV3 files have zero padding in the two-bit table region.
+        if (gu == 2 || dn == 2 || mixed) {
+            const size_t off = offsetof(Tfq3Tables, lut2_u32);
+            if (std::all_of(table.begin() + off, table.begin() + off + 1024, [](char c) { return c == 0; })) {
+                fprintf(stderr, "missing two-bit codebook\n");
+                exit(1);
+            }
+        }
         tables.upload(table.data());
         std::mt19937 rng(314159);
-        std::vector<uint32_t> packed(words.bytes / 4);
-        for (auto &v : packed)
-            v = rng();
-        words.upload(packed.data());
+        size_t nwords = words.bytes / sizeof(uint32_t);
+        std::vector<uint32_t> packed(words.host ? 0 : nwords);
+        auto *dst = words.host ? static_cast<uint32_t*>(words.host) : packed.data();
+        std::generate_n(dst, nwords, [&] { return rng(); });
+        if (!words.host) words.upload(packed.data());
         std::vector<__half> scale(scales.bytes / 2);
         for (auto &v : scale)
             v = __float2half((1.f + (rng() % 127) / 128.f) / 128.f);
         scales.upload(scale.data());
-        std::vector<Tfq3ExpertMeta> meta(experts + 1);
         size_t off = 0;
         unsigned sc = 0, blocks = (d / 128) * (inter / 128);
-        for (unsigned e = 0; e <= experts; ++e) {
+        for (unsigned e = 0; e <= resident; ++e) {
             auto &m = meta[e];
-            m.b_bits = e == experts ? 4 : gu;
-            unsigned down_bits = e == experts ? 4 : dn;
+            m.b_bits = e == resident ? 4 : (mixed ? 2 + e % 2 : gu);
+            unsigned down_bits = e == resident ? 4 : (mixed ? 2 + (e / 2) % 2 : dn);
             m.down_bits = down_bits == m.b_bits ? 0 : down_bits;
             m.gate_word_off = off;
             off += word_count(d, inter, m.b_bits);
@@ -122,7 +160,25 @@ struct Layer {
             m.down_sc_off = sc;
             sc += blocks;
         }
-        metas.upload(meta.data());
+        if (resident == experts) metas.upload(meta.data());
+    }
+
+    // Only the picked IDs need distinct packed weights. Preserve the full logical
+    // expert grid and real collision rate on devices with less than 2 GiB free.
+    void bind_picks(const std::vector<int>& picks) {
+        if (resident == experts) return;
+        std::vector<Tfq3ExpertMeta> logical(experts + 1);
+        unsigned next = 0;
+        for (int id : picks) {
+            if (id < 0 || logical[id].b_bits) continue;
+            if (next >= resident) {
+                fprintf(stderr, "too many active experts for weight pool\n");
+                exit(1);
+            }
+            logical[id] = meta[next++];
+        }
+        logical[experts] = meta[resident];
+        metas.upload(logical.data());
     }
 };
 
@@ -131,41 +187,69 @@ static float median(std::vector<float> samples) {
     return (samples[(samples.size() - 1) / 2] + samples[samples.size() / 2]) * 0.5f;
 }
 
+// The same GEMM types, algorithm, workspace and two dequant launch grids
+// as sharedTfq3Fast. The two projections reuse both work buffers.
+struct DenseShared {
+    Buffer w, c, workspace;
+    cublasHandle_t blas;
+    DenseShared(unsigned rows, unsigned d, unsigned inter)
+        : w(size_t(4) * d * inter), c(size_t(rows) * std::max(d, 2 * inter) * 4), workspace(32u << 20) {
+        check(cublasCreate(&blas));
+        check(cublasSetWorkspace(blas, workspace.ptr, workspace.bytes));
+    }
+    ~DenseShared() { check(cublasDestroy(blas)); }
+    void project(Image &img, Layer &l, unsigned expert, unsigned proj, unsigned rows, const Buffer &x) {
+        unsigned k = proj ? l.inter : l.d, n = proj ? l.d : 2 * l.inter;
+        img.launch("tf_tfq3_dequant_f16", dim3(n / 128, proj ? 3 : 4), 256, 0,
+                   l.words.ptr, l.scales.ptr, l.metas.ptr, l.tables.ptr, expert, proj, w.ptr, l.d, l.inter);
+        const float alpha = 1.f / 64.f, beta = 0.f;
+        check(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, n, rows, k, &alpha, w.ptr, CUDA_R_16F, k,
+                           x.ptr, CUDA_R_16F, k, &beta, c.ptr, CUDA_R_32F, n,
+                           CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    }
+};
+
 static void run_case(Image (&images)[2], Layer &l, Buffer &flush, const std::string &path, unsigned rows, int samples,
-                     std::ofstream &pairs_csv) {
-    const bool fused = path == "fused", dw = fused || path == "decode", generic = path == "generic";
-    const unsigned d = l.d, inter = l.inter, k = 6, stride = 7, slots = fused ? stride : k;
+                     std::ofstream &pairs_csv, std::vector<unsigned char> &previous_decode) {
+    const bool fused = path == "fused", dw = fused || path == "decode", generic = path == "generic" || path == "mixed";
+    const bool slot = path == "slot", shared_path = path == "shared" || path == "shared4";
+    const bool grouped = !dw && !slot && !shared_path;
+    const unsigned d = l.d, inter = l.inter, k = 6, stride = 7, slots = shared_path ? 1 : (fused ? stride : k);
     const unsigned places = std::min(rows * slots, l.experts + unsigned(fused)), member_stride = rows * slots;
     const unsigned ngu = places * (inter / 128), ndn = rows * (d / 128);
-    const unsigned tiles = l.experts + (rows * k) / 64;
-    Buffer x(rows * d * 2), xr(x.bytes), act(rows * slots * inter * 2), raw(act.bytes * 4);
-    Buffer ey(rows * k * d * 4), shared(rows * d * 4), out(shared.bytes);
+    const unsigned max_tiles = std::min(rows * k, l.experts) + (rows * k + 47) / 48;
+    Buffer x(rows * d * 2), xr(x.bytes), act(rows * slots * inter * 2), raw(dw ? act.bytes * 4 : 0);
+    Buffer ey(shared_path ? 0 : rows * k * d * 4), shared(rows * d * 4), out(shared.bytes);
     Buffer picks(rows * stride * 4), weights(picks.bytes), pe(places * 4), pc(pe.bytes);
-    Buffer pm(places * member_stride * 4), np(4), needs(rows * 4), rg(ngu * 4), rd(ndn * 4);
-    Buffer pairs(rows * k * 4), offsets((l.experts + 1) * 4), tile(tiles * 16), nt(4);
+    Buffer pm(dw ? places * member_stride * 4 : 0), np(4), needs(rows * 4), rg(ngu * 4), rd(ndn * 4);
+    Buffer pairs(rows * k * 4), offsets((l.experts + 1) * 4), tile(max_tiles * 16), nt(4);
 
-    std::mt19937 rng(271828 + rows);
+    // Keep earlier rows identical as the batch grows, including routes and weights.
+    std::mt19937 input_rng(271828), shared_rng(271829), route_rng(271830);
     std::vector<__nv_bfloat16> input(rows * d);
     for (auto &v : input)
-        v = __float2bfloat16((int(rng() % 2001) - 1000) / 1024.f);
+        v = __float2bfloat16((int(input_rng() % 2001) - 1000) / 1024.f);
     x.upload(input.data());
     std::vector<float> shared_input(rows * d), wt(rows * stride);
     for (auto &v : shared_input)
-        v = (int(rng() % 2001) - 1000) / 1024.f;
+        v = (int(shared_rng() % 2001) - 1000) / 1024.f;
     shared.upload(shared_input.data());
     std::vector<int> pk(rows * stride, -1), order(l.experts);
     for (unsigned e = 0; e < l.experts; ++e)
         order[e] = e;
     for (unsigned row = 0; row < rows; ++row) {
-        std::shuffle(order.begin(), order.end(), rng);
+        std::shuffle(order.begin(), order.end(), route_rng);
         for (unsigned q = 0; q < k; ++q)
             pk[row * stride + q] = order[q];
         for (unsigned q = 0; q < stride; ++q)
-            wt[row * stride + q] = (1 + rng() % 127) / 512.f;
+            wt[row * stride + q] = (1 + route_rng() % 127) / 512.f;
     }
+    l.bind_picks(pk);
     picks.upload(pk.data());
     weights.upload(wt.data());
     const auto gb = std::to_string(l.gu), db = std::to_string(l.dn);
+    std::unique_ptr<DenseShared> dense;
+    if (shared_path) dense = std::make_unique<DenseShared>(rows, d, inter);
     auto launch = [&](Image &img) {
         if (dw) {
             const dim3 prep(1 + (rows * (d / 128) + 7) / 8), gu(places, inter / 128 * 8);
@@ -189,36 +273,68 @@ static void run_case(Image (&images)[2], Layer &l, Buffer &flush, const std::str
                            act.ptr, pe.ptr, pc.ptr, pm.ptr, np.ptr, member_stride, k, ey.ptr, d, inter, picks.ptr,
                            weights.ptr, stride, l.experts, shared.ptr, out.ptr, rd.ptr, rows, needs.ptr, 1u);
             }
+        } else if (shared_path) {
+            const unsigned eid = path == "shared4" ? l.experts : static_cast<unsigned>(pk[0]);
+            img.launch("tf_tfq3_fwht_x", dim3(d / 128, rows), 32, 0, x.ptr, xr.ptr, d, d);
+            dense->project(img, l, eid, 0, rows, xr);
+            img.launch("tf_tfq3_shared_glu_fwht", dim3(inter / 128, (rows + 7) / 8), 256, 0,
+                       dense->c.ptr, act.ptr, rows, inter, 10.f, 0u);
+            dense->project(img, l, eid, 1, rows, act);
+            img.launch("tf_tfq3_shared_down_fwht", dim3(d / 128, (rows + 7) / 8), 256, 0,
+                       dense->c.ptr, out.ptr, rows, d);
         } else {
             img.launch("tf_tfq3_fwht_x", dim3(d / 128, rows), 32, 0, x.ptr, xr.ptr, d, d);
-            img.launch("tf_tfq3g_group", 1, 1024, 0, picks.ptr, rows, k, stride, l.experts, 64u, pairs.ptr, offsets.ptr,
-                       tile.ptr, nt.ptr);
-            img.launch("tf_dsv41_tfq3_gp_gu_" + (generic ? "v2" : "b" + gb), dim3(inter / 128, tiles), 256,
-                       generic ? 45568 : 42496, l.words.ptr, l.scales.ptr, l.metas.ptr, l.tables.ptr, xr.ptr, pairs.ptr,
-                       tile.ptr, nt.ptr, act.ptr, d, inter, k, 10.f, 0u);
-            img.launch("tf_dsv41_tfq3_gp_down_" + (generic ? "v2" : "b" + db), dim3(d / 128, tiles), 256,
-                       generic ? 29184 : 26112, l.words.ptr, l.scales.ptr, l.metas.ptr, l.tables.ptr, act.ptr,
-                       pairs.ptr, tile.ptr, nt.ptr, ey.ptr, d, inter, k, k, 1u);
+            if (slot) {
+                img.launch("tf_tfq3_moe_gu_swiglu", dim3(inter / 128, rows * k), 256, 0, l.words.ptr, l.scales.ptr,
+                           l.metas.ptr, l.tables.ptr, xr.ptr, picks.ptr, act.ptr, d, inter, l.experts, k, stride, 10.f, 0u);
+                img.launch("tf_tfq3_moe_down", dim3(d / 128, rows * k), 256, 0, l.words.ptr, l.scales.ptr,
+                           l.metas.ptr, l.tables.ptr, act.ptr, picks.ptr, ey.ptr, d, inter, l.experts, k, stride, k, 1u);
+            } else {
+                const bool m48 = img.m48 && path != "generic" && rows * k <= 48 * l.experts;
+                const unsigned bm = m48 ? 48 : 64;
+                const unsigned tiles = std::min(rows * k, l.experts) + (rows * k + bm - 1) / bm;
+                const std::string gu = m48 ? "m48" : (generic ? "v2" : "b" + gb);
+                const std::string dn = m48 ? "m48" : (generic ? "v2" : "b" + db);
+                img.launch("tf_tfq3g_group", 1, 1024, 0, picks.ptr, rows, k, stride, l.experts, bm, pairs.ptr, offsets.ptr,
+                           tile.ptr, nt.ptr);
+                img.launch("tf_dsv41_tfq3_gp_gu_" + gu, dim3(inter / 128, tiles), 256,
+                           m48 ? 26112 : (generic ? 45568 : 42496), l.words.ptr, l.scales.ptr, l.metas.ptr, l.tables.ptr, xr.ptr, pairs.ptr,
+                           tile.ptr, nt.ptr, act.ptr, d, inter, k, 10.f, 0u);
+                img.launch("tf_dsv41_tfq3_gp_down_" + dn, dim3(d / 128, tiles), 256,
+                           m48 ? 13824 : (generic ? 29184 : 26112), l.words.ptr, l.scales.ptr, l.metas.ptr, l.tables.ptr, act.ptr,
+                           pairs.ptr, tile.ptr, nt.ptr, ey.ptr, d, inter, k, k, 1u);
+            }
             img.launch("tf_dsv41_tfq3_combine", dim3((d + 255) / 256, rows), 256, 0, ey.ptr, shared.ptr, weights.ptr,
                        picks.ptr, out.ptr, d, k, stride, l.experts);
         }
     };
 
     // Poison every intermediate independently of its peer image to detect unwritten output.
-    std::vector<const Buffer *> outputs = {&xr, &act, &ey, &out};
+    std::vector<const Buffer *> outputs = {&xr, &act, &out};
+    if (!shared_path) outputs.push_back(&ey);
+    if (shared_path) {
+        outputs.push_back(&dense->w);
+        outputs.push_back(&dense->c);
+    }
     if (dw)
         outputs.push_back(&raw);
     if (fused)
         outputs.push_back(&shared);
     std::vector<std::vector<unsigned char>> reference;
     size_t compared = 0;
-    for (int i = 0; i < 2; ++i) {
+    // Reuse dirty scratch twice for both ticket-based implementations.
+    for (int trial = 0; trial < (dw ? 4 : 2); ++trial) {
+        const int i = trial & 1;
+        if (dw) {
+            rg.fill(0x55);
+            rd.fill(0x55);
+        }
         for (auto buf : outputs)
-            buf->fill(i ? 0xff : 0x7f);
+            buf->fill(0x70 + trial);
         launch(images[i]);
         for (size_t b = 0; b < outputs.size(); ++b) {
             auto data = outputs[b]->read();
-            if (!dw && outputs[b] == &act) {
+            if (grouped && outputs[b] == &act) {
                 // Grouping uses atomics. Compare expert-major activations in original (row, slot) order.
                 auto order = pairs.read();
                 auto sorted = data;
@@ -235,7 +351,11 @@ static void run_case(Image (&images)[2], Layer &l, Buffer &flush, const std::str
                 }
                 data.swap(sorted);
             }
-            if (!i) {
+            if (outputs[b] == &act && std::all_of(data.begin(), data.end(), [](unsigned char c) { return c == 0; })) {
+                fprintf(stderr, "empty activations\n");
+                exit(2);
+            }
+            if (trial == 0) {
                 reference.push_back(std::move(data));
             } else {
                 auto mismatch = std::mismatch(data.begin(), data.end(), reference[b].begin());
@@ -244,7 +364,7 @@ static void run_case(Image (&images)[2], Layer &l, Buffer &flush, const std::str
                             size_t(mismatch.first - data.begin()));
                     exit(2);
                 }
-                compared += data.size();
+                if (i) compared += data.size();
             }
         }
     }
@@ -262,6 +382,14 @@ static void run_case(Image (&images)[2], Layer &l, Buffer &flush, const std::str
     if (!nonzero) {
         fprintf(stderr, "empty output\n");
         exit(2);
+    }
+    if (dw || slot) {
+        size_t common = std::min(values.size(), previous_decode.size());
+        if (!std::equal(values.begin(), values.begin() + common, previous_decode.begin())) {
+            fprintf(stderr, "%s R=%u differs from previous batch prefix\n", path.c_str(), rows);
+            exit(2);
+        }
+        previous_decode.swap(values);
     }
     float med[2]{};
     if (samples) {
@@ -410,8 +538,8 @@ static unsigned number(const std::string &input) {
 int main(int argc, char **argv) {
     if (argc != 12 && argc != 13) {
         fprintf(stderr,
-                "usage: %s v2.fatbin candidate.fatbin tables.bin D I GU_BITS DOWN_BITS EXPERTS "
-                "fused|decode|grouped|generic|exports ROWS_CSV PAIRED_SAMPLES [APPEND_SAMPLES.csv]\n",
+                "usage: %s baseline.fatbin candidate.fatbin tables.bin D I GU_BITS DOWN_BITS EXPERTS "
+                "fused|decode|slot|grouped|grouped-host|mixed|generic|shared|shared4|exports ROWS_CSV PAIRED_SAMPLES [APPEND_SAMPLES.csv]\n",
                 argv[0]);
         return 1;
     }
@@ -420,16 +548,25 @@ int main(int argc, char **argv) {
     std::string path = argv[9];
     if (!d || !inter || d % 128 || inter % 128 || gu < 2 || gu > 5 || dn < 2 || dn > 5 || experts < 6 ||
         experts > 1023 ||
-        (path != "fused" && path != "decode" && path != "grouped" && path != "generic" && path != "exports") ||
-        (path == "grouped" && (gu > 3 || dn > 3)) || !argv[10][0])
+        (path != "fused" && path != "decode" && path != "grouped" && path != "grouped-host" && path != "generic" && path != "mixed" && path != "slot" && path != "shared" && path != "shared4" && path != "exports") ||
+        ((path == "grouped" || path == "grouped-host") && (gu > 3 || dn > 3)) || (path == "mixed" && (gu != 3 || dn != 3)) || !argv[10][0])
         return 1;
     const int samples = number(argv[11]);
-    if (path == "exports" && (samples || argc == 13))
+    if ((path == "exports" || path == "grouped-host") && (samples || argc == 13))
         return 1;
+    std::vector<unsigned> row_counts;
+    std::istringstream counts(argv[10]);
+    for (std::string count; std::getline(counts, count, ',');) {
+        unsigned rows = number(count);
+        if (rows < 1 || rows > 2048) return 1;
+        row_counts.push_back(rows);
+    }
+    if (row_counts.empty()) return 1;
+    const unsigned max_active = path == "exports" ? experts : 6 * *std::max_element(row_counts.begin(), row_counts.end());
     check(cudaSetDevice(0));
     check(cudaFree(nullptr));
     Image images[2] = {Image(argv[1]), Image(argv[2])};
-    Layer layer(argv[3], d, inter, gu, dn, experts);
+    Layer layer(argv[3], d, inter, gu, dn, experts, max_active, path == "mixed", path == "grouped-host");
     Buffer flush(16u << 20);
     std::ofstream pairs_csv;
     if (argc == 13) {
@@ -439,16 +576,13 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
+    std::vector<unsigned char> previous_decode;
     bool first = true;
-    std::istringstream counts(argv[10]);
-    for (std::string count; std::getline(counts, count, ',');) {
-        unsigned rows = number(count);
-        if (rows < 1 || rows > 2048)
-            return 1;
+    for (unsigned rows : row_counts) {
         if (path == "exports")
             check_exports(images, layer, rows, first);
         else
-            run_case(images, layer, flush, path, rows, samples, pairs_csv);
+            run_case(images, layer, flush, path, rows, samples, pairs_csv, previous_decode);
         first = false;
     }
     return 0;

@@ -8,6 +8,9 @@
 const std = @import("std");
 const mhc = @import("mhc_cuda.zig");
 const cuda = @import("cuda");
+const dfly2 = @import("dfly2.zig");
+const DraftKind = @import("config.zig").DraftKind;
+const DFlyConfig = @import("config.zig").DFlyConfig;
 const Config = @import("config.zig").Config;
 const rank_cache = @import("rank_cache.zig");
 const weights = @import("weights.zig");
@@ -66,7 +69,9 @@ pub const Options = struct {
     // TF_DS_KV_SHARD (shard.zig): owner-only compressed rows over the TP2 ranks; null: read from the environment on
     // every rank alike (TF_DS_KV_SHARD, TF_DS_KV_SHARD_DECODE), as TF_DS_IDX_SPLIT is
     kv_shard: ?shard.Mode = null,
-    drafts: bool = true, // load the DSpark drafter
+    drafts: bool = true,
+    draft_kind: ?DraftKind = null, // TF_DS_DRAFT_KIND, default dspark
+    draft_ms: ?f64 = null, // TF_DS_DFLY2_DRAFT_MS
     rdma_devices: ?[]const u8 = null, // the decode gathers over RDMA on these devices (comma separated), else NCCL: TP2's
     // ring (rdma.zig), or at world 4 the 2D split's decode-size exchanges over its rings (ring2d.zig)
     rdma_kernels: ?[]const u8 = null, // world 4: the rings' kernels' image (rdma_gather.cu's fatbin; null: the embedded one)
@@ -98,6 +103,7 @@ pub const Model = struct {
     window_rows: usize, // Options.window_rows
     gemm_rows: usize, // Options.gemm_rows
     draft_costs: draft.Costs,
+    round_ms: []const f64, // selected verify-only cost by total target rows
     pool_cap: usize,
     cache_dir: std.Io.Dir,
     cache_file: std.Io.File,
@@ -131,6 +137,11 @@ pub const Model = struct {
     pgraphs: ?draft.PassGraphs = null, // the drafter pass as CUDA graphs (with graphs)
     dpool: ?draft.Pool = null,
     dr: ?draft.Drafter = null,
+    dfly: ?dfly2.Drafter = null,
+    draft_kind: DraftKind,
+    draft_ms: f64, // incremental cost per draft token
+    draft_fixed_ms: f64,
+    dfly_digest: u64,
     tables: ?engram_io.Tables = null,
     epool: ?*engram_io.Pool = null,
     aio: ?*engram_aio.Aio = null,
@@ -142,7 +153,7 @@ pub const Model = struct {
     vocab: usize,
     logits: []f32, // round.max_rows rows of logits on the host
     amax: u64, // u32 [round.max_rows]: a round's greedy tokens on the device (roundArgmax)
-    amax_host: [round.max_rows]u32 = undefined,
+    amax_host: cuda.HostBuffer, // pinned destination for the greedy tokens
     // the stream a fill is running: its slot and its view of the caches (its extent from base)
     fill_slot: usize = 0,
     // the prompt a fill's chunks come from (the caller's, set for the fill) and the thread reading the next chunk's
@@ -167,6 +178,7 @@ pub const Model = struct {
     clk_rounds: u64 = 0,
     t_forward: u64 = 0,
     t_absorb: u64 = 0,
+    t_readback: u64 = 0,
     // world 4: the 2D split's exchanges (prompt2d.zig, TP4's), with the RDMA rings when asked
     two: ?prompt2d.Two = null,
     rdma_rings: ?ring2d.Rings = null,
@@ -222,8 +234,59 @@ pub const Model = struct {
         m.t_enqueue = 0;
         m.t_forward = 0;
         m.t_absorb = 0;
+        m.t_readback = 0;
         m.dpool = null;
         m.dr = null;
+        m.dfly = null;
+        m.draft_kind = if (!o.drafts) .none else o.draft_kind orelse
+            (std.meta.stringToEnum(DraftKind, envOf("TF_DS_DRAFT_KIND") orelse "dspark") orelse return error.BadDraftKind);
+        m.draft_ms = draft.draft_ms;
+        m.draft_fixed_ms = 0;
+        var sidecar: ?DFlyConfig = null;
+        var dfly_graphs = false;
+        var cond_graph: ?dfly2.ConditionalGraph = null;
+        var dfly_shard: ?weights.DFlyShard = null;
+        defer if (dfly_shard) |*sidecar_shard| sidecar_shard.file.close(io);
+        var dfly_prebatch = false;
+        var early_exit: dfly2.EarlyExit = .{};
+        var dfly_side = false;
+        var step_overlap = false;
+        var max_steps_x4: usize = dfly2.steps_max;
+        var grouped_moe: dfly2.GroupedMoe = .auto;
+        var dfly_dir: []const u8 = "";
+        m.dfly_digest = 0;
+        if (m.draft_kind == .dfly2) {
+            if (o.world != 2) return error.DFlyNeedsTP2;
+            dfly_dir = envOf("TF_DS_DFLY2_DIR") orelse return error.MissingDFlyDirectory;
+            const path = envOf("TF_DS_DFLY2_CONFIG") orelse try std.fs.path.join(a, &.{ dfly_dir, "config.json" });
+            const json = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20));
+            defer gpa.free(json);
+            sidecar = try DFlyConfig.parse(gpa, json);
+            m.dfly_digest = std.hash.Wyhash.hash(@backingInt(DraftKind.dfly2), json);
+            dfly_graphs = try envSwitch("TF_DS_DFLY2_GRAPHS", true);
+            const shard_path = try std.fs.path.join(a, &.{ dfly_dir, try std.fmt.allocPrint(a, "rank{d}.safetensors", .{o.rank}) });
+            dfly_shard = try weights.DFlyShard.open(gpa, io, shard_path, o.rank);
+            m.dfly_digest = std.hash.Wyhash.hash(m.dfly_digest, @tagName(dfly_shard.?.quant_w8a16));
+            dfly_prebatch = try envSwitch("TF_DS_DFLY2_PREBATCH", dfly_shard.?.split_wh_we);
+            const early_exit_p = try envFloat("TF_DS_DFLY2_EARLY_EXIT_P", 0);
+            early_exit = try dfly2.EarlyExit.init(envOf("TF_DS_DFLY2_EARLY_EXIT_MODE"), early_exit_p, try envFloat("TF_DS_DFLY2_EARLY_EXIT_P_X4", early_exit_p));
+            if (try envSwitch("TF_DS_DFLY2_COND_GRAPH", true) and dfly_graphs and early_exit.enabled() and o.rdma_devices != null)
+                cond_graph = try dfly2.ConditionalGraph.detect(ctx);
+            grouped_moe = try dfly2.GroupedMoe.parse(envOf("TF_DS_DFLY2_GROUPED_MOE"));
+            dfly_side = o.side and grouped_moe.enabled(o.streams * dfly2.block) and try envSwitch("TF_DS_DFLY2_SIDE", true);
+            step_overlap = dfly_side and try envSwitch("TF_DS_DFLY2_STEP_OVERLAP", true);
+            if (envOf("TF_DS_DFLY2_MAX_STEPS_X4")) |v| {
+                max_steps_x4 = std.fmt.parseInt(usize, v, 10) catch return error.BadDFlySetting;
+                if (max_steps_x4 == 0 or max_steps_x4 > dfly2.steps_max) return error.BadDFlySetting;
+            }
+            m.dfly_digest = std.hash.Wyhash.hash(m.dfly_digest, &.{ @intFromBool(dfly_graphs), @intFromBool(cond_graph != null), @intFromBool(dfly_prebatch), @intFromBool(dfly_side), @intFromBool(step_overlap), @backingInt(grouped_moe), @as(u8, @intCast(max_steps_x4)) });
+            // Collective counts depend on the same stop rule on both ranks.
+            m.dfly_digest = early_exit.digest(m.dfly_digest);
+            const legacy = o.draft_ms orelse if (envOf("TF_DS_DFLY2_DRAFT_MS")) |v| try std.fmt.parseFloat(f64, v) else null;
+            m.draft_ms = try envFloat("TF_DS_DFLY2_STEP_MS", legacy orelse 1.8);
+            m.draft_fixed_ms = try envFloat("TF_DS_DFLY2_FIXED_MS", if (legacy != null) 0 else 3.8);
+            if (m.draft_ms <= 0 or m.draft_fixed_ms < 0) return error.BadDraftCost;
+        }
         m.tables = null;
         m.epool = null;
         m.aio = null;
@@ -269,6 +332,9 @@ pub const Model = struct {
         const sp = try prompt2d.split(o.rank, o.world);
         // arm T: TF_DS_TFQ3_DIR (every rank alike; agree compares what each loaded); unset, production's load
         const tq_cfg = try tfq3.fromEnv(c.layers);
+        const dfly = m.draft_kind == .dfly2;
+        const r23_curve = dfly and tq_cfg != null and try envSwitch("TF_DS_DFLY2_R23_CURVE", true);
+        m.round_ms = try verifyCurve(a, o.round_ms, if (dfly) envOf("TF_DS_DFLY2_ROUND_MS") else null, r23_curve);
         if (tq_cfg != null and (o.world != 2 or sp.pair != null)) return error.Tfq3NeedsTp2;
         var tq_got: tfq3.Loaded = .{};
         const dense_mode: dense3.Mode = .{ .lanes = try dense3.flag(envOf("TF_DS_DENSE_V3")), .lin2 = try dense3.flag(envOf("TF_DS_LIN2")), .cluster = try dense3.flag(envOf("TF_DS_DENSE_CLUSTER")) };
@@ -278,8 +344,16 @@ pub const Model = struct {
             m.dense = try dense3.Kernels.open(d, gpa, io, o.kit_dir, envOf("TF_DS_DENSE3_FATBIN"), dense_mode);
         }
         errdefer if (m.dense) |*dk| dk.module.unload();
-        m.w = try weights.loadDense(gpa, d, .{ .cache = .{ .file = m.cache_file, .index = &m.ix, .io = io } }, c.*, sp, o.drafts, tq_cfg, &tq_got, if (dense_mode.lanes) &m.dense.? else null);
+        m.w = try weights.loadDense(gpa, d, .{ .cache = .{ .file = m.cache_file, .index = &m.ix, .io = io } }, c.*, sp, m.draft_kind == .dspark, tq_cfg, &tq_got, if (dense_mode.lanes) &m.dense.? else null);
         errdefer m.w.deinit();
+        const FastHead = @import("dfly2_head.zig").Head;
+        var fast_head: ?FastHead = null;
+        errdefer if (fast_head) |*h| h.module.unload();
+        if (sidecar != null and try envSwitch("TF_DS_DFLY2_FAST_HEAD", false)) {
+            const image = try readDFlyFatbin(a, io, dfly_dir, o.kit_dir, "dsv41_twostage_head.fatbin");
+            fast_head = try FastHead.load(&m.w, d, io, dfly_dir, o.rank, image);
+            m.dfly_digest = std.hash.Wyhash.hash(m.dfly_digest, std.mem.asBytes(&fast_head.?.digest));
+        }
         errdefer if (m.tq_tables) |*b| b.free();
         errdefer if (m.tq_k) |*k| k.unload();
         if (tq_cfg) |tc| {
@@ -314,7 +388,7 @@ pub const Model = struct {
             }
             std.log.info("tfq3: {d} layers (mask 0x{x}) from {s}: {d:.2} GiB of TFPW sections; codebook sha256 {x}; digest {x:0>16}; per-slot kernels up to {d} rows; decode-window kernels {s}", .{ @popCount(tq_got.layers), tq_got.layers, tc.dir, @as(f64, @floatFromInt(tq_got.bytes)) / (1 << 30), sha[0..4], m.tq_digest, tc.slot_rows, if (!tc.dw) "off" else if (tc.dw_side) "on (up to 128 rows), the shared expert on its own stream" else "on (up to 128 rows), the shared expert on the caller's stream" });
         }
-        if (o.drafts and m.w.dspark == null) return error.NoDrafter;
+        if (m.draft_kind == .dspark and m.w.dspark == null) return error.NoDrafter;
 
         // the ranks' link and NCCL (rank 0 takes the connections its ports have waiting; rank 1 connects)
         m.fan = try prompt2d.Fan.openBound(io, &ports, o.master, o.port, o.rank, o.world);
@@ -443,6 +517,7 @@ pub const Model = struct {
             }
         }
         m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream }, .blas = undefined, .comm = &m.comm, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .router = if (m.router) |*r| r else null, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (m.two) |*t| t else null };
+        m.eng.draft_kind = m.draft_kind;
         m.eng.mhc_defer = std.mem.eql(u8, envOf("TF_DS_MHC_DEFER") orelse "0", "1");
         m.eng.mhc_dec = if (m.mhc_dec) |*k| k else null;
         m.eng.mhc_pf = if (m.mhc_pf) |*k| k else null;
@@ -512,11 +587,36 @@ pub const Model = struct {
         }
         m.rd = try round.Round.init(&m.eng, &m.arena, a, m.request_cap);
         if (m.kvs != null) try m.rd.useShard(&m.eng, &m.arena, a);
-        m.amax = try m.arena.take(round.max_rows * 4);
+        m.amax = try m.arena.take(round.max_rows * @sizeOf(u32));
+        m.amax_host = try cuda.HostBuffer.alloc(d, round.max_rows * @sizeOf(u32));
+        errdefer m.amax_host.free();
         if (o.graphs) m.graphs = round.Graphs.init(gpa, o.graph_cap);
         if (o.side) try m.rd.useSide(&m.eng);
         if (o.prefetch) try m.rd.usePrefetch(&m.eng);
-        if (o.drafts) {
+        errdefer if (m.dfly) |*dr| dr.deinit();
+        if (sidecar) |cfg| {
+            const w = try weights.loadDFly(&dfly_shard.?, &m.w, d, dfly_prebatch);
+            const w8_image = if (dfly_shard.?.quant_w8a16 != .none) try readDFlyFatbin(a, io, dfly_dir, o.kit_dir, "dsv41_w8a16.fatbin") else null;
+            m.dfly = try dfly2.Drafter.init(gpa, &m.eng, &m.arena, cfg, w, o.streams, early_exit, try readDFlyFatbin(a, io, dfly_dir, o.kit_dir, "dsv41_mxfp4_moe.fatbin"), try readDFlyFatbin(a, io, dfly_dir, o.kit_dir, "dsv41_dfly2.fatbin"), w8_image);
+            m.dfly.?.conditional = cond_graph;
+            if (cond_graph != null) m.dfly.?.decision = try m.dfly.?.k.attention.function("tf_dfly_early_exit_kernel");
+            m.dfly.?.fast_head = fast_head;
+            fast_head = null;
+            m.dfly.?.use_graphs = dfly_graphs;
+            m.dfly.?.step_overlap = step_overlap;
+            m.dfly.?.max_steps_x4 = max_steps_x4;
+            m.dfly.?.grouped_moe = grouped_moe;
+            if (o.rank == 0 and try envSwitch("TF_DS_DFLY2_PROFILE", false)) try m.dfly.?.enableProfile(d);
+            if (dfly_side) try m.dfly.?.enableSide(&m.eng, &m.arena);
+            if (o.rank == 0) if (std.c.getenv("TF_DS_DFLY2_CAL_LOG")) |log_path| {
+                m.dfly.?.calibration_log = try dfly2.CalibrationLog.open(io, log_path);
+            };
+            m.dfly.?.confidence = try envSwitch("TF_DS_DFLY2_CONF", true);
+            m.dfly.?.conf_a = try envFloat("TF_DS_DFLY2_CONF_A", 1);
+            m.dfly.?.conf_b = try envFloat("TF_DS_DFLY2_CONF_B", 0);
+            std.log.info("dfly2: rank {d} loaded from {s} (block_size={d}, top_k={d}, fixed_ms={d:.2}, step_ms={d:.2}, confidence={}, graphs={}, conditional_graph={}, grouped_moe={s}, quant_w8a16={s}, prebatch={}, early_exit_mode={s}, early_exit_p={d}, early_exit_p_x4={d}, fast_head={}, side={}, step_overlap={}, profile={}, digest={x:0>16})", .{ o.rank, dfly_dir, DFlyConfig.block_size, cfg.draft_top_k, m.draft_fixed_ms, m.draft_ms, m.dfly.?.confidence, dfly_graphs, cond_graph != null, @tagName(grouped_moe), @tagName(dfly_shard.?.quant_w8a16), dfly_prebatch, @tagName(early_exit.mode), early_exit.solo_p, early_exit.batch_p, m.dfly.?.fast_head != null, dfly_side, step_overlap, m.dfly.?.profile != null, m.dfly_digest });
+        }
+        if (m.draft_kind == .dspark) {
             m.dpool = try draft.Pool.init(&m.eng, &m.arena, m.streams);
             m.dr = try draft.Drafter.init(&m.eng, &m.arena, sp);
             if (o.graphs) {
@@ -580,6 +680,38 @@ pub const Model = struct {
         return m;
     }
 
+    // A DFly-specific override wins over TF_DS_ROUND_MS or the lane CLI's table.
+    // An explicit table also takes precedence over either recipe default.
+    fn verifyCurve(a: std.mem.Allocator, configured: ?[]const f64, override: ?[]const u8, r23: bool) ![]const f64 {
+        if (override) |v| {
+            const measured = draft.parseRoundMs(a, v) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.BadRoundMs,
+            };
+            defer a.free(measured);
+            for (measured) |ms| if (!std.math.isFinite(ms) or ms <= 0) return error.BadRoundMs;
+            const expanded = try a.create([round.max_rows]f64);
+            expanded.* = draft.extendRoundMs(measured);
+            return expanded;
+        }
+        const ms = configured orelse if (r23) &draft.r23_round_ms else &draft.round_ms;
+        if (ms.len == 0) return error.BadRoundMs;
+        return ms;
+    }
+
+    fn envFloat(name: [:0]const u8, fallback: f64) !f64 {
+        const value = if (envOf(name)) |v| try std.fmt.parseFloat(f64, v) else fallback;
+        if (!std.math.isFinite(value)) return error.BadDFlySetting;
+        return value;
+    }
+
+    fn envSwitch(name: [:0]const u8, fallback: bool) !bool {
+        const v = envOf(name) orelse return fallback;
+        if (std.mem.eql(u8, v, "1")) return true;
+        if (std.mem.eql(u8, v, "0")) return false;
+        return error.BadDFlySetting;
+    }
+
     /// The environment variable `name` (null when unset).
     fn envOf(name: [:0]const u8) ?[]const u8 {
         return std.mem.span(std.c.getenv(name) orelse return null);
@@ -621,7 +753,8 @@ pub const Model = struct {
             o.round_rows,
             o.window_rows,
             o.gemm_rows,
-            m.tq_digest, // arm T: the TFQ3 layers, their files' shared headers and the codebook (0: off)
+            // Keep the existing seven-word startup exchange. DSpark keeps its original digest.
+            if (m.draft_kind == .dfly2) std.hash.Wyhash.hash(m.tq_digest, std.mem.asBytes(&m.dfly_digest)) else m.tq_digest,
         };
         var dev = try cuda.DeviceBuffer.alloc(m.ctx.d, (1 + o.world) * n * 8);
         defer dev.free();
@@ -639,7 +772,7 @@ pub const Model = struct {
             if (r[0] == bad_setting or r[1] == 0 or r[2] == bad_setting) return error.KvShardMismatch;
             if (r[0] != all[0][0] or r[1] != all[0][1] or r[3] != all[0][3]) return error.KvShardMismatch;
             if (r[4] != all[0][4] or r[5] != all[0][5]) return error.PromptRowsMismatch;
-            if (r[6] != all[0][6]) return error.Tfq3Mismatch;
+            if (r[6] != all[0][6]) return if (m.draft_kind == .dfly2) error.DFlyOrTfq3Mismatch else error.Tfq3Mismatch;
             if (r[2] != 0 and all[0][2] != 0 and r[2] != all[0][2]) return error.KvShardMismatch;
         }
         const window = if (own_window) |w| w else if (all[0][2] != 0) all[0][2] else pool;
@@ -689,6 +822,7 @@ pub const Model = struct {
             t.deinit();
             m.gpa.destroy(t);
         }
+        if (m.dfly) |*dr| dr.deinit();
         m.rd.dropSide(&m.eng);
         m.rd.dropPrefetch();
         m.rd.dropShard();
@@ -700,6 +834,7 @@ pub const Model = struct {
         if (m.rdma_rings) |*r| r.close(m.gpa);
         m.blas.close();
         if (m.kvs) |*x| x.k.unload();
+        m.amax_host.free();
         m.arena.deinit();
         if (m.tq_bufs) |*bs| for (bs) |*b| b.free();
         if (m.tq_dw_bufs) |*bs| for (bs) |*b| b.free();
@@ -770,6 +905,13 @@ pub const Model = struct {
         return std.Io.Dir.cwd().readFileAllocOptions(io, try std.fs.path.join(a, &.{ kit, "cubins", name }), a, .limited(1 << 28), .@"16", null);
     }
 
+    fn readDFlyFatbin(a: std.mem.Allocator, io: std.Io, dfly_dir: []const u8, kit: []const u8, name: []const u8) ![]const u8 {
+        return std.Io.Dir.cwd().readFileAllocOptions(io, try std.fs.path.join(a, &.{ dfly_dir, name }), a, .limited(1 << 28), .@"16", null) catch |err| switch (err) {
+            error.FileNotFound => readKit(a, io, kit, name),
+            else => err,
+        };
+    }
+
     /// The link to the other rank (rank 0's to rank 1, rank 1's to rank 0).
     pub fn peer(m: *const Model) link.Link {
         return m.fan.links[0].?;
@@ -781,7 +923,7 @@ pub const Model = struct {
     }
 
     pub fn drafting(m: *const Model) bool {
-        return m.dr != null;
+        return m.dr != null or m.dfly != null;
     }
 
     // -- the primitives (both ranks, in the same order) ----------------------------------------------------------
@@ -796,7 +938,7 @@ pub const Model = struct {
 
     /// A kept prompt state's own bytes (the prompt cache's snapshots; the compressed plane stays in the stream's
     /// extent): one slot's window ring of every layer and positional stores of every ratio-2 layer.
-    pub fn snapBytes(m: *const Model) usize {
+    fn targetSnapBytes(m: *const Model) usize {
         const pb = prompt.raw_rows * m.eng.c.head_dim * 4;
         var n: usize = m.rings.len * m.eng.ringBytes();
         for (m.caches.raw_kv[0..m.eng.c.layers], m.caches.raw_score[0..m.eng.c.layers]) |k, sc| {
@@ -804,6 +946,16 @@ pub const Model = struct {
             if (sc != 0) n += pb;
         }
         return n;
+    }
+
+    pub fn snapBytes(m: *const Model) usize {
+        return m.targetSnapBytes() + @as(usize, if (m.dfly != null) dfly2.snapshot_bytes + 8 else 0);
+    }
+
+    // Disk prefix points precede the decoder replay. The replay reconstructs
+    // these rows; an invalid position also prevents use of a stale slot.
+    pub fn initDiskSnap(m: *Model, buf: u64) !void {
+        if (m.dfly != null) try prompt.fill(&m.eng, buf + m.targetSnapBytes(), 0xff, dfly2.snapshot_bytes + 8);
     }
 
     /// Slot `slot`'s own state into `buf` (save: true) or back from it, in the stream's order (no wait): with the
@@ -822,6 +974,25 @@ pub const Model = struct {
                 at += pb;
             };
         }
+        if (m.dfly) |*dr| {
+            if (save and dr.target.pos[slot] < 0) try prompt.fill(&m.eng, at, 0xff, dfly2.snapshot_bytes) else try m.copyState(dr.target.hiddenRow(slot), at, dfly2.snapshot_bytes, save);
+            const tag = at + dfly2.snapshot_bytes;
+            if (save) {
+                try prompt.upload(&m.eng, tag, &dr.target.pos[slot], 8);
+            } else {
+                dr.target.windows[slot] = .{};
+                const d = m.ctx.d;
+                try d.check(d.api.cuMemcpyDtoHAsync_v2(&dr.target.pos[slot], tag, 8, m.stream.handle), "cuMemcpyDtoHAsync");
+                try m.stream.synchronize();
+            }
+        }
+    }
+
+    /// The saved indices are relative to the stream. Its current placement supplies their extent base.
+    pub fn restoreSnapshot(m: *Model, slot: usize, buf: u64, from: usize, to: usize, at: usize) !void {
+        if (from != to) try m.copyExtent(from, to, at);
+        try m.snapCopy(slot, buf, false);
+        if (m.dfly) |*dr| dr.target.base[slot] = to;
     }
 
     /// This rank's RDMA rings (TP2's decode gathers, or world 4's three), into `buf`: what a broken pair's abort stops.
@@ -1079,7 +1250,7 @@ pub const Model = struct {
         const sh = m.caches.shard;
         const raw = try spill.StateLayout.init(shapes[0..layers.len], spill.Geometry.of(m.eng.c, chunk_rows, prompt.ring_extra, prompt.raw_rows), if (sh != null) .owner_sharded else .replicated);
         const l = if (sh) |x| try raw.withParts(x.part) else raw;
-        if (l.small_bytes != m.snapBytes() or m.rings.len != layers.len) return error.SpillLayoutMismatch;
+        if (l.small_bytes != m.targetSnapBytes() or m.rings.len != layers.len) return error.SpillLayoutMismatch;
         const dv: SpillDev = .{ .m = @constCast(m) };
         for (l.blockPlanes()) |p| if (dv.blockPlane(p) == 0) return error.SpillLayoutMismatch;
         for (l.smallPlanes()) |p| {
@@ -1121,6 +1292,7 @@ pub const Model = struct {
     /// (spill.checkReplayRebuilds' rule, here as the pool records it), so the first draft reads no unwritten row.
     pub fn spillCheckResumed(m: *const Model, slot: usize, len: usize) !void {
         if (slot >= m.streams) return error.BadSlot;
+        if (m.dfly) |*dr| if (dr.target.pos[slot] != @as(i64, @intCast(len)) - 1) return error.DraftNotRebuilt;
         if (m.dpool) |*p| if (p.absorbed[slot] != len) return error.DraftNotRebuilt;
     }
 
@@ -1292,6 +1464,7 @@ pub const Model = struct {
         m.view = try m.caches.view(&m.eng, slot, base);
         for (m.rings, m.ring_view) |r, *v| v.* = r + slot * m.eng.ringBytes();
         m.fill_slot = slot;
+        if (m.dfly) |*dr| dr.target.bind(slot, base);
     }
 
     /// TF_DS_KV_SHARD: the filling prompt's view (fillBegin's, at `base`) with its borrowed twins (`on`; `local`: this
@@ -1312,6 +1485,7 @@ pub const Model = struct {
         if (e.tq) |t| if (t.trace) |tr| tr.begin(.prompt); // tfq3.Trace: a new pass
         const c = e.c;
         const ch = &m.ch;
+        ch.dfly_idx = if (m.dfly) |*dr| dr.target.indices(m.fill_slot) else 0;
         // an image position's id is negative in the sequence (its n-grams dead for Engram): its embedding's id is the
         // image token's, which its span row then replaces
         const image_id: i64 = if (c.image_token) |t| t else 0;
@@ -1412,6 +1586,11 @@ pub const Model = struct {
             prompt.endLayer(ch);
         }
         try prompt.head(e, ch);
+        if (ch.dfly_idx != 0) {
+            const target = &m.dfly.?.target;
+            try dfly2.copy(e, target.hiddenRow(m.fill_slot), ch.head_x, c.hidden * 2);
+            target.pos[m.fill_slot] = @intCast(start + n - 1);
+        }
         if (pt) |t| try t.mark(m.stream, .head);
         if (m.dr) |*dr| {
             // its taps (the tap layers side by side) into the slot's drafter rings
@@ -1439,10 +1618,21 @@ pub const Model = struct {
     /// eager absorb: rows past the ones the round keeps sit where the drafter never reads, and the next window
     /// overwrites them). absorb[i]: window i's stream drafts.
     pub fn verify(m: *Model, rows: round.Rows, absorb: []const bool) !void {
+        return m.verifyReadback(rows, absorb, .none);
+    }
+
+    pub const Readback = enum { none, tokens, logits };
+
+    pub fn verifyReadback(m: *Model, rows: round.Rows, absorb: []const bool, result: Readback) !void {
+        return m.verifyReadbackRows(rows, absorb, result, rows.ids.len);
+    }
+
+    pub fn verifyReadbackRows(m: *Model, rows: round.Rows, absorb: []const bool, result: Readback, logical_rows: usize) !void {
         m.joinAhead(); // a prompt chunk's Engram read-ahead shares the host buffers a round's Engram reads use
         const e = &m.eng;
         if (m.prof) try m.stream.synchronize(); // (the GPU idle, so the issue time shows whether the host keeps it fed)
         const t0 = m.now();
+        if (m.dfly) |*dr| try dr.target.beforeVerify(e, &m.rd, rows.slots orelse return error.BadRound);
         try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.request_cap, null, if (m.graphs) |*g| g else null);
         if (m.prof) {
             m.t_enqueue = m.now() - t0;
@@ -1462,6 +1652,7 @@ pub const Model = struct {
                 m.clk_rounds += 1;
             }
         }
+        if (m.dfly) |*dr| try dr.target.verified(rows, absorb);
         const t1 = m.now();
         if (m.dr) |*dr| {
             const wins = rows.windows orelse return error.BadRound;
@@ -1474,8 +1665,26 @@ pub const Model = struct {
             }
             if (n > 0) try dr.absorbMany(e, &m.ch, &m.dpool.?, items[0..n]);
         }
-        try m.stream.synchronize();
-        if (m.prof) m.t_absorb = m.now() - t1;
+        if (m.prof) {
+            try m.stream.synchronize();
+            m.t_absorb = m.now() - t1;
+            if (result == .none) return;
+        }
+        const start = if (m.prof) m.now() else 0;
+        // A failed launch or copy can leave the round in flight over the caller's buffers.
+        errdefer m.stream.synchronize() catch {};
+        try m.finishVerify(result, logical_rows);
+        if (m.prof) m.t_readback = m.now() - start;
+    }
+
+    // Forward and absorb use this stream. Queue the greedy reduction and its
+    // pinned transfer behind them. Every result is host-visible on return.
+    fn finishVerify(m: *Model, result: Readback, rows: usize) !void {
+        switch (result) {
+            .none => try m.stream.synchronize(),
+            .tokens => _ = try m.roundArgmax(rows),
+            .logits => _ = try m.roundLogits(rows),
+        }
     }
 
     /// The rounds' GPU clocks (a profile): the forward's start and each stretch's ends, for its gaps.
@@ -1506,14 +1715,14 @@ pub const Model = struct {
         return @intCast(std.Io.Timestamp.now(m.io, .awake).nanoseconds);
     }
 
-    /// The round's logits, R rows of the vocabulary, on the host (after verify).
     /// The round's greedy tokens, R rows (the device's argmax of the round's logits, as sampling.argmax), on the host.
     pub fn roundArgmax(m: *Model, R: usize) ![]const u32 {
         const d = m.ctx.d;
         try m.ops.argmaxRows(m.stream, m.rd.logits, m.vocab, m.vocab, R, m.amax);
+        const tokens = m.amax_host.slice(u32)[0..R];
+        try d.check(d.api.cuMemcpyDtoHAsync_v2(tokens.ptr, m.amax, tokens.len * @sizeOf(u32), m.stream.handle), "cuMemcpyDtoHAsync");
         try m.stream.synchronize();
-        try d.check(d.api.cuMemcpyDtoH_v2(&m.amax_host, m.amax, R * 4), "cuMemcpyDtoH");
-        return m.amax_host[0..R];
+        return tokens;
     }
 
     pub fn roundLogits(m: *Model, R: usize) ![]const f32 {
@@ -1533,7 +1742,11 @@ pub const Model = struct {
 
     /// The drafter's batched pass for N streams: each one's pending token at position q0 in its slot (its rings hold
     /// its positions below q0), `steps` drafts each (the drafter's drafts and confidences on the host).
-    pub fn pass(m: *Model, tokens: []const i64, q0: []const i64, slots: []const i64, steps: usize) !void {
+    pub fn pass(m: *Model, tokens: []const i64, q0: []const i64, slots: []const i64, steps: usize, allow_exit: bool) !void {
+        if (m.dfly) |*dr| {
+            for (q0) |q| if (q < 1 or q > m.request_cap) return error.BadDraftPass;
+            return dr.pass(&m.eng, &m.ch, &m.rd, &m.caches, m.rings, tokens, q0, slots, steps, allow_exit);
+        }
         if (m.dr == null) return error.NoDrafter;
         const dr = &m.dr.?;
         const pool = &m.dpool.?;
@@ -1590,4 +1803,78 @@ test "pickWindow: --context wins and must match TF_DS_WINDOW; a follower takes T
     try std.testing.expectEqual(@as(?usize, 65536), try Model.pickWindow(null, 2101248, "65536"));
     try std.testing.expectEqual(@as(?usize, 2101248), try Model.pickWindow(null, 2101248, "9999999")); // never past the pool
     try std.testing.expectEqual(@as(?usize, null), try Model.pickWindow(null, 2101248, null));
+}
+
+test "explicit verify times precede the selected recipe curve" {
+    const a = std.testing.allocator;
+    try std.testing.expectEqualSlices(f64, &draft.round_ms, try Model.verifyCurve(a, null, null, false));
+    try std.testing.expectEqualSlices(f64, &draft.r23_round_ms, try Model.verifyCurve(a, null, null, true));
+    try std.testing.expectEqualSlices(f64, &.{42}, try Model.verifyCurve(a, &.{42}, null, true));
+    const custom = try Model.verifyCurve(a, &.{42}, "21.5, 27.4", true);
+    defer a.free(custom);
+    try std.testing.expectEqualSlices(f64, &.{ 21.5, 27.4 }, custom[0..2]);
+    try std.testing.expectApproxEqAbs(@as(f64, 39.2), custom[3], 1e-12);
+    for ([_][]const u8{ "", "3,", "2,-1", "nan" }) |bad|
+        try std.testing.expectError(error.BadRoundMs, Model.verifyCurve(a, null, bad, true));
+}
+
+test "verify finishes greedy, sampled and follower work on the model stream" {
+    const Trace = struct {
+        var events: [8]u8 = undefined;
+        var n: usize = 0;
+
+        fn record(event: u8) void {
+            events[n] = event;
+            n += 1;
+        }
+
+        fn argmax(_: cuda.abi.Function, rows: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, stream: cuda.abi.Stream, _: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) c_int {
+            std.debug.assert(rows == 2 and @intFromPtr(stream) == 42);
+            record('A');
+            return 0;
+        }
+
+        fn asyncCopy(dst: ?*anyopaque, src: u64, len: usize, stream: cuda.abi.Stream) callconv(.c) c_int {
+            std.debug.assert(src == 10 and len == 8 and @intFromPtr(stream) == 42);
+            const tokens: *[2]u32 = @ptrCast(@alignCast(dst.?));
+            tokens.* = .{ 2, 1 };
+            record('C');
+            return 0;
+        }
+
+        fn sync(stream: cuda.abi.Stream) callconv(.c) c_int {
+            std.debug.assert(@intFromPtr(stream) == 42);
+            record('S');
+            return 0;
+        }
+
+        fn logits(_: ?*anyopaque, src: u64, len: usize) callconv(.c) c_int {
+            std.debug.assert(src == 20 and len == 2 * 3 * @sizeOf(f32));
+            record('L');
+            return 0;
+        }
+    };
+    var d: cuda.Driver = undefined;
+    d.api.cuLaunchKernel = Trace.argmax;
+    d.api.cuMemcpyDtoHAsync_v2 = Trace.asyncCopy;
+    d.api.cuStreamSynchronize = Trace.sync;
+    d.api.cuMemcpyDtoH_v2 = Trace.logits;
+    const ctx: cuda.Context = .{ .d = &d, .device = 0, .handle = null };
+    var host: [8]u8 align(16) = undefined;
+    var logits: [6]f32 = undefined;
+    var m: Model = undefined;
+    m.ctx = &ctx;
+    m.stream = .{ .d = &d, .handle = @ptrFromInt(42) };
+    m.ops.argmax_rows = .{ .d = &d, .handle = null };
+    m.amax_host = .{ .d = &d, .bytes = &host };
+    m.amax = 10;
+    m.rd.logits = 20;
+    m.logits = &logits;
+    m.vocab = 3;
+    for ([_]Model.Readback{ .tokens, .logits, .none }, [_][]const u8{ "ACS", "SL", "S" }) |mode, expected| {
+        Trace.n = 0;
+        try m.finishVerify(mode, 2);
+        try std.testing.expectEqualStrings(expected, Trace.events[0..Trace.n]);
+    }
+    try std.testing.expectEqualSlices(u32, &.{ 2, 1 }, m.amax_host.slice(u32));
 }

@@ -156,6 +156,7 @@ pub const Round = struct {
     pidx: u64, // int64 [R, candidate_blocks]
     cblk: u64, // int32 [R, candidate_blocks]
     has_cblk: bool = false,
+    dfly_cidx: [3]u64, // padded picks per verify row, stable through the end of the round
     cidx: u64, // int64 [R, index_topk]
     kk: usize = 0,
     ktop: u64, // int64 [R, index_topk]: torch's top-k values
@@ -343,6 +344,7 @@ pub const Round = struct {
         rd.pidx = try a.take(R * c.candidate_blocks * 8);
         rd.cblk = try a.take(R * c.candidate_blocks * 4);
         rd.has_cblk = false;
+        for (&rd.dfly_cidx) |*p| p.* = if (e.draft_kind == .dfly2) try a.take(R * c.index_topk * 8) else 0;
         rd.cidx = try a.take(R * c.index_topk * 8);
         rd.ktop = try a.take(R * c.index_topk * 8);
         rd.tmax = try a.take(R * (nb_max / tri_index.tile + 1) * 8);
@@ -395,7 +397,7 @@ pub const Round = struct {
         rd.hl = try a.take(R * w.head.n * 4);
         rd.hg = try a.take(e.world * R * hh * 4);
         rd.logits = try a.take(R * e.world * hh * 4);
-        rd.taps = try a.take(R * @max(c.dspark_taps.slice().len, 1) * d * 2);
+        rd.taps = if (e.draft_kind == .dfly2) 0 else try a.take(R * @max(c.dspark_taps.slice().len, 1) * d * 2);
         // wo_a_rot's suh: the slices' suh one after another (torch.cat's bytes)
         rd.wo_suh = try gpa.alloc(u64, w.layers.len);
         for (w.layers, 0..) |lay, li| {
@@ -1018,6 +1020,9 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
             } else return notPorted(@src()); // the scores' topk_indices path (a top-k of no power of two)
             rd.kk = kk;
         }
+        if (e.draft_kind == .dfly2) if (@import("dfly2.zig").layerIndex(li)) |j| {
+            try @import("dfly2.zig").capture(e, rd.cidx, rd.dfly_cidx[j], rd.kk, R);
+        };
         comp = .{ .fp4 = .{ .codes = cs.comp_codes[src], .scales = cs.comp_scales[src] } };
     }
     try rd.mark(e, .a_idx);
@@ -1078,6 +1083,32 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, lay.experts.shared_gate, lay.experts.shared_up, lay.experts.shared_down }, prefetch_budget / 2);
 }
 
+/// Pack each owned stream's selected latents and produce relative pick IDs.
+pub fn fetchPicks(e: *const Engine, kv: *const shard_ops.KvShard, rows: usize, stride: usize, kk: usize, comp: tri_attn.Comp, idx: u64, local: u64, own: u64, fc: u64, fs: u64, out: u64, kos: usize) !void {
+    const cb = e.c.head_dim / 2;
+    const sb = e.c.head_dim / 16;
+    const sl = shard.decodeSlots(kv.sh.rank, rows, stride, cb, sb);
+    try shard_ops.fetch(&kv.k, e.s, .{
+        .codes = comp.fp4.codes,
+        .scales = comp.fp4.scales,
+        .cb = cb,
+        .sb = sb,
+        .idx = idx,
+        .ks = kk,
+        .kk = kk,
+        .rows = rows,
+        .sbase = local,
+        .own = own,
+        .copy = true,
+        .dcodes = fc + sl.codes,
+        .dscales = fs + sl.scales,
+        .dk = stride,
+        .out = out,
+        .kos = kos,
+        .how = .relative,
+    });
+}
+
 /// TF_DS_KV_SHARD's decode attention by sparse fetch (the reference): each rank packs the picks of the rows it holds
 /// (codes and scales from its plane at the row's local base, pick order) into its slot of the gathered buffer
 /// ([world][R][index_topk] rows), renumbers every row's picks to its row there (relative: j), and the other rank gets
@@ -1099,25 +1130,7 @@ fn fetchDecode(e: *const Engine, rd: *Round, a: tri_attn.Attn, ratio: usize) !vo
     const final = R > tri.decode_rows;
     const kos = if (final) (kk + 15) / 16 * 16 else kk;
     const sl = shard.decodeSlots(e.kv.?.sh.rank, R, K, cb, sb);
-    try shard_ops.fetch(&e.kv.?.k, e.s, .{
-        .codes = a.comp.fp4.codes,
-        .scales = a.comp.fp4.scales,
-        .cb = cb,
-        .sb = sb,
-        .idx = a.idx,
-        .ks = kk,
-        .kk = kk,
-        .rows = R,
-        .sbase = rd.sgl(if (ratio == 1) .lbase1 else .lbase2),
-        .own = rd.sgl(.own),
-        .copy = true,
-        .dcodes = rd.fc + sl.codes,
-        .dscales = rd.fs + sl.scales,
-        .dk = K,
-        .out = rd.fidx,
-        .kos = kos,
-        .how = .relative,
-    });
+    try fetchPicks(e, e.kv.?, R, K, kk, a.comp, a.idx, rd.sgl(if (ratio == 1) .lbase1 else .lbase2), rd.sgl(.own), rd.fc, rd.fs, rd.fidx, kos);
     try rd.mark(e, .sh_fetch);
     const kv = e.kv.?;
     if (rd.sring) {
@@ -1365,7 +1378,7 @@ pub const PhaseTimer = struct {
     /// The marks TF_DS_CLOCK_MARKS=4 clocks: q's end (the rest of the layer before it), the compressor and indexer's
     /// end, the attention core's end and the sharded parts between (the early query send sits between a_q and a_idx).
     pub fn shardMark(p: Phase) bool {
-        return @intFromEnum(p) >= @intFromEnum(Phase.sh_fetch) or p == .a_q or p == .a_idx or p == .a_core;
+        return @backingInt(p) >= @backingInt(Phase.sh_fetch) or p == .a_q or p == .a_idx or p == .a_core;
     }
     const max_marks = 1024;
     events: []cuda.Event,
@@ -1641,7 +1654,7 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
         }
         // the attention mixes, the pending post fused in (pre_mix)
         const taps = c.dspark_taps.slice();
-        const tapped = std.mem.indexOfScalar(u16, taps, @intCast(l)) != null;
+        const tapped = rd.taps != 0 and std.mem.indexOfScalar(u16, taps, @intCast(l)) != null;
         const tap_dst = if (tapped) rd.taps + ntap * d * 2 else 0;
         h = try mix(e, rd, h, &spare, &pending, lay.hc_attn, pre, lay.attn_norm, rd.pre_a, R, tap_dst);
         try rd.mark(e, .mix_attn);

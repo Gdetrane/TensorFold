@@ -1023,3 +1023,415 @@ test "load read-ahead: a chunk past the file's end is read as far as the file go
     try src.read("a|None", out);
     for (out) |x| try std.testing.expectEqual(@as(u8, 7), x);
 }
+
+pub const QuantW8A16 = enum {
+    none,
+    hc_g128,
+    hc_g32,
+    hc_row,
+    all_g128,
+    all_g32,
+    all_row,
+
+    fn groupSize(mode: QuantW8A16) u32 {
+        return switch (mode) {
+            .hc_g128, .all_g128 => 128,
+            .hc_g32, .all_g32 => 32,
+            .hc_row, .all_row => 0,
+            .none => unreachable,
+        };
+    }
+
+    pub fn backbone(mode: QuantW8A16) QuantW8A16 {
+        return switch (mode) {
+            .all_g128, .all_g32, .all_row => mode,
+            else => .none,
+        };
+    }
+};
+
+pub const DenseWeight = union(enum) {
+    bf16: u64,
+    w8a16: @import("mxfp4.zig").W8A16,
+
+    /// In prebatch layout W_e follows W_h. Row scales cover both halves.
+    pub fn embeddingHalf(w: DenseWeight, rows: usize, half_k: usize) DenseWeight {
+        const elements = rows * half_k;
+        return switch (w) {
+            .bf16 => |base| .{ .bf16 = base + elements * 2 },
+            .w8a16 => |q| .{ .w8a16 = .{
+                .qweight = q.qweight + elements,
+                .scale = q.scale + if (q.group_size == 0) 0 else elements / q.group_size * 4,
+                .group_size = q.group_size,
+            } },
+        };
+    }
+};
+
+pub const DFlyAttention = struct {
+    q_in: DenseWeight,
+    q_norm: u64,
+    wq_b: DenseWeight,
+    kv_in: DenseWeight,
+    kv_norm: u64,
+    wo_a: DenseWeight,
+    wo_b: DenseWeight,
+    sink: u64,
+};
+pub const DFlySharedExpert = struct { gate: DenseWeight, up: DenseWeight, down: DenseWeight };
+
+pub const DFlyLayer = struct {
+    attn: DFlyAttention,
+    attn_norm: u64,
+    ffn_norm: u64,
+    hc_attn: [3]u64,
+    hc_ffn: [3]u64,
+    router: u64,
+    bias: u64,
+    bias_vl: u64,
+    shared_expert: DFlySharedExpert,
+    experts: @import("mxfp4.zig").Packed,
+};
+pub const DFlyWeights = struct {
+    // On device, correction input projections are [out,2*hidden] or two
+    // contiguous [out,hidden] matrices. The other projections are unchanged.
+    prebatch: bool,
+    layers: [3]DFlyLayer,
+    final_norm: u64,
+    enorm: u64,
+    hnorm: u64,
+    fusion_proj: u64,
+    fusion_gate: u64,
+    hidden_norm: u64,
+    embed_norm: u64,
+    gate_proj: DenseWeight,
+    up_proj: DenseWeight,
+    down_proj: DenseWeight,
+    attention: DFlyAttention,
+    block_gate: u64,
+    block_gate_bias: u64,
+    block_rel_bias: u64,
+    block_sink: u64,
+};
+
+const st = @import("core").safetensors;
+pub const DFlyLoader = struct {
+    file: *const st.File,
+    owner: ?*Weights,
+    driver: ?*const cuda.Driver,
+    staging: []u8,
+    prefix: []const u8,
+
+    quant: QuantW8A16,
+    split_file: bool,
+    prebatch: bool,
+
+    pub fn init(shard: *const DFlyShard, owner: ?*Weights, driver: ?*const cuda.Driver, staging: []u8, prebatch: bool) DFlyLoader {
+        return .{ .file = &shard.file, .owner = owner, .driver = driver, .staging = staging, .prefix = "model.", .quant = shard.quant_w8a16, .split_file = shard.split_wh_we, .prebatch = prebatch };
+    }
+
+    fn view(l: DFlyLoader, suffix: []const u8, dtype: st.DType, shape: []const usize) !st.Tensor {
+        var name_buf: [160]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "{s}{s}", .{ l.prefix, suffix });
+        const t = l.file.get(name) orelse {
+            std.log.err("DFly2 weight missing: {s}", .{name});
+            return error.MissingTensor;
+        };
+        if (!t.is(dtype, shape)) {
+            std.log.err("DFly2 weight {s} expected {s} {any}, found {s} {any}", .{ name, @tagName(dtype), shape, @tagName(t.dtype), t.shape[0..t.rank] });
+            return error.BadDFlyTensor;
+        }
+        return t;
+    }
+
+    fn tensor(l: DFlyLoader, suffix: []const u8, dtype: st.DType, shape: []const usize) !u64 {
+        const t = try l.view(suffix, dtype, shape);
+        const owner = l.owner orelse return 0;
+        var b = try cuda.DeviceBuffer.alloc(l.driver.?, t.bytes.len);
+        errdefer b.free();
+        // GB10 DMA from the shard mapping is slow. Stage bounded chunks as
+        // ordinary host memory and release them before the next rank loads.
+        var offset: usize = 0;
+        while (offset < t.bytes.len) {
+            const piece = l.staging[0..@min(l.staging.len, t.bytes.len - offset)];
+            @memcpy(piece, t.bytes[offset..][0..piece.len]);
+            try b.upload(offset, piece);
+            offset += piece.len;
+        }
+        try owner.buffers.append(owner.gpa, b);
+        owner.bytes += b.len;
+        return b.ptr;
+    }
+
+    pub fn dense(l: DFlyLoader, comptime name: []const u8, rows: usize, k: usize) !DenseWeight {
+        if (l.quant == .none) return .{ .bf16 = try l.tensor(name ++ ".weight", .bf16, &.{ rows, k }) };
+        const group = l.quant.groupSize();
+        const shape: []const usize = if (group == 0) &.{rows} else &.{ rows, k / group };
+        return .{ .w8a16 = .{
+            .qweight = try l.tensor(name ++ ".qweight", .i8, &.{ rows, k }),
+            .scale = try l.tensor(name ++ ".scale", .f32, shape),
+            .group_size = group,
+        } };
+    }
+
+    pub fn projection(l: DFlyLoader, comptime name: []const u8, rows: usize) !DenseWeight {
+        if (l.quant == .none) return .{ .bf16 = try l.projectionPlane(name ++ ".weight", name ++ ".weight.wh", name ++ ".weight.we", .bf16, rows, 5120) };
+        const group = l.quant.groupSize();
+        const scale = if (group != 0)
+            try l.projectionPlane(name ++ ".scale", name ++ ".wh.scale", name ++ ".we.scale", .f32, rows, 5120 / group)
+        else if (!l.split_file)
+            try l.tensor(name ++ ".scale", .f32, &.{rows})
+        else blk: {
+            const wh = try l.view(name ++ ".wh.scale", .f32, &.{rows});
+            const we = try l.view(name ++ ".we.scale", .f32, &.{rows});
+            if (!std.mem.eql(u8, wh.bytes, we.bytes)) return error.BadDFlyTensor;
+            break :blk try l.tensor(name ++ ".wh.scale", .f32, &.{rows});
+        };
+        return .{ .w8a16 = .{
+            .qweight = try l.projectionPlane(name ++ ".qweight", name ++ ".wh.qweight", name ++ ".we.qweight", .i8, rows, 5120),
+            .scale = scale,
+            .group_size = group,
+        } };
+    }
+
+    fn projectionPlane(l: DFlyLoader, name: []const u8, wh: []const u8, we: []const u8, dtype: st.DType, rows: usize, half_k: usize) !u64 {
+        const half_bytes = half_k * dtype.size();
+        if (!l.prebatch and !l.split_file) return l.tensor(name, dtype, &.{ rows, 2 * half_k });
+        var halves: [2][]const u8 = undefined;
+        if (l.split_file) {
+            halves[0] = (try l.view(wh, dtype, &.{ rows, half_k })).bytes;
+            halves[1] = (try l.view(we, dtype, &.{ rows, half_k })).bytes;
+        } else {
+            const fused = (try l.view(name, dtype, &.{ rows, 2 * half_k })).bytes;
+            halves = .{ fused, fused[half_bytes..] };
+        }
+        const owner = l.owner orelse return 0;
+        var b = try cuda.DeviceBuffer.alloc(l.driver.?, rows * half_bytes * 2);
+        errdefer b.free();
+        const src_stride: usize = if (l.split_file) half_bytes else 2 * half_bytes;
+        var first: usize = 0;
+        while (first < rows) {
+            const count = @min(rows - first, l.staging.len / (2 * half_bytes));
+            const bytes = count * half_bytes;
+            stageProjection(l.staging[0 .. 2 * bytes], halves, first, count, half_bytes, src_stride, l.prebatch);
+            if (l.prebatch) {
+                try b.upload(first * half_bytes, l.staging[0..bytes]);
+                try b.upload((rows + first) * half_bytes, l.staging[bytes..][0..bytes]);
+            } else try b.upload(first * 2 * half_bytes, l.staging[0 .. 2 * bytes]);
+            first += count;
+        }
+        try owner.buffers.append(owner.gpa, b);
+        owner.bytes += b.len;
+        return b.ptr;
+    }
+
+    fn correctionAttentionInput(l: DFlyLoader, comptime name: []const u8, rows: usize) !DenseWeight {
+        // Both Q/K paths use [out,10240] on device. A shard can split the MLP
+        // while storing one or both attention matrices in their original layout.
+        var buf: [160]u8 = undefined;
+        const fused = try std.fmt.bufPrint(&buf, "{s}{s}.{s}", .{ l.prefix, name, if (l.quant == .none) "weight" else "qweight" });
+        if (l.file.names.contains(fused)) return l.dense(name, rows, 10240);
+        var joined = l;
+        joined.prebatch = false;
+        return joined.projection(name, rows);
+    }
+
+    fn attention(l: DFlyLoader, corr: bool) !DFlyAttention {
+        return .{
+            .q_in = if (corr) try l.correctionAttentionInput("q_in", 1280) else try l.dense("wq_a", 1280, 5120),
+            .q_norm = try l.tensor("q_norm.weight", .bf16, &.{1280}),
+            .wq_b = try l.dense("wq_b", 16384, 1280),
+            .kv_in = if (corr) try l.correctionAttentionInput("kv_in", 512) else try l.dense("wkv", 512, 5120),
+            .kv_norm = try l.tensor("kv_norm.weight", .bf16, &.{512}),
+            .wo_a = try l.dense("wo_a", 4096, 4096),
+            .wo_b = try l.dense("wo_b", 5120, 4096),
+            .sink = try l.tensor("attn_sink", .f32, &.{32}),
+        };
+    }
+
+    pub fn sharedExpert(l: DFlyLoader) !DFlySharedExpert {
+        return .{
+            .gate = try l.dense("ffn.shared_experts.w1", 1152, 5120),
+            .up = try l.dense("ffn.shared_experts.w3", 1152, 5120),
+            .down = try l.dense("ffn.shared_experts.w2", 5120, 1152),
+        };
+    }
+
+    fn mix(l: DFlyLoader, comptime prefix: []const u8) ![3]u64 {
+        return .{ try l.tensor(prefix ++ "_fn", .f32, &.{ 24, 20480 }), try l.tensor(prefix ++ "_scale", .f32, &.{3}), try l.tensor(prefix ++ "_base", .f32, &.{24}) };
+    }
+};
+
+pub const DFlyShard = struct {
+    file: st.File,
+    split_wh_we: bool,
+    quant_w8a16: QuantW8A16,
+
+    pub fn open(gpa: std.mem.Allocator, io: std.Io, path: []const u8, rank: u32) !DFlyShard {
+        var file = try st.File.open(gpa, io, path);
+        errdefer file.close(io);
+        const layout = try shardLayout(gpa, file.map.memory[8..file.data], rank);
+        return .{ .file = file, .split_wh_we = layout.split, .quant_w8a16 = layout.quant };
+    }
+};
+
+const ShardLayout = struct { split: bool, quant: QuantW8A16 };
+
+fn shardLayout(gpa: std.mem.Allocator, json: []const u8, rank: u32) !ShardLayout {
+    const Header = struct { __metadata__: struct { model: []const u8, tp_rank: []const u8, tp_size: []const u8, split_wh_we: []const u8, quant_w8a16: []const u8 = "none", w8a16_group_size: ?[]const u8 = null } };
+    var header = try std.json.parseFromSlice(Header, gpa, json, .{ .ignore_unknown_fields = true });
+    defer header.deinit();
+    const meta = header.value.__metadata__;
+    if (rank >= 2 or !std.mem.eql(u8, meta.tp_rank, if (rank == 0) "0" else "1") or
+        !std.mem.eql(u8, meta.tp_size, "2") or !std.mem.eql(u8, meta.model, "DFly2-B6")) return error.BadDFlyShard;
+    const split_file = std.mem.eql(u8, meta.split_wh_we, "true");
+    if (!split_file and !std.mem.eql(u8, meta.split_wh_we, "false")) return error.BadDFlyShard;
+    const quant = std.meta.stringToEnum(QuantW8A16, meta.quant_w8a16) orelse return error.BadDFlyShard;
+    if (meta.w8a16_group_size) |text| {
+        const group = std.fmt.parseUnsigned(u32, text, 10) catch return error.BadDFlyShard;
+        if (quant != .none and group != quant.groupSize()) return error.BadDFlyShard;
+    }
+    return .{ .split = split_file, .quant = quant };
+}
+
+test "prebatch default comes from the validated rank shard header" {
+    const prefix = "{\"__metadata__\":{\"model\":\"DFly2-B6\",\"tp_rank\":\"1\",\"tp_size\":\"2\",\"split_wh_we\":";
+    const split = prefix ++ "\"true\"}}";
+    try std.testing.expect((try shardLayout(std.testing.allocator, split, 1)).split);
+    try std.testing.expect(!(try shardLayout(std.testing.allocator, prefix ++ "\"false\"}}", 1)).split);
+    try std.testing.expectError(error.BadDFlyShard, shardLayout(std.testing.allocator, split, 0));
+    try std.testing.expectError(error.BadDFlyShard, shardLayout(std.testing.allocator, prefix ++ "\"1\"}}", 1));
+}
+
+test "DFly shard metadata selects the BF16 or W8A16 dense tensors in each scope" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    const filename = try std.fs.path.join(a, &.{ path, "rank0.safetensors" });
+    defer a.free(filename);
+    const prefix =
+        \\{"__metadata__":{"model":"DFly2-B6","tp_rank":"0","tp_size":"2","split_wh_we":"false",
+    ;
+    const entries =
+        \\},"a.weight":{"dtype":"BF16","shape":[1,10240],"data_offsets":[0,20480]},
+        \\"a.qweight":{"dtype":"I8","shape":[1,10240],"data_offsets":[20480,30720]},
+        \\"a.scale":{"dtype":"F32","shape":[1,80],"data_offsets":[30720,31040]}}
+    ;
+    inline for (.{ QuantW8A16.none, QuantW8A16.hc_g128, QuantW8A16.all_g128 }) |mode| {
+        const header = prefix ++ "\"quant_w8a16\":\"" ++ @tagName(mode) ++ "\"" ++ entries;
+        var file: [8 + header.len + 31040]u8 = @splat(0);
+        std.mem.writeInt(u64, file[0..8], header.len, .little);
+        @memcpy(file[8..][0..header.len], header);
+        try tmp.dir.writeFile(io, .{ .sub_path = "rank0.safetensors", .data = &file });
+        var shard_file = try DFlyShard.open(a, io, filename, 0);
+        defer shard_file.file.close(io);
+        try std.testing.expectEqual(mode, shard_file.quant_w8a16);
+        var loader = DFlyLoader.init(&shard_file, null, null, &.{}, false);
+        loader.prefix = "";
+        const correction = try loader.dense("a", 1, 10240);
+        try std.testing.expectEqual(mode != .none, correction == .w8a16);
+        loader.split_file = true;
+        loader.prebatch = true;
+        try std.testing.expectEqual(correction, try loader.correctionAttentionInput("a", 1));
+        loader.quant = mode.backbone();
+        const layer = try loader.dense("a", 1, 10240);
+        try std.testing.expectEqual(mode == .all_g128, layer == .w8a16);
+    }
+    try std.testing.expectError(error.BadDFlyShard, shardLayout(a, prefix ++ "\"quant_w8a16\":\"hc_g128\",\"w8a16_group_size\":\"32\"}}", 0));
+    try std.testing.expectError(error.BadDFlyShard, shardLayout(a, prefix ++ "\"quant_w8a16\":\"all_g64\"}}", 0));
+}
+
+test "prebatched embedding matrix offsets preserve per-row and grouped scales" {
+    for ([_]QuantW8A16{ .hc_row, .all_row, .hc_g32, .all_g32, .hc_g128, .all_g128 }, [_]usize{ 0, 0, 32, 32, 128, 128 }) |mode, group| {
+        try std.testing.expectEqual(group, mode.groupSize());
+        const w: DenseWeight = .{ .w8a16 = .{ .qweight = 80, .scale = 16, .group_size = mode.groupSize() } };
+        const e = w.embeddingHalf(3, 5120).w8a16;
+        try std.testing.expectEqual(80 + 3 * 5120, e.qweight);
+        try std.testing.expectEqual(16 + (if (group == 0) 0 else 4 * 3 * 5120 / group), e.scale);
+    }
+    const w: DenseWeight = .{ .bf16 = 80 };
+    try std.testing.expectEqual(80 + 3 * 5120 * 2, w.embeddingHalf(3, 5120).bf16);
+}
+
+pub fn checkDFly(gpa: std.mem.Allocator, io: std.Io, path: []const u8, rank: u32) !void {
+    var shard = try DFlyShard.open(gpa, io, path, rank);
+    defer shard.file.close(io);
+    _ = try loadDFly(&shard, null, null, false);
+}
+
+pub fn loadDFly(shard: *const DFlyShard, owner: ?*Weights, d: ?*const cuda.Driver, prebatch: bool) !DFlyWeights {
+    const staging = try std.heap.page_allocator.alloc(u8, if (owner != null) 8 << 20 else 0);
+    defer std.heap.page_allocator.free(staging);
+    const l = DFlyLoader.init(shard, owner, d, staging, prebatch);
+    var w: DFlyWeights = undefined;
+    w.prebatch = prebatch;
+    for (&w.layers, 0..) |*layer, j| {
+        var buf: [64]u8 = undefined;
+        var p = l;
+        p.quant = l.quant.backbone();
+        p.prefix = try std.fmt.bufPrint(&buf, "model.layers.{d}.", .{j});
+        var abuf: [64]u8 = undefined;
+        var a = p;
+        a.prefix = try std.fmt.bufPrint(&abuf, "{s}attn.", .{p.prefix});
+        layer.* = .{
+            .attn = try a.attention(false),
+            .attn_norm = try p.tensor("attn_norm.weight", .bf16, &.{5120}),
+            .ffn_norm = try p.tensor("ffn_norm.weight", .bf16, &.{5120}),
+            .hc_attn = try p.mix("hc_attn"),
+            .hc_ffn = try p.mix("hc_ffn"),
+            .router = try p.tensor("ffn.gate.weight", .bf16, &.{ 128, 5120 }),
+            .bias = try p.tensor("ffn.gate.bias", .f32, &.{128}),
+            .bias_vl = try p.tensor("ffn.gate.bias_vl", .f32, &.{128}),
+            .shared_expert = try p.sharedExpert(),
+            .experts = .{
+                .gu_codes = try p.tensor("ffn.experts.gate_up.weight", .u8, &.{ 128, 1152, 20, 256 }),
+                .gu_scales = try p.tensor("ffn.experts.gate_up.scale", .u8, &.{ 128, 1152, 20, 16 }),
+                .down_codes = try p.tensor("ffn.experts.down.weight", .u8, &.{ 128, 5120, 576 }),
+                .down_scales = try p.tensor("ffn.experts.down.scale", .u8, &.{ 128, 5120, 36 }),
+            },
+        };
+    }
+    w.final_norm = try l.tensor("final_norm.weight", .bf16, &.{5120});
+    w.enorm = try l.tensor("mtp_fusion.enorm.weight", .bf16, &.{5120});
+    w.hnorm = try l.tensor("mtp_fusion.hnorm.weight", .bf16, &.{5120});
+    w.fusion_gate = try l.tensor("mtp_fusion.gate", .bf16, &.{5120});
+    w.fusion_proj = try l.tensor("mtp_fusion.eh_proj.weight", .bf16, &.{ 5120, 10240 });
+    var p = l;
+    p.prefix = "model.hidden_correction.";
+    w.hidden_norm = try p.tensor("hidden_norm.weight", .bf16, &.{5120});
+    w.embed_norm = try p.tensor("embed_norm.weight", .bf16, &.{5120});
+    w.gate_proj = try p.projection("gate_proj", 2560);
+    w.up_proj = try p.projection("up_proj", 2560);
+    w.down_proj = try p.dense("down_proj", 5120, 2560);
+    p.prefix = "model.hidden_correction.attention.";
+    w.attention = try p.attention(true);
+    w.block_gate = try p.projectionPlane("block_gate.weight", "block_gate.weight.wh", "block_gate.weight.we", .bf16, 32, 5120);
+    w.block_gate_bias = try p.tensor("block_gate_bias", .f32, &.{ 32, 16 });
+    w.block_rel_bias = try p.tensor("block_rel_bias", .f32, &.{ 32, 16 });
+    w.block_sink = try p.tensor("block_sink", .f32, &.{32});
+    return w;
+}
+
+fn stageProjection(dst: []u8, halves: [2][]const u8, first: usize, count: usize, half_bytes: usize, src_stride: usize, split: bool) void {
+    for (halves, 0..) |src, half| {
+        for (0..count) |i| {
+            const at = if (split) half * count + i else 2 * i + half;
+            @memcpy(dst[at * half_bytes ..][0..half_bytes], src[(first + i) * src_stride ..][0..half_bytes]);
+        }
+    }
+}
+
+test "correction shards split and interleave across staging chunk boundaries" {
+    const fused = "aAbBcC";
+    const halves: [2][]const u8 = .{ "abc", "ABC" };
+    var dst: [4]u8 = undefined;
+    for ([_]bool{ false, true }) |split| {
+        stageProjection(&dst, .{ fused, fused[1..] }, 1, 2, 1, 2, split);
+        try std.testing.expectEqualStrings(if (split) "bcBC" else "bBcC", &dst);
+        stageProjection(&dst, halves, 1, 2, 1, 1, split);
+        try std.testing.expectEqualStrings(if (split) "bcBC" else "bBcC", &dst);
+    }
+}

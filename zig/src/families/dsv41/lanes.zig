@@ -17,6 +17,7 @@ const std = @import("std");
 const lanes = @import("lanes");
 const model = @import("model.zig");
 const round = @import("round.zig");
+const dfly2 = @import("dfly2.zig");
 const draft = @import("draft.zig");
 const sampling = @import("sampling.zig");
 const link = @import("link.zig");
@@ -94,7 +95,7 @@ pub var logits_sha = false;
 pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, rank_wire = 10, fill_resume = 12 };
 
 comptime {
-    std.debug.assert(@intFromEnum(Kind.rank_wire) == @import("rank_wire.zig").lanes_kind);
+    std.debug.assert(@backingInt(Kind.rank_wire) == @import("rank_wire.zig").lanes_kind);
 }
 
 /// A frame being written.
@@ -469,6 +470,8 @@ const Lane = struct {
     // the core considers first) would hide it. Resume that proposer when the
     // window is consumed, the stream is cancelled, or its prompt is replaced.
     deferred_copy: ?lanes.proposer.Proposer = null,
+    prompt_hash: u64 = 0,
+    raw_probs: [dfly2.steps_max]f32 = undefined,
 
     fn resumeCopy(l: *Lane, s: *lanes.Stream) void {
         if (l.deferred_copy) |copy| {
@@ -556,11 +559,15 @@ pub const Lanes = struct {
             break :blk .{};
         };
         // the round costs by rows: ROUND_MS[min(rows, len) - 1] (the served table, or TF_DS_ROUND_MS)
-        const t = m.draft_costs.verify;
-        // DSpark emits all proposals in one pass. When calibrated, charge it once
-        // for a drafted window; shared costs stay verify-only for the live timer.
-        const pass_ms = if (m.drafting()) m.draft_costs.pass_ms orelse 0 else 0;
-        for (&ln.wc, 0..) |*c, i| c.* = .{ .width = @intCast(i + 1), .ms = t[@min(i, t.len - 1)] + (if (i > 0) pass_ms else 0) };
+        const t = if (m.dfly != null) m.round_ms else m.draft_costs.verify;
+        if (m.dfly != null) {
+            for (&ln.wc, 0..) |*c, i| c.* = .{ .width = @intCast(i + 1), .ms = lanes.depth.windowBase(t[@min(i, t.len - 1)], i, m.draft_fixed_ms) };
+        } else {
+            // DSpark emits all proposals in one pass. When calibrated, charge it once
+            // for a drafted window; shared costs stay verify-only for the live timer.
+            const pass_ms = if (m.drafting()) m.draft_costs.pass_ms orelse 0 else 0;
+            for (&ln.wc, 0..) |*c, i| c.* = .{ .width = @intCast(i + 1), .ms = t[@min(i, t.len - 1)] + (if (i > 0) pass_ms else 0) };
+        }
         for (&ln.sc, 0..) |*c, i| c.* = .{ .width = @intCast(i + 1), .ms = t[@min(i, t.len - 1)] };
         return ln;
     }
@@ -599,7 +606,20 @@ pub const Lanes = struct {
         break :blk v;
     };
     pub fn backend(self: *Lanes) be.Backend {
-        return .{ .ptr = self, .vtable = if (self.suffix_fill.rows != 0) &fill_vtable else &base_vtable };
+        if (self.suffix_fill.rows != 0) return .{ .ptr = self, .vtable = &fill_vtable };
+        if (self.m.dfly != null and self.m.dfly.?.early_exit.enabled()) return .{ .ptr = self, .vtable = &short_drafts };
+        return .{ .ptr = self, .vtable = &base_vtable };
+    }
+
+    const short_drafts = blk: {
+        var vt = base_vtable;
+        vt.tree = heldCount;
+        break :blk vt;
+    };
+
+    fn heldCount(ptr: *anyopaque, s: *lanes.Stream, _: std.mem.Allocator) anyerror!?lanes.stream.Held {
+        const l = of(ptr).streams.getPtr(s) orelse return error.UnknownStream;
+        return .{ .count = @intCast(l.nheld) };
     }
 
     /// The facts the round loop reads: windows of the pending row and up to the drafter's block, several streams'
@@ -612,10 +632,10 @@ pub const Lanes = struct {
             .mtp = drafting,
             .speculate = drafting,
             .speculate_early = false,
-            .drafts = if (self.m.dr) |dr| @intCast(dr.n) else 1,
+            .drafts = if (self.m.dfly != null) dfly2.steps_max else if (self.m.dr) |dr| @intCast(dr.n) else 1,
             .window_costs = self.wc[0..],
-            .mtp_step_ms = if (self.m.draft_costs.pass_ms != null) 0 else draft.draft_ms,
-            .solo_head_overhead_ms = if (drafting) self.m.draft_costs.pass_ms orelse (if (self.solo_overhead) draft.draft_ms else null) else null,
+            .mtp_step_ms = if (self.m.dfly != null) self.m.draft_ms else if (self.m.draft_costs.pass_ms != null) 0 else draft.draft_ms,
+            .solo_head_overhead_ms = if (drafting) (if (self.m.dfly != null) (if (self.solo_overhead) self.m.draft_fixed_ms + dfly2.steps_max * self.m.draft_ms else null) else self.m.draft_costs.pass_ms orelse (if (self.solo_overhead) draft.draft_ms else null)) else null,
             .draft_cal = self.draft_cal,
             .cal_log = self.cal_log,
             .copy_proposals = !(drafting and self.no_copies), // opt-in: the draft head proposes; the Python engine makes no copies either
@@ -624,7 +644,7 @@ pub const Lanes = struct {
             .batch_rows = @intCast(self.m.eng.round_rows),
             .max_streams = @intCast(self.m.streams),
             .shared_costs = self.sc[0..self.m.eng.round_rows],
-            .draft_probabilities = drafting,
+            .draft_probabilities = self.m.dr != null or (self.m.dfly != null and self.m.dfly.?.confidence),
             .draft_streams = drafting,
         };
     }
@@ -1034,6 +1054,9 @@ pub const Lanes = struct {
         // the rows this stream writes are no other kept state's
         if (parted == null) self.staleOver(if (kept != null and !moved) base + kept.?.at else base, base + size, kept);
         try self.streams.put(gpa, s, .{ .slot = slot, .base = base, .end = base + size, .id = if (parted) |pp| pp.id else 0, .part = if (parted) |pp| pp.part else 0, .gen = if (parted) |pp| pp.gen else 0 });
+        if (m.dfly) |*dr| if (dr.calibration_log != null) {
+            self.streams.getPtr(s).?.prompt_hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(ids));
+        };
         self.used[slot] = true;
         errdefer {
             _ = self.streams.remove(s);
@@ -1109,19 +1132,17 @@ pub const Lanes = struct {
         const replay = len -| m.cfg.window;
         var start: usize = 0;
         if (kept) |sn| {
+            const from = if (parted != null) base else sn.base; // the sharded planner already transferred the rows
             if (try self.begin(.snap_restore)) {
                 try self.wire.int(gpa, u64, sn.id);
                 try self.wire.int(gpa, u32, @intCast(slot));
-                try self.wire.int(gpa, u64, if (parted != null) base else sn.base); // (TF_DS_KV_SHARD: the plan's transfer ran)
+                try self.wire.int(gpa, u64, from);
                 try self.wire.int(gpa, u64, base);
                 try self.wire.int(gpa, u64, sn.at);
                 try self.flush();
             }
-            if (base != sn.base and parted == null) {
-                if (self.spill) |t| t.bump(base, base + sn.at);
-                try m.copyExtent(sn.base, base, sn.at);
-            }
-            try m.snapCopy(slot, sn.buf.ptr, false);
+            if (from != base) if (self.spill) |t| t.bump(base, base + sn.at);
+            try m.restoreSnapshot(slot, sn.buf.ptr, from, base, sn.at);
             start = sn.at;
             s.cached = @intCast(sn.at);
         }
@@ -1176,8 +1197,6 @@ pub const Lanes = struct {
         if (self.spill) |t| for (wins[0..windows.len]) |w| t.bump(w.base + w.start, w.base + w.start + w.ids.len);
         const rows = try self.built.build(gpa, &self.seqs, wins[0..physical]);
         const logical_rows = if (physical == windows.len) rows.ids.len else self.built.wins[windows.len].row;
-        try m.verify(rows, self.built.absorb[0..physical]);
-        const t2 = m.now();
         // every row greedy: the device's argmax (R tokens back); else the logits for the host's draws
         var greedy = true;
         for (windows) |w| {
@@ -1185,8 +1204,9 @@ pub const Lanes = struct {
                 greedy = false;
             };
         }
-        const tokens: []const u32 = if (greedy) try m.roundArgmax(logical_rows) else &.{};
-        const logits: []const f32 = if (greedy) &.{} else try m.roundLogits(logical_rows);
+        try m.verifyReadbackRows(rows, self.built.absorb[0..physical], if (greedy) .tokens else .logits, logical_rows);
+        const tokens: []const u32 = if (greedy) m.amax_host.slice(u32)[0..logical_rows] else &.{};
+        const logits: []const f32 = if (greedy) &.{} else m.logits;
         if (m.ringFailed()) return error.RingFailed; // (robustness: a graph's collect gave up on a dead peer's flags)
         const t3 = m.now();
         defer if (self.prof) |*p| {
@@ -1194,7 +1214,7 @@ pub const Lanes = struct {
             p.enqueue += m.t_enqueue;
             p.forward += m.t_forward;
             p.absorb += m.t_absorb;
-            p.logits += t3 - t2;
+            p.logits += m.t_readback;
             p.sample += m.now() - t3;
             p.rounds += 1;
             p.rows += logical_rows;
@@ -1209,6 +1229,21 @@ pub const Lanes = struct {
             l.nheld = 0;
             l.suffix_count = 0;
         }
+        if (m.dfly) |*dr| if (dr.calibration_log) |*log| {
+            log.rounds += 1;
+            for (windows, out) |w, o| {
+                if (w.held == 0) continue;
+                const l = self.streams.getPtr(w.stream).?;
+                var buf: [1024]u8 = undefined;
+                const bytes = try dfly2.CalibrationLog.decisions(&buf, log.rounds, l.prompt_hash, l.raw_probs[0..w.held], o.drafts[0..w.held], o.sampled[0..w.held]);
+                log.write(bytes) catch |err| {
+                    std.log.err("DFly2 calibration write failed ({s}); logging stopped", .{@errorName(err)});
+                    log.close();
+                    dr.calibration_log = null;
+                    break;
+                };
+            }
+        };
     }
 
     /// verifyFn's windows as both ranks build them (each stream's Lane: slot, extent, part, generation; its pending
@@ -1249,8 +1284,8 @@ pub const Lanes = struct {
         const self = of(ptr);
         const m = self.m;
         const gpa = self.gpa;
-        if (m.dr == null) return error.NoDraftHead;
-        const block = m.dr.?.n;
+        if (!m.drafting()) return error.NoDraftHead;
+        const block = if (m.dfly != null) dfly2.steps_max else m.dr.?.n;
         var tokens: [max_streams]i64 = undefined;
         var q0: [max_streams]i64 = undefined;
         var slots: [max_streams]i64 = undefined;
@@ -1267,6 +1302,7 @@ pub const Lanes = struct {
             if (n == max_streams) return error.TooManyStreams;
             if (r.position != r.stream.cache_len + 1) return error.PositionMismatch;
             const token: u32 = if (r.rows == null) self.value(r.first orelse return error.NoFirstToken) else (if (r.follow.len > 0) r.follow[r.follow.len - 1] else return error.NoFollowToken);
+            if (m.dfly) |*dr| dr.target.base[l.slot] = l.base;
             tokens[n] = token;
             q0[n] = @intCast(r.position - 1);
             slots[n] = @intCast(l.slot);
@@ -1276,9 +1312,18 @@ pub const Lanes = struct {
             n += 1;
         }
         if (n == 0) return;
+        if (m.dfly) |*dr| if (n >= 3 and requests[0].rows != null and steps > dr.max_steps_x4) {
+            steps = dr.max_steps_x4;
+            for (depths[0..n]) |*d| d.* = @min(d.*, steps);
+        };
+        // The initial prefill path publishes the requested depth unconditionally.
+        // Later rounds consult heldCount, so only those may publish a shorter prefix.
+        const dynamic = m.dfly != null and m.dfly.?.early_exit.enabled();
+        const allow_exit = dynamic and requests[0].rows != null;
         if (try self.begin(.pass)) {
             try self.wire.int(gpa, u32, @intCast(n));
             try self.wire.int(gpa, u32, @intCast(steps));
+            if (dynamic) try self.wire.int(gpa, u8, @intFromBool(allow_exit));
             for (0..n) |i| {
                 try self.wire.int(gpa, i64, tokens[i]);
                 try self.wire.int(gpa, i64, q0[i]);
@@ -1287,17 +1332,20 @@ pub const Lanes = struct {
             try self.flush();
         }
         const t0 = m.now();
-        try m.pass(tokens[0..n], q0[0..n], slots[0..n], steps);
+        try m.pass(tokens[0..n], q0[0..n], slots[0..n], steps, allow_exit);
         if (self.prof) |*p| {
             p.pass += m.now() - t0;
             p.passes += 1;
             p.pass_streams += n;
         }
-        const d = &m.dr.?;
-        for (asked[0..n], depths[0..n], 0..) |l, k, i| {
+        for (asked[0..n], depths[0..n], 0..) |l, requested, i| {
+            const k = if (m.dfly) |*dr| @min(requested, dr.counts[i]) else requested;
+            if (m.dfly) |*dr| if (dr.calibration_log != null) {
+                @memcpy(l.raw_probs[0..k], dr.raw_probs[i][0..k]);
+            };
             for (0..k) |j| {
-                l.held[j] = @intCast(d.drafts[i][j]);
-                l.confs[j] = d.confs[i][j];
+                l.held[j] = @intCast(if (m.dfly) |*d| d.drafts[i][j] else m.dr.?.drafts[i][j]);
+                l.confs[j] = if (m.dfly) |*d| d.confs[i][j] else m.dr.?.confs[i][j];
             }
             l.nheld = k;
         }
@@ -1308,6 +1356,7 @@ pub const Lanes = struct {
     /// the earlier drafts survived, and the prefix survivals' sum is the expected kept drafts; draft.chooseK).
     fn probabilitiesFn(ptr: *anyopaque, s: *lanes.Stream, out: []f64) anyerror!bool {
         const self = of(ptr);
+        if (self.m.dfly) |*d| if (!d.confidence) return false;
         const l = self.streams.getPtr(s) orelse return false;
         if (out.len > l.nheld + l.suffix_count) return false;
         if (self.fix_k) |k| {
@@ -1315,7 +1364,13 @@ pub const Lanes = struct {
             return true;
         }
         const head = @min(out.len, l.nheld);
-        survivals(l.confs[0..head], out[0..head]);
+        if (self.m.dfly != null) {
+            var s_acc: f64 = 1;
+            for (l.confs[0..head], out[0..head]) |p, *o| {
+                s_acc *= p;
+                o.* = s_acc;
+            }
+        } else survivals(l.confs[0..head], out[0..head]);
         // The planner's copy prior for each historical successor, conditional
         // on the whole preceding chain landing. Preserve the actual head odds.
         var survival: f64 = if (head == 0) 1 else out[head - 1];
@@ -1336,7 +1391,10 @@ pub const Lanes = struct {
         const context = s.context.items;
         if (context.len == 0 or context[context.len - 1] != s.pending.?) return null;
         const tail = self.suffix_fill.tail(context, trunk, @intCast(@max(0, s.draftRoom())));
-        if (tail.len == 0) return null;
+        if (tail.len == 0) {
+            if (self.m.dfly != null and self.m.dfly.?.early_exit.enabled()) return .{ .count = @intCast(l.nheld) };
+            return null;
+        }
         const tokens = try std.mem.concat(gpa, u32, &.{ trunk, tail });
         l.suffix_count = tail.len;
         if (tokens.len >= window_rows and s.proposer != null) {
@@ -1507,6 +1565,7 @@ pub const Lanes = struct {
         errdefer self.gpa.destroy(sn);
         sn.* = .{ .id = self.next_snap, .at = at, .base = base, .end = base + (if (roomy != null) want else at), .buf = try cuda.DeviceBuffer.alloc(self.m.ctx.d, self.m.snapBytes()), .loading = true };
         errdefer sn.buf.free();
+        try self.m.initDiskSnap(sn.buf.ptr);
         try self.snaps.append(self.gpa, sn);
         self.next_snap += 1;
         return .{ .saved = sn, .id = sn.id, .base = base, .buf = sn.buf.ptr };
@@ -1530,6 +1589,7 @@ pub const Lanes = struct {
         errdefer self.gpa.destroy(sn);
         sn.* = .{ .id = id, .at = at, .base = r.base, .end = r.base + r.size, .part = part, .buf = try cuda.DeviceBuffer.alloc(self.m.ctx.d, self.m.snapBytes()), .loading = true };
         errdefer sn.buf.free();
+        try self.m.initDiskSnap(sn.buf.ptr);
         try self.snaps.append(self.gpa, sn);
         self.next_snap += 1;
         return .{ .saved = sn, .id = sn.id, .base = sn.base, .buf = sn.buf.ptr, .gen = gen, .size = r.size };
@@ -1748,7 +1808,9 @@ const FollowKept = struct {
         const f = of(p);
         if (f.kept.contains(id) or f.loading.contains(id)) return error.SnapshotExists;
         try f.loading.ensureUnusedCapacity(f.gpa, 1);
-        const b = try cuda.DeviceBuffer.alloc(f.m.ctx.d, f.m.snapBytes());
+        var b = try cuda.DeviceBuffer.alloc(f.m.ctx.d, f.m.snapBytes());
+        errdefer b.free();
+        try f.m.initDiskSnap(b.ptr);
         f.loading.putAssumeCapacity(id, b);
         return b.ptr;
     }
@@ -1799,6 +1861,7 @@ pub fn PairFollowerOf(comptime SF: type) type {
         wf: rank_wire.Follower,
         spill: ?*SF,
         kv: ?*kv_lanes.Follower,
+        dfly_target: ?*dfly2.Target = null,
 
         /// `fx`: this rank's full fingerprint (native.rankExchange; the spill side's own when it has one).
         pub fn create(gpa: std.mem.Allocator, rank: u16, fx: fingerprint.Exchange, spill: ?*SF, kv: ?*kv_lanes.Follower) !*Self {
@@ -1910,7 +1973,15 @@ pub fn PairFollowerOf(comptime SF: type) type {
             return (try p.kf()).shardXfer(h, m);
         }
         pub fn shardFinish(p: *Self, h: H, m: rank_wire.ShardFinish) !void {
-            return (try p.kf()).shardFinish(h, m);
+            const kv = try p.kf();
+            try kv.shardFinish(h, m);
+            const target = p.dfly_target orelse return;
+            if (!m.ok) return;
+            const planner = &kv.planner.?;
+            const live = planner.lives.items[planner.liveIndex(m.stream) orelse return error.UnknownStream];
+            if (live.slot == parts.no_slot) return;
+            if (live.slot >= target.slots) return error.BadSlot;
+            target.base[live.slot] = live.base;
         }
     };
 }
@@ -2013,6 +2084,9 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
     const pair_fx: ?fingerprint.Exchange = fx orelse if (spill) |sd| sd.wf.fx else if (kvf) |k| k.exchange() else null;
     const pf: ?*PairFollower = if (pair_fx) |x| try PairFollower.create(gpa, @intCast(m.rank), x, spill, kvf) else null;
     defer if (pf) |p| gpa.destroy(p);
+    if (pf) |p| if (m.dfly) |*dr| {
+        p.dfly_target = &dr.target;
+    };
     while (true) {
         // with spill writes or restores pending, they progress while rank 0 sends nothing (2 ms polls)
         if (spill) |sd| while (sd.busy() and !try peer.readable(2 * std.time.ns_per_ms)) sd.service(std.time.ns_per_ms);
@@ -2108,6 +2182,7 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
             .pass => {
                 const n = try r.int(u32);
                 const steps = try r.int(u32);
+                const allow_exit = m.dfly != null and m.dfly.?.early_exit.enabled() and try r.int(u8) != 0;
                 if (n == 0 or n > max_streams) return error.BadFrame;
                 var tokens: [max_streams]i64 = undefined;
                 var q0: [max_streams]i64 = undefined;
@@ -2117,7 +2192,7 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
                     q0[i] = try r.int(i64);
                     slots[i] = try r.int(i64);
                 }
-                m.pass(tokens[0..n], q0[0..n], slots[0..n], steps) catch |err| try roundRefused(err);
+                m.pass(tokens[0..n], q0[0..n], slots[0..n], steps, allow_exit) catch |err| try roundRefused(err);
             },
             .fill_images => {
                 const count = try r.int(u32);
@@ -2160,11 +2235,8 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
                 const to: usize = @intCast(try r.int(u64));
                 const at: usize = @intCast(try r.int(u64));
                 const b = kept.get(id) orelse return error.UnknownSnapshot; // rank 0 restores only states both ranks keep
-                if (from != to) {
-                    if (spill) |sd| sd.bump(to, to + at);
-                    m.copyExtent(from, to, at) catch |err| refused(err);
-                }
-                m.snapCopy(s, b.ptr, false) catch |err| refused(err);
+                if (from != to) if (spill) |sd| sd.bump(to, to + at);
+                m.restoreSnapshot(s, b.ptr, from, to, at) catch |err| refused(err);
             },
             .snap_drop => {
                 const id = try r.int(u64);
@@ -2351,8 +2423,8 @@ test "a restore's destination is held back from placement, never a victim and ne
     loading.restored = true;
     try std.testing.expect(ln.usable(&loading, 8 * c));
     // with the tier off nothing spill-related runs: the frame kinds before it keep their values
-    try std.testing.expectEqual(@as(u8, 9), @intFromEnum(Kind.done));
-    try std.testing.expectEqual(@as(u8, 10), @intFromEnum(Kind.rank_wire));
+    try std.testing.expectEqual(@as(u8, 9), @backingInt(Kind.done));
+    try std.testing.expectEqual(@as(u8, 10), @backingInt(Kind.rank_wire));
     try std.testing.expect(std.enums.fromInt(Kind, 11) == null); // (round 2's spill notes are rank_wire ops now)
     try std.testing.expect(ln.spill == null);
 }
@@ -2559,6 +2631,8 @@ test "TF_DS_KV_SHARD lanes: a round's windows reach the follower with part and g
     const gpa = std.testing.allocator;
     var m: Model = undefined;
     m.dr = null;
+    m.dfly = null;
+    m.dfly = null;
     var ln = testLanes(&m);
     defer ln.snaps.deinit(gpa);
     defer ln.streams.deinit(gpa);
@@ -2824,6 +2898,80 @@ test "spill + shard: one rank_wire Follower serves both sides over loopback (agr
     try std.testing.expectEqualSlices(u8, &k.planner.digest(), &peer.digest);
 }
 
+test "DFly2 follower keeps the restored anchor at its destination and follows committed shard moves" {
+    const gpa = std.testing.allocator;
+    const c = model.chunk_rows;
+    const cfg: parts.Config = .{ .cap = 64 * c, .parts = 2, .carry_bytes = 720 };
+    const slot = 1;
+    const stream = 17;
+    const restored = 2 * c;
+    const moved = cfg.partRows();
+
+    // Use host memory for the CUDA snapshot copies and position readback.
+    const Host = struct {
+        fn copy(dst: u64, src: u64, len: usize, _: cuda.abi.Stream) callconv(.c) cuda.abi.Result {
+            @memcpy(@as([*]u8, @ptrFromInt(dst))[0..len], @as([*]const u8, @ptrFromInt(src))[0..len]);
+            return cuda.abi.success;
+        }
+        fn read(dst: ?*anyopaque, src: u64, len: usize, s: cuda.abi.Stream) callconv(.c) cuda.abi.Result {
+            return copy(@intFromPtr(dst), src, len, s);
+        }
+        fn sync(_: cuda.abi.Stream) callconv(.c) cuda.abi.Result {
+            return cuda.abi.success;
+        }
+    };
+    var driver: cuda.Driver = undefined;
+    driver.api.cuMemcpyDtoDAsync_v2 = Host.copy;
+    driver.api.cuMemcpyDtoHAsync_v2 = Host.read;
+    driver.api.cuStreamSynchronize = Host.sync;
+    const ctx: cuda.Context = .{ .d = &driver, .device = 0, .handle = null };
+    var m: Model = undefined;
+    m.ctx = &ctx;
+    m.stream = .{ .d = &driver, .handle = null };
+    m.cfg.window = 128;
+    m.cfg.head_dim = 512;
+    m.cfg.layers = 0;
+    m.eng.c = &m.cfg;
+    m.eng.w = &m.w;
+    m.w.layers = &.{};
+    m.rings = &.{};
+    m.caches = .{ .cap = cfg.cap };
+    m.dfly = @as(dfly2.Drafter, undefined);
+    var data: [2 * dfly2.snapshot_bytes]u8 = @splat(0);
+    var snap: [dfly2.snapshot_bytes + 8]u8 = @splat(0x2a);
+    std.mem.writeInt(i64, snap[dfly2.snapshot_bytes..], c - 1, .little);
+    const target = &m.dfly.?.target;
+    target.* = .{ .data = @intFromPtr(&data), .slots = 2, .previous = 0 };
+    try std.testing.expectError(error.ExtentOutOfPool, m.restoreSnapshot(slot, @intFromPtr(&snap), 0, cfg.cap, c));
+    try std.testing.expectEqual(0, target.base[slot]);
+    try std.testing.expectEqual(-1, target.pos[slot]);
+    try m.restoreSnapshot(slot, @intFromPtr(&snap), 0, restored, c);
+    try std.testing.expectEqual(restored, target.base[slot]);
+    try std.testing.expectEqual(c - 1, target.pos[slot]);
+    try std.testing.expectEqualSlices(u8, snap[0..dfly2.snapshot_bytes], data[dfly2.snapshot_bytes..]);
+
+    var dev: kv_lanes.FakeDev = .{ .gpa = gpa };
+    defer dev.deinit();
+    const kv = try kv_lanes.Follower.init(gpa, 1, cfg, .{ .twins = false }, dev.dev());
+    defer kv.deinit();
+    const pf = try PairFollower.create(gpa, 1, kv.exchange(), null, kv);
+    defer gpa.destroy(pf);
+    pf.dfly_target = target;
+    const h: rank_wire.Head = .{ .op = .shard_set, .from = 0, .epoch = 1, .txn = 1, .seq = 2 };
+    try pf.shardSet(h, .{ .version = parts.layout_version, .parts = 2, .part_rows = cfg.partRows(), .owner_epoch = 1 });
+    const admit: parts.Op = .{ .admit = .{ .stream = stream, .slot = slot, .part = 0, .base = restored, .size = c, .gen = 1 } };
+    try pf.shardOps(h, .{ .owner_epoch = 2, .index = 0, .last = true, .ops = &.{admit} });
+    for ([_]bool{ false, true }) |ok| {
+        const move: parts.Op = .{ .move = .{ .stream = stream, .gen = 1, .src = restored, .src_part = 0, .dst = moved, .dst_part = 1, .size = c, .rows = c, .hold_gen = kv.planner.?.next_gen, .tick = 0 } };
+        try pf.shardOps(h, .{ .owner_epoch = 3, .index = 0, .last = true, .ops = &.{move} });
+        try std.testing.expectEqual(restored, target.base[slot]);
+        try pf.shardFinish(h, .{ .owner_epoch = 3, .stream = stream, .ok = ok });
+        try std.testing.expectEqual(if (ok) moved else restored, target.base[slot]);
+    }
+    try target.resolve(&m.eng, &m.rd, slot, c);
+    try std.testing.expectEqual(0, target.base[0]);
+}
+
 test "spill + shard: the composite fails closed for a side this rank does not run" {
     const gpa = std.testing.allocator;
     var dev: kv_lanes.FakeDev = .{ .gpa = gpa };
@@ -2856,7 +3004,7 @@ test "spill + shard: an owner-sharded reserve lands only on the follower planner
     const hold: kv_lanes.WireOp = .{ .hold = .{ .id = 77, .part = 1, .base = 40 * c, .size = 8 * c, .gen = gen } };
     try kf.shardOps(h, .{ .owner_epoch = 2, .index = 0, .last = true, .ops = &.{hold} });
     // a spill side not yet agreed (no store): what passes the hold check reaches it and is refused there
-    const shapes = [_]spill_tier_state.LayerShape{ .{ .ratio = 1, .kv = true, .idx = true } };
+    const shapes = [_]spill_tier_state.LayerShape{.{ .ratio = 1, .kv = true, .idx = true }};
     const raw = try spill_tier_state.StateLayout.init(&shapes, .{ .block_tokens = c, .window = 8, .ring_extra = 4, .raw_rows = 4, .head_dim = 64, .index_head_dim = 64 }, .owner_sharded);
     const layout = try raw.withParts(32 * c);
     const sf = try MiniSpill.create(gpa, std.testing.io, 1, miniFx(1), null, .{ .dev = .{}, .layout = layout, .gens = try spill_tier_state.Generations.init(gpa, cfg.cap, c), .settings = .{ .dir = "/nonexistent", .gib = 1 }, .max_tokens = @intCast(32 * c), .staging = &.{}, .events = &.{} });
@@ -2888,6 +3036,7 @@ test "a calibrated DSpark pass is charged once per drafted window" {
     m.world = 1;
     m.streams = 1;
     m.eng.round_rows = 16;
+    m.dfly = null;
     var dr: draft.Drafter = undefined;
     dr.n = 5;
     m.dr = dr;
@@ -2926,6 +3075,7 @@ test "a suffix proposal travels through the lane planner, keyed draws and prefix
     const a = std.testing.allocator;
     var m: Model = undefined;
     m.dr = null;
+    m.dfly = null;
     var ln = testLanes(&m);
     defer ln.streams.deinit(a);
     try std.testing.expect(ln.backend().vtable.tree == null);
@@ -3042,4 +3192,26 @@ test "graph padding stays within the bucket and extent and never absorbs synthet
     wins[1].end = 2048;
     wins[1].start = 1022;
     try std.testing.expect(graphPadding(wins[0..2], 16, 2048) == null);
+}
+
+test "r23b verify costs reach depth and price rejected tails in the shared allocator" {
+    const a = std.testing.allocator;
+    var m: Model = undefined;
+    m.world = 1;
+    m.dfly = @as(dfly2.Drafter, undefined);
+    m.draft_fixed_ms = 3.8;
+    for ([_][]const f64{ &draft.round_ms, &draft.r23_round_ms }, [_]u32{ 2, 1 }) |curve, expected| {
+        m.round_ms = curve;
+        const ln = Lanes.init(a, &m);
+        try std.testing.expectEqual(curve[0], ln.wc[0].ms);
+        try std.testing.expectEqual(curve[1] + 3.8, ln.wc[1].ms);
+        var costs = try lanes.allocate.extendCosts(a, &ln.sc, 16);
+        defer costs.deinit(a);
+        const counts = try lanes.allocate.allocate(a, &.{1}, &.{&.{ 0.7, 0.19 }}, &costs, 13, 16);
+        defer a.free(counts);
+        try std.testing.expectEqual(expected, counts[0]);
+    }
+    try std.testing.expectEqual(@as(f64, 21.5), draft.r23_round_ms[0]);
+    try std.testing.expectEqual(@as(f64, 39.3), draft.r23_round_ms[3]);
+    for (1..max_rows) |i| try std.testing.expect(draft.r23_round_ms[i] > draft.r23_round_ms[i - 1]);
 }

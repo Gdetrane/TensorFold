@@ -1437,19 +1437,34 @@ const Carry = struct {
 pub const Graphs = struct {
     gpa: std.mem.Allocator,
     lru: graph_cache.Lru(Key, Entry),
+    x4_opt: bool,
+    // One fixed, pinned source per Engram stretch across ALL graph keys.
+    // Model.verify joins the stream before the next round reuses these rows.
+    uploads: [2]?cuda.HostBuffer = .{ null, null },
+    profile_io: ?std.Io = null,
+    capture_ns: u64 = 0,
+    captures: u64 = 0,
 
     pub const Key = struct { rows: u32, bucket: u64, stretch: u32, mode: u8 = 0 }; // mode: the round's shard.Mode (auto's choice)
     const Entry = struct { exec: cuda.graph.Exec, start: Carry, end: Carry };
 
     pub fn init(gpa: std.mem.Allocator, cap: usize) Graphs {
-        return .{ .gpa = gpa, .lru = .init(cap) };
+        return .{ .gpa = gpa, .lru = .init(cap), .x4_opt = std.mem.eql(u8, getenv("TF_DS_X4_GRAPH_OPT") orelse "0", "1") };
     }
 
     pub fn deinit(g: *Graphs) void {
         var it = g.lru.valueIterator();
         while (it.next()) |en| en.exec.deinit();
         g.lru.deinit(g.gpa);
+        for (&g.uploads) |*buf| if (buf.*) |*b| b.free();
         g.* = undefined;
+    }
+
+    fn uploadRows(g: *Graphs, e: *const Engine, j: usize, width: usize, rows: usize) !?[]u16 {
+        if (!g.x4_opt) return null;
+        if (j >= g.uploads.len) return error.EngramShape;
+        if (g.uploads[j] == null) g.uploads[j] = try cuda.HostBuffer.alloc(e.d, e.round_rows * width * @sizeOf(u16));
+        return g.uploads[j].?.slice(u16)[0 .. rows * width];
     }
 
     /// The captured stretches.
@@ -1457,7 +1472,7 @@ pub const Graphs = struct {
         return g.lru.count();
     }
 
-    fn run(g: *Graphs, key: Key, e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, rings: []const u64, cy: *Carry, li: usize, end: usize) !void {
+    fn run(g: *Graphs, key: Key, e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, rings: []const u64, cy: *Carry, li: usize, end: usize, upload: ?[]const u16) !void {
         if (g.lru.get(key)) |en| {
             if (!std.meta.eql(en.start, cy.*)) return error.GraphStateMismatch;
             try en.exec.launchOn(e.s);
@@ -1468,8 +1483,9 @@ pub const Graphs = struct {
             return;
         }
         const start = cy.*;
+        const t0 = if (g.profile_io) |io| std.Io.Timestamp.now(io, .awake).nanoseconds else 0;
         try cuda.graph.beginCapture(e.s, .thread_local);
-        stretch(e, rd, ch, cs, rings, cy, li, end, null) catch |err| {
+        captureStretch(e, rd, ch, cs, rings, cy, li, end, upload) catch |err| {
             if (cuda.graph.endCapture(e.s)) |got| {
                 var x = got;
                 x.deinit();
@@ -1480,6 +1496,10 @@ pub const Graphs = struct {
         defer graph.deinit();
         var exec = try graph.instantiate();
         errdefer exec.deinit();
+        if (g.profile_io) |io| {
+            g.capture_ns += @intCast(std.Io.Timestamp.now(io, .awake).nanoseconds - t0);
+            g.captures += 1;
+        }
         // launched before it is kept: a failed launch frees it here and leaves no handle in the cache; a graph still
         // running when destroyed (this one if the put fails, or an evicted one) is freed when it completes
         try exec.launchOn(e.s);
@@ -1488,6 +1508,13 @@ pub const Graphs = struct {
             x.deinit();
             if (std.math.isPowerOfTwo(g.lru.evicted)) std.log.info("dsv41: CUDA graphs: {d} kept (the cap), {d} destroyed for newer ones so far; a count that keeps rising means TF_DS_GRAPH_CAP is below the working set", .{ g.lru.count(), g.lru.evicted });
         } else if (std.math.isPowerOfTwo(g.lru.count()) and g.lru.count() >= 64) std.log.info("dsv41: CUDA graphs: {d} kept", .{g.lru.count()});
+    }
+
+    fn captureStretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, rings: []const u64, cy: *Carry, li: usize, end: usize, upload: ?[]const u16) !void {
+        // The size belongs to this rows key. The host writes this stretch's
+        // pinned rows before replay, and the copy precedes every consuming kernel.
+        if (upload) |src| try prompt.upload(e, rd.e_in, src.ptr, std.mem.sliceAsBytes(src).len);
+        try stretch(e, rd, ch, cs, rings, cy, li, end, null);
     }
 };
 
@@ -1512,6 +1539,10 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
     const w = e.w;
     const R = rows.ids.len;
     if (R == 0 or R > e.round_rows or rows.pos.len != R) return error.BadRound;
+    // Normally verify has already joined the previous round. It may also
+    // have returned early after submitting a graph. Retire that round's
+    // reads of the pinned host rows before submitting any work for this one.
+    if (graphs) |g| if (g.uploads[0] != null) try e.s.synchronize();
     rd.r = R;
     if (e.tq) |t| if (t.trace) |tr| tr.begin(.round); // tfq3.Trace: a new pass
     // kernels.round_rows(): up to the round's bound its rows take the row-invariant decode kernels
@@ -1548,14 +1579,15 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
     while (li < w.layers.len) : (sn += 1) {
         var end = li + 1;
         while (end < w.layers.len and w.layers[end].engram_wkv == null) end += 1;
+        var upload: ?[]const u16 = null;
         if (w.layers[li].engram_wkv != null) {
             if (!ahead) try engramAhead(e, eh orelse return error.NoEngramTables, seq, rows, &ah);
             ahead = true;
-            try engramLand(e, rd, eh orelse return error.NoEngramTables, &ah, li);
+            upload = try engramLand(e, rd, eh orelse return error.NoEngramTables, &ah, li, graphs);
         }
         try rd.clock(e, Round.clock_wait);
         if (graphs) |g| {
-            try g.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = sn, .mode = @intFromEnum(rd.smode) }, e, rd, ch, cs, rings, &cy, li, end);
+            try g.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = sn, .mode = @backingInt(rd.smode) }, e, rd, ch, cs, rings, &cy, li, end, upload);
         } else try stretch(e, rd, ch, cs, rings, &cy, li, end, probe);
         try rd.clock(e, Round.clock_tail);
         if (!ahead) try engramAhead(e, eh orelse return error.NoEngramTables, seq, rows, &ah);
@@ -1736,7 +1768,7 @@ fn engramAhead(e: *const Engine, eh: *prompt.EngramHost, seq: []const i32, rows:
 /// Layer li's Engram rows of the round's rows (Engram.hashes of each row's stream's ids through the row, this rank's
 /// columns, the tables' FP8 rows decoded to bf16 as Engram._decode does) into rd.e_in: their reads landed (or made
 /// now), decoded, uploaded.
-fn engramLand(e: *const Engine, rd: *Round, eh: *prompt.EngramHost, ah: *const Ahead, li: usize) !void {
+fn engramLand(e: *const Engine, rd: *Round, eh: *prompt.EngramHost, ah: *const Ahead, li: usize, graphs: ?*Graphs) !?[]const u16 {
     const c = e.c;
     const j = std.mem.indexOfScalar(u16, c.engram_layers.slice(), @intCast(li)) orelse return error.NotAnEngramLayer;
     const tbl = eh.tables.layers.get(@intCast(li)) orelse return error.MissingEngramTable;
@@ -1750,15 +1782,18 @@ fn engramLand(e: *const Engine, rd: *Round, eh: *prompt.EngramHost, ah: *const A
     const t2 = stamp(eh);
     const w0 = f0 * tbl.row_w;
     const s0 = f0 * tbl.row_s;
-    for (0..m) |i| engram.decodeRow(eh.w[w0 + i * tbl.row_w ..][0..tbl.row_w], eh.s[s0 + i * tbl.row_s ..][0..tbl.row_s], eh.rows[w0 + i * tbl.row_w ..][0..tbl.row_w]);
+    const staged = if (graphs) |g| try g.uploadRows(e, j, k * tbl.row_w, ah.R) else null;
+    const dst = staged orelse eh.rows[w0..][0 .. m * tbl.row_w];
+    for (0..m) |i| engram.decodeRow(eh.w[w0 + i * tbl.row_w ..][0..tbl.row_w], eh.s[s0 + i * tbl.row_s ..][0..tbl.row_s], dst[i * tbl.row_w ..][0..tbl.row_w]);
     const t3 = stamp(eh);
-    try prompt.upload(e, rd.e_in, eh.rows[w0..].ptr, m * tbl.row_w * 2);
+    if (staged == null) try prompt.upload(e, rd.e_in, dst.ptr, m * tbl.row_w * 2);
     if (eh.io != null) {
         eh.t_read += t2 - t1;
         eh.t_decode += t3 - t2;
         eh.t_upload += stamp(eh) - t3;
         eh.calls += 1;
     }
+    return staged;
 }
 
 /// The host clock (ns) when the Engram host keeps time (0 when it does not).
@@ -1783,4 +1818,99 @@ fn getenv(name: [*:0]const u8) ?[]const u8 {
 fn notPorted(src: std.builtin.SourceLocation) error{NotPortedYet} {
     std.debug.print("{{\"not_ported\": \"{s}:{d}\"}}\n", .{ src.file, src.line });
     return error.NotPortedYet;
+}
+
+test "CUDA graph Engram uploads use fresh pinned bytes and positional glue on every replay" {
+    const path = getenv("TF_DS_TEST_OPS_FATBIN") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const image = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, a, .limited(8 << 20));
+    defer a.free(image);
+    var d = try cuda.Driver.open();
+    defer d.close();
+    var ctx = try cuda.Context.init(&d, 0);
+    defer ctx.deinit();
+    var stream = try cuda.Stream.init(&d, true);
+    defer stream.deinit();
+    var module = try cuda.Module.load(&d, image);
+    defer module.unload();
+    var ops: ops_mod.Ops = undefined;
+    ops.scatter = try module.function("tf_ds_scatter_rows_kernel");
+    var cfg: @import("config.zig").Config = undefined;
+    cfg.window = 128;
+    var e: Engine = undefined;
+    e.d = &d;
+    e.s = stream;
+    e.round_rows = 16;
+    e.c = &cfg;
+    e.kv = null;
+    var rd: Round = undefined;
+    var inputs = try cuda.DeviceBuffer.alloc(&d, 5 * max_rows * 8);
+    defer inputs.free();
+    rd.inputs = inputs.ptr;
+    var glue = try cuda.DeviceBuffer.alloc(&d, glue_n * max_rows * 8);
+    defer glue.free();
+    rd.glue = glue.ptr;
+
+    const width = 3072; // TP2: twelve 256-element BF16 Engram heads per rank
+    const stride = width * @sizeOf(u16);
+    var src = try cuda.DeviceBuffer.alloc(&d, e.round_rows * stride);
+    defer src.free();
+    var dst = try cuda.DeviceBuffer.alloc(&d, 2 * (144 + raw_rows) * stride);
+    defer dst.free();
+    try prompt.fill(&e, dst.ptr, 0, dst.len);
+    const expected = try a.alloc(u16, dst.len / 2);
+    defer a.free(expected);
+    @memset(expected, 0);
+    const got = try a.alloc(u16, expected.len);
+    defer a.free(got);
+    var graphs = Graphs.init(a, 128);
+    defer graphs.deinit();
+    graphs.x4_opt = true;
+
+    const widths = [_]usize{ 6, 8, 12, 16 };
+    var execs: [widths.len]cuda.graph.Exec = undefined;
+    var count: usize = 0;
+    defer for (execs[0..count]) |*x| x.deinit();
+    for (widths) |n| {
+        // Allocate before capture, just as each production stretch does.
+        const first = (try graphs.uploadRows(&e, 0, width, n)).?;
+        const second = (try graphs.uploadRows(&e, 1, width, n)).?;
+        try cuda.graph.beginCapture(stream, .thread_local);
+        for ([_][]u16{ first, second }, 0..) |rows, j| {
+            try prompt.upload(&e, src.ptr, rows.ptr, n * stride);
+            const offset: usize = if (j == 0) 0 else 2 * 144 * stride;
+            try ops.scatterRows(stream, src.ptr, stride, rd.g(if (j == 0) .wslot else .rslot), dst.ptr + offset, stride, stride, n);
+        }
+        var graph = try cuda.graph.endCapture(stream);
+        defer graph.deinit();
+        execs[count] = try graph.instantiate();
+        count += 1;
+    }
+    const ids: [16]i64 = @splat(1);
+    var pos: [16]i64 = undefined;
+    var slots: [16]i64 = undefined;
+    // Alternating shapes, two live streams, wrap, and a short accepted prefix
+    // followed by a rewrite of the rejected positions. Unwritten bytes must also match.
+    for (0..3) |cycle| for (widths, 0..) |n, shape| {
+        for (0..n) |r| {
+            slots[r] = @intFromBool(r >= n / 2);
+            pos[r] = @intCast(141 + cycle + r % (n / 2));
+        }
+        try setGlue(&e, &rd, .{ .ids = ids[0..n], .pos = pos[0..n], .slots = slots[0..n], .end = 2048 });
+        for (0..2) |j| {
+            const staged = (try graphs.uploadRows(&e, j, width, n)).?;
+            const ring_rows: usize = if (j == 0) 144 else raw_rows;
+            const base: usize = if (j == 0) 0 else 2 * 144;
+            for (0..n) |r| {
+                const row = staged[r * width ..][0..width];
+                for (row, 0..) |*x, c| x.* = @truncate(c + 17 * r + 257 * shape + 4093 * cycle + 16381 * j);
+                const to = base + @as(usize, @intCast(slots[r])) * ring_rows + @as(usize, @intCast(pos[r])) % ring_rows;
+                @memcpy(expected[to * width ..][0..width], row);
+            }
+        }
+        try execs[shape].launchOn(stream);
+        try stream.synchronize();
+        try dst.download(0, std.mem.sliceAsBytes(got));
+        try std.testing.expectEqualSlices(u16, expected, got);
+    };
 }

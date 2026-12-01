@@ -6,15 +6,20 @@ import math
 import os
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
 import torch
 import repack_dfly2 as repacker
 from dump_fixtures import SCRATCH, load_fixture, raw_bytes
-from hc_w8a16 import BACKBONE_KEYS, FLIP_FIELDS, HC_KEYS, TeacherEmbeddings, pack_int8, paired_decisions, reconstructed
+from hc_w8a16 import BACKBONE_KEYS, EH_PROJ, FLIP_FIELDS, HC_KEYS, TeacherEmbeddings, pack_int8, paired_decisions, reconstructed
 from inspect_checkpoint import DEFAULT_MODEL, Entry, checkpoint, shard_entries
 
 
@@ -44,23 +49,29 @@ class W8A16Tests(unittest.TestCase):
         with self.assertRaises(ValueError):
             pack_int8(bytes(64), (1, 32), 128)
 
-    def check_rank(self, path, scope, group, split, rank, keys, truth):
+    def check_rank(self, path, scope, group, split, rank, keys, truth, quant_eh_proj=False):
         with path.open("rb") as f:
             meta = json.loads(f.read(struct.unpack("<Q", f.read(8))[0]))["__metadata__"]
         tag = f"g{group}" if group else "row"
         self.assertEqual(meta["quant_w8a16"], f"{scope}_{tag}" if keys else "none")
+        if quant_eh_proj:
+            self.assertEqual(meta.get("quant_eh_proj"), "w8_g128_tp2_out")
+        else:
+            self.assertNotIn("quant_eh_proj", meta)
         packed = shard_entries(path)
         for key, gold in truth.items():
-            axis = repacker.shard_axis(key)
+            fusion = quant_eh_proj and key == EH_PROJ
+            axis = 0 if fusion else repacker.shard_axis(key)
             local = gold if axis is None else gold.chunk(2, axis)[rank]
             split_key = split and key.removeprefix(repacker.CORR) in repacker.SPLIT_PROJECTIONS
             pieces = []
             for suffix in ((".wh", ".we") if split_key else ("",)):
-                if key in keys:
+                if key in keys or fusion:
+                    g = 128 if fusion else group
                     prefix = key.removesuffix(".weight") + suffix
                     q, s = (packed.pop(prefix + ext) for ext in (".qweight", ".scale"))
                     self.assertEqual((q.dtype, s.dtype), ("I8", "F32"))
-                    self.assertEqual(s.shape, (q.shape[0], q.shape[1]//group) if group else (q.shape[0],))
+                    self.assertEqual(s.shape, (q.shape[0], q.shape[1]//g) if g else (q.shape[0],))
                     pieces.append(decode(q.read(), s.read(), q.shape))
                 else:
                     e = packed.pop(key + suffix)
@@ -68,6 +79,61 @@ class W8A16Tests(unittest.TestCase):
                     pieces.append(torch.frombuffer(bytearray(e.read()), dtype=torch.bfloat16).view(e.shape))
             self.assertTrue(torch.equal(torch.cat(pieces, 1), local), key)
         self.assertFalse(packed)
+
+    def test_quant_eh_proj_tp2_output_shard_round_trip(self):
+        gen = torch.Generator().manual_seed(42)
+        block_gate = repacker.CORR + "attention.block_gate.weight"
+        names = (EH_PROJ,) + HC_KEYS + BACKBONE_KEYS + (block_gate,)
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            entries, source = {}, {}
+            for key in names:
+                shape = (8, 512) if key == EH_PROJ else (6, 512)
+                matrix = torch.randn(*shape, generator=gen).bfloat16()
+                path = base / key
+                path.write_bytes(raw_bytes(matrix))
+                source[key] = matrix
+                entries[key] = Entry(path, 0, matrix.nbytes, "BF16", tuple(matrix.shape))
+            layout = repacker.layout
+
+            def dense(*args):
+                return (item for item in layout(*args) if ".ffn.experts." not in item[0])
+
+            size = sum(2 * math.prod(repacker.local_shape(e.shape, repacker.shard_axis(key)))
+                       for key, e in entries.items())
+            with (patch.object(repacker, "layout", dense), patch.object(repacker, "RANK_BYTES", size),
+                  patch.object(repacker, "checkpoint", return_value=entries)):
+                for quant_eh_proj in (False, True):
+                    for mode, scope, keys, group in (
+                        ("none", "none", set(), 0),
+                        ("hc_g128", "hc", set(HC_KEYS), 128),
+                        ("all_g128", "all", set(HC_KEYS + BACKBONE_KEYS), 128),
+                    ):
+                        truth = {}
+                        for k in names:
+                            if quant_eh_proj and k == EH_PROJ:
+                                truth[k] = reconstructed(source[k], 128, False)
+                            elif k in keys:
+                                truth[k] = reconstructed(source[k], group, False)
+                            else:
+                                truth[k] = source[k]
+                        out = base / f"eh-{quant_eh_proj}-{mode}"
+                        repacker.repack(base, out, split_wh_we=True, quant_w8a16=mode, quant_eh_proj=quant_eh_proj)
+                        for rank in (0, 1):
+                            self.check_rank(out / f"rank{rank}.safetensors",
+                                            scope, group, True, rank, keys, truth,
+                                            quant_eh_proj=quant_eh_proj)
+                        if quant_eh_proj:
+                            # Reassembling rank 0 + rank 1 along dim 0 must equal full G128 reconstruction.
+                            halves = []
+                            for rank in (0, 1):
+                                packed = shard_entries(out / f"rank{rank}.safetensors")
+                                q = packed["model.mtp_fusion.eh_proj.qweight"]
+                                s = packed["model.mtp_fusion.eh_proj.scale"]
+                                self.assertEqual(q.shape, (4, 512))
+                                self.assertEqual(s.shape, (4, 4))
+                                halves.append(decode(q.read(), s.read(), q.shape))
+                            self.assertTrue(torch.equal(torch.cat(halves, 0), truth[EH_PROJ]))
 
     def test_scale_geometry_and_round_trip(self):
         gen = torch.Generator().manual_seed(23)

@@ -8,7 +8,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from hc_mxfp4 import HC, quantize_bf16, weight_key
-from hc_w8a16 import BACKBONE_KEYS, HC_KEYS, pack_int8
+from hc_w8a16 import BACKBONE_KEYS, EH_PROJ, HC_KEYS, pack_int8
 from inspect_checkpoint import DEFAULT_MODEL, WIDTH, checkpoint
 
 SPLIT_PROJECTIONS = ("gate_proj.weight", "up_proj.weight", "attention.q_in.weight",
@@ -88,7 +88,7 @@ def dense_chunks(entry, axis, rank, half):
     yield data
 
 
-def layout(entries, rank, split_wh_we, quant_keys=(), w8_keys=(), group=128):
+def layout(entries, rank, split_wh_we, quant_keys=(), w8_keys=(), group=128, quant_eh_proj=False):
     @lru_cache(maxsize=1)
     def packed(entry, axis, half, shape):
         raw, = dense_chunks(entry, axis, rank, half)
@@ -98,17 +98,24 @@ def layout(entries, rank, split_wh_we, quant_keys=(), w8_keys=(), group=128):
         yield packed(entry, axis, half, shape)[part]
 
     @lru_cache(maxsize=1)
-    def int8_matrix(entry):
-        return pack_int8(entry.read(), entry.shape, group)
+    def int8_matrix(entry, width, row_sharded):
+        if row_sharded:
+            size = entry.size // 2
+            with entry.path.open("rb") as f:
+                f.seek(entry.offset + rank * size)
+                return pack_int8(f.read(size), local_shape(entry.shape, 0), width)
+        return pack_int8(entry.read(), entry.shape, width)
 
-    def int8_chunk(entry, axis, half, part):
-        raw = int8_matrix(entry)[part]
+    def int8_chunk(entry, axis, half, part, width):
+        raw = int8_matrix(entry, width, axis == 0)[part]
         shape = entry.shape
+        if axis == 0:
+            shape, axis = local_shape(shape, 0), None
         if part == 1:
             # Row scales belong to the original logical row. Duplicate them
             # on K-sharded ranks and W_h/W_e so all layouts reconstruct it.
-            shape = (shape[0], shape[1] // group) if group else (shape[0],)
-            if not group:
+            shape = (shape[0], shape[1] // width) if width else (shape[0],)
+            if not width:
                 axis = None if axis == 1 else axis
                 half = None
         data = half_bytes(raw, shape, axis, rank)
@@ -126,21 +133,23 @@ def layout(entries, rank, split_wh_we, quant_keys=(), w8_keys=(), group=128):
     for key, e in sorted(entries.items()):
         if ".ffn.experts." in key:
             continue
-        axis = shard_axis(key)
+        fusion = quant_eh_proj and key == EH_PROJ
+        axis = 0 if fusion else shard_axis(key)
         shape = local_shape(e.shape, axis)
         split = split_wh_we and key.removeprefix(CORR) in SPLIT_PROJECTIONS
         if split:
             shape = local_shape(shape, 1)
         parts = ((0, ".wh"), (1, ".we")) if split else ((None, ""),)
         for half, suffix in parts:
-            if key in w8_keys:
-                if e.dtype != "BF16" or len(shape) != 2 or (group and shape[1] % group):
-                    raise ValueError(f"cannot quantize {key} {e.dtype} {shape} with group {group}")
+            if key in w8_keys or fusion:
+                width = 128 if fusion else group
+                if e.dtype != "BF16" or len(shape) != 2 or (width and shape[1] % width):
+                    raise ValueError(f"cannot quantize {key} {e.dtype} {shape} with group {width}")
                 n, k = shape
                 prefix = key.removesuffix(".weight") + suffix
-                yield prefix + ".qweight", "I8", shape, int8_chunk(e, axis, half, 0)
-                scale_shape = (n, k // group) if group else (n,)
-                yield prefix + ".scale", "F32", scale_shape, int8_chunk(e, axis, half, 1)
+                yield prefix + ".qweight", "I8", shape, int8_chunk(e, axis, half, 0, width)
+                scale_shape = (n, k // width) if width else (n,)
+                yield prefix + ".scale", "F32", scale_shape, int8_chunk(e, axis, half, 1, width)
             elif key in quant_keys:
                 if e.dtype != "BF16" or len(shape) != 2 or shape[1] % 32:
                     raise ValueError(f"cannot quantize {key} {e.dtype} {shape}")
@@ -153,7 +162,7 @@ def layout(entries, rank, split_wh_we, quant_keys=(), w8_keys=(), group=128):
 
 
 def write_rank(path, entries, rank, split_wh_we, matrices=(), dry_run=False,
-               quant_w8a16="none", group=128):
+               quant_w8a16="none", group=128, quant_eh_proj=False):
     size = 0
     header = {"__metadata__": {"model": "DFly2-B6", "tp_rank": str(rank), "tp_size": "2",
                                "split_wh_we": str(split_wh_we).lower()}}
@@ -163,7 +172,9 @@ def write_rank(path, entries, rank, split_wh_we, matrices=(), dry_run=False,
     w8_keys = {"none": (), "hc": HC_KEYS, "all": HC_KEYS + BACKBONE_KEYS}[quant_w8a16]
     mode = "g" + str(group) if group else "row"
     header["__metadata__"]["quant_w8a16"] = f"{quant_w8a16}_{mode}" if w8_keys else "none"
-    tensors = list(layout(entries, rank, split_wh_we, quant_keys, w8_keys, group))
+    if quant_eh_proj:
+        header["__metadata__"]["quant_eh_proj"] = "w8_g128_tp2_out"
+    tensors = list(layout(entries, rank, split_wh_we, quant_keys, w8_keys, group, quant_eh_proj))
     for key, dtype, shape, _ in tensors:
         end = size + math.prod(shape) * WIDTH[dtype]
         header[key] = dict(dtype=dtype, shape=shape, data_offsets=[size, end])
@@ -175,10 +186,13 @@ def write_rank(path, entries, rank, split_wh_we, matrices=(), dry_run=False,
         split = split_wh_we and key.removeprefix(CORR) in SPLIT_PROJECTIONS
         scales_per_row = k // group if group else (2 if split else 1)
         expected -= n * k - 4 * n * scales_per_row
+    if quant_eh_proj:
+        n, k = entries[EH_PROJ].shape
+        expected -= 2 * n * k - (n // 2) * (k + 4 * (k // 128))
     if size != expected:
         raise ValueError(f"unexpected DFly2 payload: {size}")
     if dry_run:
-        print(f"{path}: {size} payload bytes ({groups} MXFP4 blocks, {len(w8_keys)} W8A16 matrices)")
+        print(f"{path}: {size} payload bytes ({groups} MXFP4 blocks, {len(w8_keys) + quant_eh_proj} W8A16 matrices)")
         return
     h = json.dumps(header, separators=(",", ":")).encode()
     h += b" " * (-(len(h) + 8) % 128)
@@ -195,7 +209,7 @@ def write_rank(path, entries, rank, split_wh_we, matrices=(), dry_run=False,
 
 
 def repack(model, out, split_wh_we=False, quant_hc="bf16", hc_matrices=None, dry_run=False,
-           quant_w8a16="none", group=None):
+           quant_w8a16="none", group=None, quant_eh_proj=False):
     quant_w8a16, group = w8_layout(quant_w8a16, group)
     if quant_w8a16 != "none" and quant_hc == "mxfp4":
         raise ValueError("MXFP4 and W8A16 select overlapping correction matrices")
@@ -214,7 +228,7 @@ def repack(model, out, split_wh_we=False, quant_hc="bf16", hc_matrices=None, dry
     def ranks(directory):
         for rank in range(2):
             write_rank(directory / f"rank{rank}{suffix}.safetensors", entries, rank,
-                       split_wh_we, matrices, dry_run, quant_w8a16, group)
+                       split_wh_we, matrices, dry_run, quant_w8a16, group, quant_eh_proj)
 
     if dry_run:
         ranks(out)
@@ -239,8 +253,10 @@ if __name__ == "__main__":
                         help="experimental INT8 dense projections with FP32 scales")
     parser.add_argument("--w8a16-group", type=int, choices=(0, 32, 128),
                         help="group size for hc/all (default 128, 0 uses one scale per original row)")
+    parser.add_argument("--quant-eh-proj", action="store_true",
+                        help="shard the fusion projection by output row and quantize with INT8/F32 G128")
     parser.add_argument("--hc-matrices", nargs="+", choices=HC, help="select MXFP4 projections (default: all eight)")
     parser.add_argument("--dry-run", action="store_true", help="validate both layouts without writing shards")
     args = parser.parse_args()
     repack(args.model, args.out, args.split_wh_we, args.quant_hc, args.hc_matrices, args.dry_run,
-           args.quant_w8a16, args.w8a16_group)
+           args.quant_w8a16, args.w8a16_group, args.quant_eh_proj)

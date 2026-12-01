@@ -11,6 +11,7 @@ from pathlib import Path
 from hc_mxfp4 import HC, _bf16_magnitudes, weight_key
 from inspect_checkpoint import DEFAULT_MODEL
 
+EH_PROJ = "model.mtp_fusion.eh_proj.weight"
 HC_KEYS = tuple(map(weight_key, HC))
 BACKBONE_KEYS = tuple(
     f"model.layers.{layer}.{proj}.weight"
@@ -217,6 +218,27 @@ def sweep(model, target_dir, fixture_root, bf16_scales=False, flip_file=None):
                 flip_file.flush()
 
 
+def fusion_replay(model, target_dir, fixture_root):
+    """Compare the G128 fusion-only candidate with the full BF16 serial draft."""
+    import torch
+    from dfly2_ref import Weights
+    from dump_fixtures import E2E_CASES, load_fixture, target_weights
+    weights = Weights.draft(model)
+    target = target_weights(target_dir)
+    candidate = ChainMap({EH_PROJ: reconstructed(weights[EH_PROJ], 128, False)}, weights)
+    for batch, length in E2E_CASES:
+        case = f"B{batch}_L{length}"
+        fx = load_fixture(fixture_root / case)
+        gold = replay(weights, target, fx, backbone=True)
+        if not torch.equal(gold["draft_tokens"], fx["draft_tokens"]):
+            raise ValueError(f"BF16 oracle differs from {case}")
+        actual = replay(candidate, target, fx, backbone=True)
+        a, b = gold["logits"].float(), actual["logits"].float()
+        yield dict(case=case, matched=int((actual["draft_tokens"] == fx["draft_tokens"]).sum()),
+                   total=fx["draft_tokens"].numel(), max_abs=(a-b).abs().max().item(),
+                   worst_cos=torch.nn.functional.cosine_similarity(a, b, dim=-1).min().item())
+
+
 if __name__ == "__main__":
     import torch
     from dump_fixtures import SCRATCH, TARGET
@@ -225,11 +247,17 @@ if __name__ == "__main__":
     parser.add_argument("--target", type=Path, default=TARGET)
     parser.add_argument("--fixtures", type=Path, default=SCRATCH / "fixtures" / "dfly2_e2e_fixture")
     parser.add_argument("--bf16-scales", action="store_true", help="investigate rounded scales (grouped INT8 only)")
+    parser.add_argument("--quant-eh-proj", action="store_true", help="replay only the W8A16 G128 fusion change")
     parser.add_argument("--flip-report", type=Path, help="compare both histories and write every flipped decision as TSV")
     args = parser.parse_args()
     torch.set_num_threads(6)
     with torch.inference_mode():
-        if args.flip_report:
+        if args.quant_eh_proj:
+            if args.flip_report or args.bf16_scales:
+                parser.error("--quant-eh-proj uses G128/F32 and its own per-fixture report")
+            for row in fusion_replay(args.model, args.target, args.fixtures):
+                print(json.dumps(row), flush=True)
+        elif args.flip_report:
             with args.flip_report.open("x", newline="") as f:
                 sweep(args.model, args.target, args.fixtures, args.bf16_scales, f)
         else:

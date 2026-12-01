@@ -311,7 +311,7 @@ static unsigned cell(Images &images, Streams &streams, int r, bool post, bool ta
     printf(" bit_mismatches=%u", diff);
     if (bench && !diff) {
         Graph side_baseline(images, streams, ref, true, true);
-        if (r == 1 && !tapped && !defer) {
+        if ((r == 1 || r == 128) && !tapped && !defer) {
             // Bring the workstation GPU out of idle before collecting the first timings.
             const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
             do {

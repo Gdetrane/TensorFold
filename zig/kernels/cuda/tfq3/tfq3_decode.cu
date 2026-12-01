@@ -127,22 +127,13 @@ __device__ __forceinline__ void sq8_5b(uint32_t& st, uint32_t hi8, uint32_t lo32
     st = (st << 10) | sym3;
 }
 
-template <uint32_t BITS>
-__device__ __forceinline__ void ldw(const uint32_t* __restrict__ w_s, uint32_t bc, uint32_t lane, uint32_t (&w)[BITS * 2u]) {
-    lane = tfq3_packed_lane(lane);
-    if constexpr (BITS == 2u) {
-        const uint4* p = reinterpret_cast<const uint4*>(w_s + static_cast<uint64_t>(bc) * 4ull * 32ull);
-        uint4 v = __ldg(&p[lane]);
-        w[0] = v.x; w[1] = v.y; w[2] = v.z; w[3] = v.w;
-    } else if constexpr (BITS == 4u) {
-        const uint4* p = reinterpret_cast<const uint4*>(w_s + static_cast<uint64_t>(bc) * 8ull * 32ull);
-        uint4 v0 = __ldg(&p[lane]), v1 = __ldg(&p[32u + lane]);
-        w[0] = v0.x; w[1] = v0.y; w[2] = v0.z; w[3] = v0.w; w[4] = v1.x; w[5] = v1.y; w[6] = v1.z; w[7] = v1.w;
-    } else {
-        const uint32_t* p = w_s + static_cast<uint64_t>(bc) * (BITS * 2u) * 32ull + lane;
-#pragma unroll
-        for (uint32_t i = 0u; i < BITS * 2u; ++i) w[i] = __ldg(&p[i * 32u]);
-    }
+// The CTA barriers surrounding each acq_rel GPU ticket publish all producer
+// lanes to the issuing lane and distribute the last arriver's acquire to its
+// consumers. With that hand-off the per-lane device fences are redundant.
+__device__ __forceinline__ void ticket_lane_fence() {
+#if !TFQ3_V4_DW || __CUDA_ARCH__ < 700
+    __threadfence();
+#endif
 }
 
 // These small tables are shared by every CTA. Let the async copies hit L1 as well as L2.
@@ -195,9 +186,9 @@ __device__ __forceinline__ void mv(const uint32_t* __restrict__ w_base, const __
     for (uint32_t bc = bc0; bc < bc1; ++bc) {
         uint32_t wn[DOUBLE_BUF ? NW : 1u];
         if constexpr (DOUBLE_BUF) {
-            if (bc + 1u < bc1) ldw<BITS>(w_base, bc + 1u, lane, wn);
+            if (bc + 1u < bc1) tfq3_load_words<BITS>(w_base, bc + 1u, tfq3_packed_lane(lane), wn);
         } else {
-            if (bc > bc0) ldw<BITS>(w_base, bc, lane, wc);
+            if (bc > bc0) tfq3_load_words<BITS>(w_base, bc, tfq3_packed_lane(lane), wc);
         }
         const float sc = __half2float(__ldg(&sc_base[bc]));
         float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -283,7 +274,7 @@ __device__ __forceinline__ void gu_impl(
     const uint32_t* mem = place_members + static_cast<uint64_t>(place) * mstride;
     load_tables<BITS>(T, s_lut, s_c64, threadIdx.x);
     uint32_t w0[wpb];
-    if (bc0 < bc1) ldw<BITS>(w, bc0, lane, w0);
+    if (bc0 < bc1) tfq3_load_words<BITS>(w, bc0, tfq3_packed_lane(lane), w0);
     const uint32_t st0 = tfq3_init_st<BITS>(w, bc0, tfq3_packed_lane(lane));
     l2_prefetch<wpb>(w, bc0 + 1u, bc1, lane);
     tf_common::cp_wait<0>();
@@ -318,7 +309,7 @@ __device__ __forceinline__ void gu_impl(
         __syncthreads();
     }
     const uint32_t nbands = inter >> 7, arrivals = 2u * 8u / SPB;
-    __threadfence();
+    ticket_lane_fence();
     __syncthreads();
     if (threadIdx.x == 0) {
         uint32_t* c = ready + static_cast<uint64_t>(place) * nbands + br;
@@ -328,7 +319,7 @@ __device__ __forceinline__ void gu_impl(
     }
     __syncthreads();
     if (!s_last) return;
-    __threadfence();
+    ticket_lane_fence();
     const uint32_t r0 = br * 128u, nw = blockDim.x >> 5;
     for (uint32_t m = warp; m < cnt; m += nw) {
         const uint32_t p = mem[m];
@@ -433,7 +424,7 @@ __device__ __forceinline__ void down_impl(
     const uint32_t* mem = place_members + static_cast<uint64_t>(place) * mstride;
     load_tables<BITS>(T, s_lut, s_c64, threadIdx.x);
     uint32_t w0[wpb];
-    if (bc0 < bc1) ldw<BITS>(wd + br0 * band_words, bc0, lane, w0);
+    if (bc0 < bc1) tfq3_load_words<BITS>(wd + br0 * band_words, bc0, tfq3_packed_lane(lane), w0);
     uint32_t st0 = tfq3_init_st<BITS>(wd + br0 * band_words, bc0, tfq3_packed_lane(lane));
     l2_prefetch<wpb>(wd + br0 * band_words, bc0 + 1u, bc1, lane);
     for (uint32_t br = br0 + 1u; br < br1; ++br) l2_prefetch<wpb>(wd + br * band_words, bc0, bc1, lane);
@@ -445,7 +436,7 @@ __device__ __forceinline__ void down_impl(
         const uint32_t* w = wd + br * band_words;
         const __half* scp = scales + em.down_sc_off + static_cast<uint64_t>(br) * n_bc;
         if (br != br0) {
-            if (bc0 < bc1) ldw<BITS>(w, bc0, lane, w0);
+            if (bc0 < bc1) tfq3_load_words<BITS>(w, bc0, tfq3_packed_lane(lane), w0);
             st0 = tfq3_init_st<BITS>(w, bc0, tfq3_packed_lane(lane));
         }
         for (uint32_t c0 = 0; c0 < cnt; c0 += kMMA) {
@@ -481,7 +472,7 @@ __device__ __forceinline__ void down_impl(
                 base[lane + 64u] = v.z * tfq3_sgn(0x9E3779B9u, r0 + lane + 64u);
                 base[lane + 96u] = v.w * tfq3_sgn(0x9E3779B9u, r0 + lane + 96u);
             }
-            __threadfence();
+            ticket_lane_fence();
             __syncthreads();
             if (threadIdx.x < mc) {
                 const uint32_t row = mem[c0 + threadIdx.x] / top_k, need = row_need[row];
@@ -493,7 +484,7 @@ __device__ __forceinline__ void down_impl(
             __syncthreads();
             for (uint32_t m = warp; m < mc; m += 8u * KS) {
                 if (!s_done[m]) continue;
-                __threadfence();
+                ticket_lane_fence();
                 const uint32_t row = mem[c0 + m] / top_k;
                 const float* wr = wts + static_cast<uint64_t>(row) * pick_stride;
                 const int32_t* pk = picks + static_cast<uint64_t>(row) * pick_stride;
@@ -520,7 +511,7 @@ __device__ __forceinline__ void gu_stage(
     const __half* scp = scales + (mat ? em.up_sc_off : em.gate_sc_off) + static_cast<uint64_t>(br) * n_bc;
     load_tables<BITS>(T, s_lut, s_c64, threadIdx.x);
     uint32_t w0[wpb];
-    if (bc0 < bc1) ldw<BITS>(w, bc0, lane, w0);
+    if (bc0 < bc1) tfq3_load_words<BITS>(w, bc0, tfq3_packed_lane(lane), w0);
     const uint32_t st0 = tfq3_init_st<BITS>(w, bc0, tfq3_packed_lane(lane));
     l2_prefetch<wpb>(w, bc0 + 1u, bc1, lane);
     tf_common::cp_wait<0>();
@@ -587,7 +578,7 @@ __device__ __forceinline__ void gu_fused_impl(
         gu_stage<5u, false>(W, scales, em, T, X_rot, cnt, mem, slot_stride, raw, dims, inter, strip, br, sg, mat, warp, lane, ks, sl, part, s_lut, s_c64);
     }
     const uint32_t nbands = inter >> 7, arrivals = 2u * 8u / SPB;
-    __threadfence();
+    ticket_lane_fence();
     __syncthreads();
     if (threadIdx.x == 0) {
         uint32_t* c = ready + static_cast<uint64_t>(place) * nbands + br;
@@ -597,7 +588,7 @@ __device__ __forceinline__ void gu_fused_impl(
     }
     __syncthreads();
     if (!s_last) return;
-    __threadfence();
+    ticket_lane_fence();
     const uint32_t r0 = br * 128u, nw = blockDim.x >> 5;
     for (uint32_t m = warp; m < cnt; m += nw) {
         const uint32_t p = mem[m];
@@ -639,7 +630,7 @@ __device__ __forceinline__ void down_stage(
     const uint64_t band_words = 8ull * n_bc * wpb * 32ull;
     load_tables<BITS>(T, s_lut, s_c64, threadIdx.x);
     uint32_t w0[wpb];
-    if (bc0 < bc1) ldw<BITS>(wd + br0 * band_words, bc0, lane, w0);
+    if (bc0 < bc1) tfq3_load_words<BITS>(wd + br0 * band_words, bc0, tfq3_packed_lane(lane), w0);
     uint32_t st0 = tfq3_init_st<BITS>(wd + br0 * band_words, bc0, tfq3_packed_lane(lane));
     l2_prefetch<wpb>(wd + br0 * band_words, bc0 + 1u, bc1, lane);
     for (uint32_t br = br0 + 1u; br < br1; ++br) l2_prefetch<wpb>(wd + br * band_words, bc0, bc1, lane);
@@ -651,7 +642,7 @@ __device__ __forceinline__ void down_stage(
         const uint32_t* w = wd + br * band_words;
         const __half* scp = scales + em.down_sc_off + static_cast<uint64_t>(br) * n_bc;
         if (br != br0) {
-            if (bc0 < bc1) ldw<BITS>(w, bc0, lane, w0);
+            if (bc0 < bc1) tfq3_load_words<BITS>(w, bc0, tfq3_packed_lane(lane), w0);
             st0 = tfq3_init_st<BITS>(w, bc0, tfq3_packed_lane(lane));
         }
         for (uint32_t c0 = 0; c0 < cnt; c0 += kMMA) {
@@ -691,7 +682,7 @@ __device__ __forceinline__ void down_stage(
                     base[lane + 96u] = v.w * tfq3_sgn(0x9E3779B9u, r0 + lane + 96u);
                 }
             }
-            __threadfence();
+            ticket_lane_fence();
             __syncthreads();
             if (threadIdx.x < mc) {
                 const uint32_t row = mem[c0 + threadIdx.x] / slot_stride, need = row_need[row];
@@ -703,7 +694,7 @@ __device__ __forceinline__ void down_stage(
             __syncthreads();
             for (uint32_t m = warp; m < mc; m += 8u * KS) {
                 if (!s_done[m]) continue;
-                __threadfence();
+                ticket_lane_fence();
                 const uint32_t row = mem[c0 + m] / slot_stride;
                 const float* wr = wts + static_cast<uint64_t>(row) * pick_stride;
                 const int32_t* pk = picks + static_cast<uint64_t>(row) * pick_stride;

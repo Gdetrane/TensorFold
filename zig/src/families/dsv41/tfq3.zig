@@ -335,6 +335,8 @@ pub const Kernels = struct {
     gp_down_b2: ?cuda.Function = null,
     gp_gu_v2: ?cuda.Function = null,
     gp_down_v2: ?cuda.Function = null,
+    gp_gu_m48: ?cuda.Function = null,
+    gp_down_m48: ?cuda.Function = null,
     dequant_f16: ?cuda.Function = null,
     shared_glu_fwht: ?cuda.Function = null,
     shared_down_fwht: ?cuda.Function = null,
@@ -369,6 +371,8 @@ pub const Kernels = struct {
             .gp_down_b2 = m.function("tf_dsv41_tfq3_gp_down_b2") catch null,
             .gp_gu_v2 = m.function("tf_dsv41_tfq3_gp_gu_v2") catch null,
             .gp_down_v2 = m.function("tf_dsv41_tfq3_gp_down_v2") catch null,
+            .gp_gu_m48 = m.function("tf_dsv41_tfq3_gp_gu_m48") catch null,
+            .gp_down_m48 = m.function("tf_dsv41_tfq3_gp_down_m48") catch null,
             .dequant_f16 = m.function("tf_tfq3_dequant_f16") catch null,
             .shared_glu_fwht = m.function("tf_tfq3_shared_glu_fwht") catch null,
             .shared_down_fwht = m.function("tf_tfq3_shared_down_fwht") catch null,
@@ -809,6 +813,14 @@ fn selectGpDown(k: *const Kernels, lay: Layer) struct { f: cuda.Function, smem: 
     return .{ .f = k.gp_down, .smem = down_smem, .block_m = bm };
 }
 
+// The v4 image adds a 48-row tile for chunks averaging at most 48 pairs per
+// expert. Both projections must support the tile. Scratch already reserves bm=48.
+fn useM48(lay: Layer, pairs: usize) bool {
+    return lay.experts > 0 and pairs <= @as(usize, lay.experts) * bm and
+        lay.routed_bits_hist[2] + lay.routed_bits_hist[3] == lay.experts and
+        lay.routed_down_bits_hist[2] + lay.routed_down_bits_hist[3] == lay.experts;
+}
+
 /// The routed slots 0..5 of `r` rows into t.sc.ey, assuming t.sc.xrot already holds FWHT(x).
 pub fn routedNoFwht(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, r: usize, limit: f32) !void {
     const d: usize = lay.dims;
@@ -833,11 +845,14 @@ pub fn routedNoFwht(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, r: 
     if (e > 1024) return error.UnsupportedShape; // tf_tfq3g_group's one block
     const gu_sel = selectGpGu(t.k, lay);
     const dn_sel = selectGpDown(t.k, lay);
-    const use_bm = if (gu_sel.block_m == dn_sel.block_m) gu_sel.block_m else bm;
-    const gu_f = if (use_bm == bm_v2) gu_sel.f else t.k.gp_gu;
-    const gu_sm = if (use_bm == bm_v2) gu_sel.smem else gu_smem;
-    const dn_f = if (use_bm == bm_v2) dn_sel.f else t.k.gp_down;
-    const dn_sm = if (use_bm == bm_v2) dn_sel.smem else down_smem;
+    const m48 = t.k.gp_gu_m48 != null and t.k.gp_down_m48 != null and useM48(lay, r * routed_slots);
+    const v2 = !m48 and gu_sel.block_m == bm_v2 and dn_sel.block_m == bm_v2;
+    const use_bm: usize = if (v2) bm_v2 else bm;
+    const gu_f = if (m48) t.k.gp_gu_m48.? else if (v2) gu_sel.f else t.k.gp_gu;
+    const dn_f = if (m48) t.k.gp_down_m48.? else if (v2) dn_sel.f else t.k.gp_down;
+    // Two 48 x 64 fp16 stages plus 1536 B of tables, and 48 x 128 bf16 for gate.
+    const dn_sm = if (m48) 13824 else if (v2) dn_sel.smem else down_smem;
+    const gu_sm = if (m48) 26112 else if (v2) gu_sel.smem else gu_smem;
     const mt = maxTilesFor(r * routed_slots, e, use_bm);
     a.add(pick);
     for ([_]usize{ r, routed_slots, sl, e, use_bm }) |v| a.add(u(v));
@@ -1207,6 +1222,21 @@ test "a TP2 DeepSeek-V4.1 rank's TFQ3 scratch and grouped tiles" {
     try std.testing.expectEqual(@as(usize, 1 + 6), maxTiles(6, 384));
     try std.testing.expectEqual(@as(usize, 2 + 96), maxTiles(96, 384));
     try std.testing.expectEqual(@as(usize, 256 + 384), maxTiles(12288, 384));
+}
+
+test "48-row grouped tile selection respects both routed projections and the scratch bound" {
+    var lay = std.mem.zeroes(Layer);
+    try std.testing.expect(!useM48(lay, 0));
+    lay.experts = 384;
+    lay.routed_bits_hist[2] = 300;
+    lay.routed_bits_hist[3] = 84;
+    lay.routed_down_bits_hist[3] = 384;
+    try std.testing.expect(useM48(lay, 2048 * routed_slots));
+    try std.testing.expect(useM48(lay, bm * 384));
+    try std.testing.expect(!useM48(lay, bm * 384 + 1));
+    lay.routed_down_bits_hist[3] -= 1;
+    lay.routed_down_bits_hist[4] = 1;
+    try std.testing.expect(!useM48(lay, 2048 * routed_slots));
 }
 
 test "TFPW header checks: layer, rank tag, shape, bounds" {

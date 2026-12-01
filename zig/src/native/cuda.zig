@@ -22,6 +22,27 @@ pub const families: []const api.Family = blk: {
 
 const gib: f64 = 1 << 30;
 
+// The store charges rank 0's snapshot payload. DSV41 snap_save allocates the
+// same number of bytes on each TP rank. Compressed KV stays in the existing pool.
+fn promptCacheBytes(cli: ?f64, env: ?[]const u8) !u64 {
+    const text = std.mem.trim(u8, env orelse "", " \t\r\n");
+    const g = cli orelse if (text.len == 0) 0.5 else std.fmt.parseFloat(f64, text) catch return error.BadPromptCacheSize;
+    if (!std.math.isFinite(g) or g < 0 or g >= 0x1p34) return error.BadPromptCacheSize;
+    return @intFromFloat(g * gib);
+}
+
+test "CUDA prompt cache defaults, env override, explicit CLI including zero" {
+    try std.testing.expectEqual(512 << 20, try promptCacheBytes(null, null));
+    try std.testing.expectEqual(512 << 20, try promptCacheBytes(null, " "));
+    try std.testing.expectEqual(4352 << 20, try promptCacheBytes(null, " 4.25 "));
+    try std.testing.expectEqual(0, try promptCacheBytes(null, "0"));
+    try std.testing.expectEqual(0, try promptCacheBytes(0, "bad"));
+    try std.testing.expectEqual(2 << 30, try promptCacheBytes(2, "8"));
+    for ([_][]const u8{ "nan", "-1", "inf", "17179869184", "8GiB" }) |bad| {
+        try std.testing.expectError(error.BadPromptCacheSize, promptCacheBytes(null, bad));
+    }
+}
+
 /// The chip class gate entries name ("nvidia-sm121" for a GB10) of the device TF_CUDA_DEVICE picks; null without one.
 pub fn chip(a: Allocator) ?[]const u8 {
     const ordinal = envNumber(getenv("TF_CUDA_DEVICE")) catch return null;
@@ -339,6 +360,11 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
 }
 
 fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]const u8) !?api.Opened {
+    const cache_env = if (F == dsv41.native) getenv("TF_DS_PROMPT_CACHE_GIB") else null;
+    const want = promptCacheBytes(o.prompt_cache_gib, cache_env) catch {
+        problem.* = "prompt cache size (--prompt-cache-gib or TF_DS_PROMPT_CACHE_GIB) must be finite GiB from 0 to below 2^34";
+        return null;
+    };
     const native = modelContext(a, io, o.dir);
     const window = contextWindow(o.context, native, F.default_context) catch |e| {
         problem.* = switch (e) {
@@ -425,6 +451,14 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.O
         };
         return null;
     };
+    if (o.prompt_cache_gib == null and std.mem.trim(u8, cache_env orelse "", " \t\r\n").len != 0) {
+        const available = if (after.unified) @min(room, after.free -| after.parked -| (5 << 30)) else room;
+        const fit = available -| loaded.stream_bytes * streams;
+        if (want > fit) {
+            problem.* = try std.fmt.allocPrint(a, "TF_DS_PROMPT_CACHE_GIB asks for {d:.2} GiB per rank; {d:.2} GiB fits on this rank after streams and the memory reserve", .{ toGib(want), toGib(fit) });
+            return null;
+        }
+    }
     const h = try gpa.create(Host);
     errdefer gpa.destroy(h);
     h.* = .{ .gpa = gpa, .gpu = g, .family = loaded.ctx, .release = loaded.deinit, .inner = loaded.backend, .vtable = undefined, .cfg = undefined, .clock = undefined, .core = undefined, .host = undefined, .lone = loaded.lone };
@@ -447,7 +481,6 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.O
     };
     // a family that keeps prompt states (its snapshots) gets the prompt cache: states at its chunk ends
     if (@hasField(@TypeOf(loaded), "snaps")) if (loaded.snaps) |sn| {
-        const want: u64 = @intFromFloat((o.prompt_cache_gib orelse 0.5) * gib);
         if (want > 0) {
             h.snap_vt = .{ .bytes = sn.bytes, .save = sn.save, .restore = sn.restore, .drop = sn.drop };
             h.cache = api.prompt_cache.Store.init(gpa, .{ .ptr = sn.ptr, .vtable = &h.snap_vt }, .{ .tail = if (@hasField(@TypeOf(sn), "tail")) sn.tail else 0 }, want);

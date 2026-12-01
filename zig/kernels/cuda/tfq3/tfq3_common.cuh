@@ -6,6 +6,20 @@
 #include <cuda_fp16.h>
 #include <stdint.h>
 
+// Source builds and existing images use the original kernels by default.
+#ifndef TFQ3_V4_GROUPED
+#define TFQ3_V4_GROUPED 0
+#endif
+#ifndef TFQ3_V4_SLOT
+#define TFQ3_V4_SLOT 0
+#endif
+#ifndef TFQ3_V4_DW
+#define TFQ3_V4_DW 0
+#endif
+#ifndef TFQ3_V4_SHARED
+#define TFQ3_V4_SHARED 0
+#endif
+
 struct Tfq3Tables {
     uint32_t magic;
     uint32_t version;
@@ -65,6 +79,32 @@ __device__ __forceinline__ uint32_t tfq3_sr0(uint32_t r0, uint32_t sr_split) {
 
 __device__ __forceinline__ __half2 tfq3_u32_to_h2(uint32_t u) {
     return *reinterpret_cast<const __half2*>(&u);
+}
+
+template <uint32_t BITS>
+__device__ __forceinline__ void tfq3t_load(const Tfq3Tables* __restrict__ T, uint32_t* lut, uint2* c64, uint32_t tid) {
+    const uint32_t* src = BITS == 2u ? T->lut2_u32 : (BITS == 3u ? T->lut3_u32 : (BITS == 4u ? T->lut4_u32 : T->lut5_u32));
+    const uint2* csrc = BITS == 2u ? T->c64_2 : (BITS == 3u ? T->c64_3 : (BITS == 4u ? T->c64_4 : T->c64_5));
+    constexpr uint32_t n = (BITS == 2u || BITS == 3u) ? 256u : 1024u;
+    for (uint32_t i = tid; i < n; i += 256u) lut[i] = src[i];
+    if (tid < 64u) c64[tid] = csrc[tid];
+}
+
+template <uint32_t BITS>
+__device__ __forceinline__ void tfq3_load_words(const uint32_t* __restrict__ w_s, uint32_t bc, uint32_t lane, uint32_t (&w)[BITS * 2u]) {
+    if constexpr (BITS == 2u) {
+        const uint4* p = reinterpret_cast<const uint4*>(w_s + static_cast<uint64_t>(bc) * 4ull * 32ull);
+        uint4 v = __ldg(&p[lane]);
+        w[0] = v.x; w[1] = v.y; w[2] = v.z; w[3] = v.w;
+    } else if constexpr (BITS == 4u) {
+        const uint4* p = reinterpret_cast<const uint4*>(w_s + static_cast<uint64_t>(bc) * 8ull * 32ull);
+        uint4 v0 = __ldg(&p[lane]), v1 = __ldg(&p[32u + lane]);
+        w[0] = v0.x; w[1] = v0.y; w[2] = v0.z; w[3] = v0.w; w[4] = v1.x; w[5] = v1.y; w[6] = v1.z; w[7] = v1.w;
+    } else {
+        const uint32_t* p = w_s + static_cast<uint64_t>(bc) * (BITS * 2u) * 32ull + lane;
+#pragma unroll
+        for (uint32_t i = 0u; i < BITS * 2u; ++i) w[i] = __ldg(&p[i * 32u]);
+    }
 }
 
 // The trellis state is the 32 bits preceding a symbol in the packed stream.

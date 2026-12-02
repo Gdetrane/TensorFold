@@ -1076,15 +1076,23 @@ fn attention(comptime adapted: bool, e: *const Engine, rd: *Round, ch: *const Ch
     }
     // The owner returned the exact inverse-RoPE BF16 rows for LoRA. Refresh the
     // base EXL3 input rotation after the select, including the peer-owned rows.
-    if (adapted and mode == .owner) try exl3_linear.rotMany(e.lin, e.s, calls[0..lay.groups], R, true);
+    const wo = if (adapted and R <= 16) blk: {
+        const r = e.recurrent.?;
+        break :blk try prompt.loop.DecodeWo.project(r.adapter, r.scratch, e.s, &r.adapter.layers[li], @intCast(R), rd.o, if (mode == .owner) .{ .suh = rd.wo_suh[li], .xb = rd.xhwo } else null);
+    } else null;
+    if (adapted and mode == .owner and wo == null) try exl3_linear.rotMany(e.lin, e.s, calls[0..lay.groups], R, true);
     try prompt.groupedRotated(e, ch, R, calls[0..lay.groups]);
-    if (adapted) try prompt.loopWoA(e, li, R, rd.o, rd.u, lay.wo_b.suh, rd.xb);
+    if (adapted) {
+        if (wo) |p| try p.rotate(rd.u, .{ .suh = lay.wo_b.suh, .xb = rd.xb }) else try prompt.loopWoA(e, li, R, rd.o, rd.u, lay.wo_b.suh, rd.xb);
+    }
     try rd.mark(e, .a_woa);
     if (e.two) |tw| try round2d.woExchange(tw, e, rd.xb, R); // 2D: the column partner's half of wo_b's input rows
     try rd.mark(e, .a_x);
     var cb_call = [_]exl3_linear.Call{.{ .layer = lay.wo_b, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = rd.xb, .y = rd.pa, .ldy = @intCast(lay.wo_b.n), .y_dtype = .f32, .counters = 0 }};
     try prompt.groupedRotated(e, ch, R, &cb_call);
-    if (adapted) try prompt.loopWoB(e, li, R, rd.u, rd.pa);
+    if (adapted) {
+        if (wo) |p| try p.add(rd.pa) else try prompt.loopWoB(e, li, R, rd.u, rd.pa);
+    }
     // the prefetch behind wo_b: the ffn mix's weights, the router, the shared expert's gate
     try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, lay.experts.shared_gate, lay.experts.shared_up, lay.experts.shared_down }, prefetch_budget / 2);
 }

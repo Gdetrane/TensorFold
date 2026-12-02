@@ -75,8 +75,8 @@ pub const Setup = struct {
     on_listen: ?*const fn (port: u16) void = null,
 };
 
-fn env(s: Setup, name: []const u8) ?[]const u8 {
-    const m = s.environ orelse return null;
+fn env(environ: ?*const std.process.Environ.Map, name: []const u8) ?[]const u8 {
+    const m = environ orelse return null;
     return m.get(name);
 }
 
@@ -89,13 +89,24 @@ fn toolStream(environ: ?*const std.process.Environ.Map) ?tool_streaming.Mode {
     };
 }
 
+pub fn configuredLoop(args: cli.Args, environ: ?*const std.process.Environ.Map, max_depth: u8) !server_mod.LoopConfig {
+    return server_mod.LoopConfig.fromEnv(
+        args.loop_dir orelse env(environ, "TF_DS_LOOP_DIR") orelse "",
+        args.loop_mode orelse env(environ, "TF_DS_LOOP_MODE"),
+        args.loop_depth orelse env(environ, "TF_DS_LOOP_DEPTH"),
+        args.loop_cd_omega orelse env(environ, "TF_DS_LOOP_CD_OMEGA"),
+        args.loop_cd_ref orelse env(environ, "TF_DS_LOOP_CD_REF"),
+        max_depth,
+    );
+}
+
 /// Serves until a stop signal; the process exit status.
 pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
     var problem: []const u8 = "";
-    var store = auth.Store.init(gpa, args.api_key, env(s, "TENSORFOLD_API_KEY") orelse "", args.api_key_file, args.metrics_open, &problem) catch {
+    var store = auth.Store.init(gpa, args.api_key, env(s.environ, "TENSORFOLD_API_KEY") orelse "", args.api_key_file, args.metrics_open, &problem) catch {
         std.debug.print("tensorfold: {s}\n", .{if (problem.len > 0) problem else "API key file cannot be opened safely"});
         return 1;
     };
@@ -108,10 +119,14 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
             if (std.mem.eql(u8, seen, id)) break;
         } else ids.append(a, id) catch return 1;
     };
-    const salt = if (env(s, "TENSORFOLD_SEED_SALT")) |t| std.fmt.parseInt(i64, std.mem.trim(u8, t, " "), 10) catch {
+    const salt = if (env(s.environ, "TENSORFOLD_SEED_SALT")) |t| std.fmt.parseInt(i64, std.mem.trim(u8, t, " "), 10) catch {
         std.debug.print("tensorfold: TENSORFOLD_SEED_SALT={s}: an integer\n", .{t});
         return 1;
     } else 0;
+    const loop = configuredLoop(args, s.environ, s.engine.info().loop_max_depth) catch |err| {
+        std.debug.print("tensorfold: invalid loop configuration ({s})\n", .{@errorName(err)});
+        return 2;
+    };
     const config: server_mod.Config = .{
         .served_name = s.served,
         .model_ids = ids.items,
@@ -120,18 +135,19 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
         .reasoning_effort = args.reasoning_effort,
         .thinking_budget = args.thinking_budget,
         .loop_guard = args.loop_guard,
+        .loop = loop,
         .drop_reasoning_history = args.drop_reasoning_history,
         .keep_warm_s = args.keep_warm,
         .default_sampling = s.sampling,
         .use_drafts = !args.no_drafts,
         .seed_salt = salt,
-        .request_log = env(s, "TENSORFOLD_REQUEST_LOG"),
+        .request_log = env(s.environ, "TENSORFOLD_REQUEST_LOG"),
         .dashboard = args.dashboard,
         .compact_at = if (args.compact_auto) .{ .auto = {} } else if (args.compact_fraction) |f| .{ .fraction = f } else null,
         .compact_keep = args.compact_keep,
         .compact_memory = args.compact_memory,
-        .prepare_floor_gib = prepare_gate.floorGib(env(s, "TENSORFOLD_PREPARE_FLOOR_GIB")) catch {
-            std.debug.print("tensorfold: TENSORFOLD_PREPARE_FLOOR_GIB={s}: a number of GiB, 0 for no gate\n", .{env(s, "TENSORFOLD_PREPARE_FLOOR_GIB").?});
+        .prepare_floor_gib = prepare_gate.floorGib(env(s.environ, "TENSORFOLD_PREPARE_FLOOR_GIB")) catch {
+            std.debug.print("tensorfold: TENSORFOLD_PREPARE_FLOOR_GIB={s}: a number of GiB, 0 for no gate\n", .{env(s.environ, "TENSORFOLD_PREPARE_FLOOR_GIB").?});
             return 1;
         },
         .tool_stream = toolStream(s.environ) orelse return 1,
@@ -166,13 +182,17 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
         s.served,                            args.host,                                                                                   port,   shownSampling(a, s.sampling),
         if (args.no_drafts) "off" else "on", if (window > 0) std.fmt.bufPrint(&window_text, "{d}", .{window}) catch "?" else "unlimited", loaded,
     });
+    log.line("loop_dir={s} loop_mode={s} loop_depth={d} loop_cd_omega={d} loop_cd_ref={s}", .{
+        if (loop.dir.len > 0) loop.dir else "(unset)",                                              @tagName(loop.mode),            if (loop.mode == .off) @as(u8, 1) else loop.defaults.depth,
+        if (loop.mode == .off or loop.defaults.depth == 1) @as(f32, 0) else loop.defaults.cd_omega, @tagName(loop.defaults.cd_ref),
+    });
     if (args.thinking and std.mem.indexOf(u8, s.text.templateSource(), "enable_thinking") != null)
         log.line("thinking on (the chat template's default): replies reason in reasoning_content before the answer in content, and max_tokens counts both. --no-thinking turns it off; a request can send chat_template_kwargs {{\"enable_thinking\": false}}", .{});
     if (args.drop_reasoning_history)
         log.line("reasoning history dropped (--drop-reasoning-history): assistant turns render without their reasoning_content; a reply's own reasoning is streamed and returned as ever", .{});
-    live.columns_env = env(s, "COLUMNS");
+    live.columns_env = env(s.environ, "COLUMNS");
     var ticker: live.Ticker = .{ .engine = s.engine };
-    const drawing = live.wanted(io, if (env(s, "TENSORFOLD_NO_LIVE")) |v| std.mem.eql(u8, v, "1") else false);
+    const drawing = live.wanted(io, if (env(s.environ, "TENSORFOLD_NO_LIVE")) |v| std.mem.eql(u8, v, "1") else false);
     if (drawing) ticker.start();
     const accept = std.Thread.spawn(.{}, server_mod.Server.serve, .{ srv, lis, &stop_requested }) catch return 1;
     accept.join();

@@ -490,7 +490,6 @@ extern "C" __global__ void tf_dsv41_wo_add_rotate(const float *mid, const float 
             next_mid[(r * (groups * n / 256) + part) * 16 + i] = sum;
         }
     }
->>>>>>> r28/w2-attn
 }
 
 // Refresh the base wo_b input after adding LoRA to the stored BF16 wo_a output.

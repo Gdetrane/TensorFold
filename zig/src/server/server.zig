@@ -98,8 +98,7 @@ pub const LoopConfig = struct {
             const name = v.str() orelse return cx.refuse("loop_cd_ref must be prev or first");
             p.cd_ref = std.meta.stringToEnum(api.CdRef, name) orelse return cx.refuse("loop_cd_ref must be prev or first");
         }
-        if (p.depth == 1 or p.cd_omega == 0) p.cd_omega = 0;
-        return p;
+        return if (p.cdActive()) p else .{ .depth = p.depth };
     }
 };
 

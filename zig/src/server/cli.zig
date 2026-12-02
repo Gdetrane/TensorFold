@@ -59,6 +59,9 @@ pub const flags = [_]Flag{
     .{ .name = "--loop-depth", .native = cuda_build },
     .{ .name = "--loop-cd-omega", .native = cuda_build },
     .{ .name = "--loop-cd-ref", .choices = &.{ "prev", "first" }, .native = cuda_build },
+    .{ .name = "--loop-cd-space", .choices = &.{ "hidden", "logits" }, .native = cuda_build },
+    .{ .name = "--loop-cd-margin", .native = cuda_build },
+    .{ .name = "--loop-round-ms", .native = cuda_build },
     .{ .name = "--loop-guard", .kind = .store_true, .native = true },
     .{ .name = "--drop-reasoning-history", .kind = .store_true, .native = true },
     .{ .name = "--no-drafts", .kind = .store_true, .native = true },
@@ -111,7 +114,7 @@ pub const flags = [_]Flag{
 /// The variables this binary honours as the Python engine does, then the CUDA build's.
 pub const env = [_][]const u8{ "TENSORFOLD_API_KEY", "TENSORFOLD_NO_LIVE", "TENSORFOLD_SEED_SALT", "TENSORFOLD_REQUEST_LOG", "TENSORFOLD_NO_UPDATE_CHECK", "HF_HOME", "HF_HUB_CACHE", "HF_HUB_OFFLINE" } ++
     spill_env ++
-    (if (cuda_build) [_][]const u8{ "TF_DS_LOOP_DIR", "TF_DS_LOOP_MODE", "TF_DS_LOOP_DEPTH", "TF_DS_LOOP_CD_OMEGA", "TF_DS_LOOP_CD_REF", "TF_DS_LOOP_ZERO", "TF_CUDA_DEVICE", "TF_CUDA_SEGMENTS", "TENSORFOLD_CUDA_KERNELS", "TENSORFOLD_MEMORY_RESERVE_GIB", "TENSORFOLD_CUDA_MEMORY_LIMIT_GB" } else [_][]const u8{});
+    (if (cuda_build) [_][]const u8{ "TF_DS_LOOP_DIR", "TF_DS_LOOP_MODE", "TF_DS_LOOP_DEPTH", "TF_DS_LOOP_CD_OMEGA", "TF_DS_LOOP_CD_REF", "TF_DS_LOOP_CD_SPACE", "TF_DS_LOOP_CD_MARGIN", "TF_DS_LOOP_ROUND_MS", "TF_DS_LOOP_ZERO", "TF_CUDA_DEVICE", "TF_CUDA_SEGMENTS", "TENSORFOLD_CUDA_KERNELS", "TENSORFOLD_MEMORY_RESERVE_GIB", "TENSORFOLD_CUDA_MEMORY_LIMIT_GB" } else [_][]const u8{});
 
 /// The prompt cache tier's variables (api.Spill): its knobs beyond the flags.
 pub const spill_env = [_][]const u8{ "TF_SPILL_TURNS", "TF_SPILL_LOAD_MS", "TF_SPILL_LOAD_WAIT_MS", "TF_SPILL_DEFER_MS", "TF_SPILL_FLUSH_MS" };
@@ -146,6 +149,9 @@ pub const Args = struct {
     loop_depth: ?[]const u8 = null,
     loop_cd_omega: ?[]const u8 = null,
     loop_cd_ref: ?[]const u8 = null,
+    loop_cd_space: ?[]const u8 = null,
+    loop_cd_margin: ?[]const u8 = null,
+    loop_round_ms: ?[]const u8 = null,
     loop_guard: bool = false,
     /// Earlier assistant turns render without their reasoning_content (the template then closes an empty think block).
     drop_reasoning_history: bool = false,
@@ -286,6 +292,18 @@ fn cudaFlag(a: Allocator, out: *Args, name: []const u8, v: []const u8, u: *Usage
         out.loop_cd_omega = v;
     } else if (std.mem.eql(u8, name, "--loop-cd-ref")) {
         out.loop_cd_ref = v;
+    } else if (std.mem.eql(u8, name, "--loop-cd-space")) {
+        out.loop_cd_space = v;
+    } else if (std.mem.eql(u8, name, "--loop-cd-margin")) {
+        _ = @import("server.zig").LoopConfig.parseOmega(v) catch return fail(u, a, "--loop-cd-margin must be a number from 0 to 1", .{});
+        out.loop_cd_margin = v;
+    } else if (std.mem.eql(u8, name, "--loop-round-ms")) {
+        const ms = api.parseRoundMs(a, v) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.BadRoundMs => return fail(u, a, "--loop-round-ms needs positive finite milliseconds per verify width", .{}),
+        };
+        a.free(ms);
+        out.loop_round_ms = v;
     } else return false;
     return true;
 }

@@ -7,6 +7,18 @@ const Constants = @import("depth.zig").Constants;
 
 pub const Cost = alloc.Cost;
 
+pub fn parseRoundMs(a: std.mem.Allocator, text: []const u8) ![]const f64 {
+    var ms: std.ArrayList(f64) = .empty;
+    defer ms.deinit(a);
+    var it = std.mem.splitScalar(u8, text, ',');
+    while (it.next()) |part| {
+        const v = std.fmt.parseFloat(f64, std.mem.trim(u8, part, " ")) catch return error.BadRoundMs;
+        if (!std.math.isFinite(v) or v <= 0) return error.BadRoundMs;
+        try ms.append(a, v);
+    }
+    return ms.toOwnedSlice(a);
+}
+
 /// The class default acceptance by depth (Python DraftDepth.depth_prior).
 pub const default_prior = [_]f64{ 0.85, 0.75, 0.7, 0.65, 0.6, 0.55, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5 };
 

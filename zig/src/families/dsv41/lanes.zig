@@ -38,7 +38,7 @@ pub const CdRef = @FieldType(LoopRunParams, "cd_ref");
 pub const LoopMode = lanes.stream.LoopMode;
 
 fn validLoop(p: LoopRunParams) bool {
-    return p.depth >= 1 and p.depth <= 4 and std.math.isFinite(p.cd_omega) and p.cd_omega >= 0 and p.cd_omega <= 1;
+    return p.depth >= 1 and p.depth <= 4 and std.math.isFinite(p.cd_omega) and p.cd_omega >= 0 and p.cd_omega <= 1 and std.math.isFinite(p.cd_margin) and p.cd_margin >= 0 and p.cd_margin <= 1;
 }
 
 fn streamLoopParams(p: lanes.stream.LoopRunParams, max_depth: u8) !LoopRunParams {
@@ -46,10 +46,12 @@ fn streamLoopParams(p: lanes.stream.LoopRunParams, max_depth: u8) !LoopRunParams
         .depth = p.depth,
         .cd_ref = @fromBackingInt(@intCast(@backingInt(p.cd_ref))),
         .cd_omega = p.cd_omega,
+        .cd_space = @fromBackingInt(@backingInt(p.cd_space)),
+        .cd_margin = p.cd_margin,
     };
     if (!validLoop(params)) return error.BadLoopParams;
     if (params.depth > max_depth) return error.LoopEngineUnavailable;
-    return if (params.cdActive()) params else .{ .depth = params.depth };
+    return params.canonical();
 }
 
 pub fn loopMaxDepth(m: *const Model) u8 {
@@ -174,8 +176,8 @@ pub const Wire = struct {
         if (std.meta.eql(p, LoopRunParams{})) return;
         if (!validLoop(p)) return error.BadLoopParams;
         if (!@hasDecl(rank_wire, "encodeLoopParams")) return error.LoopEngineUnavailable;
-        const bytes = rank_wire.encodeLoopParams(.{ .depth = p.depth, .cd_ref = @fromBackingInt(@intCast(@backingInt(p.cd_ref))), .cd_omega = p.cd_omega });
-        try w.buf.appendSlice(gpa, &bytes);
+        var bytes: [rank_wire.loop_params_bytes]u8 = undefined;
+        try w.buf.appendSlice(gpa, rank_wire.encodeLoopParams(p, &bytes));
     }
 
     pub fn deinit(w: *Wire, gpa: std.mem.Allocator) void {
@@ -233,7 +235,7 @@ pub const Reader = struct {
         if (suffix.len == 0) return .{};
         if (!@hasDecl(rank_wire, "decodeLoopParams")) return error.LoopEngineUnavailable;
         const wire_params = try rank_wire.decodeLoopParams(suffix);
-        const p: LoopRunParams = .{ .depth = wire_params.depth, .cd_ref = @fromBackingInt(@intCast(@backingInt(wire_params.cd_ref))), .cd_omega = wire_params.cd_omega };
+        const p = wire_params;
         if (!validLoop(p)) return error.BadLoopParams;
         return p;
     }
@@ -656,13 +658,18 @@ pub const Lanes = struct {
     rw: ?*rank_wire.Leader = null,
 
     pub fn init(gpa: std.mem.Allocator, m: *Model) Lanes {
+        const configured_depth = if (getenv("TF_DS_LOOP_DEPTH")) |v| std.fmt.parseInt(u8, v, 10) catch 1 else 2;
+        return initDepth(gpa, m, if (std.mem.eql(u8, getenv("TF_DS_LOOP_MODE") orelse "auto", "off")) 1 else configured_depth);
+    }
+
+    pub fn initDepth(gpa: std.mem.Allocator, m: *Model, default_depth: u8) Lanes {
         var ln: Lanes = .{ .gpa = gpa, .m = m, .loop_max_depth = loopMaxDepth(m), .peer = if (m.world > 1) m.peer() else null };
         ln.suffix_fill = SuffixFill.parse(getenv("TF_DS_FILL_LANES"), getenv("TF_DS_FILL_MATCH")) catch blk: {
             std.log.warn("invalid TF_DS_FILL_LANES (0..{d}) or TF_DS_FILL_MATCH (1..{d}); suffix extension disabled", .{ SuffixFill.max_width, SuffixFill.max_match });
             break :blk .{};
         };
         // the round costs by rows: ROUND_MS[min(rows, len) - 1] (the served table, or TF_DS_ROUND_MS)
-        const t = m.draft_costs.verify;
+        const t = m.draft_costs.forDepth(@min(ln.loop_max_depth, default_depth), m.loop_verify_ms).verify;
         // DSpark emits all proposals in one pass. When calibrated, charge it once
         // for a drafted window; shared costs stay verify-only for the live timer.
         const pass_ms = if (m.drafting()) m.draft_costs.pass_ms orelse 0 else 0;
@@ -2228,9 +2235,10 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
                         if (g.captures == captures_before) {
                             warm_rounds += 1;
                             warm_enqueue += m.t_enqueue;
-                            if (sample_costs) std.log.info("draft verify cost: rows={d} bucket={d} forward_ns={d}", .{ rows.ids.len, m.rd.bucket, m.t_forward });
                         }
                     }
+                    if (sample_costs and (m.graphs == null or m.graphs.?.captures == captures_before))
+                        std.log.info("draft verify cost: rows={d} bucket={d} forward_ns={d} loop_depth={d}", .{ rows.ids.len, m.rd.bucket, m.t_forward, params.depth });
                     follow_prof.rounds += 1;
                     follow_prof.enqueue += m.t_enqueue;
                     follow_prof.forward += m.t_forward;
@@ -3023,6 +3031,7 @@ test "a calibrated DSpark pass is charged once per drafted window" {
     var dr: draft.Drafter = undefined;
     dr.n = 5;
     m.dr = dr;
+    m.loop_verify_ms = &.{ 30, 31 };
     m.draft_costs = .{ .verify = &draft.r23_round_ms, .pass_ms = 2.0 };
     const ln = Lanes.init(std.testing.allocator, &m);
     const f = ln.facts();
@@ -3031,8 +3040,13 @@ test "a calibrated DSpark pass is charged once per drafted window" {
     for (f.window_costs, 0..) |c, i|
         try std.testing.expectEqual(draft.r23_round_ms[i] + @as(f64, if (i == 0) 0 else 2), c.ms);
     for (f.shared_costs, 0..) |c, i| try std.testing.expectEqual(draft.r23_round_ms[i], c.ms);
+    m.loop_adapter = @as(@import("loop.zig").Adapter, undefined);
+    m.loop_adapter.?.is_zero = true;
+    const loop_facts = Lanes.initDepth(std.testing.allocator, &m, 2);
+    try std.testing.expectEqual(@as(f64, 33), loop_facts.facts().window_costs[2].ms);
+    try std.testing.expectEqual(@as(f64, 31), loop_facts.facts().shared_costs[2].ms);
     m.dr = null;
-    const plain = Lanes.init(std.testing.allocator, &m);
+    const plain = Lanes.initDepth(std.testing.allocator, &m, 1);
     for (plain.wc, 0..) |c, i| try std.testing.expectEqual(draft.r23_round_ms[i], c.ms);
 }
 
@@ -3214,6 +3228,8 @@ test "verify groups use the full loop tuple and write each draw to its caller's 
     const Case = struct { params: [4]lanes.stream.LoopRunParams, sizes: []const usize };
     for ([_]Case{
         .{ .params = @splat(.{}), .sizes = &.{4} },
+        .{ .params = .{ t2, .{ .depth = 2, .cd_space = .logits, .cd_margin = 0.9 }, t2, t2 }, .sizes = &.{4} },
+        .{ .params = .{ pushed, .{ .depth = 2, .cd_omega = 0.3, .cd_space = .logits, .cd_margin = 0.2 }, pushed, .{ .depth = 2, .cd_omega = 0.3, .cd_space = .logits, .cd_margin = 0.5 } }, .sizes = &.{ 2, 1, 1 } },
         .{ .params = @splat(t2), .sizes = &.{4} },
         .{ .params = .{ .{ .cd_omega = 0.3, .cd_ref = .first }, .{}, .{ .cd_ref = .first }, .{} }, .sizes = &.{4} },
         .{ .params = .{ t2, .{ .depth = 2, .cd_ref = .first }, t2, t2 }, .sizes = &.{4} },

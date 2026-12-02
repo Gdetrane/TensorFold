@@ -10,6 +10,7 @@ pub const Id = u64;
 pub const Sampling = lanes.Sampling;
 pub const LoopRunParams = lanes.stream.LoopRunParams;
 pub const LoopMode = lanes.stream.LoopMode;
+pub const parseRoundMs = lanes.config.parseRoundMs;
 pub const CdRef = lanes.stream.CdRef;
 
 /// A prompt's reproducible seed (``seed_for``), for requests that name none.

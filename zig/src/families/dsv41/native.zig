@@ -661,7 +661,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.BadPromptGemmRows => rows_mod.gemm_hint,
         error.PromptRowsMismatch => "TF_DS_PROMPT_WINDOW_ROWS / TF_DS_PROMPT_GEMM_ROWS: the ranks run different prompt paths; set them alike on every rank (tf-dsv41-lanes reads them too)",
         error.BadR23Curve => "TF_DS_R23_CURVE accepts 0 or 1",
-        error.BadRoundMs => "TF_DS_ROUND_MS needs positive finite milliseconds per verify width",
+        error.BadRoundMs => "TF_DS_ROUND_MS and TF_DS_LOOP_ROUND_MS require positive finite milliseconds per verify width",
         error.BadDraftMs => "TF_DS_DRAFT_MS needs finite nonnegative milliseconds per draft pass",
         error.BadRoundRows => "TF_DS_ROUND_ROWS: a round's rows at most, 16 .. 48",
         error.BadGraphCap => "TF_DS_GRAPH_CAP: the captured CUDA graphs kept at most, a count (0: all)",

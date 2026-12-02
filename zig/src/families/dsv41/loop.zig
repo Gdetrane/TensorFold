@@ -94,6 +94,8 @@ const Kernels = struct {
     cd: cuda.Function,
     project: cuda.Function,
     add: cuda.Function,
+    shared_project: cuda.Function,
+    shared_add: cuda.Function,
     rotate: cuda.Function,
     rope: cuda.Function,
     fn init(m: cuda.Module) !Kernels {
@@ -105,6 +107,8 @@ const Kernels = struct {
             .cd = try m.function("tf_dsv41_loop_cd_bf16"),
             .project = try m.function("tf_dsv41_lora_project"),
             .add = try m.function("tf_dsv41_lora_add"),
+            .shared_project = try m.function("tf_dsv41_shared_project"),
+            .shared_add = try m.function("tf_dsv41_shared_add"),
             .rotate = try m.function("tf_dsv41_loop_rotate"),
             .rope = try m.function("tf_dsv41_loop_rope"),
         };
@@ -560,6 +564,22 @@ pub fn addLoraWoA(a: *const Adapter, sc: Scratch, s: cuda.Stream, l: *const Laye
 }
 /// BF16 gate/up destinations can be separate or adjacent slices of a strided row.
 pub fn addLoraSharedGateUp(a: *const Adapter, sc: Scratch, s: cuda.Stream, l: *const Layer, rows: u32, x: Input, gate: Output, up: Output) !void {
+    try sc.check(rows);
+    if (x.dtype == .rotated_f16) return error.LoopNeedsUnrotatedInput;
+    if (a.is_zero) return;
+    // TFQ3 stores gate and up consecutively within each row. Project both
+    // before either write only when the input and destination are disjoint.
+    const w1 = l.get(.shexp_w1);
+    const w3 = l.get(.shexp_w3);
+    const packed_gate_up = gate.stride == 2 * w1.n and up.stride == gate.stride and up.ptr == gate.ptr + 2 * w1.n;
+    if (rows <= 16 and x.dtype == .bf16 and (x.stride == 0 or x.stride == D) and packed_gate_up and
+        (x.ptr + rows * D * 2 <= gate.ptr or gate.ptr + rows * gate.stride * 2 <= x.ptr))
+    {
+        const n = parts(rows, D);
+        try launch(a.kernels.shared_project, s, .{ .x = n, .y = (rows + 3) / 4, .z = 2 }, 128, .{ x.ptr, w1.a, w3.a, sc.buf.ptr, rows, n });
+        try launch(a.kernels.shared_add, s, .{ .x = (w1.n + 255) / 256, .y = rows, .z = 2 }, 256, .{ sc.buf.ptr, w1.b, w3.b, gate.ptr, w1.n, n, a.lora_scale });
+        return;
+    }
     try addLoraBf16(a, sc, s, l, .shexp_w1, rows, x, gate);
     try addLoraBf16(a, sc, s, l, .shexp_w3, rows, x, up);
 }
@@ -597,4 +617,61 @@ test "non-unit suh uses its reciprocal in the dual rotation" {
     try std.testing.expectEqual(-a[0], a[LR]);
     signs[1] = 0;
     try std.testing.expectError(error.BadLoopRotation, fold(&a, &signs));
+}
+
+test "mapped adapter header releases its host allocations on close and error" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const header =
+        \\{"gs":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}
+    ;
+    const prefix = std.mem.toBytes(std.mem.nativeToLittle(u64, header.len));
+    try tmp.dir.writeFile(io, .{ .sub_path = "entry", .data = &(prefix ++ header.* ++ [_]u8{ 0, 0, 0, 0 }) });
+    const path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "entry" });
+    defer gpa.free(path);
+    try std.testing.checkAllAllocationFailures(gpa, struct {
+        fn run(a: std.mem.Allocator, name: []const u8) !void {
+            var f = try checkedFile(a, std.testing.io, name, 1);
+            defer f.close(std.testing.io);
+            try std.testing.expect(f.get("gs") != null);
+        }
+    }.run, .{path});
+    try std.testing.expectError(error.BadLoopTensorCount, checkedFile(gpa, io, path, 2));
+}
+
+test "real adapter load, rotations and unload release host allocations" {
+    const dir = std.c.getenv("TF_DS_LOOP_DIR") orelse return error.SkipZigTest;
+    const fatbin = std.c.getenv("TF_DS_LOOP_TEST_FATBIN") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const image = try std.Io.Dir.cwd().readFileAllocOptions(io, std.mem.span(fatbin), a, .limited(8 << 20), .@"16", null);
+    defer a.free(image);
+    var d = try cuda.Driver.open();
+    defer d.close();
+    var ctx = try cuda.Context.init(&d, 0);
+    defer ctx.deinit();
+
+    const width = shape(.wo_b).localK();
+    var signs = try cuda.DeviceBuffer.alloc(&d, width * 2);
+    defer signs.free();
+    // Two FP16 ones per 32-bit word.
+    try signs.fill32(0x3c003c00, null);
+    const Linear = struct { k: usize = shape(.wo_b).localK(), n: usize, suh: u64 };
+    const Layout = struct { groups: usize = local_groups, wo_a: [local_groups]Linear, wo_b: Linear };
+    const layout: Layout = .{
+        .wo_a = @splat(.{ .n = shape(.wo_a).n, .suh = signs.ptr }),
+        .wo_b = .{ .n = D, .suh = signs.ptr },
+    };
+    var layers: [layer_count]Layout = @splat(layout);
+    for (0..2) |rank| {
+        var adapter = try loadDir(a, io, &d, std.mem.span(dir), rank, 2, .{}, image);
+        defer adapter.deinit();
+        // Fail after allocating rotation staging and processing one full layer, then retry.
+        layers[adapter.core_start + 1].groups = 0;
+        try std.testing.expectError(error.BadLoopRotation, prepareRotations(&adapter, a, &layers));
+        layers[adapter.core_start + 1] = layout;
+        try prepareRotations(&adapter, a, &layers);
+    }
 }

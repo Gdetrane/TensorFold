@@ -41,6 +41,17 @@ fn validLoop(p: LoopRunParams) bool {
     return p.depth >= 1 and p.depth <= 4 and std.math.isFinite(p.cd_omega) and p.cd_omega >= 0 and p.cd_omega <= 1;
 }
 
+fn streamLoopParams(p: lanes.stream.LoopRunParams, max_depth: u8) !LoopRunParams {
+    const params: LoopRunParams = .{
+        .depth = p.depth,
+        .cd_ref = @fromBackingInt(@intCast(@backingInt(p.cd_ref))),
+        .cd_omega = p.cd_omega,
+    };
+    if (!validLoop(params)) return error.BadLoopParams;
+    if (params.depth > max_depth) return error.LoopEngineUnavailable;
+    return if (params.cdActive()) params else .{ .depth = params.depth };
+}
+
 pub fn loopMaxDepth(m: *const Model) u8 {
     if (@hasField(Model, "loop_adapter")) {
         if (m.loop_adapter) |*ad| {
@@ -1065,15 +1076,7 @@ pub const Lanes = struct {
     fn fillOpen(self: *Lanes, s: *lanes.Stream) !void {
         const m = self.m;
         const gpa = self.gpa;
-        var params: LoopRunParams = .{
-            .depth = s.loop_params.depth,
-            .cd_ref = @fromBackingInt(@intCast(@backingInt(s.loop_params.cd_ref))),
-            .cd_omega = s.loop_params.cd_omega,
-        };
-        if (!validLoop(params)) return error.BadLoopParams;
-        if (params.depth > self.loop_max_depth) return error.LoopEngineUnavailable;
-        if (!params.active()) params.cd_omega = 0;
-        if (self.loop_max_depth == 1) params = .{};
+        const params = try streamLoopParams(s.loop_params, self.loop_max_depth);
         if (self.loop_max_depth > 1 and recurrentPrompt(m, params)) {
             // Skipping a stock prefix leaves it usable by another stock request.
             s.reuse = .{};
@@ -3190,8 +3193,8 @@ test "verify groups use the full loop tuple and write each draw to its caller's 
             self.count += 1;
         }
     };
-    const t2: LoopRunParams = .{ .depth = 2 };
-    const pushed: LoopRunParams = .{ .depth = 2, .cd_omega = 0.3 };
+    const t2: lanes.stream.LoopRunParams = .{ .depth = 2 };
+    const pushed: lanes.stream.LoopRunParams = .{ .depth = 2, .cd_omega = 0.3 };
     var m: Model = undefined;
     m.dr = null;
     var ln = testLanes(&m);
@@ -3208,16 +3211,18 @@ test "verify groups use the full loop tuple and write each draw to its caller's 
         try ln.streams.put(ln.gpa, &streams[i], .{ .slot = i, .base = i * 16, .end = (i + 1) * 16 });
         o.* = .{ .sampled = draws[i..][0..1], .drafts = &.{} };
     }
-    const Case = struct { params: [4]LoopRunParams, sizes: []const usize };
+    const Case = struct { params: [4]lanes.stream.LoopRunParams, sizes: []const usize };
     for ([_]Case{
         .{ .params = @splat(.{}), .sizes = &.{4} },
         .{ .params = @splat(t2), .sizes = &.{4} },
+        .{ .params = .{ .{ .cd_omega = 0.3, .cd_ref = .first }, .{}, .{ .cd_ref = .first }, .{} }, .sizes = &.{4} },
+        .{ .params = .{ t2, .{ .depth = 2, .cd_ref = .first }, t2, t2 }, .sizes = &.{4} },
         .{ .params = .{ t2, .{}, t2, .{} }, .sizes = &.{ 2, 2 } },
         .{ .params = .{ .{}, t2, pushed, .{ .depth = 2, .cd_omega = 0.3, .cd_ref = .first } }, .sizes = &.{ 1, 1, 1, 1 } },
     }) |case| {
         var probe: Probe = .{ .original = &windows };
         @memset(&draws, 0);
-        for (case.params, &streams) |params, *stream| ln.streams.getPtr(stream).?.loop_params = params;
+        for (case.params, &streams) |params, *stream| ln.streams.getPtr(stream).?.loop_params = try streamLoopParams(params, 4);
         try ln.roundWins(&windows, &ids, &wins);
         try verifyGroups(&probe, &windows, &wins, &out);
         try std.testing.expectEqualSlices(usize, case.sizes, probe.sizes[0..probe.count]);
@@ -3229,7 +3234,7 @@ test "the stock frame carries no loop bytes and recurrent frames round trip the 
     const gpa = std.testing.allocator;
     var w: Wire = .{};
     defer w.deinit(gpa);
-    try w.loopParams(gpa, .{});
+    try w.loopParams(gpa, try streamLoopParams(.{ .cd_omega = 0.3, .cd_ref = .first }, 4));
     try std.testing.expectEqual(@as(usize, 0), w.buf.items.len);
     var reader: Reader = .{ .b = w.buf.items };
     try std.testing.expectEqual(LoopRunParams{}, try reader.loopParams());

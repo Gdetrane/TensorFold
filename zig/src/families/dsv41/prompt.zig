@@ -24,6 +24,7 @@ const tri_markov = @import("tri_markov.zig");
 const exl3_prefill = @import("exl3_prefill.zig");
 const exl3_experts = @import("exl3_experts.zig");
 const tfq3 = @import("tfq3.zig");
+pub const loop = @import("loop.zig");
 const exl3_experts2d = @import("exl3_experts2d.zig");
 const ops = @import("ops.zig");
 const cublas = @import("cublas.zig");
@@ -114,8 +115,158 @@ pub const Arena = struct {
 /// A RoPE kind's tables on the device: cos, sin fp32 [rows, rope_dim / 2] (ops.RopeTables' rows).
 pub const Rope = struct { cos: u64, sin: u64 };
 
+/// Every device pointer starts one layer's complete bank of stream slots.
+pub const PassRings = struct {
+    first: usize,
+    end: usize,
+    extra: []const u64,
+
+    pub fn base(r: PassRings, stock: u64, pass: usize, li: usize) u64 {
+        if (pass == 0) return stock;
+        std.debug.assert(li >= r.first and li < r.end);
+        return r.extra[(pass - 1) * (r.end - r.first) + li - r.first];
+    }
+};
+
+test "SWA rings isolate every recurrent layer, pass and stream across chunk resumes" {
+    const banks = [_]u64{ 100, 200, 300, 400, 500, 600 };
+    const r: PassRings = .{ .first = 24, .end = 26, .extra = &banks };
+    var seen = std.AutoHashMap(u64, void).init(std.testing.allocator);
+    defer seen.deinit();
+    for (0..4) |pass| for (24..26) |li| {
+        for (0..4) |slot| {
+            const address = r.base(1000 * li, pass, li) + slot * 16;
+            try std.testing.expect(!(try seen.getOrPut(address)).found_existing);
+            if (pass > 0) try std.testing.expectEqual(banks[(pass - 1) * 2 + li - 24] + slot * 16, address);
+        }
+    };
+}
+
+pub const Recurrent = struct {
+    adapter: *const loop.Adapter,
+    scratch: loop.Scratch,
+    rings: PassRings,
+    anchor: u64,
+    anchor_pre: u64,
+    cd_ref: u64,
+    topk: u64, // only for a core whose first layer reuses the prelude's selection
+    max_depth: u8,
+    epilogue: tfq3.LoopEpilogue,
+
+    pub fn save(r: *const Recurrent, e: *const Engine, rows: usize, h: u64, pre: u64, idx: u64, kk: usize) !void {
+        try copy(e, h, r.anchor, rows * e.c.hc * e.c.hidden * 2);
+        try copy(e, pre, r.anchor_pre, rows * e.c.hc * 4);
+        if (r.topk != 0 and kk != 0) try copy(e, idx, r.topk, rows * kk * 8);
+    }
+
+    /// h contains the materialized previous pass. Its spare is distinct from both entry inputs.
+    pub fn enter(r: *const Recurrent, e: *const Engine, p: usize, rows: usize, h: *u64, spare: *u64, pre: u64, idx: u64, kk: usize) !void {
+        if (r.topk != 0 and kk != 0) try copy(e, r.topk, idx, rows * kk * 8);
+        try loop.applyEntry(r.adapter, r.scratch, e.s, p, @intCast(rows), r.anchor, h.*, spare.*);
+        std.mem.swap(u64, h, spare);
+        try copy(e, r.anchor_pre, pre, rows * e.c.hc * 4);
+    }
+
+    pub fn finishPass(r: *const Recurrent, e: *const Engine, params: loop.LoopRunParams, p: usize, rows: usize, h: *u64, spare: *u64) !void {
+        if (!params.cdActive()) return;
+        if (p + 1 == params.depth) {
+            try loop.applyLoopCd(r.adapter, e.s, params, @intCast(rows), h.*, r.cd_ref, spare.*);
+            std.mem.swap(u64, h, spare);
+        } else if (p == (if (params.cd_ref == .first) @as(usize, 0) else @as(usize, params.depth) - 2)) {
+            try copy(e, h.*, r.cd_ref, rows * e.c.hc * e.c.hidden * 2);
+        }
+    }
+};
+
+test "re-entry restores the immutable anchor, lag and inherited index selection" {
+    const Copier = struct {
+        fn run(dst: u64, src: u64, n: usize, _: cuda.abi.Stream) callconv(.c) c_int {
+            const out: [*]u8 = @ptrFromInt(dst);
+            const in: [*]const u8 = @ptrFromInt(src);
+            @memcpy(out[0..n], in[0..n]);
+            return cuda.abi.success;
+        }
+    };
+    var drv: cuda.Driver = undefined;
+    drv.api.cuMemcpyDtoDAsync_v2 = Copier.run;
+    var c: Config = undefined;
+    c.hc = 4;
+    c.hidden = 5120;
+    var e: Engine = undefined;
+    e.d = &drv;
+    e.s = .{ .d = &drv, .handle = null };
+    e.c = &c;
+    var buffers: [4][4 * 5120]u16 = undefined;
+    var pre: [4]u32 = .{ 0x3f800000, 0x3f000000, 0, 0x80000000 };
+    var saved_pre: [4]u32 = undefined;
+    var idx: [3]i64 = .{ 16, 2, -1 };
+    var saved_idx: [3]i64 = undefined;
+    var ad: loop.Adapter = undefined;
+    ad.passes = 3;
+    ad.is_zero = true;
+    for (&ad.entries) |*entry| entry.is_zero = true;
+    var r: Recurrent = undefined;
+    r.adapter = &ad;
+    r.scratch.capacity = 1;
+    r.anchor = @intFromPtr(&buffers[2]);
+    r.cd_ref = @intFromPtr(&buffers[3]);
+    r.anchor_pre = @intFromPtr(&saved_pre);
+    r.topk = @intFromPtr(&saved_idx);
+    var h = @intFromPtr(&buffers[0]);
+    var spare = @intFromPtr(&buffers[1]);
+    for (&buffers[0], 0..) |*word, j| word.* = @truncate(j * 53);
+    try r.save(&e, 1, h, @intFromPtr(&pre), @intFromPtr(&idx), idx.len);
+    const params: loop.LoopRunParams = .{ .depth = 4, .cd_omega = 0.3, .cd_ref = .prev };
+    for (0..params.depth) |pass| {
+        if (pass > 0) {
+            try r.enter(&e, pass, 1, &h, &spare, @intFromPtr(&pre), @intFromPtr(&idx), idx.len);
+            const actual: *const [4 * 5120]u16 = @ptrFromInt(h);
+            try std.testing.expectEqualSlices(u16, &buffers[2], actual);
+            try std.testing.expectEqualSlices(u32, &saved_pre, &pre);
+            try std.testing.expectEqualSlices(i64, &.{ 16, 2, -1 }, &idx);
+        }
+        // Stand in for a core that overwrites all three live inputs in place.
+        const live: *[4 * 5120]u16 = @ptrFromInt(h);
+        @memset(live, @intCast(pass + 1));
+        @memset(&pre, 0);
+        @memset(&idx, 99);
+        try r.finishPass(&e, params, pass, 1, &h, &spare);
+    }
+    try std.testing.expectEqual(@as(u16, 3), buffers[3][0]);
+    const final: *const u16 = @ptrFromInt(h);
+    try std.testing.expectEqual(@as(u16, 4), final.*);
+}
+
+pub fn addLoopInputs(e: *const Engine, li: usize, n: usize, x: u64, qa: u64, kv: u64) !void {
+    const r = e.recurrent.?;
+    const l = &r.adapter.layers[li];
+    try loop.addLoraBf16(r.adapter, r.scratch, e.s, l, .wq_a, @intCast(n), .{ .ptr = x }, .{ .ptr = qa });
+    try loop.addLoraBf16(r.adapter, r.scratch, e.s, l, .wkv, @intCast(n), .{ .ptr = x }, .{ .ptr = kv });
+}
+
+pub fn loopQ(e: *const Engine, li: usize, n: usize, qr: u64, q: u64, pos: u64, rope: Rope) !void {
+    const r = e.recurrent.?;
+    try loop.addLoraWqBWithRope(r.adapter, r.scratch, e.s, &r.adapter.layers[li], @intCast(n), .{ .ptr = qr }, q, .{ .cos = rope.cos, .sin = rope.sin, .pos = pos, .head_dim = @intCast(e.c.head_dim), .rd = @intCast(e.c.rope_dim) });
+}
+
+pub fn loopWoA(e: *const Engine, li: usize, n: usize, x: u64, u: u64, suh: u64, xb: u64) !void {
+    const r = e.recurrent.?;
+    try loop.addLoraWoA(r.adapter, r.scratch, e.s, &r.adapter.layers[li], @intCast(n), .{ .ptr = x, .dtype = .bf16 }, u, if (xb != 0) .{ .suh = suh, .xb = xb } else null);
+}
+
+pub fn loopWoB(e: *const Engine, li: usize, n: usize, u: u64, pa: u64) !void {
+    const r = e.recurrent.?;
+    try loop.addLoraF32(r.adapter, r.scratch, e.s, &r.adapter.layers[li], .wo_b, @intCast(n), .{ .ptr = u }, .{ .ptr = pa });
+}
+
+pub fn copy(e: *const Engine, src: u64, dst: u64, bytes: usize) !void {
+    try e.d.check(e.d.api.cuMemcpyDtoDAsync_v2(dst, src, bytes, e.s.handle), "cuMemcpyDtoDAsync");
+}
+
 /// What a chunk's steps run on: one rank's weights, kernels, stream and gather.
 pub const Engine = struct {
+    recurrent: ?*const Recurrent = null,
+    loop_shared: [40]?[3]weights.Linear = @splat(null),
     d: *const cuda.Driver,
     s: cuda.Stream,
     t: tri.Tri,
@@ -476,6 +627,9 @@ pub const Chunk = struct {
         var max_gz: usize = 0;
         ch.n_counters = 0;
         for (e.w.layers) |lay| try layerLinears(e, &ch, a, lay, &max_gk, &max_gz);
+        for (e.loop_shared) |ls| if (ls) |mats| {
+            for (mats) |mat| try addLinear(e, &ch, a, mat, &max_gk, &max_gz);
+        };
         {
             // the head: one row through its own group
             const l = e.w.head;
@@ -960,6 +1114,10 @@ pub var idx_split_min_comp: usize = 65536;
 /// (bf16 [window + RING_EXTRA, head_dim]). A compressed layer also attends to its kv source's latents the indexer picks
 /// (a kv source first compresses the chunk into them). `floor`: no window key before this position.
 pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize, ring: u64, floor: usize, kv_done: bool) !void {
+    return attentionImpl(false, e, ch, cs, sh, li, ring, floor, kv_done);
+}
+
+pub fn attentionImpl(comptime adapted: bool, e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize, ring: u64, floor: usize, kv_done: bool) !void {
     const lay = e.w.layers[li];
     const c = e.c;
     const n = ch.n;
@@ -983,9 +1141,10 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     } else {
         try grouped(e, ch, n, &.{ lay.wq_a, lay.wkv }, &.{ ch.x, ch.x }, &.{ c.hidden, c.hidden }, &.{ ch.qa, ch.y }, &.{ lay.wq_a.n, hd }, &.{ .bf16, .bf16 });
     }
+    if (adapted) try addLoopInputs(e, li, n, ch.x, ch.qa, ch.y);
     try tri_basic.rmsnorm(e.t, ch.qa, lay.wq_a.n, lay.q_norm, ch.qr, lay.wq_a.n, c.eps, n, lay.wq_a.n);
     try mm(e, ch, lay.wq_b, ch.qr, lay.wq_a.n, ch.q, .bf16, hl * hd);
-    try tri_norm.ropeHeads(e.t, ch.q, rope.cos, rope.sin, ch.pos, rd, false, n, hl, hd);
+    if (adapted) try loopQ(e, li, n, ch.qr, ch.q, ch.pos, rope) else try tri_norm.ropeHeads(e.t, ch.q, rope.cos, rope.sin, ch.pos, rd, false, n, hl, hd);
     // the window keys: the ring's last window - 1 positions before start, then this chunk's rows
     const lo = @max(floor, start -| (c.window - 1));
     const wsrc_rows = if (ring_mode) ring_rows else start - lo + n;
@@ -1090,8 +1249,10 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
         const dts = [_]exl3_linear.DType{ .bf16, .bf16, .bf16, .bf16 };
         try grouped(e, ch, n, lay.wo_a[0..groups], xs[0..groups], lds[0..groups], outs[0..groups], oss[0..groups], dts[0..groups]);
     }
+    if (adapted) try loopWoA(e, li, n, ch.o, ch.u, 0, 0);
     if (e.two) |t| return t.woB(e, ch, lay); // 2D: the column partner's groups first, then this pair's columns
     try mm(e, ch, lay.wo_b, ch.u, uw, ch.pa, .fp32, c.hidden);
+    if (adapted) try loopWoB(e, li, n, ch.u, ch.pa);
 }
 
 /// TF_DS_KV_SHARD's prompt attention (GLM 0118's sparse fetch, its final form: the chunk's history rows sent once):
@@ -1398,6 +1559,10 @@ pub fn ffnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
 /// Model.moe of a prompt chunk: the gate's logits in fp32 (x.float() @ gate_w.float().t(), one cuBLAS GEMM as torch
 /// issues it), the routing (the shared expert in every row's last slot) and the routed experts: the partial pm [n, D].
 pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
+    return moeImpl(false, e, ch, li);
+}
+
+pub fn moeImpl(comptime adapted: bool, e: *const Engine, ch: *Chunk, li: usize) !void {
     const lay = e.w.layers[li];
     const c = e.c;
     const n = ch.n;
@@ -1429,11 +1594,66 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
         try tri_norm.route(e.t, ch.logits, 0, lay.gate_b, c.top_k, c.routed_scaling, shared_id, ch.pick, ch.wts, n, c.experts, sl);
     }
     try routeSpans(e, ch, lay, shared_id, sl, kc);
+    if (adapted) return loopExperts(e, ch, li, n, ch.x, ch.pick, ch.wts, ch.pm, prompt_rows.moeInWindow(n, e.window_rows));
     if (e.two) |t| return t.experts(e, ch, lay); // 2D: gate / up here, the intermediate's exchange, down here
     if (lay.tfq3) |tl| return tfq3.moe(e.tq orelse return error.Tfq3NotReady, .prompt, e.ex, e.s, tl, lay.experts, prompt_rows.moeInWindow(n, e.window_rows), ch.xsd, ch.xs, ch.x, d, ch.pick, ch.wts, ch.pm, n, c.swiglu_limit);
     // routed(): a chunk of fewer than EXACT_ROWS rows (Engine.window_rows) takes the decode window's fused path and scratch
     if (prompt_rows.moeInWindow(n, e.window_rows)) return exl3_experts.decode(e.ex, e.s, lay.experts, ch.xsd, ch.x, d, ch.pick, ch.wts, ch.pm, n, c.swiglu_limit);
     try exl3_experts.prompt(e.ex, e.s, lay.experts, ch.xs, ch.x, d, ch.pick, ch.wts, ch.pm, n, c.swiglu_limit);
+}
+
+/// Bounded row groups share the normal dense decode launcher and split-K counters.
+fn sharedLinear(e: *const Engine, ch: *const Chunk, l: weights.Linear, n: usize, x: u64, y: u64, stride: usize, ty: exl3_linear.DType) !void {
+    var row: usize = 0;
+    const bytes: usize = if (ty == .f32) 4 else 2;
+    while (row < n) {
+        const take = @min(128, n - row);
+        try grouped(e, ch, take, &.{l}, &.{x + row * l.k * 2}, &.{l.k}, &.{y + row * stride * bytes}, &.{stride}, &.{ty});
+        row += take;
+    }
+}
+
+pub fn loopExperts(e: *const Engine, ch: *const Chunk, li: usize, n: usize, x: u64, pick: u64, wts: u64, out: u64, window: bool) !void {
+    const r = e.recurrent.?;
+    const lay = e.w.layers[li];
+    const l: tfq3.SharedLora = .{ .ad = r.adapter, .sc = r.scratch, .layer = &r.adapter.layers[li], .ep = r.epilogue, .x = x };
+    const limit = e.c.swiglu_limit;
+    if (lay.tfq3) |tl| if (tl.has_fused_shared)
+        return tfq3.adaptedMoe(e.tq.?, e.s, tl, l, x, pick, wts, out, n, limit);
+
+    const ls = e.loop_shared[li].?;
+    const d = e.c.hidden;
+    const i = ls[0].n;
+    // Attention's q and pa are dead after the attention gather and FFN mix.
+    const gu = ch.q;
+    const act = gu + 4 * n * i;
+    const partial = ch.pa;
+    try sharedLinear(e, ch, ls[0], n, x, gu, 2 * i, .bf16);
+    try sharedLinear(e, ch, ls[1], n, x, gu + 2 * i, 2 * i, .bf16);
+    try l.gateUp(e.s, n, i, gu);
+    try l.ep.activate(e.s, gu, act, n, i, limit);
+    try sharedLinear(e, ch, ls[2], n, act, partial, d, .f32);
+    try l.down(e.s, n, act, partial);
+
+    if (lay.tfq3) |tl| {
+        const t = e.tq.?;
+        try copy(e, partial, t.sc.shared, n * d * 4);
+        try tfq3.routed(t, e.s, tl, x, d, pick, n, limit);
+        return tfq3.combine(t, e.s, d, tl.experts, pick, wts, out, n);
+    }
+    const slots = e.c.top_k;
+    try e.ops.copyRows(e.s, pick, (slots + 1) * 4, ch.pick_vl, slots * 4, slots * 4, n);
+    try e.ops.copyRows(e.s, wts, (slots + 1) * 4, ch.wts_vl, slots * 4, slots * 4, n);
+    if (window) {
+        var sc = ch.xsd;
+        sc.slots = slots;
+        try exl3_experts.decode(e.ex, e.s, lay.experts, sc, x, d, ch.pick_vl, ch.wts_vl, out, n, limit);
+    } else {
+        var sc = ch.xs;
+        sc.slots = slots;
+        try exl3_experts.prompt(e.ex, e.s, lay.experts, sc, x, d, ch.pick_vl, ch.wts_vl, out, n, limit);
+    }
+    try l.ep.combineShared(e.s, out, partial, wts, n, d);
 }
 
 /// The id routing puts in every row's last slot: the shared expert's, the last of the layer's EXL3 group (a TFQ3
@@ -1651,10 +1871,7 @@ pub fn engramApply(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, seq
     const ew = lay.engram_wkv orelse return;
     const c = e.c;
     const n = ch.n;
-    if (ch.pending) {
-        try tri_basic.hcPost(e.t, ch.gm, ch.h, ch.post, ch.comb, ch.h, e.world, n, c.hidden);
-        ch.pending = false;
-    }
+    try materialize(e, ch);
     const li32: u16 = @intCast(li);
     const l = std.mem.indexOfScalar(u16, c.engram_layers.slice(), li32) orelse return error.NotAnEngramLayer;
     const t = eh.tables.layers.get(@intCast(li)) orelse return error.MissingEngramTable;
@@ -1793,16 +2010,19 @@ pub fn tapRows(e: *const Engine, ch: *const Chunk, j: usize) u64 {
     return ch.taps + j * ch.cap * e.c.hidden * 2;
 }
 
+pub fn materialize(e: *const Engine, ch: *Chunk) !void {
+    if (!ch.pending) return;
+    try tri_basic.hcPost(e.t, ch.gm, ch.h, ch.post, ch.comb, ch.h, e.world, ch.n, e.c.hidden);
+    ch.pending = false;
+}
+
 /// The head on the chunk's last row (_forward_k without all_logits): the pending MoE post, collapse_norm of the row with
 /// its pre, the head's columns (one row through the head's own group, fp32) and their gather: head_g holds the
 /// prompt's logits, the ranks' columns in rank order.
 pub fn head(e: *const Engine, ch: *Chunk) !void {
     const c = e.c;
     const n = ch.n;
-    if (ch.pending) {
-        try tri_basic.hcPost(e.t, ch.gm, ch.h, ch.post, ch.comb, ch.h, e.world, n, c.hidden);
-        ch.pending = false;
-    }
+    try materialize(e, ch);
     const last_h = ch.h + (n - 1) * c.hc * c.hidden * 2;
     const last_pre = ch.pre + (n - 1) * c.hc * 4;
     try tri_basic.collapseNorm(e.t, last_h, last_pre, e.w.norm, ch.head_x, c.eps, 1, c.hidden);

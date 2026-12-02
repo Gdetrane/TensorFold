@@ -12,6 +12,9 @@ const Config = @import("config.zig").Config;
 const rank_cache = @import("rank_cache.zig");
 const weights = @import("weights.zig");
 const prompt = @import("prompt.zig");
+const loop = prompt.loop;
+const LoopIdentity = @import("rank_wire.zig").LoopIdentity;
+pub const LoopRunParams = loop.LoopRunParams;
 const engram_lead = @import("engram_lead.zig");
 const prompt2d = @import("prompt2d.zig");
 const router_cuda = @import("router_cuda.zig");
@@ -185,6 +188,13 @@ pub const Model = struct {
     tq_eng: tfq3.Engine = undefined,
     tq_trace: tfq3.Trace = .{},
     tq_digest: u64 = 0,
+    loop_adapter: ?loop.Adapter,
+    loop_digest: u64,
+    loop_state: prompt.Recurrent,
+    extra_rings: []u64,
+    loop_buffers: ?cuda.DeviceBuffer, // per-pass rings, saved pre and optional inherited top-k
+    seed_zero_fill: bool, // a newly bound slot can inherit a depth-one prefix
+    loop_aux: ?cuda.Module, // shared-expert epilogues when all loaded layers are EXL3
 
     /// Loads rank o.rank's weights from the lane's rank cache, links the ranks (rank 0 listens on o.port), opens NCCL
     /// and sets up every buffer. Needs `ctx` current on this thread.
@@ -246,6 +256,12 @@ pub const Model = struct {
         m.tq_dw_bufs = null;
         m.tq_side = null;
         m.tq_digest = 0;
+        m.loop_adapter = null;
+        m.loop_digest = 0;
+        m.extra_rings = &.{};
+        m.loop_buffers = null;
+        m.seed_zero_fill = false;
+        m.loop_aux = null;
         const d = ctx.d;
         m.cfg = try Config.read(a, io, o.model_dir);
         const c = &m.cfg;
@@ -331,7 +347,14 @@ pub const Model = struct {
         // follower's its --pool; a window is --context on rank 0 and TF_DS_WINDOW on a follower (else rank 0's)
         const want_pool: anyerror!usize = if (o.pool == 0) error.BadPool else o.pool;
         const want_window: anyerror!?usize = windowOf(o);
-        const ag = try agree(m, o, want_mode, want_pool, want_window);
+        var loop_error: ?anyerror = null;
+        m.loop_adapter = loop.load(gpa, io, d, o.rank, o.world) catch |err| failed: {
+            loop_error = err;
+            break :failed null;
+        };
+        errdefer if (m.loop_adapter) |*ad| ad.deinit();
+        if (m.loop_adapter) |*ad| m.loop_digest = ad.digest;
+        const ag = try agree(m, o, want_mode, want_pool, want_window, loop_error);
         const mode = ag.mode;
         const pool = ag.pool;
         const window = ag.window;
@@ -489,6 +512,13 @@ pub const Model = struct {
             }
             m.eng.tq = &m.tq_eng;
         }
+        if (m.loop_adapter) |*ad| {
+            try m.checkLoopLayers(ad);
+            if (!ad.is_zero) for (m.w.layers[ad.core_start..], ad.core_start..) |lay, li| {
+                if (lay.tfq3) |tl| if (tl.has_fused_shared) continue;
+                m.eng.loop_shared[li] = try m.sharedLinears(lay.experts);
+            };
+        }
         m.ch = try prompt.Chunk.init(&m.eng, &m.arena, chunk_rows, m.request_cap);
         errdefer if (m.kvs) |*x| x.k.unload(); // (registered before the load: nothing between them leaks it)
         if (mode != .off) {
@@ -510,6 +540,10 @@ pub const Model = struct {
             r.* = try m.arena.take(m.streams * m.eng.ringBytes());
             try d.check(d.api.cuMemsetD8Async(r.*, 0, m.streams * m.eng.ringBytes(), m.stream.handle), "cuMemsetD8Async");
         }
+        errdefer if (m.loop_aux) |*mod| mod.unload();
+        errdefer if (m.loop_buffers) |*b| b.free();
+        if (m.loop_adapter) |*ad| try m.initLoop(ad, o);
+        errdefer if (m.eng.recurrent != null) m.loop_state.scratch.deinit();
         m.rd = try round.Round.init(&m.eng, &m.arena, a, m.request_cap);
         if (m.kvs != null) try m.rd.useShard(&m.eng, &m.arena, a);
         m.amax = try m.arena.take(round.max_rows * 4);
@@ -611,9 +645,13 @@ pub const Model = struct {
     /// (KvShardMismatch, on both at once), a window given on both must match, and a rank without one takes rank 0's
     /// (the follower lane has no --context). Ranks on different prompt rows refuse too (PromptRowsMismatch): they would
     /// launch different kernels for one chunk and sum wrong partials.
-    fn agree(m: *Model, o: Options, want_mode: anyerror!shard.Mode, want_pool: anyerror!usize, want_window: anyerror!?usize) !Agreed {
-        const n: usize = 7;
+    fn agree(m: *Model, o: Options, want_mode: anyerror!shard.Mode, want_pool: anyerror!usize, want_window: anyerror!?usize, loop_error: ?anyerror) !Agreed {
+        const n: usize = 9;
         const bad_setting: u64 = 0xff;
+        const identity: LoopIdentity = .{
+            .state = if (loop_error != null) .failed else if (m.loop_adapter != null) .loaded else .absent,
+            .digest = m.loop_digest,
+        };
         const mine = [n]u64{
             if (want_mode) |x| @backingInt(x) else |_| bad_setting,
             if (want_pool) |x| x else |_| 0,
@@ -621,6 +659,8 @@ pub const Model = struct {
             o.round_rows,
             o.window_rows,
             o.gemm_rows,
+            @backingInt(identity.state),
+            identity.digest,
             m.tq_digest, // arm T: the TFQ3 layers, their files' shared headers and the codebook (0: off)
         };
         var dev = try cuda.DeviceBuffer.alloc(m.ctx.d, (1 + o.world) * n * 8);
@@ -635,11 +675,13 @@ pub const Model = struct {
         const mode = try want_mode;
         const pool = try want_pool;
         const own_window = try want_window;
+        if (loop_error) |err| return err;
         for (all[0..o.world]) |r| {
             if (r[0] == bad_setting or r[1] == 0 or r[2] == bad_setting) return error.KvShardMismatch;
             if (r[0] != all[0][0] or r[1] != all[0][1] or r[3] != all[0][3]) return error.KvShardMismatch;
             if (r[4] != all[0][4] or r[5] != all[0][5]) return error.PromptRowsMismatch;
-            if (r[6] != all[0][6]) return error.Tfq3Mismatch;
+            try identity.agree(.{ .state = @fromBackingInt(r[6]), .digest = r[7] });
+            if (r[8] != all[0][8]) return error.Tfq3Mismatch;
             if (r[2] != 0 and all[0][2] != 0 and r[2] != all[0][2]) return error.KvShardMismatch;
         }
         const window = if (own_window) |w| w else if (all[0][2] != 0) all[0][2] else pool;
@@ -674,6 +716,97 @@ pub const Model = struct {
         return buf[0..ns];
     }
 
+    fn checkLoopLayers(m: *const Model, ad: *const loop.Adapter) !void {
+        const c = &m.cfg;
+        if (ad.core_start <= c.layers / 2 or ad.core_start >= ad.core_end or ad.core_end >= c.layers or c.layers != 40 or
+            c.hc != 4 or c.hidden != 5120 or c.candidate_source >= ad.core_start) return error.BadLoopLayers;
+        for (m.w.layers[ad.core_start..]) |lay| {
+            if (lay.engram_wkv != null or lay.comp_wkv != null) return error.BadLoopLayers;
+        }
+    }
+
+    fn initLoop(m: *Model, ad: *loop.Adapter, o: Options) !void {
+        const c = &m.cfg;
+        const max_depth = 4;
+        const width = ad.core_end - ad.core_start;
+        m.extra_rings = try m.host.allocator().alloc(u64, (max_depth - 1) * width);
+        const bank_bytes = m.streams * m.eng.ringBytes();
+        const rings_bytes = bank_bytes * m.extra_rings.len;
+        const pre_bytes = chunk_rows * c.hc * 4;
+        const idx_bytes = if (m.w.layers[ad.core_start].idx_wq_b == null) chunk_rows * c.index_topk * 8 else 0;
+        // A dedicated allocation keeps the rings from triggering a 256 MiB arena growth.
+        m.loop_buffers = try cuda.DeviceBuffer.alloc(m.ctx.d, rings_bytes + pre_bytes + idx_bytes);
+        const bank = m.loop_buffers.?.ptr;
+        for (m.extra_rings, 0..) |*ptr, j| ptr.* = bank + j * bank_bytes;
+        try prompt.fill(&m.eng, bank, 0, rings_bytes);
+        const state_bytes = chunk_rows * c.hc * c.hidden * 2;
+        // Engram activations are dead after the prelude. Reuse its rank gather for the anchor
+        // and CD reference if the two live states fit. Decode and prefill share the model stream.
+        var workspace: u64 = 0;
+        for (m.w.layers[0..ad.core_start]) |lay| if (lay.engram_wkv) |ew| {
+            if (@as(usize, ew.n) * m.world * 4 >= 2 * c.hc * c.hidden * 2) workspace = m.ch.ekg;
+            break;
+        };
+        if (workspace == 0) workspace = try m.arena.take(2 * state_bytes);
+        m.loop_state = .{
+            .adapter = ad,
+            .rings = .{ .first = ad.core_start, .end = ad.core_end, .extra = m.extra_rings },
+            .anchor = workspace,
+            .cd_ref = workspace + state_bytes,
+            .anchor_pre = bank + rings_bytes,
+            .topk = if (idx_bytes != 0) bank + rings_bytes + pre_bytes else 0,
+            .max_depth = max_depth,
+            .epilogue = if (ad.is_zero) undefined else try m.loopEpilogue(o),
+            .scratch = try loop.Scratch.init(m.ctx.d, chunk_rows),
+        };
+        m.eng.recurrent = &m.loop_state;
+    }
+
+    /// Expert trellises are K-major. The standalone EXL3 linear reads eight-column strips.
+    /// Keep a second layout for the one shared expert so ordinary fused passes retain their weights.
+    fn sharedLinears(m: *Model, ex: weights.Experts) ![3]weights.Linear {
+        if (ex.count == 0 or ex.dims != 5120 or ex.width != 1152 or ex.down_n != ex.dims or ex.down_k != ex.width) return error.BadLoopExperts;
+        var mats: [3]weights.Linear = undefined;
+        const idx: usize = ex.count - 1;
+        const trellises = [_][2]u64{ ex.shared_gate, ex.shared_up, ex.shared_down };
+        const suhs = [_]u64{ ex.suh_g, ex.suh_u, ex.suh_d };
+        const svhs = [_]u64{ ex.svh_g, ex.svh_u, ex.svh_d };
+        for (&mats, trellises, suhs, svhs, 0..) |*mat, tr, suh, svh, j| {
+            const k: usize = if (j < 2) ex.dims else ex.width;
+            const n: usize = if (j < 2) ex.width else ex.dims;
+            const k2 = try std.math.divExact(usize, tr[1] * 16, k * n);
+            if (k2 < 2 or k2 > 16) return error.BadLoopExperts;
+            const raw = try m.gpa.alloc(u8, tr[1]);
+            defer m.gpa.free(raw);
+            const strips = try m.gpa.alloc(u8, tr[1]);
+            defer m.gpa.free(strips);
+            const d = m.ctx.d;
+            try d.check(d.api.cuMemcpyDtoH_v2(raw.ptr, tr[0], raw.len), "read shared trellis");
+            weights.strips(raw, strips, k / 16, n / 16, k2 * 16);
+            const ptr = try m.arena.take(strips.len);
+            try d.check(d.api.cuMemcpyHtoD_v2(ptr, strips.ptr, strips.len), "upload shared strips");
+            mat.* = .{ .words = ptr, .k2 = @intCast(k2), .suh = suh + idx * k * 2, .svh = svh + idx * n * 2, .k = @intCast(k), .n = @intCast(n) };
+        }
+        return mats;
+    }
+
+    fn loopEpilogue(m: *Model, o: Options) !tfq3.LoopEpilogue {
+        if (m.tq_k) |k| return tfq3.LoopEpilogue.init(k.module);
+        const a = m.host.allocator();
+        const path = envOf(tfq3.env_fatbin) orelse try std.fs.path.join(a, &.{ o.kit_dir, "cubins", tfq3.image_name });
+        const bytes = try std.Io.Dir.cwd().readFileAllocOptions(m.io, path, m.gpa, .limited(1 << 28), .@"16", null);
+        defer m.gpa.free(bytes);
+        m.loop_aux = try cuda.Module.load(m.ctx.d, bytes);
+        return tfq3.LoopEpilogue.init(m.loop_aux.?);
+    }
+
+    fn checkLoop(m: *const Model, p: LoopRunParams) !LoopRunParams {
+        if (p.depth < 1 or p.depth > 4 or !std.math.isFinite(p.cd_omega)) return error.BadLoopParams;
+        const ad = m.loop_adapter orelse return if (p.active()) error.NoLoopAdapter else .{};
+        if (!p.active() and !ad.control) return .{};
+        return p;
+    }
+
     pub fn close(m: *Model) void {
         m.joinAhead();
         m.stream.synchronize() catch {};
@@ -700,6 +833,10 @@ pub const Model = struct {
         if (m.rdma_rings) |*r| r.close(m.gpa);
         m.blas.close();
         if (m.kvs) |*x| x.k.unload();
+        if (m.eng.recurrent != null) m.loop_state.scratch.deinit();
+        if (m.loop_aux) |*mod| mod.unload();
+        if (m.loop_buffers) |*b| b.free();
+        if (m.loop_adapter) |*ad| ad.deinit();
         m.arena.deinit();
         if (m.tq_bufs) |*bs| for (bs) |*b| b.free();
         if (m.tq_dw_bufs) |*bs| for (bs) |*b| b.free();
@@ -798,7 +935,7 @@ pub const Model = struct {
     /// extent): one slot's window ring of every layer and positional stores of every ratio-2 layer.
     pub fn snapBytes(m: *const Model) usize {
         const pb = prompt.raw_rows * m.eng.c.head_dim * 4;
-        var n: usize = m.rings.len * m.eng.ringBytes();
+        var n: usize = (m.rings.len + m.extra_rings.len) * m.eng.ringBytes();
         for (m.caches.raw_kv[0..m.eng.c.layers], m.caches.raw_score[0..m.eng.c.layers]) |k, sc| {
             if (k != 0) n += pb;
             if (sc != 0) n += pb;
@@ -821,6 +958,10 @@ pub const Model = struct {
                 try m.copyState(live + slot * pb, at, pb, save);
                 at += pb;
             };
+        }
+        for (m.extra_rings) |r| {
+            try m.copyState(r + slot * rb, at, rb, save);
+            at += rb;
         }
     }
 
@@ -1018,7 +1159,7 @@ pub const Model = struct {
         pub fn slotPlane(dv: SpillDev, p: spill.Plane, slot: usize) u64 {
             const m = dv.m;
             const base: u64 = switch (p.kind) {
-                .ring => m.rings[p.layer],
+                .ring => if (p.layer < m.rings.len) m.rings[p.layer] else m.extra_rings[p.layer - m.rings.len],
                 .raw_kv => m.caches.raw_kv[p.layer],
                 .raw_score => m.caches.raw_score[p.layer],
                 .comp_codes, .comp_scales, .idx_codes, .idx_scales => 0,
@@ -1078,7 +1219,17 @@ pub const Model = struct {
         }
         const sh = m.caches.shard;
         const raw = try spill.StateLayout.init(shapes[0..layers.len], spill.Geometry.of(m.eng.c, chunk_rows, prompt.ring_extra, prompt.raw_rows), if (sh != null) .owner_sharded else .replicated);
-        const l = if (sh) |x| try raw.withParts(x.part) else raw;
+        var l = if (sh) |x| try raw.withParts(x.part) else raw;
+        for (0..m.extra_rings.len) |j| {
+            const i = l.n_block + l.n_small;
+            if (i == l.planes.len) return error.SpillLayoutMismatch;
+            var plane = l.smallPlanes()[0];
+            plane.layer = @intCast(layers.len + j);
+            l.planes[i] = plane;
+            l.offsets[i] = l.small_bytes;
+            l.small_bytes += plane.slotBytes();
+            l.n_small += 1;
+        }
         if (l.small_bytes != m.snapBytes() or m.rings.len != layers.len) return error.SpillLayoutMismatch;
         const dv: SpillDev = .{ .m = @constCast(m) };
         for (l.blockPlanes()) |p| if (dv.blockPlane(p) == 0) return error.SpillLayoutMismatch;
@@ -1292,6 +1443,7 @@ pub const Model = struct {
         m.view = try m.caches.view(&m.eng, slot, base);
         for (m.rings, m.ring_view) |r, *v| v.* = r + slot * m.eng.ringBytes();
         m.fill_slot = slot;
+        m.seed_zero_fill = true;
     }
 
     /// TF_DS_KV_SHARD: the filling prompt's view (fillBegin's, at `base`) with its borrowed twins (`on`; `local`: this
@@ -1307,6 +1459,17 @@ pub const Model = struct {
     /// the decoder's first layer). A chunk that reaches the head leaves the logits of its last row in ch.head_g and,
     /// drafting, its DSpark taps absorbed into the slot's drafter rings. True when it reached the head.
     pub fn fillChunk(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize) !bool {
+        return m.fillChunkLoop(seq, start, n, replay, .{});
+    }
+
+    pub fn fillChunkLoop(m: *Model, seq: []const i32, start: usize, n: usize, requested_replay: usize, params: LoopRunParams) !bool {
+        const p = try m.checkLoop(params);
+        const active = m.eng.recurrent != null and (p.active() or m.eng.recurrent.?.adapter.control);
+        if (active) return m.fillChunkImpl(true, seq, start, n, if (m.loop_state.adapter.is_zero) requested_replay else 0, p);
+        return m.fillChunkImpl(false, seq, start, n, requested_replay, .{});
+    }
+
+    fn fillChunkImpl(m: *Model, comptime recurrent: bool, seq: []const i32, start: usize, n: usize, replay: usize, params: LoopRunParams) !bool {
         if (n == 0 or n > chunk_rows or seq.len != start + n) return error.BadChunk;
         const e = &m.eng;
         if (e.tq) |t| if (t.trace) |tr| tr.begin(.prompt); // tfq3.Trace: a new pass
@@ -1351,8 +1514,9 @@ pub const Model = struct {
                 ahead = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, c, seq, start, n, @as(usize, 0) }) catch null;
             }
         }
-        for (0..c.layers) |li| {
-            if (li == c.layers / 2) {
+        const prelude_end = if (recurrent) m.loop_state.rings.first else c.layers;
+        for (0..prelude_end) |li| {
+            if (li == c.layers / 2 and (!recurrent or m.loop_state.adapter.is_zero)) {
                 if (!try prompt.replayCut(e, ch, &m.view, &shared, li, replay, m.host_pos)) {
                     // encoder-only: no synchronize either (as at the chunk's end below), so the next chunk's host steps
                     // run while this one's last layers do; the profile alone waits
@@ -1395,21 +1559,35 @@ pub const Model = struct {
                 }
                 if (pt) |t| try t.mark(m.stream, .engram);
             }
-            // a DSpark tap reads the streams after the layer's Engram (_forward_k's order)
-            const tap_index = if (taps) std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li)) else null;
-            try prompt.attnMixesTapped(e, ch, li, tap_index);
-            if (pt) |t| try t.mark(m.stream, .mix_attn);
-            try prompt.attention(e, ch, &m.view, &shared, li, m.ring_view[li], floor, kv_done != null and kv_done.? == li);
-            if (pt) |t| try t.mark(m.stream, .attn);
-            try prompt.gather(e, ch, ch.pa, ch.ga);
-            if (pt) |t| try t.mark(m.stream, .gather_a);
-            try prompt.ffnMixes(e, ch, li);
-            if (pt) |t| try t.mark(m.stream, .mix_ffn);
-            try prompt.moe(e, ch, li);
-            if (pt) |t| try t.mark(m.stream, .moe);
-            try prompt.gather(e, ch, ch.pm, ch.gm);
-            if (pt) |t| try t.mark(m.stream, .gather_m);
-            prompt.endLayer(ch);
+            try m.fillLayer(false, li, m.ring_view[li], &shared, taps, floor, kv_done != null and kv_done.? == li);
+        }
+        if (recurrent) {
+            const r = &m.loop_state;
+            if (r.adapter.is_zero) try m.seedZeroHistory(params.depth);
+            try prompt.materialize(e, ch);
+            const anchor_shared = shared;
+            const kk = shared.kk orelse 0;
+            if (params.active()) try r.save(e, ch.n, ch.h, ch.pre, ch.cidx, kk);
+            for (0..params.depth) |p| {
+                if (p != 0) {
+                    try r.enter(e, p, ch.n, &ch.h, &ch.h_alt, ch.pre, ch.cidx, kk);
+                    shared = anchor_shared;
+                }
+                const final_taps = taps and p + 1 == params.depth;
+                for (r.rings.first..r.rings.end) |li| {
+                    const ring = r.rings.base(m.rings[li], p, li) + m.fill_slot * e.ringBytes();
+                    if (!r.adapter.is_zero and (p > 0 or r.adapter.control)) {
+                        try m.fillLayer(true, li, ring, &shared, final_taps, floor, false);
+                    } else {
+                        try m.fillLayer(false, li, ring, &shared, final_taps, floor, false);
+                    }
+                }
+                try prompt.materialize(e, ch);
+                try r.finishPass(e, params, p, ch.n, &ch.h, &ch.h_alt);
+            }
+            for (r.rings.end..c.layers) |li| {
+                if (r.adapter.is_zero) try m.fillLayer(false, li, m.ring_view[li], &shared, taps, floor, false) else try m.fillLayer(true, li, m.ring_view[li], &shared, taps, floor, false);
+            }
         }
         try prompt.head(e, ch);
         if (pt) |t| try t.mark(m.stream, .head);
@@ -1429,6 +1607,41 @@ pub const Model = struct {
         return true;
     }
 
+    /// At a bounded replay cut or a stock prefix restore, every zero-gate pass
+    /// starts with exactly the physical history visible to the base pass.
+    fn seedZeroHistory(m: *Model, depth: u8) !void {
+        if (!m.seed_zero_fill) return;
+        const rings = m.loop_state.rings;
+        const rb = m.eng.ringBytes();
+        for (1..depth) |p| for (rings.first..rings.end) |li| {
+            const dst = rings.base(m.rings[li], p, li) + m.fill_slot * rb;
+            try prompt.copy(&m.eng, m.ring_view[li], dst, rb);
+        };
+        m.seed_zero_fill = false;
+    }
+
+    fn fillLayer(m: *Model, comptime adapted: bool, li: usize, ring: u64, shared: *prompt.Shared, taps: bool, floor: usize, kv_done: bool) !void {
+        const e = &m.eng;
+        const c = e.c;
+        const ch = &m.ch;
+        const pt = m.ptimer;
+        // a DSpark tap reads the streams after the layer's Engram (_forward_k's order)
+        const tap_index = if (taps) std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li)) else null;
+        try prompt.attnMixesTapped(e, ch, li, tap_index);
+        if (pt) |t| try t.mark(m.stream, .mix_attn);
+        try prompt.attentionImpl(adapted, e, ch, &m.view, shared, li, ring, floor, kv_done);
+        if (pt) |t| try t.mark(m.stream, .attn);
+        try prompt.gather(e, ch, ch.pa, ch.ga);
+        if (pt) |t| try t.mark(m.stream, .gather_a);
+        try prompt.ffnMixes(e, ch, li);
+        if (pt) |t| try t.mark(m.stream, .mix_ffn);
+        try prompt.moeImpl(adapted, e, ch, li);
+        if (pt) |t| try t.mark(m.stream, .moe);
+        try prompt.gather(e, ch, ch.pm, ch.gm);
+        if (pt) |t| try t.mark(m.stream, .gather_m);
+        prompt.endLayer(ch);
+    }
+
     /// The prompt's logits (its last row's, the ranks' columns in rank order) after a fill's last chunk.
     pub fn promptLogits(m: *const Model) u64 {
         return m.ch.head_g;
@@ -1439,11 +1652,16 @@ pub const Model = struct {
     /// eager absorb: rows past the ones the round keeps sit where the drafter never reads, and the next window
     /// overwrites them). absorb[i]: window i's stream drafts.
     pub fn verify(m: *Model, rows: round.Rows, absorb: []const bool) !void {
+        return m.verifyLoop(rows, absorb, .{});
+    }
+
+    pub fn verifyLoop(m: *Model, rows: round.Rows, absorb: []const bool, params: LoopRunParams) !void {
+        const p = try m.checkLoop(params);
         m.joinAhead(); // a prompt chunk's Engram read-ahead shares the host buffers a round's Engram reads use
         const e = &m.eng;
         if (m.prof) try m.stream.synchronize(); // (the GPU idle, so the issue time shows whether the host keeps it fed)
         const t0 = m.now();
-        try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.request_cap, null, if (m.graphs) |*g| g else null);
+        try round.forwardLoop(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.request_cap, null, if (m.graphs) |*g| g else null, p);
         if (m.prof) {
             m.t_enqueue = m.now() - t0;
             try m.stream.synchronize();
@@ -1541,6 +1759,81 @@ pub const Model = struct {
         try dr.pass(&m.eng, &m.ch, pool, tokens, q0, slots, steps, null);
     }
 };
+
+test "ordinary depth one selects stock and global zero still exercises every requested pass" {
+    var m: Model = undefined;
+    m.loop_adapter = null;
+    try std.testing.expectEqual(LoopRunParams{}, try m.checkLoop(.{}));
+    try std.testing.expectError(error.NoLoopAdapter, m.checkLoop(.{ .depth = 2 }));
+    m.loop_adapter = @as(loop.Adapter, undefined);
+    m.loop_adapter.?.control = false;
+    m.loop_adapter.?.is_zero = false;
+    try std.testing.expectEqual(LoopRunParams{}, try m.checkLoop(.{ .cd_omega = 0.3, .cd_ref = .first }));
+    const recurrent: LoopRunParams = .{ .depth = 3, .cd_omega = 0.3, .cd_ref = .first };
+    try std.testing.expectEqual(recurrent, try m.checkLoop(recurrent));
+    m.loop_adapter.?.is_zero = true;
+    for (1..5) |depth| try std.testing.expectEqual(depth, (try m.checkLoop(.{ .depth = @intCast(depth), .cd_omega = 0.3 })).depth);
+}
+
+test "snapshot moves every pass to another slot and leaves the source live" {
+    const rb = (8 + prompt.ring_extra) * 2;
+    var storage: [5][2][rb]u8 = undefined;
+    var ptrs: [5]u64 = undefined;
+    for (&storage, &ptrs, 0..) |*bank, *ptr, i| {
+        ptr.* = @intFromPtr(bank);
+        @memset(&bank[0], @intCast(i + 1));
+        @memset(&bank[1], 0xaa);
+    }
+    const Copier = struct {
+        fn copyBytes(dst: u64, src: u64, n: usize, _: cuda.abi.Stream) callconv(.c) c_int {
+            const out: [*]u8 = @ptrFromInt(dst);
+            const in: [*]const u8 = @ptrFromInt(src);
+            @memcpy(out[0..n], in[0..n]);
+            return cuda.abi.success;
+        }
+    };
+    var driver: cuda.Driver = undefined;
+    driver.api.cuMemcpyDtoDAsync_v2 = Copier.copyBytes;
+    const ctx: cuda.Context = .{ .d = &driver, .device = 0, .handle = null };
+    var m: Model = undefined;
+    m.ctx = &ctx;
+    m.stream = .{ .d = &driver, .handle = null };
+    m.rings = ptrs[0..2];
+    m.extra_rings = ptrs[2..];
+    m.caches = .{};
+    m.cfg = undefined;
+    m.cfg.layers = 2;
+    m.cfg.window = 8;
+    m.cfg.head_dim = 1;
+    m.eng.c = &m.cfg;
+    m.eng.d = &driver;
+    m.eng.s = m.stream;
+    var snap: [5 * rb]u8 = undefined;
+    try std.testing.expectEqual(snap.len, m.snapBytes());
+    try m.snapCopy(0, @intFromPtr(&snap), true);
+    for (&storage) |*bank| @memset(&bank[0], 0xbb);
+    try m.snapCopy(1, @intFromPtr(&snap), false);
+    for (&storage, 0..) |*bank, i| {
+        for (bank[0]) |b| try std.testing.expectEqual(@as(u8, 0xbb), b);
+        for (bank[1]) |b| try std.testing.expectEqual(@as(u8, @intCast(i + 1)), b);
+    }
+
+    // A resumed depth-one prefix initializes only the requested zero-gate passes
+    // of its destination slot. The next chunk continues with those passes' rings.
+    m.loop_state.rings = .{ .first = 1, .end = 2, .extra = m.extra_rings };
+    m.fill_slot = 1;
+    var view = [_]u64{ ptrs[0] + rb, ptrs[1] + rb };
+    m.ring_view = &view;
+    m.seed_zero_fill = true;
+    try m.seedZeroHistory(3);
+    @memset(&storage[1][1], 0xcc);
+    try m.seedZeroHistory(3);
+    for (storage[2..4]) |bank| {
+        for (bank[0]) |b| try std.testing.expectEqual(@as(u8, 0xbb), b);
+        for (bank[1]) |b| try std.testing.expectEqual(@as(u8, 2), b);
+    }
+    for (storage[4][1]) |b| try std.testing.expectEqual(@as(u8, 5), b);
+}
 
 test "copyExtent's refusals come before anything is enqueued: pool bounds, parts, ratios, overlap, a stale source" {
     const R = Model.extentRefusal;

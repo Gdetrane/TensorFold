@@ -144,6 +144,7 @@ pub const Engine = struct {
     ring: ?*rdma.Ring = null, // TP2: the decode-size all-gathers over the RDMA ring (the served lane's), else NCCL
     kv: ?*shard_ops.KvShard = null, // TF_DS_KV_SHARD: the parts, the decode mode, the fetch kernels (null: replicated)
     tq: ?*const tfq3.Engine = null, // arm T (TF_DS_TFQ3_DIR): the TFQ3 layers' kernels and scratch (null: production)
+    wsp_dump: ?*@import("wsp.zig").Dumper = null, // TF_DS_WSP_DUMP_DIR: opt-in rank-0 activation/router trace dumper (null: off)
 
     /// A decode-size all-gather of `count` fp32 a rank into `dst`, rank after rank: the RDMA ring when the engine has
     /// one and the slice fits a slot (whole float4s), else NCCL. The same bytes either way.
@@ -1405,6 +1406,7 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
     const sl = e.slots();
     const shared_id = sharedId(e, lay);
     var kc: usize = 0;
+    var logits_ptr: u64 = ch.gl;
     if (e.router != null and n <= 16 and ch.spans.len == 0) {
         try e.router.?.run(e.s, .{
             .x = ch.x,
@@ -1423,12 +1425,14 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
         kc = try tri_norm.rowmmGate(e.t, ch.x, d, lay.gate_w, ch.gl, n, d, c.experts);
         try tri_norm.route(e.t, ch.gl, kc, lay.gate_b, c.top_k, c.routed_scaling, shared_id, ch.pick, ch.wts, n, c.experts, sl);
     } else {
+        logits_ptr = ch.logits;
         try e.ops.toF32(e.s, ch.x, ch.xf, n * d);
         try e.ops.f16ToF32(e.s, lay.gate_w, ch.gate_f, c.experts * d);
         try e.blas.xwT(ch.xf, ch.gate_f, ch.logits, n, d, c.experts);
         try tri_norm.route(e.t, ch.logits, 0, lay.gate_b, c.top_k, c.routed_scaling, shared_id, ch.pick, ch.wts, n, c.experts, sl);
     }
     try routeSpans(e, ch, lay, shared_id, sl, kc);
+    if (e.wsp_dump) |wd| try wd.captureLayer(e.d, e.s, li, ch.x, ch.pick, ch.wts, logits_ptr, kc);
     if (e.two) |t| return t.experts(e, ch, lay); // 2D: gate / up here, the intermediate's exchange, down here
     if (lay.tfq3) |tl| return tfq3.moe(e.tq orelse return error.Tfq3NotReady, .prompt, e.ex, e.s, tl, lay.experts, prompt_rows.moeInWindow(n, e.window_rows), ch.xsd, ch.xs, ch.x, d, ch.pick, ch.wts, ch.pm, n, c.swiglu_limit);
     // routed(): a chunk of fewer than EXACT_ROWS rows (Engine.window_rows) takes the decode window's fused path and scratch

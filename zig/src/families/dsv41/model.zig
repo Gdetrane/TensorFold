@@ -38,6 +38,7 @@ const shard_ops = @import("shard_ops.zig");
 const prompt_rows = @import("prompt_rows.zig");
 const tfq3 = @import("tfq3.zig");
 const tfq3_format = @import("tfq3_format.zig");
+const wsp = @import("wsp.zig");
 
 /// The served prompt chunk (TF_DS_PREFILL_CHUNK): a prompt runs in chunks that start at its multiples.
 pub const chunk_rows = 2048;
@@ -185,6 +186,9 @@ pub const Model = struct {
     tq_eng: tfq3.Engine = undefined,
     tq_trace: tfq3.Trace = .{},
     tq_digest: u64 = 0,
+    // opt-in WSP hooks (wsp.zig): TF_DS_WSP_PATCH digest (0: off) and rank-0 TF_DS_WSP_DUMP_DIR trace dumper (null: off)
+    wsp_digest: u64 = 0,
+    wsp_dump: ?wsp.Dumper = null,
 
     /// Loads rank o.rank's weights from the lane's rank cache, links the ranks (rank 0 listens on o.port), opens NCCL
     /// and sets up every buffer. Needs `ctx` current on this thread.
@@ -246,6 +250,8 @@ pub const Model = struct {
         m.tq_dw_bufs = null;
         m.tq_side = null;
         m.tq_digest = 0;
+        m.wsp_digest = 0;
+        m.wsp_dump = null;
         const d = ctx.d;
         m.cfg = try Config.read(a, io, o.model_dir);
         const c = &m.cfg;
@@ -331,7 +337,13 @@ pub const Model = struct {
         // follower's its --pool; a window is --context on rank 0 and TF_DS_WINDOW on a follower (else rank 0's)
         const want_pool: anyerror!usize = if (o.pool == 0) error.BadPool else o.pool;
         const want_window: anyerror!?usize = windowOf(o);
-        const ag = try agree(m, o, want_mode, want_pool, want_window);
+        const wsp_shape: wsp.Shape = .{ .layers = c.layers, .hidden = c.hidden, .experts = c.experts, .hc = c.hc, .rank = o.rank, .world = o.world };
+        const want_patch: anyerror!?wsp.Patch = wsp.Patch.loadFromEnv(gpa, io, wsp_shape);
+        var wsp_patch: ?wsp.Patch = if (want_patch) |p| p else |_| null;
+        defer if (wsp_patch) |*p| p.deinit();
+        const want_patch_ok: anyerror!void = if (want_patch) |_| {} else |err| err;
+        m.wsp_digest = if (want_patch) |p| (if (p) |x| x.digest else 0) else |_| std.math.maxInt(u64);
+        const ag = try agree(m, o, want_mode, want_pool, want_window, want_patch_ok);
         const mode = ag.mode;
         const pool = ag.pool;
         const window = ag.window;
@@ -572,6 +584,19 @@ pub const Model = struct {
             m.loadVisionBias(path) catch |err| if (o.vision_bias != null or err != error.FileNotFound) return err;
         }
 
+        // opt-in load-time weight-space patcher (TF_DS_WSP_PATCH): applied in-place on all ranks before any CUDA graph capture
+        if (wsp_patch) |*p| {
+            const st = try p.apply(gpa, &m.w, wsp_shape, wsp.CudaMem{ .d = d });
+            try d.check(d.api.cuCtxSynchronize(), "cuCtxSynchronize");
+            std.log.info("wsp: applied patch (rank {d}, applied={d}, noop={d}, other_rank={d}, wrote={d} B, digest={x:0>16})", .{ o.rank, st.ops_applied, st.ops_skipped_noop, st.ops_skipped_other_rank, st.bytes_written, p.digest });
+        }
+        // opt-in rank-0 activation & router trace dumper (TF_DS_WSP_DUMP_DIR): zero allocations when unset
+        errdefer if (m.wsp_dump) |*wd| wd.close();
+        if (try wsp.DumpConfig.fromEnv(c.layers, o.rank)) |dcfg| {
+            m.wsp_dump = try wsp.Dumper.open(gpa, io, dcfg, c.hidden, c.experts, c.top_k, c.layers);
+            m.eng.wsp_dump = &m.wsp_dump.?;
+        }
+
         m.host_pos = try a.alloc(i64, chunk_rows);
         m.ids64 = try a.alloc(i64, chunk_rows);
         m.vocab = sp.world * (if (m.two) |t| t.hw[0] + t.hw[1] else m.w.head.n); // 2D: both pairs' vocabulary parts
@@ -611,9 +636,10 @@ pub const Model = struct {
     /// (KvShardMismatch, on both at once), a window given on both must match, and a rank without one takes rank 0's
     /// (the follower lane has no --context). Ranks on different prompt rows refuse too (PromptRowsMismatch): they would
     /// launch different kernels for one chunk and sum wrong partials.
-    fn agree(m: *Model, o: Options, want_mode: anyerror!shard.Mode, want_pool: anyerror!usize, want_window: anyerror!?usize) !Agreed {
-        const n: usize = 7;
+    fn agree(m: *Model, o: Options, want_mode: anyerror!shard.Mode, want_pool: anyerror!usize, want_window: anyerror!?usize, want_patch_ok: anyerror!void) !Agreed {
+        const n: usize = 8;
         const bad_setting: u64 = 0xff;
+        const bad_patch: u64 = std.math.maxInt(u64);
         const mine = [n]u64{
             if (want_mode) |x| @backingInt(x) else |_| bad_setting,
             if (want_pool) |x| x else |_| 0,
@@ -622,6 +648,7 @@ pub const Model = struct {
             o.window_rows,
             o.gemm_rows,
             m.tq_digest, // arm T: the TFQ3 layers, their files' shared headers and the codebook (0: off)
+            m.wsp_digest, // TF_DS_WSP_PATCH: exact patch file digest across ranks (0: off, maxInt: parse error)
         };
         var dev = try cuda.DeviceBuffer.alloc(m.ctx.d, (1 + o.world) * n * 8);
         defer dev.free();
@@ -635,11 +662,13 @@ pub const Model = struct {
         const mode = try want_mode;
         const pool = try want_pool;
         const own_window = try want_window;
+        try want_patch_ok;
         for (all[0..o.world]) |r| {
             if (r[0] == bad_setting or r[1] == 0 or r[2] == bad_setting) return error.KvShardMismatch;
             if (r[0] != all[0][0] or r[1] != all[0][1] or r[3] != all[0][3]) return error.KvShardMismatch;
             if (r[4] != all[0][4] or r[5] != all[0][5]) return error.PromptRowsMismatch;
             if (r[6] != all[0][6]) return error.Tfq3Mismatch;
+            if (r[7] == bad_patch or r[7] != all[0][7]) return error.WspPatchMismatch;
             if (r[2] != 0 and all[0][2] != 0 and r[2] != all[0][2]) return error.KvShardMismatch;
         }
         const window = if (own_window) |w| w else if (all[0][2] != 0) all[0][2] else pool;
@@ -677,6 +706,7 @@ pub const Model = struct {
     pub fn close(m: *Model) void {
         m.joinAhead();
         m.stream.synchronize() catch {};
+        if (m.wsp_dump) |*wd| wd.close();
         if (m.img_buf) |*b| b.free();
         m.spans.deinit(m.gpa);
         if (m.graphs) |*g| g.deinit();
@@ -1308,6 +1338,8 @@ pub const Model = struct {
     /// drafting, its DSpark taps absorbed into the slot's drafter rings. True when it reached the head.
     pub fn fillChunk(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize) !bool {
         if (n == 0 or n > chunk_rows or seq.len != start + n) return error.BadChunk;
+        if (m.wsp_dump) |*wd| try wd.beginPrefillPass(seq[start .. start + n], start);
+        defer if (m.wsp_dump) |*wd| wd.endPass() catch {};
         const e = &m.eng;
         if (e.tq) |t| if (t.trace) |tr| tr.begin(.prompt); // tfq3.Trace: a new pass
         const c = e.c;
@@ -1440,10 +1472,13 @@ pub const Model = struct {
     /// overwrites them). absorb[i]: window i's stream drafts.
     pub fn verify(m: *Model, rows: round.Rows, absorb: []const bool) !void {
         m.joinAhead(); // a prompt chunk's Engram read-ahead shares the host buffers a round's Engram reads use
+        if (m.wsp_dump) |*wd| try wd.beginDecodePass(rows.pos, rows.ids);
+        defer if (m.wsp_dump) |*wd| wd.endPass() catch {};
         const e = &m.eng;
         if (m.prof) try m.stream.synchronize(); // (the GPU idle, so the issue time shows whether the host keeps it fed)
         const t0 = m.now();
-        try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.request_cap, null, if (m.graphs) |*g| g else null);
+        const use_graphs = if (m.wsp_dump != null and m.wsp_dump.?.isPassActive()) null else if (m.graphs) |*g| g else null;
+        try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.request_cap, null, use_graphs);
         if (m.prof) {
             m.t_enqueue = m.now() - t0;
             try m.stream.synchronize();

@@ -1293,6 +1293,7 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
     const R = rd.r;
     const sl = e.slots();
     const shared_id = prompt.sharedId(e, lay);
+    var kc: usize = 0;
     if (e.router != null and R <= 16) {
         try e.router.?.run(e.s, .{
             .x = rd.x,
@@ -1307,9 +1308,10 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
             .scale = c.routed_scaling,
         });
     } else {
-        const kc = try tri_norm.rowmmGate(e.t, rd.x, c.hidden, lay.gate_w, rd.gl, R, c.hidden, c.experts);
+        kc = try tri_norm.rowmmGate(e.t, rd.x, c.hidden, lay.gate_w, rd.gl, R, c.hidden, c.experts);
         try tri_norm.route(e.t, rd.gl, kc, lay.gate_b, c.top_k, c.routed_scaling, shared_id, rd.pick, rd.mw, R, c.experts, sl);
     }
+    if (e.wsp_dump) |wd| try wd.captureLayer(e.d, e.s, li, rd.x, rd.pick, rd.mw, rd.gl, kc);
     try rd.mark(e, .m_rt);
     if (lay.tfq3) |tl| {
         // arm T: the routed slots from TFPW, the shared expert's decode window alone, the slot-order combine

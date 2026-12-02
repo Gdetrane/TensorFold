@@ -24,6 +24,17 @@ test "loop overrides resolve per field from raw OpenAI JSON" {
     for (cases) |c| try std.testing.expectEqual(c.want, try cfg.resolve(&cx, (try json.parse(cx.a, c.body)).ok, c.thinking));
 }
 
+test "auto mode with a first CD reference canonicalizes only inactive CD" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var cx: Cx = .{ .a = arena.allocator() };
+    const cfg = try LoopConfig.fromEnv("/adapter", "auto", "2", "0.3", "first", 4);
+    try std.testing.expectEqual(LoopParams{}, try cfg.resolve(&cx, .null, false));
+    const zero = (try json.parse(cx.a, "{\"loop_cd_omega\":0}")).ok;
+    try std.testing.expectEqual(LoopParams{ .depth = 2 }, try cfg.resolve(&cx, zero, true));
+    try std.testing.expectEqual(LoopParams{ .depth = 2, .cd_omega = 0.3, .cd_ref = .first }, try cfg.resolve(&cx, .null, true));
+}
+
 test "loop modes and the loaded engine's depth limit" {
     var cx: Cx = .{ .a = std.testing.allocator };
     const body: Value = .null;

@@ -8,6 +8,9 @@ pub const Id = u64;
 
 /// One request's sampling (Python's exact_sampling.Sampling); a request without one decodes greedily.
 pub const Sampling = lanes.Sampling;
+pub const LoopRunParams = lanes.stream.LoopRunParams;
+pub const LoopMode = lanes.stream.LoopMode;
+pub const CdRef = lanes.stream.CdRef;
 
 /// A prompt's reproducible seed (``seed_for``), for requests that name none.
 pub const seedFor = lanes.sampling.seedFor;
@@ -58,6 +61,7 @@ pub const Structure = struct {
 
 /// A reply to decode. The request and every slice in it stay valid until its ``finished`` event.
 pub const Request = struct {
+    loop_params: LoopRunParams = .{},
     prompt: []const u32,
     /// The prompt's images in order, each span inside the prompt (its positions hold the image token).
     images: []const Image = &.{},
@@ -137,6 +141,8 @@ pub const Effort = struct { name: []const u8, value: i64 };
 
 /// What the engine serves, fixed once it has loaded.
 pub const Info = struct {
+    /// Highest recurrent depth available with the adapter the engine actually loaded.
+    loop_max_depth: u8 = 1,
     name: []const u8 = "lanes",
     lanes: u32 = 1,
     /// Prompt plus reply tokens one request may use (0: no limit).

@@ -122,7 +122,24 @@ pub const Vision = struct {
     pub const PrepareError = error{ BadImage, OutOfMemory };
 };
 
+pub const CdRef = enum(u8) { prev = 0, first = 1 };
+pub const LoopMode = enum(u8) { off = 0, auto = 1, always = 2 };
+pub const LoopRunParams = struct {
+    depth: u8 = 1,
+    cd_omega: f32 = 0.0,
+    cd_ref: CdRef = .prev,
+
+    pub fn active(self: LoopRunParams) bool {
+        return self.depth > 1;
+    }
+
+    pub fn cdActive(self: LoopRunParams) bool {
+        return self.active() and self.cd_omega != 0;
+    }
+};
+
 pub const Spec = struct {
+    loop_params: LoopRunParams = .{},
     id: []const u8,
     prompt: []const u32,
     max_new: u32,
@@ -161,6 +178,7 @@ pub const Between = struct {
 };
 
 pub const Stream = struct {
+    loop_params: LoopRunParams = .{},
     id: []const u8,
     prompt_len: usize,
     max_new: u32,
@@ -231,6 +249,7 @@ pub const Stream = struct {
     pub fn init(gpa: Allocator, spec: Spec) !Stream {
         var s: Stream = .{
             .id = spec.id,
+            .loop_params = spec.loop_params,
             .prompt_len = spec.prompt.len,
             .max_new = spec.max_new,
             .eos = spec.eos,

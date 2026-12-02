@@ -30,6 +30,79 @@ const connection_keep: usize = 1 << 20;
 /// auto compacts near the window. fraction compacts past that share of it.
 pub const CompactAt = union(enum) { auto, fraction: f64 };
 
+pub const loop_fields = [_][]const u8{ "loop_depth", "loop_cd_omega", "loop_cd_ref" };
+pub const LoopParams = api.LoopRunParams;
+
+pub const LoopConfig = struct {
+    dir: []const u8 = "",
+    mode: api.LoopMode = .off,
+    defaults: LoopParams = .{ .depth = 2 },
+
+    /// Absolute depth limit supported by the loaded backend; one on a stock engine.
+    max_depth: u8 = 1,
+
+    pub fn parseDepth(v: []const u8) !u8 {
+        const d = std.fmt.parseInt(u8, v, 10) catch return error.BadLoopDepth;
+        if (d < 1 or d > 4) return error.BadLoopDepth;
+        return d;
+    }
+
+    pub fn parseOmega(v: []const u8) !f32 {
+        const w = std.fmt.parseFloat(f64, v) catch return error.BadLoopOmega;
+        if (!std.math.isFinite(w) or w < 0 or w > 1) return error.BadLoopOmega;
+        return @floatCast(w);
+    }
+
+    pub fn fromEnv(dir: []const u8, mode: ?[]const u8, depth: ?[]const u8, omega: ?[]const u8, ref: ?[]const u8, max_depth: u8) !LoopConfig {
+        if (dir.len == 0) return .{};
+        if (max_depth < 2) return error.LoopEngineUnavailable;
+        const d = if (depth) |v| try parseDepth(v) else 2;
+        const w = if (omega) |v| try parseOmega(v) else 0;
+        const m = if (mode) |v| std.meta.stringToEnum(api.LoopMode, v) orelse return error.BadLoopMode else api.LoopMode.auto;
+        const r = if (ref) |v| std.meta.stringToEnum(api.CdRef, v) orelse return error.BadLoopRef else api.CdRef.prev;
+        if (d > max_depth and m != .off) return error.UnsupportedLoopDepth;
+        return .{ .dir = dir, .mode = m, .defaults = .{ .depth = d, .cd_omega = w, .cd_ref = r }, .max_depth = max_depth };
+    }
+
+    /// The top-level field wins for that field only. Keep explicit JSON null
+    /// distinct from an absent field so a malformed override gets a 400.
+    fn field(body: Value, kwargs: ?Value, name: []const u8) ?Value {
+        return body.get(name) orelse (if (kwargs) |v| v.get(name) else null);
+    }
+
+    pub fn resolve(self: LoopConfig, cx: *Cx, body: Value, thinking: bool) errors.Refused!LoopParams {
+        const kwargs = body.get("chat_template_kwargs");
+        var p = self.defaults;
+        if (field(body, kwargs, "loop_depth")) |d| {
+            const n = d.int64() orelse return cx.refuse("loop_depth must be an integer from 1 to 4");
+            if (n < 1 or n > 4) return cx.refuse("loop_depth must be an integer from 1 to 4");
+            p.depth = @intCast(n);
+        } else p.depth = switch (self.mode) {
+            .off => 1,
+            .auto => if (thinking) p.depth else 1,
+            .always => p.depth,
+        };
+        if (p.depth > self.max_depth) {
+            if (self.max_depth == 1) return cx.refuse("loop_depth greater than 1 requires a loaded loop adapter");
+            return cx.fail(.request, "loop_depth exceeds the engine maximum of {d}", .{self.max_depth});
+        }
+        if (field(body, kwargs, "loop_cd_omega")) |v| {
+            const w = switch (v) {
+                .int, .float => v.float64() orelse return cx.refuse("loop_cd_omega must be a number from 0 to 1"),
+                else => return cx.refuse("loop_cd_omega must be a number from 0 to 1"),
+            };
+            if (!std.math.isFinite(w) or w < 0 or w > 1) return cx.refuse("loop_cd_omega must be a number from 0 to 1");
+            p.cd_omega = @floatCast(w);
+        }
+        if (field(body, kwargs, "loop_cd_ref")) |v| {
+            const name = v.str() orelse return cx.refuse("loop_cd_ref must be prev or first");
+            p.cd_ref = std.meta.stringToEnum(api.CdRef, name) orelse return cx.refuse("loop_cd_ref must be prev or first");
+        }
+        if (p.depth == 1 or p.cd_omega == 0) p.cd_omega = 0;
+        return p;
+    }
+};
+
 pub const Config = struct {
     served_name: []const u8,
     /// The served name first, then aliases, without repeats.
@@ -39,6 +112,7 @@ pub const Config = struct {
     reasoning_effort: ?[]const u8 = null,
     thinking_budget: i64 = 0,
     loop_guard: bool = false,
+    loop: LoopConfig = .{},
     /// The chat template sees no assistant turn's reasoning_content: a client that replays every turn's reasoning
     /// (DeepSeek-V4.1's template keeps it all once tools are present) no longer feeds the model its own earlier thinking.
     drop_reasoning_history: bool = false,
@@ -171,6 +245,7 @@ pub const Server = struct {
     /// The call gate and grammar a request asks for, or its refusal when the engine cannot enforce them.
     pub fn checkFeatures(srv: *Server, cx: *Cx, f: Value, has_tools: bool, thinking: bool, prompt_ids: []const u32, tools: []const Value, request: *api.Request) errors.Refused!void {
         _ = prompt_ids;
+        request.loop_params = try srv.config.loop.resolve(cx, f, thinking);
         const required = if (f.get("tool_call_required")) |r| r.truthy() else false;
         if (has_tools and required) {
             const form = try srv.callForm(cx);

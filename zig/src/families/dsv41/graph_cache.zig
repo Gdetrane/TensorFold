@@ -70,8 +70,30 @@ pub fn Lru(comptime K: type, comptime V: type) type {
     };
 }
 
-// A captured stretch's key as round.Graphs makes it; the values stand for the graphs' handles.
-const Key = struct { rows: u32, bucket: u64, stretch: u32, mode: u8 = 0 };
+/// Every host control that selects kernel arguments or a different sequence of launches.
+pub const Key = struct {
+    rows: u32,
+    bucket: u64,
+    stretch: u32,
+    mode: u8 = 0,
+    loop_depth: u8 = 1,
+    loop_cd_bits: u32 = 0,
+    loop_cd_ref: u8 = 0,
+};
+
+test "recurrent graphs distinguish depth, exact omega and reference" {
+    const base = key(1, 1024, 2);
+    var keys: [5]Key = @splat(base);
+    for (keys[1..]) |*k| k.loop_depth = 2;
+    keys[2].loop_depth = 3;
+    keys[3].loop_cd_bits = @bitCast(@as(f32, 0.3));
+    keys[4] = keys[3];
+    keys[4].loop_cd_ref = 1;
+    var cache = Lru(Key, usize).init(0);
+    defer cache.deinit(std.testing.allocator);
+    for (keys, 0..) |k, i| _ = try cache.put(std.testing.allocator, k, i);
+    for (keys, 0..) |k, i| try std.testing.expectEqual(i, cache.get(k).?.*);
+}
 
 fn key(rows: u32, bucket: u64, stretch: u32) Key {
     return .{ .rows = rows, .bucket = bucket, .stretch = stretch };

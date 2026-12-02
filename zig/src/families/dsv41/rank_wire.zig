@@ -16,6 +16,60 @@
 //! repeated sequence number, a transaction out of order or a phase out of order fails closed (the pair ends: there is
 //! no local fallback while the peer follows another command sequence). docs/port/rank-wire.md is the specification.
 const std = @import("std");
+const loop = @import("loop.zig");
+
+/// Startup agreement includes presence as well as the content digest. A failed
+/// loader still takes part in the collective before either rank reports the error.
+pub const LoopIdentity = extern struct {
+    state: enum(u64) { absent, loaded, failed },
+    digest: u64,
+
+    pub fn agree(first: LoopIdentity, peer: LoopIdentity) error{LoopAdapterMismatch}!void {
+        if (first.state == .failed or !std.meta.eql(first, peer)) return error.LoopAdapterMismatch;
+    }
+};
+
+test "ranks agree on adapter presence, load status and the complete digest" {
+    const loaded: LoopIdentity = .{ .state = .loaded, .digest = 0xfedcba9876543210 };
+    try loaded.agree(loaded);
+    try std.testing.expectError(error.LoopAdapterMismatch, loaded.agree(.{ .state = .loaded, .digest = 0x76543210 }));
+    try std.testing.expectError(error.LoopAdapterMismatch, loaded.agree(.{ .state = .absent, .digest = loaded.digest }));
+    const failed: LoopIdentity = .{ .state = .failed, .digest = 0 };
+    try std.testing.expectError(error.LoopAdapterMismatch, failed.agree(failed));
+}
+
+/// Suffix of lanes' fill_chunk and verify headers. Fixed byte order, no ABI padding.
+pub const loop_params_bytes = 6;
+
+pub fn encodeLoopParams(p: loop.LoopRunParams) [loop_params_bytes]u8 {
+    var bytes: [loop_params_bytes]u8 = undefined;
+    bytes[0] = p.depth;
+    bytes[1] = @backingInt(p.cd_ref);
+    std.mem.writeInt(u32, bytes[2..6], @bitCast(p.cd_omega), .little);
+    return bytes;
+}
+
+pub fn decodeLoopParams(bytes: []const u8) !loop.LoopRunParams {
+    if (bytes.len != loop_params_bytes or bytes[0] < 1 or bytes[0] > 4 or bytes[1] > 1)
+        return error.BadLoopParams;
+    const omega: f32 = @bitCast(std.mem.readInt(u32, bytes[2..6], .little));
+    if (!std.math.isFinite(omega)) return error.BadLoopParams;
+    return .{ .depth = bytes[0], .cd_ref = @fromBackingInt(@intCast(bytes[1])), .cd_omega = omega };
+}
+
+test "loop header has a stable little-endian wire representation" {
+    const p: loop.LoopRunParams = .{ .depth = 3, .cd_ref = .first, .cd_omega = 0.3 };
+    var bytes = encodeLoopParams(p);
+    try std.testing.expectEqualSlices(u8, &.{ 3, 1, 0x9a, 0x99, 0x99, 0x3e }, &bytes);
+    try std.testing.expectEqual(p, try decodeLoopParams(&bytes));
+    try std.testing.expectError(error.BadLoopParams, decodeLoopParams(bytes[0..5]));
+    bytes[0] = 0;
+    try std.testing.expectError(error.BadLoopParams, decodeLoopParams(&bytes));
+    bytes[0] = 4;
+    bytes[1] = 2;
+    try std.testing.expectError(error.BadLoopParams, decodeLoopParams(&bytes));
+    try std.testing.expectError(error.BadLoopParams, decodeLoopParams(&.{ 1, 0, 0, 0, 0x80, 0x7f }));
+}
 const link = @import("link.zig");
 const fingerprint = @import("fingerprint.zig");
 const parts = @import("parts.zig");

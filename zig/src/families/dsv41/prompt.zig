@@ -1618,8 +1618,13 @@ pub fn loopExperts(e: *const Engine, ch: *const Chunk, li: usize, n: usize, x: u
     const lay = e.w.layers[li];
     const l: tfq3.SharedLora = .{ .ad = r.adapter, .sc = r.scratch, .layer = &r.adapter.layers[li], .ep = r.epilogue, .x = x };
     const limit = e.c.swiglu_limit;
-    if (lay.tfq3) |tl| if (tl.has_fused_shared)
-        return tfq3.adaptedMoe(e.tq.?, e.s, tl, l, x, pick, wts, out, n, limit);
+    if (lay.tfq3) |tl| if (tl.has_fused_shared) {
+        const t = e.tq orelse return error.Tfq3NotReady;
+        // q is dead after attention and holds 16384 BF16s per TP2 row.
+        if (tfq3.canUseDwFusedAdapted(t, tl, window, n))
+            return tfq3.dwFusedAdapted(t, e.s, tl, l, ch.q, pick, wts, out, n, limit);
+        return tfq3.adaptedMoe(t, e.s, tl, l, x, pick, wts, out, n, limit);
+    };
 
     const ls = e.loop_shared[li].?;
     const d = e.c.hidden;

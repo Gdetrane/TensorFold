@@ -351,8 +351,18 @@ pub const Kernels = struct {
         down_b2: ?cuda.Function = null, // tf_tfq3d_down_k1_b2 (r23)
         prep_v3: ?cuda.Function = null, // tf_tfq3d_prep_v3 (385-expert fused shared slot 6)
         gu_fused: ?cuda.Function = null, // tf_tfq3d_gu_fused (block-uniform 2/3/4/5-bit dispatch)
+        gu_fused_adapted: ?cuda.Function = null,
         down_fused: ?cuda.Function = null, // tf_tfq3d_down_k1_fused (3-PDL fused shared + combine + down_bits)
     };
+
+    // A qualified TFQ3 image may omit independently selected kernel variants.
+    fn optionalFunction(m: cuda.Module, name: [:0]const u8) !?cuda.Function {
+        var handle: cuda.abi.Function = null;
+        const rc = m.d.api.cuModuleGetFunction(&handle, m.handle, name.ptr);
+        if (rc == cuda.abi.error_not_found) return null;
+        try m.d.check(rc, "cuModuleGetFunction");
+        return .{ .d = m.d, .handle = handle };
+    }
 
     pub fn load(d: *const cuda.Driver, image: []const u8) !Kernels {
         var m = try cuda.Module.load(d, image);
@@ -372,8 +382,8 @@ pub const Kernels = struct {
             .gp_down_b2 = m.function("tf_dsv41_tfq3_gp_down_b2") catch null,
             .gp_gu_v2 = m.function("tf_dsv41_tfq3_gp_gu_v2") catch null,
             .gp_down_v2 = m.function("tf_dsv41_tfq3_gp_down_v2") catch null,
-            .gp_gu_m48 = m.function("tf_dsv41_tfq3_gp_gu_m48") catch null,
-            .gp_down_m48 = m.function("tf_dsv41_tfq3_gp_down_m48") catch null,
+            .gp_gu_m48 = try optionalFunction(m, "tf_dsv41_tfq3_gp_gu_m48"),
+            .gp_down_m48 = try optionalFunction(m, "tf_dsv41_tfq3_gp_down_m48"),
             .dequant_f16 = m.function("tf_tfq3_dequant_f16") catch null,
             .shared_glu_fwht = m.function("tf_tfq3_shared_glu_fwht") catch null,
             .shared_down_fwht = m.function("tf_tfq3_shared_down_fwht") catch null,
@@ -393,6 +403,7 @@ pub const Kernels = struct {
             .down_b2 = m.function("tf_tfq3d_down_k1_b2") catch null,
             .prep_v3 = m.function("tf_tfq3d_prep_v3") catch null,
             .gu_fused = m.function("tf_tfq3d_gu_fused") catch null,
+            .gu_fused_adapted = try optionalFunction(m, "tf_tfq3d_gu_fused_adapted"),
             .down_fused = m.function("tf_tfq3d_down_k1_fused") catch null,
         };
     }
@@ -534,6 +545,9 @@ pub const SharedLora = struct {
 
     pub fn gateUp(l: SharedLora, s: cuda.Stream, rows: usize, i: usize, gu: u64) !void {
         try loop.addLoraSharedGateUp(l.ad, l.sc, s, l.layer, u(rows), .{ .ptr = l.x }, .{ .ptr = gu, .stride = u(2 * i) }, .{ .ptr = gu + 2 * i, .stride = u(2 * i) });
+    }
+    pub fn gateUpDelta(l: SharedLora, s: cuda.Stream, rows: usize, delta: u64) !void {
+        try loop.writeLoraSharedGateUpDelta(l.ad, l.sc, s, l.layer, u(rows), l.x, delta);
     }
     pub fn down(l: SharedLora, s: cuda.Stream, rows: usize, act: u64, partial: u64) !void {
         try loop.addLoraSharedDown(l.ad, l.sc, s, l.layer, u(rows), .{ .ptr = act }, .{ .ptr = partial });
@@ -951,9 +965,28 @@ pub fn sharedPrompt(t: *const Engine, ex: *const exl3_experts.Kernels, s: cuda.S
 /// 4/5-bit TFQ3 shared expert (slot 6 at expert index `lay.experts`) on one stream with zero side stream, zero
 /// `s.wait`, and unconditional PDL (`first_pdl = true`).
 pub fn dwFused(t: *const Engine, s: cuda.Stream, lay: Layer, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) !void {
+    return dwFusedImpl(false, t, s, lay, x, x_stride, pick, wts, out, r, limit, undefined, 0);
+}
+
+/// Older TFQ3 images, routed-only scratch and windows outside capacity use the regular adapted path.
+pub fn canUseDwFusedAdapted(t: *const Engine, lay: Layer, window: bool, rows: usize) bool {
+    if (!lay.has_fused_shared or !useDw(t, window, rows) or !t.dw.?.fused_shared) return false;
+    const k = t.k.dw orelse return false;
+    return k.prep_v3 != null and k.gu_fused_adapted != null and k.down_fused != null;
+}
+
+/// scratch is 3 * r * inter BF16s from the caller's dead attention workspace.
+/// The router supplies a unit shared-slot weight. The final FP32 LoRA add thus
+/// has the same coefficient as the base shared output in down_fused's combine.
+pub fn dwFusedAdapted(t: *const Engine, s: cuda.Stream, lay: Layer, l: SharedLora, scratch: u64, pick: u64, wts: u64, out: u64, r: usize, limit: f32) !void {
+    if (l.ad.is_zero) return dwFused(t, s, lay, l.x, lay.dims, pick, wts, out, r, limit);
+    return dwFusedImpl(true, t, s, lay, l.x, lay.dims, pick, wts, out, r, limit, l, scratch);
+}
+
+fn dwFusedImpl(comptime adapted: bool, t: *const Engine, s: cuda.Stream, lay: Layer, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32, l: SharedLora, scratch: u64) !void {
     const k = t.k.dw orelse return error.Tfq3DwNotLoaded;
     const prep_v3 = k.prep_v3 orelse return error.Tfq3DwFusedNotLoaded;
-    const gu_fused = k.gu_fused orelse return error.Tfq3DwFusedNotLoaded;
+    const gu_fused = (if (adapted) k.gu_fused_adapted else k.gu_fused) orelse return error.Tfq3DwFusedNotLoaded;
     const down_fused = k.down_fused orelse return error.Tfq3DwFusedNotLoaded;
     const w = t.dw orelse return error.Tfq3DwNotLoaded;
     if (!w.fused_shared) return error.Tfq3DwScratchNotFused;
@@ -966,6 +999,12 @@ pub fn dwFused(t: *const Engine, s: cuda.Stream, lay: Layer, x: u64, x_stride: u
     const p = r * slot_stride;
     const u_max = DwScratch.placesFor(r, e, true);
     const bands = d / 128;
+
+    const shared_act = scratch + 4 * r * i;
+    if (adapted) {
+        if (lay.inter != l.layer.get(.shexp_w1).n or lay.dims != l.layer.get(.shexp_w1).k) return error.UnsupportedShape;
+        try l.gateUpDelta(s, r, scratch);
+    }
 
     var a: cuda.Args = .{};
     a.add(x);
@@ -990,21 +1029,35 @@ pub fn dwFused(t: *const Engine, s: cuda.Stream, lay: Layer, x: u64, x_stride: u
     a.add(u(i));
     a.add(limit);
     a.add(@as(u32, act_mode));
+    if (adapted) {
+        a.add(u(e));
+        a.add(scratch);
+        a.add(shared_act);
+    }
     try launchPdl(gu_fused, s, .{ u_max, i / 16 }, 256, &a);
 
-    a = .{};
+    try dwFusedDown(t, s, lay, pick, wts, out, r, down_fused);
+    if (adapted) try l.down(s, r, shared_act, out);
+}
+
+fn dwFusedDown(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, wts: u64, out: u64, r: usize, down_fused: cuda.Function) !void {
+    const w = t.dw.?;
+    const slot_stride = routed_slots + 1;
+    const bands = lay.dims / 128;
+    const u_max = DwScratch.placesFor(r, lay.experts, true);
+    var a: cuda.Args = .{};
     for ([_]u64{ lay.words, lay.scales, lay.metas, t.tables, t.sc.act, w.place_expert, w.place_count, w.place_members, w.n_places }) |v| a.add(v);
-    a.add(u(p));
+    a.add(u(r * slot_stride));
     a.add(u(routed_slots));
     a.add(u(slot_stride));
     a.add(@as(u32, 1));
     a.add(t.sc.ey);
-    a.add(u(d));
-    a.add(u(i));
+    a.add(lay.dims);
+    a.add(lay.inter);
     a.add(pick);
     a.add(wts);
     a.add(u(slot_stride));
-    a.add(u(e));
+    a.add(lay.experts);
     for ([_]u64{ t.sc.shared, out, w.ready_dn }) |v| a.add(v);
     a.add(u(r));
     a.add(w.row_need);
@@ -1517,13 +1570,29 @@ test "fused shared dispatch invariants: dwFused errors cleanly when fused kernel
             .prep = undefined,
             .gu = .{ undefined, undefined, undefined },
             .down = .{ undefined, undefined, undefined },
-            .prep_v3 = undefined,
-            .gu_fused = undefined,
-            .down_fused = undefined,
+            .prep_v3 = .{ .d = undefined, .handle = null },
+            .gu_fused = .{ .d = undefined, .handle = null },
+            .down_fused = .{ .d = undefined, .handle = null },
         },
     };
     var eng_unfused_sc = eng_no_fused_k;
     eng_unfused_sc.k = &k_fused;
+    try std.testing.expect(!canUseDwFusedAdapted(&eng_unfused_sc, lay_fused, true, 1));
+    var k_adapted = k_fused;
+    k_adapted.dw.?.gu_fused_adapted = .{ .d = undefined, .handle = null };
+    eng_unfused_sc.k = &k_adapted;
+    try std.testing.expect(canUseDwFusedAdapted(&eng_unfused_sc, lay_fused, true, 16));
+    try std.testing.expect(!canUseDwFusedAdapted(&eng_unfused_sc, lay_fused, false, 1));
+    try std.testing.expect(!canUseDwFusedAdapted(&eng_unfused_sc, lay_fused, true, 129));
     eng_unfused_sc.dw.?.fused_shared = false;
+    try std.testing.expect(!canUseDwFusedAdapted(&eng_unfused_sc, lay_fused, true, 1));
     try std.testing.expectError(error.Tfq3DwScratchNotFused, dwFused(&eng_unfused_sc, undefined, lay_fused, 0, 5120, 0, 0, 0, 1, 10.0));
+}
+
+test "adapted decode window against dense adapted MoE with a single input band" {
+    try @import("tfq3_adapted_test.zig").run(.single_band, sharedDense, dwFusedDown);
+}
+
+test "adapted decode window against dense adapted MoE with general inputs and block scales" {
+    try @import("tfq3_adapted_test.zig").run(.random, sharedDense, dwFusedDown);
 }

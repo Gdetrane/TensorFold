@@ -216,6 +216,7 @@ extern "C" __global__ void tf_dsv41_loop_cd_bf16(const bf16 *final, const bf16 *
 
 // Grouped and ordinary linears share the same epilogue. Trainer BF16 sites
 // add a BF16 delta to a BF16 base; row-parallel partial sums stay FP32.
+template<bool WriteDelta = false>
 __device__ void lora_add(const float *mid, const float *b, void *y, int n,
                          int y_row, int fp32_out, int parts, float scale) {
     __shared__ float z[16];
@@ -226,7 +227,8 @@ __device__ void lora_add(const float *mid, const float *b, void *y, int n,
     #pragma unroll
     for (int l = 0; l < 16; ++l) delta = fmaf(z[l], b[l * n + j], delta);
     int idx = r * y_row + j;
-    if (fp32_out) static_cast<float *>(y)[idx] += scale * delta;
+    if constexpr (WriteDelta) static_cast<bf16 *>(y)[idx] = __float2bfloat16_rn(scale * delta);
+    else if (fp32_out) static_cast<float *>(y)[idx] += scale * delta;
     else {
         bf16 *base = static_cast<bf16 *>(y) + idx;
         *base = __float2bfloat16_rn(__bfloat162float(*base) +
@@ -245,6 +247,12 @@ extern "C" __global__ void tf_dsv41_shared_add(const float *mid, const float *ga
         const float *up_b, bf16 *gate_up, int n, int parts, float scale) {
     bool u = blockIdx.z != 0;
     lora_add(mid, u ? up_b : gate_b, gate_up + blockIdx.z * n, n, 2 * n, 0, parts, scale);
+}
+
+// Overwrite both BF16 delta planes, including zeros, on every graph replay.
+extern "C" __global__ void tf_dsv41_shared_delta(const float *mid, const float *gate_b,
+        const float *up_b, bf16 *delta, int n, int parts, float scale) {
+    lora_add<true>(mid, blockIdx.z ? up_b : gate_b, delta + blockIdx.z * n, n, 2 * n, 0, parts, scale);
 }
 
 // Refresh the base wo_b input after adding LoRA to the stored BF16 wo_a output.

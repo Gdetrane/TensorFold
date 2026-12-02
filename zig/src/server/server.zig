@@ -36,6 +36,7 @@ pub const LoopParams = api.LoopRunParams;
 pub const LoopConfig = struct {
     dir: []const u8 = "",
     mode: api.LoopMode = .off,
+    think_escape: bool = false,
     defaults: LoopParams = .{ .depth = 2 },
 
     /// Absolute depth limit supported by the loaded backend; one on a stock engine.
@@ -61,7 +62,7 @@ pub const LoopConfig = struct {
         const m = if (mode) |v| std.meta.stringToEnum(api.LoopMode, v) orelse return error.BadLoopMode else api.LoopMode.auto;
         const r = if (ref) |v| std.meta.stringToEnum(api.CdRef, v) orelse return error.BadLoopRef else api.CdRef.prev;
         if (d > max_depth and m != .off) return error.UnsupportedLoopDepth;
-        return .{ .dir = dir, .mode = m, .defaults = .{ .depth = d, .cd_omega = w, .cd_ref = r }, .max_depth = max_depth };
+        return .{ .dir = dir, .mode = m, .think_escape = true, .defaults = .{ .depth = d, .cd_omega = w, .cd_ref = r }, .max_depth = max_depth };
     }
 
     /// The top-level field wins for that field only. Keep explicit JSON null

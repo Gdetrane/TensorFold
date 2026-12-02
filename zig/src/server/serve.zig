@@ -98,6 +98,11 @@ pub fn configuredLoop(args: cli.Args, environ: ?*const std.process.Environ.Map, 
         args.loop_cd_ref orelse env(environ, "TF_DS_LOOP_CD_REF"),
         max_depth,
     );
+    if (args.loop_think_escape orelse env(environ, "TF_DS_LOOP_THINK_ESCAPE")) |v| {
+        if (std.mem.eql(u8, v, "0")) {
+            cfg.think_escape = false;
+        } else if (!std.mem.eql(u8, v, "1")) return error.BadLoopThinkEscape;
+    }
     if (args.loop_cd_space orelse env(environ, "TF_DS_LOOP_CD_SPACE")) |v|
         cfg.defaults.cd_space = std.meta.stringToEnum(@FieldType(server_mod.LoopParams, "cd_space"), v) orelse return error.BadLoopSpace;
     if (args.loop_cd_margin orelse env(environ, "TF_DS_LOOP_CD_MARGIN")) |v|
@@ -188,10 +193,10 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
         s.served,                            args.host,                                                                                   port,   shownSampling(a, s.sampling),
         if (args.no_drafts) "off" else "on", if (window > 0) std.fmt.bufPrint(&window_text, "{d}", .{window}) catch "?" else "unlimited", loaded,
     });
-    log.line("loop_dir={s} loop_mode={s} loop_depth={d} loop_cd_omega={d} loop_cd_ref={s} loop_cd_space={s} loop_cd_margin={d}", .{
-        if (loop.dir.len > 0) loop.dir else "(unset)",                                              @tagName(loop.mode),            if (loop.mode == .off) @as(u8, 1) else loop.defaults.depth,
-        if (loop.mode == .off or loop.defaults.depth == 1) @as(f32, 0) else loop.defaults.cd_omega, @tagName(loop.defaults.cd_ref), @tagName(loop.defaults.cd_space),
-        loop.defaults.cd_margin,
+    log.line("loop_dir={s} loop_mode={s} loop_depth={d} loop_cd_omega={d} loop_cd_ref={s} loop_cd_space={s} loop_cd_margin={d} loop_think_escape={d}", .{
+        if (loop.dir.len > 0) loop.dir else "(unset)",                                              @tagName(loop.mode),             if (loop.mode == .off) @as(u8, 1) else loop.defaults.depth,
+        if (loop.mode == .off or loop.defaults.depth == 1) @as(f32, 0) else loop.defaults.cd_omega, @tagName(loop.defaults.cd_ref),  @tagName(loop.defaults.cd_space),
+        loop.defaults.cd_margin,                                                                    @intFromBool(loop.think_escape),
     });
     if (args.thinking and std.mem.indexOf(u8, s.text.templateSource(), "enable_thinking") != null)
         log.line("thinking on (the chat template's default): replies reason in reasoning_content before the answer in content, and max_tokens counts both. --no-thinking turns it off; a request can send chat_template_kwargs {{\"enable_thinking\": false}}", .{});

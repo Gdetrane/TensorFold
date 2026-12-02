@@ -656,10 +656,20 @@ test "OpenAI routes submit the effective loop tuple and refuse invalid controls 
     const api = @import("engine_api");
     const Capture = struct {
         params: ?api.LoopRunParams = null,
+        guard: bool = false,
+        close: []const u32 = &.{},
+        end: ?u32 = null,
+
+        fn tokenId(_: *anyopaque, piece: []const u8) ?u32 {
+            return if (std.mem.eql(u8, piece, "</think>")) 128822 else null;
+        }
 
         fn submit(ctx: *anyopaque, id: api.Id, request: *const api.Request, sink: api.Sink) api.SubmitError!void {
             const c: *@This() = @ptrCast(@alignCast(ctx));
             c.params = request.loop_params;
+            c.guard = request.think_collapse_guard;
+            c.close = request.think_close; // owned by the server
+            c.end = request.think_end;
             sink.event(sink.ctx, id, &.{ .prefilled = 0 });
             sink.event(sink.ctx, id, &.{ .tokens = &.{'x'} });
             sink.event(sink.ctx, id, &.{ .finished = .{ .reason = .stop } });
@@ -678,14 +688,35 @@ test "OpenAI routes submit the effective loop tuple and refuse invalid controls 
     var capture: Capture = .{};
     const engine: api.Engine = .{ .ctx = &capture, .vtable = &.{ .submit = Capture.submit, .cancel = Capture.cancel, .info = Capture.info, .status = Capture.status, .memory = Capture.memory } };
     var text: harness.DropLate = .{};
+    var vocab = text.text().vtable.*;
+    vocab.token_id = Capture.tokenId;
     const gpa = std.testing.allocator;
-    const srv = try Server.init(gpa, std.testing.io, engine, text.text(), .{
+    const srv = try Server.init(gpa, std.testing.io, engine, .{ .ctx = &text, .vtable = &vocab }, .{
         .served_name = "m",
         .model_ids = &.{"m"},
-        .loop = try @import("server.zig").LoopConfig.fromEnv("/adapter", null, "3", "0.3", null, 4),
     }, null);
     defer srv.deinit();
     const chat_input = "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]";
+    const close = [_]u32{ 10, 128822, 10, 10 };
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    for ([_]struct { escape: bool, fields: []const u8, want: bool }{
+        .{ .escape = true, .fields = "\"loop_depth\":2", .want = true },
+        .{ .escape = false, .fields = "\"loop_depth\":2", .want = false },
+        .{ .escape = true, .fields = "\"loop_depth\":1", .want = false },
+        .{ .escape = true, .fields = "\"loop_depth\":2,\"chat_template_kwargs\":{\"enable_thinking\":false}", .want = false },
+    }) |case| {
+        try env.put("TF_DS_LOOP_THINK_ESCAPE", if (case.escape) "1" else "0");
+        srv.config.loop = try @import("serve.zig").configuredLoop(.{ .loop_dir = "/adapter", .loop_depth = "3", .loop_cd_omega = "0.3" }, &env, 4);
+        const body = try std.fmt.allocPrint(gpa, "{{{s},\"thinking_budget\":0,{s}}}", .{ chat_input, case.fields });
+        defer gpa.free(body);
+        const got = try harness.exchange(srv, "/v1/chat/completions", body);
+        defer gpa.free(got.body);
+        try std.testing.expectEqual(@as(u16, 200), got.status);
+        try std.testing.expectEqual(case.want, capture.guard);
+        try std.testing.expectEqualSlices(u32, if (case.want) &close else &.{}, capture.close);
+        try std.testing.expectEqual(@as(?u32, if (case.want) 128822 else null), capture.end);
+    }
     const C = struct { path: []const u8 = "/v1/chat/completions", fields: []const u8, want: ?api.LoopRunParams };
     for ([_]C{
         .{ .fields = chat_input ++ ",\"loop_cd_space\":\"logits\",\"chat_template_kwargs\":{\"loop_cd_margin\":0.125}", .want = .{ .depth = 3, .cd_omega = 0.3, .cd_space = .logits, .cd_margin = 0.125 } },

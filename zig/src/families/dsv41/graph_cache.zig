@@ -79,6 +79,7 @@ pub const Key = struct {
     loop_depth: u8 = 1,
     loop_cd_bits: u32 = 0,
     loop_cd_ref: u8 = 0,
+    loop_logits: bool = false,
 };
 
 test "recurrent graphs distinguish depth, exact omega and reference" {

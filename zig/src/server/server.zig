@@ -30,7 +30,7 @@ const connection_keep: usize = 1 << 20;
 /// auto compacts near the window. fraction compacts past that share of it.
 pub const CompactAt = union(enum) { auto, fraction: f64 };
 
-pub const loop_fields = [_][]const u8{ "loop_depth", "loop_cd_omega", "loop_cd_ref" };
+pub const loop_fields = [_][]const u8{ "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_cd_space", "loop_cd_margin" };
 pub const LoopParams = api.LoopRunParams;
 
 pub const LoopConfig = struct {
@@ -98,7 +98,19 @@ pub const LoopConfig = struct {
             const name = v.str() orelse return cx.refuse("loop_cd_ref must be prev or first");
             p.cd_ref = std.meta.stringToEnum(api.CdRef, name) orelse return cx.refuse("loop_cd_ref must be prev or first");
         }
-        return if (p.cdActive()) p else .{ .depth = p.depth };
+        if (field(body, kwargs, "loop_cd_space")) |v| {
+            const name = v.str() orelse return cx.refuse("loop_cd_space must be hidden or logits");
+            p.cd_space = std.meta.stringToEnum(@FieldType(LoopParams, "cd_space"), name) orelse return cx.refuse("loop_cd_space must be hidden or logits");
+        }
+        if (field(body, kwargs, "loop_cd_margin")) |v| {
+            const margin = switch (v) {
+                .int, .float => v.float64() orelse return cx.refuse("loop_cd_margin must be a number from 0 to 1"),
+                else => return cx.refuse("loop_cd_margin must be a number from 0 to 1"),
+            };
+            if (!std.math.isFinite(margin) or margin < 0 or margin > 1) return cx.refuse("loop_cd_margin must be a number from 0 to 1");
+            p.cd_margin = @floatCast(margin);
+        }
+        return p.canonical();
     }
 };
 

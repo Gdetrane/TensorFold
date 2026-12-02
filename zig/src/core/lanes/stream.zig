@@ -122,12 +122,22 @@ pub const Vision = struct {
     pub const PrepareError = error{ BadImage, OutOfMemory };
 };
 
+pub const CdSpace = enum(u8) { hidden, logits };
 pub const CdRef = enum(u8) { prev = 0, first = 1 };
 pub const LoopMode = enum(u8) { off = 0, auto = 1, always = 2 };
 pub const LoopRunParams = struct {
     depth: u8 = 1,
     cd_omega: f32 = 0.0,
     cd_ref: CdRef = .prev,
+    cd_space: CdSpace = .hidden,
+    cd_margin: f32 = 0,
+
+    pub fn canonical(p: LoopRunParams) LoopRunParams {
+        if (!p.cdActive()) return .{ .depth = p.depth };
+        var out = p;
+        if (p.cd_space == .hidden or p.cd_margin == 0) out.cd_margin = 0;
+        return out;
+    }
 
     pub fn active(self: LoopRunParams) bool {
         return self.depth > 1;

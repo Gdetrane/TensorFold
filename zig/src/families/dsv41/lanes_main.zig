@@ -45,6 +45,8 @@ const Request = struct {
     max_tokens: u32,
     loop_depth: u8 = 1,
     loop_cd_omega: f32 = 0,
+    loop_cd_space: lanes.stream.CdSpace = .hidden,
+    loop_cd_margin: f32 = 0,
     loop_cd_ref: lanes.stream.CdRef = .prev,
     seed: ?u64 = null,
     temperature: f64 = 0,
@@ -55,7 +57,7 @@ const Request = struct {
     drop_memory: bool = false, // with the spill tier: its writes drained, then every memory state dropped first
 
     fn loopParams(r: Request) lanes.stream.LoopRunParams {
-        return .{ .depth = r.loop_depth, .cd_ref = r.loop_cd_ref, .cd_omega = r.loop_cd_omega };
+        return .{ .depth = r.loop_depth, .cd_ref = r.loop_cd_ref, .cd_omega = r.loop_cd_omega, .cd_space = r.loop_cd_space, .cd_margin = r.loop_cd_margin };
     }
 };
 
@@ -144,6 +146,8 @@ pub fn main(init: std.process.Init) !u8 {
             parallel = try std.fmt.parseInt(usize, val, 10);
         } else if (std.mem.eql(u8, key, "--round-rows")) {
             o.round_rows = try std.fmt.parseInt(usize, val, 10);
+        } else if (std.mem.eql(u8, key, "--loop-round-ms")) {
+            o.loop_round_ms = try dsv41.lanes.parseMs(a, val);
         } else if (std.mem.eql(u8, key, "--round-ms")) {
             o.round_ms = try dsv41.lanes.parseMs(a, val);
         } else if (std.mem.eql(u8, key, "--streams")) {
@@ -284,7 +288,10 @@ pub fn main(init: std.process.Init) !u8 {
     const text = try std.Io.Dir.cwd().readFileAlloc(io, requests_file orelse return error.NoRequests, a, .limited(1 << 30));
     const Requests = struct { requests: []Request };
     const reqs = (try std.json.parseFromSliceLeaky(Requests, a, text, .{ .ignore_unknown_fields = true })).requests;
-    var ln = dsv41.lanes.Lanes.init(gpa, m);
+    const cost_depth: u8 = for (reqs) |req| {
+        if (req.loop_depth >= 2) break 2;
+    } else 1;
+    var ln = dsv41.lanes.Lanes.initDepth(gpa, m, cost_depth);
     defer ln.deinit();
     // the pair's one rank_wire Leader (the spill tier and TF_DS_KV_SHARD share it), then the parts agreed with the
     // followers before the first request

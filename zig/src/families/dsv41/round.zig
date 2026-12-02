@@ -114,6 +114,7 @@ const glue_n = @as(usize, @backingInt(Glue.gi)) + 2; // gi (the last) takes two
 
 /// A round's buffers for up to max_rows rows (Python allocates them a round; their contents never carry over).
 pub const Round = struct {
+    ref_selection: prompt.Shared = .{},
     r: usize = 0,
     bucket: usize = 0,
     glue: u64, // int64 [glue_n, max_rows]
@@ -268,6 +269,7 @@ pub const Round = struct {
         const nb_max = bucketFor(pool_cap, pool_cap);
         var rd: Round = undefined;
         rd.r = 0;
+        rd.ref_selection = .{};
         // the profile's clocks off until Model.useClock (rd starts undefined: a field default does not apply)
         rd.launches = @splat(0);
         rd.launch_mark = 0;
@@ -1378,7 +1380,7 @@ pub const PhaseTimer = struct {
     /// The marks TF_DS_CLOCK_MARKS=4 clocks: q's end (the rest of the layer before it), the compressor and indexer's
     /// end, the attention core's end and the sharded parts between (the early query send sits between a_q and a_idx).
     pub fn shardMark(p: Phase) bool {
-        return @intFromEnum(p) >= @intFromEnum(Phase.sh_fetch) or p == .a_q or p == .a_idx or p == .a_core;
+        return @backingInt(p) >= @backingInt(Phase.sh_fetch) or p == .a_q or p == .a_idx or p == .a_core;
     }
     const max_marks = 1024;
     events: []cuda.Event,
@@ -1433,6 +1435,7 @@ const Carry = struct {
     pre: u64,
     pre_f: u64,
     ntap: usize = 0,
+    ref_kk: usize = 0,
     sh: prompt.Shared = .{},
     kk: usize = 0,
     has_cand: bool = false,
@@ -1527,7 +1530,7 @@ pub const Graphs = struct {
         // The size belongs to this rows key. The host writes this stretch's
         // pinned rows before replay, and the copy precedes every consuming kernel.
         if (upload) |src| try prompt.upload(e, rd.e_in, src.ptr, std.mem.sliceAsBytes(src).len);
-        try stretch(e, rd, ch, cs, rings, cy, li, end, null, .{ .depth = key.loop_depth, .cd_ref = @fromBackingInt(@intCast(key.loop_cd_ref)), .cd_omega = @bitCast(key.loop_cd_bits) });
+        try stretch(e, rd, ch, cs, rings, cy, li, end, null, .{ .depth = key.loop_depth, .cd_ref = @fromBackingInt(@intCast(key.loop_cd_ref)), .cd_space = if (key.loop_logits) .logits else .hidden, .cd_omega = if (key.loop_logits) 1 else @bitCast(key.loop_cd_bits) });
     }
 };
 
@@ -1604,16 +1607,140 @@ pub fn forwardLoop(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Ca
         }
         try rd.clock(e, Round.clock_wait);
         if (graphs) |g| {
-            try g.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = sn, .mode = @backingInt(rd.smode), .loop_depth = params.depth, .loop_cd_bits = @bitCast(params.cd_omega), .loop_cd_ref = @backingInt(params.cd_ref) }, e, rd, ch, cs, rings, &cy, li, end, upload);
+            try g.run(stretchKey(R, rd.bucket, sn, rd.smode, params), e, rd, ch, cs, rings, &cy, li, end, upload);
         } else try stretch(e, rd, ch, cs, rings, &cy, li, end, probe, params);
         try rd.clock(e, Round.clock_tail);
         if (!ahead) try engramAhead(e, eh orelse return error.NoEngramTables, seq, rows, &ah);
         ahead = true;
         li = end;
     }
+    if (params.logitCd()) rd.ref_selection = .{ .kv_layer = cy.sh.kv_layer, .kk = cy.ref_kk };
     if (graphs != null) {
         try Probe.check(probe, .logits, w.layers.len, rd.logits);
         if (cy.ntap > 0) try Probe.check(probe, .taps, w.layers.len, rd.taps);
+    }
+}
+
+fn stretchKey(rows: usize, bucket: usize, stretch_idx: u32, mode: shard.Mode, params: prompt.loop.LoopRunParams) Graphs.Key {
+    const p = params.canonical();
+    return .{
+        .rows = @intCast(rows),
+        .bucket = bucket,
+        .stretch = stretch_idx,
+        .mode = @backingInt(mode),
+        .loop_depth = p.depth,
+        .loop_cd_ref = @backingInt(p.cd_ref),
+        // Only the reference-state capture is graphed. The margin and logit blend run after replay.
+        .loop_logits = p.logitCd(),
+        .loop_cd_bits = if (p.logitCd()) 0 else @bitCast(p.cd_omega),
+    };
+}
+
+test "graph keys discard inert CD and share logit capture across active gate settings" {
+    const stock = stretchKey(4, 1024, 2, .off, .{});
+    try std.testing.expectEqual(stock, stretchKey(4, 1024, 2, .off, .{ .cd_space = .logits, .cd_margin = 0.9, .cd_omega = 0.5 }));
+    const t2 = stretchKey(4, 1024, 2, .off, .{ .depth = 2 });
+    try std.testing.expectEqual(t2, stretchKey(4, 1024, 2, .off, .{ .depth = 2, .cd_ref = .first, .cd_space = .logits, .cd_margin = 0.9 }));
+    const active = stretchKey(4, 1024, 2, .off, .{ .depth = 2, .cd_space = .logits, .cd_margin = 0.1, .cd_omega = 1 });
+    try std.testing.expectEqual(active, stretchKey(4, 1024, 2, .off, .{ .depth = 2, .cd_space = .logits, .cd_omega = 0.1 }));
+    try std.testing.expect(!std.meta.eql(active, t2));
+}
+
+/// Read one alternate state against its stream's committed history. The normal forward has
+/// finished and the re-entry anchor is dead. Use it as slot zero for private Coda rings.
+pub fn referenceCoda(e: *const Engine, rd: *const Round, ch: *const Chunk, cs: *const Caches, rings: []const u64, rows: Rows, i: usize) !void {
+    const r = e.recurrent.?;
+    const first = r.rings.end;
+    const c = e.c;
+    const one: Rows = .{
+        .ids = rows.ids[i..][0..1],
+        .pos = rows.pos[i..][0..1],
+        .base = rows.baseOf(i),
+        .end = rows.endOf(i),
+        .parts = if (rows.parts) |part| part[i..][0..1] else null,
+    };
+    var single = rd.*;
+    single.r = 1;
+    single.logits = ch.head_g;
+    single.timer = null;
+    single.clk = 0;
+    if (rd.has_cblk) single.cblk += i * c.candidate_blocks * 4;
+    if (rd.has_cand) single.cand += i * (rd.bucket / c.ratios[c.candidate_source] / c.candidate_block);
+    single.kk = rd.ref_selection.kk.?;
+    const bound = tri.decode_rows;
+    tri.decode_rows = e.round_rows;
+    defer tri.decode_rows = bound;
+    try setGlue(e, &single, one);
+    if (e.kv) |kv| try shardRound(e, &single, one, kv);
+    if (single.kk > 0 and e.w.layers[first].idx_wq_b == null)
+        try prompt.copy(e, ch.cidx + i * single.kk * 8, single.cidx, single.kk * 8);
+    const pre_bytes = c.hc * 4;
+    try prompt.copy(e, ch.pre_a + i * pre_bytes, single.pre, pre_bytes);
+    const h_bytes = c.hc * c.hidden * 2;
+    try prompt.copy(e, r.cd_ref + i * h_bytes, single.h, h_bytes);
+    var cy: Carry = .{ .h = single.h, .spare = single.h_alt, .pre = single.pre, .pre_f = single.pre_f, .sh = rd.ref_selection };
+    var scratch: [@import("config.zig").max_layers]u64 = undefined;
+    try copyCodaRings(e, rings, @intCast(rows.slotOf(i)), &scratch);
+    if (r.adapter.is_zero)
+        try layerRange(false, false, e, &single, ch, cs, &scratch, &cy, first, c.layers, null, 0)
+    else
+        try layerRange(true, false, e, &single, ch, cs, &scratch, &cy, first, c.layers, null, 0);
+}
+
+/// Copy exactly one stream's history for each Coda layer into the now-unused anchor.
+pub fn copyCodaRings(e: *const Engine, committed: []const u64, slot: usize, scratch: []u64) !void {
+    const r = e.recurrent.?;
+    const bytes = e.ringBytes();
+    for (r.rings.end..e.c.layers) |li| {
+        scratch[li] = r.anchor + (li - r.rings.end) * bytes;
+        try prompt.copy(e, committed[li] + slot * bytes, scratch[li], bytes);
+    }
+}
+
+test "reference Coda writes stay private across layers, ring wrap and stream slots" {
+    const Copy = struct {
+        fn run(dst: u64, src: u64, n: usize, _: cuda.abi.Stream) callconv(.c) c_int {
+            const out: [*]u8 = @ptrFromInt(dst);
+            const in: [*]const u8 = @ptrFromInt(src);
+            @memcpy(out[0..n], in[0..n]);
+            return 0;
+        }
+    };
+    var drv: cuda.Driver = undefined;
+    drv.api.cuMemcpyDtoDAsync_v2 = Copy.run;
+    var c: @import("config.zig").Config = undefined;
+    c.layers = 5;
+    c.window = 2;
+    c.head_dim = 1;
+    const bytes = (2 + ring_extra) * 2;
+    var bank: [5][2][bytes]u8 = undefined;
+    var ptrs: [5]u64 = undefined;
+    for (&bank, &ptrs, 0..) |*layer, *ptr, li| {
+        ptr.* = @intFromPtr(layer);
+        for (layer, 0..) |*slot, s| for (slot, 0..) |*v, pos| {
+            v.* = @truncate(37 * li + 13 * s + pos);
+        };
+    }
+    const original = bank;
+    var private: [4][bytes]u8 = undefined;
+    var r: prompt.Recurrent = undefined;
+    r.rings.end = 1;
+    r.anchor = @intFromPtr(&private);
+    var e: Engine = undefined;
+    e.d = &drv;
+    e.s = .{ .d = &drv, .handle = null };
+    e.c = &c;
+    e.recurrent = &r;
+    var scratch: [5]u64 = @splat(0);
+    for (0..2) |s| {
+        try copyCodaRings(&e, &ptrs, s, &scratch);
+        try std.testing.expectEqual(@as(u64, 0), scratch[0]);
+        for (1..5) |li| {
+            const ring: *[bytes]u8 = @ptrFromInt(scratch[li]);
+            try std.testing.expectEqualSlices(u8, &bank[li][s], ring);
+            @memset(ring, 0xaa);
+        }
+        try std.testing.expectEqual(original, bank);
     }
 }
 
@@ -1641,7 +1768,16 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
             } else {
                 try layerRange(false, taps, e, rd, ch, cs, rings, cy, first, last, probe, p);
             }
-            try r.finishPass(e, params, p, rd.r, &cy.h, &cy.spare);
+            if (params.logitCd()) {
+                if (params.referencePass(p)) {
+                    // The chunk's pre and index buffers are idle throughout a decode round.
+                    try prompt.copy(e, cy.h, r.cd_ref, rd.r * e.c.hc * e.c.hidden * 2);
+                    try prompt.copy(e, cy.pre, ch.pre_a, rd.r * e.c.hc * 4);
+                    cy.ref_kk = rd.kk;
+                    if (rd.kk != 0 and e.w.layers[last].idx_wq_b == null)
+                        try prompt.copy(e, rd.cidx, ch.cidx, rd.r * rd.kk * 8);
+                }
+            } else try r.finishPass(e, params, p, rd.r, &cy.h, &cy.spare);
         }
         if (r.adapter.is_zero) return layerRange(false, true, e, rd, ch, cs, rings, cy, last, end, probe, 0);
         return layerRange(true, true, e, rd, ch, cs, rings, cy, last, end, probe, 0);
@@ -1722,7 +1858,7 @@ inline fn layerRange(comptime adapted: bool, collect_taps: bool, e: *const Engin
     try rd.joinPrefetch(e);
     if (pending) |gp| try tri_basic.hcPost(t, gp, h, rd.post, rd.comb, h, e.world, R, d);
     try rd.mark(e, .post);
-    cy.* = .{ .h = h, .spare = spare, .pre = pre, .pre_f = pre_f, .ntap = ntap, .sh = sh, .kk = rd.kk, .has_cand = rd.has_cand, .has_cblk = rd.has_cblk };
+    cy.* = .{ .ref_kk = cy.ref_kk, .h = h, .spare = spare, .pre = pre, .pre_f = pre_f, .ntap = ntap, .sh = sh, .kk = rd.kk, .has_cand = rd.has_cand, .has_cblk = rd.has_cblk };
     if (end < w.layers.len) return;
     // the head on every row: the logits, the ranks' columns in rank order (g.permute(1, 0, 2))
     try tri_basic.collapseNorm(t, h, pre, w.norm, rd.xc, c.eps, R, d);

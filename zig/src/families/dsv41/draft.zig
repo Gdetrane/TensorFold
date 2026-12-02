@@ -711,10 +711,12 @@ pub const r23_round_ms = blk: {
     break :blk ms;
 };
 
-/// Provisional recurrent costs; replace with measured per-width milliseconds on the target.
+/// Measured r28 Wave 2 T=2 graph verify widths on 2x DGX Spark (R=2..6 median ms, R=1 extrapolated; R=14 measured 81.9 ms).
 pub const r28_t2_round_ms = blk: {
-    var ms = r23_round_ms;
-    for (&ms) |*v| v.* *= 1.25;
+    const measured = [_]f64{ 27.6, 32.0, 36.0, 39.9, 45.4, 49.5 };
+    var ms: [@import("round.zig").max_rows]f64 = undefined;
+    @memcpy(ms[0..measured.len], &measured);
+    for (measured.len..ms.len) |i| ms[i] = ms[i - 1] + (measured[5] - measured[4]);
     break :blk ms;
 };
 
@@ -818,7 +820,7 @@ test "depth-one costs stay stock and a measured recurrent curve prices wider dra
     try std.testing.expectEqual(@as(usize, 1), chooseK(base.forDepth(1, custom), &conf, 2, 1, 5, 16));
     try std.testing.expectEqual(@as(usize, 2), chooseK(base.forDepth(2, custom), &conf, 2, 1, 5, 16));
     const estimate = (try Costs.resolveLoop(a, null, null, "1")).?;
-    for (r23_round_ms, estimate) |stock, loop_ms| try std.testing.expectEqual(stock * 1.25, loop_ms);
+    try std.testing.expectEqualSlices(f64, &.{ 27.6, 32.0, 36.0, 39.9, 45.4, 49.5, 53.6 }, estimate[0..7]);
     try std.testing.expectEqualSlices(f64, &.{42}, (try Costs.resolveLoop(a, &.{42}, "3,4", "1")).?);
     try std.testing.expectEqual(null, try Costs.resolveLoop(a, null, null, "0"));
     for ([_][]const u8{ "", "0", "nan", "2,", "inf" }) |bad| try std.testing.expectError(error.BadRoundMs, Costs.resolveLoop(a, null, bad, null));

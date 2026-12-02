@@ -96,6 +96,7 @@ const Kernels = struct {
     add: cuda.Function,
     shared_project: cuda.Function,
     shared_add: cuda.Function,
+    shared_delta: cuda.Function,
     rotate: cuda.Function,
     rope: cuda.Function,
     fn init(m: cuda.Module) !Kernels {
@@ -109,6 +110,7 @@ const Kernels = struct {
             .add = try m.function("tf_dsv41_lora_add"),
             .shared_project = try m.function("tf_dsv41_shared_project"),
             .shared_add = try m.function("tf_dsv41_shared_add"),
+            .shared_delta = try m.function("tf_dsv41_shared_delta"),
             .rotate = try m.function("tf_dsv41_loop_rotate"),
             .rope = try m.function("tf_dsv41_loop_rope"),
         };
@@ -562,6 +564,21 @@ pub fn addLoraWoA(a: *const Adapter, sc: Scratch, s: cuda.Stream, l: *const Laye
     try addLoraBf16(a, sc, s, l, .wo_a, rows, x, .{ .ptr = u });
     if (refresh) |r| try launch(a.kernels.rotate, s, .{ .x = l.get(.wo_b).k / 128, .y = rows }, 128, .{ u, r.suh, r.xb });
 }
+// Two disjoint [row,part,16] planes in stream scratch feed one packed
+// [row,gate|up] epilogue. Its write mode needs no zeroing on replay.
+fn pairedSharedGateUp(a: *const Adapter, sc: Scratch, s: cuda.Stream, l: *const Layer, rows: u32, x: u64, out: u64, finish: cuda.Function) !void {
+    const w1 = l.get(.shexp_w1);
+    const w3 = l.get(.shexp_w3);
+    const n = parts(rows, D);
+    try launch(a.kernels.shared_project, s, .{ .x = n, .y = (rows + 3) / 4, .z = 2 }, 128, .{ x, w1.a, w3.a, sc.buf.ptr, rows, n });
+    try launch(finish, s, .{ .x = (w1.n + 255) / 256, .y = rows, .z = 2 }, 256, .{ sc.buf.ptr, w1.b, w3.b, out, w1.n, n, a.lora_scale });
+}
+
+pub fn writeLoraSharedGateUpDelta(a: *const Adapter, sc: Scratch, s: cuda.Stream, l: *const Layer, rows: u32, x: u64, delta: u64) !void {
+    try sc.check(rows);
+    try pairedSharedGateUp(a, sc, s, l, rows, x, delta, a.kernels.shared_delta);
+}
+
 /// BF16 gate/up destinations can be separate or adjacent slices of a strided row.
 pub fn addLoraSharedGateUp(a: *const Adapter, sc: Scratch, s: cuda.Stream, l: *const Layer, rows: u32, x: Input, gate: Output, up: Output) !void {
     try sc.check(rows);
@@ -570,15 +587,11 @@ pub fn addLoraSharedGateUp(a: *const Adapter, sc: Scratch, s: cuda.Stream, l: *c
     // TFQ3 stores gate and up consecutively within each row. Project both
     // before either write only when the input and destination are disjoint.
     const w1 = l.get(.shexp_w1);
-    const w3 = l.get(.shexp_w3);
     const packed_gate_up = gate.stride == 2 * w1.n and up.stride == gate.stride and up.ptr == gate.ptr + 2 * w1.n;
     if (rows <= 16 and x.dtype == .bf16 and (x.stride == 0 or x.stride == D) and packed_gate_up and
         (x.ptr + rows * D * 2 <= gate.ptr or gate.ptr + rows * gate.stride * 2 <= x.ptr))
     {
-        const n = parts(rows, D);
-        try launch(a.kernels.shared_project, s, .{ .x = n, .y = (rows + 3) / 4, .z = 2 }, 128, .{ x.ptr, w1.a, w3.a, sc.buf.ptr, rows, n });
-        try launch(a.kernels.shared_add, s, .{ .x = (w1.n + 255) / 256, .y = rows, .z = 2 }, 256, .{ sc.buf.ptr, w1.b, w3.b, gate.ptr, w1.n, n, a.lora_scale });
-        return;
+        return pairedSharedGateUp(a, sc, s, l, rows, x.ptr, gate.ptr, a.kernels.shared_add);
     }
     try addLoraBf16(a, sc, s, l, .shexp_w1, rows, x, gate);
     try addLoraBf16(a, sc, s, l, .shexp_w3, rows, x, up);

@@ -275,7 +275,7 @@ const Rank = struct {
 };
 
 /// A kept state as the test's family holds it (lanes.zig's Snap stands in).
-const Snap = struct { id: u64, base: usize, at: usize, buf: u64, slot: u32 = 0, installed: bool = false, part: ?u8 = null };
+const Snap = struct { prefix_tag: u64 = 0, id: u64, base: usize, at: usize, buf: u64, slot: u32 = 0, installed: bool = false, part: ?u8 = null };
 
 /// Rank 0's family: restores get a fresh Snap at the next free base the test sets.
 const Fam0 = struct {
@@ -307,8 +307,9 @@ const Fam0 = struct {
         // (owner_sharded: the extent a planner hold would have, as Lanes.spillReserveParts reports it)
         return .{ .saved = sn, .id = sn.id, .base = sn.base, .buf = sn.buf, .size = if (part != null) @max(room, at) else 0 };
     }
-    fn install(p: *anyopaque, saved: *anyopaque) void {
+    fn install(p: *anyopaque, saved: *anyopaque, prefix_tag: u64) void {
         const sn: *Snap = @ptrCast(@alignCast(saved));
+        sn.prefix_tag = prefix_tag;
         sn.installed = true;
         of(p).installed += 1;
     }
@@ -325,7 +326,7 @@ const Fam0 = struct {
     }
     fn info(_: *anyopaque, saved: *anyopaque) tier.SnapInfo {
         const sn: *Snap = @ptrCast(@alignCast(saved));
-        return .{ .id = sn.id, .base = sn.base, .at = sn.at, .buf = sn.buf, .slot = sn.slot, .part = sn.part };
+        return .{ .prefix_tag = sn.prefix_tag, .id = sn.id, .base = sn.base, .at = sn.at, .buf = sn.buf, .slot = sn.slot, .part = sn.part };
     }
     fn deinit(f: *Fam0) void {
         for (f.live.items) |sn| gpa.destroy(sn);
@@ -394,7 +395,7 @@ fn keptSnap(sim: *Sim, id: u64, base: usize, at: usize) !*Snap {
 }
 
 fn keep(t: pc.Tier, sn: *Snap, ids: []const u32, lineage: []const pc.Fork) ?u64 {
-    return t.vtable.keep(t.ptr, &.{ .saved = sn, .key = ids, .at = @intCast(sn.at), .bytes = 0, .group = 9, .lineage = lineage });
+    return t.vtable.keep(t.ptr, &.{ .prefix_tag = sn.prefix_tag, .saved = sn, .key = ids, .at = @intCast(sn.at), .bytes = 0, .group = 9, .lineage = lineage });
 }
 
 // -- one rank -----------------------------------------------------------------------------------------------------
@@ -672,6 +673,7 @@ const T = struct {
 /// The follower's family over the test's kept states.
 const FamF = struct {
     sim: *Sim,
+    tags: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     kept: std.AutoHashMapUnmanaged(u64, u64) = .empty, // id -> buf
     loading: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     ids: [4][]i32 = @splat(&.{}),
@@ -692,10 +694,11 @@ const FamF = struct {
         try f.loading.put(gpa, id, b);
         return b;
     }
-    fn install(p: *anyopaque, id: u64) anyerror!void {
+    fn install(p: *anyopaque, id: u64, prefix_tag: u64) anyerror!void {
         const f = of(p);
         const kv = f.loading.fetchRemove(id) orelse return error.UnknownSnapshot;
         try f.kept.put(gpa, id, kv.value);
+        try f.tags.put(gpa, id, prefix_tag);
         f.committed += 1;
     }
     fn discard(p: *anyopaque, id: u64) void {
@@ -704,13 +707,14 @@ const FamF = struct {
         f.sim.freeSnap(kv.value);
         f.aborted += 1;
     }
-    fn buf(p: *anyopaque, id: u64) ?u64 {
-        return of(p).kept.get(id);
+    fn buf(p: *anyopaque, id: u64) ?tier.TaggedBuffer {
+        return .{ .ptr = of(p).kept.get(id) orelse return null, .prefix_tag = of(p).tags.get(id) orelse 0 };
     }
     fn idsOf(p: *anyopaque, slot: u32) []const i32 {
         return of(p).ids[slot];
     }
     fn deinit(f: *FamF) void {
+        f.tags.deinit(gpa);
         f.kept.deinit(gpa);
         f.loading.deinit(gpa);
         for (f.ids) |x| gpa.free(x);
@@ -758,6 +762,7 @@ const Peer = struct {
                     _ = try r.int(u64);
                     _ = try r.int(u32);
                     try fam.kept.put(gpa, id, try fam.sim.allocSnap());
+                    if (r.at < body.len) try fam.tags.put(gpa, id, try r.int(u64));
                 },
                 T.ids => {
                     const slot = try r.int(u32);
@@ -784,7 +789,7 @@ const Peer = struct {
                     const sid = try r.int(u64);
                     const did = try r.int(u64);
                     const sim = fam.sim;
-                    const ok = sim.sameRows(src, dst, at) and std.mem.eql(u8, sim.bytes(fam.kept.get(sid).?, sim.layout.small_bytes), sim.bytes(fam.kept.get(did).?, sim.layout.small_bytes));
+                    const ok = (fam.tags.get(sid) orelse 0) == (fam.tags.get(did) orelse 0) and sim.sameRows(src, dst, at) and std.mem.eql(u8, sim.bytes(fam.kept.get(sid).?, sim.layout.small_bytes), sim.bytes(fam.kept.get(did).?, sim.layout.small_bytes));
                     try l.send(&.{@intFromBool(ok)});
                 },
                 T.corrupt => try p.rank.corrupt(),
@@ -909,15 +914,16 @@ fn testPort() u16 {
 
 /// A kept state on both ranks (the follower's own bytes at the same base, the same prompt in its slot), then keep.
 fn keepBoth(w: *Rank0Wire, t: pc.Tier, sim: *Sim, id: u64, base: usize, ids: []const u32, follower_ids: []const u32) !*Snap {
-    return keepBothIn(w, t, sim, id, base, ids, follower_ids, null);
+    return keepBothIn(w, t, sim, id, base, ids, follower_ids, null, 0);
 }
 
 /// keepBoth with the kept state's part (owner_sharded: the planner's salt).
-fn keepBothIn(w: *Rank0Wire, t: pc.Tier, sim: *Sim, id: u64, base: usize, ids: []const u32, follower_ids: []const u32, part: ?u8) !*Snap {
+fn keepBothIn(w: *Rank0Wire, t: pc.Tier, sim: *Sim, id: u64, base: usize, ids: []const u32, follower_ids: []const u32, part: ?u8, prefix_tag: u64) !*Snap {
     const sn = try keptSnap(sim, id, base, ids.len);
     sn.part = part;
+    sn.prefix_tag = prefix_tag;
     errdefer gpa.destroy(sn);
-    try w.send(T.snap, &.{ &le(u64, id), &le(u32, 0), &le(u64, base), &le(u32, @intCast(ids.len)) });
+    try w.send(T.snap, &.{ &le(u64, id), &le(u32, 0), &le(u64, base), &le(u32, @intCast(ids.len)), &le(u64, prefix_tag) });
     var raw: std.ArrayList(u8) = .empty;
     defer raw.deinit(gpa);
     try raw.appendSlice(gpa, &le(u32, 0));
@@ -1338,15 +1344,15 @@ test "two ranks, owner-sharded: each rank writes what it holds, restores go back
     // a point in part 0 (rank 0 holds its codes) and one in part 1 (rank 1 does), salted with their parts
     var ids_a: [4 * bt]u32 = undefined;
     testIds(&ids_a, 41);
-    const a = try keepBothIn(w, t, r0.sim, 1, 0, &ids_a, &ids_a, 0);
+    const a = try keepBothIn(w, t, r0.sim, 1, 0, &ids_a, &ids_a, 0, 0);
     defer gpa.destroy(a);
     var ids_b: [3 * bt]u32 = undefined;
     testIds(&ids_b, 42);
-    const b = try keepBothIn(w, t, r0.sim, 2, part_rows, &ids_b, &ids_b, 1);
+    const b = try keepBothIn(w, t, r0.sim, 2, part_rows, &ids_b, &ids_b, 1, 2);
     defer gpa.destroy(b);
     try pumpUntil(ld, 2);
     const ka = format.pointKey(&ids_a, bt, &.{});
-    const kb = format.pointKey(&ids_b, bt, &.{});
+    const kb = format.pointKeyTagged(&ids_b, bt, &.{}, 2);
     try w.waitPresent(ka, true);
     try w.waitPresent(kb, true);
     for (ld.side.store.points.get(ka).?.blocks) |blk| try testing.expectEqual(@as(u64, l.block_bytes), blk.bytes);
@@ -1369,11 +1375,14 @@ test "two ranks, owner-sharded: each rank writes what it holds, restores go back
         .{ .ids = &ids_b, .key = kb, .src = part_rows, .snap = 2, .part = 1, .to = part_rows + 4 * bt },
     }) |x| {
         fam.next_base = x.to;
-        const p = t.vtable.lookup(t.ptr, &want(x.ids)) orelse return error.NotFound;
+        var query = want(x.ids);
+        query.prefix_tag = if (x.part == 1) 2 else 0;
+        const p = t.vtable.lookup(t.ptr, &query) orelse return error.NotFound;
         const done = pollUntilDone(t, try t.vtable.begin(t.ptr, &p));
         try testing.expect(done == .ready);
         const got: *Snap = @ptrCast(@alignCast(done.ready.saved));
         defer r0.sim.freeSnap(got.buf);
+        try testing.expectEqual(query.prefix_tag, got.prefix_tag);
         try testing.expectEqual(@as(?u8, x.part), fam.last_part);
         try testing.expect(r0.sim.sameRows(x.src, got.base, x.ids.len));
         try testing.expect(try w.yes(T.verify, &.{ &le(u64, x.src), &le(u64, got.base), &le(u32, @intCast(x.ids.len)), &le(u64, x.snap), &le(u64, got.id) }));
@@ -1382,7 +1391,10 @@ test "two ranks, owner-sharded: each rank writes what it holds, restores go back
     // a destination the family placed in another part is refused before any copy, and the follower's transaction
     // ends with it
     fam.next_base = 4 * bt;
-    const pb = t.vtable.lookup(t.ptr, &want(&ids_b)) orelse return error.NotFound;
+    var query = want(&ids_b);
+    try testing.expect(t.vtable.lookup(t.ptr, &query) == null);
+    query.prefix_tag = 2;
+    const pb = t.vtable.lookup(t.ptr, &query) orelse return error.NotFound;
     try testing.expectError(error.CrossesPart, t.vtable.begin(t.ptr, &pb));
     try testing.expectEqual(@as(u8, 0), (try w.query(kb))[1]);
     try testing.expect(ld.side.store.presence(kb)); // (not damage: kept)
@@ -1392,7 +1404,7 @@ test "two ranks, owner-sharded: each rank writes what it holds, restores go back
     // incompatible, and every rank forgets the point instead of reading part-1 bytes as part 0's
     try w.send(T.forget, &.{&ka});
     try w.waitPresent(ka, false);
-    const a2 = try keepBothIn(w, t, r0.sim, 4, part_rows, &ids_a, &ids_a, 1);
+    const a2 = try keepBothIn(w, t, r0.sim, 4, part_rows, &ids_a, &ids_a, 1, 0);
     defer gpa.destroy(a2);
     try w.waitPresent(ka, true);
     try testing.expectEqual(@as(?u32, 0), ld.side.store.partOf(ka).?.part);
@@ -1954,4 +1966,48 @@ fn monotonic() u64 {
     var ts: std.c.timespec = undefined;
     _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
     return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
+test "same ids at the same cut recover independent stock and looped states after restart" {
+    const r = try Rank.init(0, "depths", 0);
+    defer r.deinit();
+    var fam: Fam0 = .{ .sim = r.sim };
+    defer fam.deinit();
+    var ids: [4 * bt]u32 = undefined;
+    testIds(&ids, 17);
+    const tags = [_]u64{ 0, 2, 0x3e99999a0002 };
+    {
+        const ld = try L.create(gpa, try r.side(0, agreement()), fam.family(), null, null, r.settings, @splat(1));
+        defer ld.destroy();
+        for (tags, 0..) |tag, i| {
+            const sn = try keptSnap(r.sim, i + 1, 0, ids.len);
+            defer gpa.destroy(sn);
+            defer r.sim.freeSnap(sn.buf);
+            sn.prefix_tag = tag;
+            @memset(r.sim.bytes(sn.buf, r.sim.layout.small_bytes), @intCast(10 + i));
+            _ = keep(ld.tier(), sn, &ids, &.{.{ .name = i + 1, .at = 0 }}) orelse return error.NotKept;
+            try pumpUntil(ld, i + 1);
+        }
+    }
+    const ld = try L.create(gpa, try r.side(0, agreement()), fam.family(), null, null, r.settings, @splat(2));
+    defer ld.destroy();
+    const t = ld.tier();
+    try testing.expectEqual(tags.len, ld.side.store.counts().recovered_points);
+    var query = want(&ids);
+    query.prefix_tag = 3;
+    try testing.expect(t.vtable.lookup(t.ptr, &query) == null);
+    for (tags, 0..) |tag, i| {
+        query.prefix_tag = tag;
+        const hit = t.vtable.lookup(t.ptr, &query) orelse return error.NotFound;
+        try testing.expectEqual(tag, hit.prefix_tag);
+        var wrong = hit;
+        wrong.prefix_tag = 4;
+        try testing.expectError(error.BadPoint, t.vtable.begin(t.ptr, &wrong));
+        const ready = pollUntilDone(t, try t.vtable.begin(t.ptr, &hit));
+        try testing.expect(ready == .ready);
+        const sn: *Snap = @ptrCast(@alignCast(ready.ready.saved));
+        defer r.sim.freeSnap(sn.buf);
+        try testing.expectEqual(tag, sn.prefix_tag);
+        try testing.expect(std.mem.allEqual(u8, r.sim.bytes(sn.buf, r.sim.layout.small_bytes), @intCast(10 + i)));
+    }
 }

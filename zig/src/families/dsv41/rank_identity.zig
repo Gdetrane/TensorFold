@@ -122,6 +122,7 @@ pub fn layoutPart(l: *const spill_state.StateLayout, world: u32, buf: *[spill_st
 
 /// The switches that change state or protocol, canonical ("name=value;" in this order): every rank must hold the same.
 pub const Features = struct {
+    loop_digest: ?u64 = null,
     spill: bool = false,
     spill_min_tokens: u32 = 0,
     kv_shard: bool = false,
@@ -143,9 +144,10 @@ pub fn featureString(buf: []u8, f: Features) ![]const u8 {
         @intFromBool(f.spill), f.spill_min_tokens, @intFromBool(f.kv_shard), @intFromBool(f.kv_carry), @intFromBool(f.twins),
         f.engram_lanes, @intFromBool(f.image_cache), f.streams, f.round_rows, f.pool, @intFromBool(f.drafts),
     });
-    if (!f.kv_shard) return head;
-    const tail = try std.fmt.bufPrint(buf[head.len..], "part={d};", .{f.part_rows});
-    return buf[0 .. head.len + tail.len];
+    var end = head.len;
+    if (f.kv_shard) end += (try std.fmt.bufPrint(buf[end..], "part={d};", .{f.part_rows})).len;
+    if (f.loop_digest) |digest| end += (try std.fmt.bufPrint(buf[end..], "loop={x};", .{digest})).len;
+    return buf[0..end];
 }
 
 /// The split of every rank (prompt2d.split's rule: world 2 is plain TP2; world 4 is two TP2 pairs).

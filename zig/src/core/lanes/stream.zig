@@ -125,12 +125,25 @@ pub const Vision = struct {
 pub const CdSpace = enum(u8) { hidden, logits };
 pub const CdRef = enum(u8) { prev = 0, first = 1 };
 pub const LoopMode = enum(u8) { off = 0, auto = 1, always = 2 };
+/// Persistent prompt state depends on the number of core passes and any hidden
+/// update before the coda. Logits CD reads scratch coda rings after the forward.
+pub fn loopPrefixTag(p: anytype) u64 {
+    if (p.depth <= 1) return 0;
+    if (p.cd_space == .logits or p.cd_omega == 0) return p.depth;
+    const omega: u32 = @bitCast(p.cd_omega);
+    return p.depth | (@as(u64, @backingInt(p.cd_ref)) << 8) | (@as(u64, omega) << 16);
+}
+
 pub const LoopRunParams = struct {
     depth: u8 = 1,
     cd_omega: f32 = 0.0,
     cd_ref: CdRef = .prev,
     cd_space: CdSpace = .hidden,
     cd_margin: f32 = 0,
+
+    pub fn prefixTag(p: LoopRunParams) u64 {
+        return loopPrefixTag(p);
+    }
 
     pub fn canonical(p: LoopRunParams) LoopRunParams {
         if (!p.cdActive()) return .{ .depth = p.depth };

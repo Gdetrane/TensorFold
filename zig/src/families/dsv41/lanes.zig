@@ -64,15 +64,6 @@ pub fn loopMaxDepth(m: *const Model) u8 {
     return 1;
 }
 
-/// Stock prompt snapshots lack the extra per-pass rings. A recurrent pass
-/// must both rebuild its prefix and leave the stock snapshot namespace alone.
-pub fn recurrentPrompt(m: *const Model, p: LoopRunParams) bool {
-    if (@hasField(Model, "loop_adapter")) {
-        if (m.loop_adapter) |*ad| return !ad.is_zero and (ad.control or p.active());
-    }
-    return false;
-}
-
 fn fillChunk(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize, p: LoopRunParams) !bool {
     if (@hasDecl(Model, "fillChunkLoop")) return m.fillChunkLoop(seq, start, n, replay, p);
     if (p.active()) return error.LoopEngineUnavailable;
@@ -592,6 +583,7 @@ extern "c" fn exp(x: f64) f64;
 /// [base, base + at), held back from placement while it lives. Stale: a placement needed that room (its restore fails
 /// and the prompt runs from 0).
 pub const Snap = struct {
+    prefix_tag: u64 = 0,
     id: u64,
     at: usize,
     base: usize,
@@ -613,7 +605,25 @@ fn noteStale(sn: *const Snap, why: []const u8) void {
 }
 
 /// A prompt pass between its pieces: the chunk it runs next and what its chunk loop reads.
-const Fill = struct { loop_params: LoopRunParams = .{}, s: *const lanes.Stream, slot: usize, len: usize, replay: usize, last_end: usize, start: usize, head: bool = false, base: usize = 0, restored: bool = false, part: ?u64 = null };
+const Fill = struct {
+    all_chunk_ends: bool = false,
+    loop_params: LoopRunParams = .{},
+    s: *const lanes.Stream,
+    slot: usize,
+    len: usize,
+    replay: usize,
+    last_end: usize,
+    start: usize,
+    head: bool = false,
+    base: usize = 0,
+    restored: bool = false,
+    part: ?u64 = null,
+
+    fn shouldKeep(f: *const Fill, marks: []const u32) bool {
+        return f.start < f.len and f.start <= f.replay and
+            (f.all_chunk_ends or f.start == f.last_end or markEnds(marks, f.start));
+    }
+};
 
 /// How long a request waits for the live stream that holds the kept state it resumes from to end (then it resumes
 /// in place and every kept state stays) before other kept states give their room for a copy of it.
@@ -902,7 +912,7 @@ pub const Lanes = struct {
         var src: ?*Snap = null;
         if (s.reuse.saved) |p| {
             const sn: *Snap = @ptrCast(@alignCast(p));
-            if (self.usable(sn, len)) src = sn else s.reuse_failed = true;
+            if (self.usable(sn, len, s.loop_params.prefixTag()) and sn.at == s.reuse.at) src = sn else s.reuse_failed = true;
         }
         // (lanes owns the clock, held_wait_ns from the first wait: the planner waits on it for a live stream that holds
         // the state, as placeKept does, and for the streams over a hit's tail, planRoom)
@@ -1032,7 +1042,7 @@ pub const Lanes = struct {
                 break :blk try fillChunk(m, seq[0 .. start + n], start, n, f.replay, f.loop_params);
             };
             f.start += n;
-            if (s.reuse.hook) |k| if (f.start < len and f.start <= f.replay and (f.start == f.last_end or markEnds(s.reuse.marks, f.start))) k.at(k.ptr, s, @intCast(f.start));
+            if (s.reuse.hook) |k| if (f.shouldKeep(s.reuse.marks)) k.at(k.ptr, s, @intCast(f.start));
             // the host's work between this pass's chunks (Stream.between: the prefill interleave's rounds, parked work's
             // service): the read-ahead joined and the prompt's ids gone first, as at a piece's end and on rank 1, which
             // reads ahead again at the next chunk
@@ -1048,8 +1058,8 @@ pub const Lanes = struct {
         self.fill = null;
         if (self.prof) |*p| p.prefills += 1;
         if (!done.head) return error.NoPromptLogits;
-        // a state read back from disk: the drafter's rings were rebuilt by the replay before the first draft
-        if (self.spill != null and m.drafting() and done.restored) try m.spillCheckResumed(done.slot, done.len);
+        // The replay must rebuild the drafter's rings before the first draft on a resumed loop or disk hit.
+        if ((done.restored or (done.all_chunk_ends and s.cached > 0)) and m.drafting()) try m.spillCheckResumed(done.slot, done.len);
         const logits = try m.promptLogitsHost();
         if (logits_sha) {
             var dg: [32]u8 = undefined;
@@ -1084,10 +1094,6 @@ pub const Lanes = struct {
         const m = self.m;
         const gpa = self.gpa;
         const params = try streamLoopParams(s.loop_params, self.loop_max_depth);
-        if (self.loop_max_depth > 1 and recurrentPrompt(m, params)) {
-            // Skipping a stock prefix leaves it usable by another stock request.
-            s.reuse = .{};
-        }
         const ids = s.prompt();
         const len = ids.len;
         if (len == 0) return error.EmptyPrompt;
@@ -1121,7 +1127,7 @@ pub const Lanes = struct {
         if (parted == null) if (s.reuse.saved) |p| {
             const sn: *Snap = @ptrCast(@alignCast(p));
             // (the cache matched the images before its rows by their digests: its image rows are this prompt's)
-            if (self.usable(sn, len)) {
+            if (self.usable(sn, len, s.loop_params.prefixTag()) and sn.at == s.reuse.at) {
                 kept = sn;
                 // in place unless the extent runs past the pool, a live stream holds it, or another kept state has
                 // rows past the kept ones (resuming there would stale it: the rows go to a free extent instead, as
@@ -1246,10 +1252,9 @@ pub const Lanes = struct {
             start = sn.at;
             s.cached = @intCast(sn.at);
         }
-        // where this pass keeps states: the cache's marks and its last chunk end before the replay (the served lane's
-        // kept prompt), each at the chunk end at or before it
+        // A loop or control pass checkpoints every eligible chunk. Stock uses the cache's marks and final eligible cut.
         const last_end = @min(replay, len - 1) / model.chunk_rows * model.chunk_rows;
-        self.fill = .{ .loop_params = params, .s = s, .slot = slot, .len = len, .replay = replay, .last_end = last_end, .start = start, .base = base, .restored = if (kept) |sn| sn.restored else false, .part = if (parted) |pp| pp.id else null };
+        self.fill = .{ .all_chunk_ends = params.active() or (m.loop_adapter != null and m.loop_adapter.?.control), .loop_params = params, .s = s, .slot = slot, .len = len, .replay = replay, .last_end = last_end, .start = start, .base = base, .restored = if (kept) |sn| sn.restored else false, .part = if (parted) |pp| pp.id else null };
     }
 
     fn firstFn(ptr: *anyopaque, s: *lanes.Stream, position: u64) anyerror!u64 {
@@ -1476,8 +1481,9 @@ pub const Lanes = struct {
 
     /// Whether a kept state still restores for a prompt of `len` tokens: live, not stale, a chunk end before the
     /// prompt's replay (the rows before it ran the encoder layers alone, as a fresh pass of this prompt runs them).
-    fn usable(self: *const Lanes, sn: *const Snap, len: usize) bool {
+    fn usable(self: *const Lanes, sn: *const Snap, len: usize, prefix_tag: u64) bool {
         if (std.mem.indexOfScalar(*Snap, self.snaps.items, @constCast(sn)) == null) return false;
+        if (sn.prefix_tag != prefix_tag) return false;
         if (self.kv) |k| if (k.planner.keptIndex(sn.id) == null) return false; // (TF_DS_KV_SHARD: its rows the planner holds)
         return !sn.stale and !sn.loading and sn.at > 0 and sn.at < len and sn.at % model.chunk_rows == 0 and sn.at <= len -| self.m.cfg.window;
     }
@@ -1547,8 +1553,8 @@ pub const Lanes = struct {
 
     /// The prompt cache's Snapshots.usable (with the spill tier): a stale, loading or ineligible state is passed over
     /// before lengths are compared, so it never shadows a usable state or a durable point.
-    pub fn usableFn(ptr: *anyopaque, saved: *anyopaque, len: u32) bool {
-        return of(ptr).usable(@ptrCast(@alignCast(saved)), len);
+    pub fn usableFn(ptr: *anyopaque, saved: *anyopaque, len: u32, prefix_tag: u64) bool {
+        return of(ptr).usable(@ptrCast(@alignCast(saved)), len, prefix_tag);
     }
 
     /// The prompt cache's Snapshots functions (native.zig hands them to the CUDA host).
@@ -1562,20 +1568,23 @@ pub const Lanes = struct {
         const self = of(ptr);
         const s: *const lanes.Stream = @ptrCast(@alignCast(owner orelse return error.NoStream));
         const l = self.streams.getPtr(s) orelse return error.UnknownStream;
-        if (self.loop_max_depth > 1 and recurrentPrompt(self.m, l.loop_params)) return error.LoopSnapshotUnavailable;
-        if (at == 0 or at % model.chunk_rows != 0 or at > s.prompt_len -| self.m.cfg.window) return error.NotAChunkEnd;
+        const prefix_tag = lanes.stream.loopPrefixTag(l.loop_params);
+        if (prefix_tag != s.loop_params.prefixTag()) return error.LoopParamsMismatch;
+        const fill = self.fill orelse return error.NotAChunkEnd;
+        if (fill.s != s or fill.start != at or at == 0 or at % model.chunk_rows != 0 or at > fill.replay) return error.NotAChunkEnd;
         const sn = try self.gpa.create(Snap);
         errdefer self.gpa.destroy(sn);
-        sn.* = .{ .id = self.next_snap, .at = at, .base = l.base, .end = l.end, .part = l.part, .buf = try cuda.DeviceBuffer.alloc(self.m.ctx.d, self.m.snapBytes()), .slot = @intCast(l.slot) };
+        sn.* = .{ .id = self.next_snap, .prefix_tag = prefix_tag, .at = at, .base = l.base, .end = l.end, .part = l.part, .buf = try cuda.DeviceBuffer.alloc(self.m.ctx.d, self.m.snapBytes()), .slot = @intCast(l.slot) };
         errdefer sn.buf.free();
-        try self.snaps.append(self.gpa, sn);
+        try self.snaps.ensureUnusedCapacity(self.gpa, 1);
         self.next_snap += 1;
+        try self.m.snapCopy(l.slot, sn.buf.ptr, true);
         if (try self.begin(.snap_save)) {
             try self.wire.int(self.gpa, u64, sn.id);
             try self.wire.int(self.gpa, u32, @intCast(l.slot));
             try self.flush();
         }
-        try self.m.snapCopy(l.slot, sn.buf.ptr, true);
+        self.snaps.appendAssumeCapacity(sn);
         // TF_DS_KV_SHARD: the planner keeps it too (its rows held in its part); a refused keep leaves the state unusable
         // (usable asks the planner), never one whose rows a placement may take
         if (self.kv) |k| k.keep(sn.id, l.id, at) catch |err| std.log.err("dsv41: the parts' planner did not keep a prompt state: {s}", .{@errorName(err)});
@@ -1673,9 +1682,10 @@ pub const Lanes = struct {
         return placeSoft(self.gpa, live, kept.items, size, self.m.pool_cap);
     }
 
-    fn spillInstall(ptr: *anyopaque, saved: *anyopaque) void {
+    fn spillInstall(ptr: *anyopaque, saved: *anyopaque, prefix_tag: u64) void {
         const self = of(ptr);
         const sn: *Snap = @ptrCast(@alignCast(saved));
+        sn.prefix_tag = prefix_tag;
         sn.loading = false;
         sn.restored = true;
         // TF_DS_KV_SHARD: the hold a kept state of the planner too (every rank's at this op); refused, its hold goes
@@ -1703,7 +1713,7 @@ pub const Lanes = struct {
         const sn: *Snap = @ptrCast(@alignCast(saved));
         // TF_DS_KV_SHARD: the part its rows lie in now, as the planner holds it (its block lineage's salt)
         const part: ?u8 = if (self.kv) |k| k.planner.saltOf(sn.id) else null;
-        return .{ .id = sn.id, .base = sn.base, .at = sn.at, .buf = sn.buf.ptr, .slot = sn.slot, .part = part };
+        return .{ .prefix_tag = sn.prefix_tag, .id = sn.id, .base = sn.base, .at = sn.at, .buf = sn.buf.ptr, .slot = sn.slot, .part = part };
     }
 
     /// A spill frame (Kind rank_wire) to every follower, in the ordered stream.
@@ -1857,11 +1867,13 @@ pub fn follow(gpa: std.mem.Allocator, m: *Model) !void {
     return followWith(gpa, m, null);
 }
 
+const FollowerSnap = struct { buf: cuda.DeviceBuffer, prefix_tag: u64 };
+
 /// A follower's kept states as its spill side sees them (spill_tier.FollowerFamily).
 const FollowKept = struct {
     gpa: std.mem.Allocator,
     m: *Model,
-    kept: *std.AutoHashMapUnmanaged(u64, cuda.DeviceBuffer),
+    kept: *std.AutoHashMapUnmanaged(u64, FollowerSnap),
     loading: std.AutoHashMapUnmanaged(u64, cuda.DeviceBuffer) = .empty, // restores' destinations, not yet installed
     seqs: *[max_streams]std.ArrayList(i32),
 
@@ -1882,10 +1894,10 @@ const FollowKept = struct {
         return b.ptr;
     }
 
-    fn install(p: *anyopaque, id: u64) anyerror!void {
+    fn install(p: *anyopaque, id: u64, prefix_tag: u64) anyerror!void {
         const f = of(p);
         const kv = f.loading.fetchRemove(id) orelse return error.UnknownSnapshot;
-        f.kept.put(f.gpa, id, kv.value) catch |e| {
+        f.kept.put(f.gpa, id, .{ .buf = kv.value, .prefix_tag = prefix_tag }) catch |e| {
             var b = kv.value;
             b.free();
             return e;
@@ -1898,8 +1910,9 @@ const FollowKept = struct {
         kv.value.free();
     }
 
-    fn buf(p: *anyopaque, id: u64) ?u64 {
-        return if (of(p).kept.get(id)) |b| b.ptr else null;
+    fn buf(p: *anyopaque, id: u64) ?spill_tier.TaggedBuffer {
+        const sn = of(p).kept.get(id) orelse return null;
+        return .{ .ptr = sn.buf.ptr, .prefix_tag = sn.prefix_tag };
     }
 
     fn ids(p: *anyopaque, slot: u32) []const i32 {
@@ -2113,10 +2126,10 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
     var slot: usize = 0;
     var img_rows: std.ArrayList(u8) = .empty; // a prompt's image rows as their pieces come
     defer img_rows.deinit(gpa);
-    var kept: std.AutoHashMapUnmanaged(u64, cuda.DeviceBuffer) = .empty; // rank 0's kept states, this rank's part
+    var kept: std.AutoHashMapUnmanaged(u64, FollowerSnap) = .empty; // rank 0's kept states, this rank's part
     defer {
         var ki = kept.valueIterator();
-        while (ki.next()) |b| b.free();
+        while (ki.next()) |sn| sn.buf.free();
         kept.deinit(gpa);
     }
     var fk: FollowKept = .{ .gpa = gpa, .m = m, .kept = &kept, .seqs = &seqs };
@@ -2284,12 +2297,9 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
                 const s: usize = try r.int(u32);
                 if (s >= max_streams) return error.BadSlot;
                 var b = try cuda.DeviceBuffer.alloc(m.ctx.d, m.snapBytes());
-                m.snapCopy(s, b.ptr, true) catch |err| {
-                    b.free();
-                    refused(err);
-                    continue;
-                };
-                try kept.put(gpa, id, b);
+                errdefer b.free();
+                try m.snapCopy(s, b.ptr, true);
+                try kept.put(gpa, id, .{ .buf = b, .prefix_tag = lanes.stream.loopPrefixTag(slot_params[s]) });
             },
             .snap_restore => {
                 const id = try r.int(u64);
@@ -2298,18 +2308,19 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
                 const from: usize = @intCast(try r.int(u64));
                 const to: usize = @intCast(try r.int(u64));
                 const at: usize = @intCast(try r.int(u64));
-                const b = kept.get(id) orelse return error.UnknownSnapshot; // rank 0 restores only states both ranks keep
+                const sn = kept.get(id) orelse return error.UnknownSnapshot; // rank 0 restores only states both ranks keep
+                if (sn.prefix_tag != lanes.stream.loopPrefixTag(slot_params[s])) return error.LoopParamsMismatch;
                 if (from != to) {
                     if (spill) |sd| sd.bump(to, to + at);
-                    m.copyExtent(from, to, at) catch |err| refused(err);
+                    try m.copyExtent(from, to, at);
                 }
-                m.snapCopy(s, b.ptr, false) catch |err| refused(err);
+                try m.snapCopy(s, sn.buf.ptr, false);
             },
             .snap_drop => {
                 const id = try r.int(u64);
                 if (spill) |sd| sd.dropSnap(id); // its write guarded, its small-state capture done, before the free
                 if (kept.fetchRemove(id)) |kv| {
-                    var b = kv.value;
+                    var b = kv.value.buf;
                     b.free();
                 }
             },
@@ -2476,8 +2487,8 @@ test "a restore's destination is held back from placement, never a victim and ne
     var kept: Snap = .{ .id = 2, .at = 4 * c, .base = 4 * c, .end = 8 * c, .buf = undefined };
     try ln.snaps.append(gpa, &loading);
     try ln.snaps.append(gpa, &kept);
-    try std.testing.expect(!ln.usable(&loading, 8 * c)); // not until every rank installed it
-    try std.testing.expect(ln.usable(&kept, 9 * c));
+    try std.testing.expect(!ln.usable(&loading, 8 * c, 0)); // not until every rank installed it
+    try std.testing.expect(ln.usable(&kept, 9 * c, 0));
     // a placement that needs room past the free 8 chunks takes the ordinary kept state's, not the destination's
     const base = try ln.placeKept(&.{}, 12 * c, null);
     try std.testing.expect(kept.stale and !loading.stale);
@@ -2488,7 +2499,7 @@ test "a restore's destination is held back from placement, never a victim and ne
     try std.testing.expectError(error.ContextFull, ln.placeKept(&.{.{ 4 * c, 16 * c }}, 4 * c, null));
     loading.loading = false;
     loading.restored = true;
-    try std.testing.expect(ln.usable(&loading, 8 * c));
+    try std.testing.expect(ln.usable(&loading, 8 * c, 0));
     // with the tier off nothing spill-related runs: the frame kinds before it keep their values
     try std.testing.expectEqual(@as(u8, 9), @backingInt(Kind.done));
     try std.testing.expectEqual(@as(u8, 10), @backingInt(Kind.rank_wire));
@@ -2578,7 +2589,8 @@ const TestDev = struct {
 fn testStream(id: []const u8, saved: ?*Snap) lanes.Stream {
     var s: lanes.Stream = undefined;
     s.id = id;
-    s.reuse = .{ .saved = if (saved) |sn| @ptrCast(sn) else null };
+    s.loop_params = .{};
+    s.reuse = .{ .saved = if (saved) |sn| @ptrCast(sn) else null, .at = if (saved) |sn| @intCast(sn.at) else 0 };
     s.reuse_failed = false;
     return s;
 }
@@ -2634,7 +2646,7 @@ test "TF_DS_KV_SHARD lanes: part-local placement, a kept state resumed in place,
     const pd = try ln.placeParts(&k, &sd, 30 * c, 1, 30 * c);
     try std.testing.expectEqual(pb.part, pd.part);
     try std.testing.expect(s1.stale); // (kvStale: the planner's stale op)
-    try std.testing.expect(!ln.usable(&s1, 9 * c));
+    try std.testing.expect(!ln.usable(&s1, 9 * c, 0));
     // a waiting request is counted once and forgotten when the host gives it up
     var se = testStream("e", null);
     try std.testing.expectError(error.ContextFull, ln.placeParts(&k, &se, 20 * c, 0, 20 * c));
@@ -3277,4 +3289,146 @@ test "the follower rejects a verify for another slot's prefill tuple" {
     try std.testing.expectError(error.LoopParamsMismatch, checkVerifyParams(&slots, &.{win}, p));
     win.slot = slots.len;
     try std.testing.expectError(error.BadSlot, checkVerifyParams(&slots, &.{win}, p));
+}
+
+test "a looped fill resumes another slot with every pass ring and both raw planes on either TP rank" {
+    const gpa = std.testing.allocator;
+    const prompt = @import("prompt.zig");
+    const weights = @import("weights.zig");
+    const c = model.chunk_rows;
+    const window = 8;
+    const hd = 64;
+    const rb = (window + prompt.ring_extra) * hd * 2;
+    const pb = prompt.raw_rows * hd * 4;
+    const Driver = struct {
+        fn alloc(ptr: *u64, len: usize) callconv(.c) c_int {
+            ptr.* = @intFromPtr(std.c.malloc(len) orelse return 2);
+            return 0;
+        }
+        fn free(ptr: u64) callconv(.c) c_int {
+            std.c.free(@ptrFromInt(ptr));
+            return 0;
+        }
+        fn copy(dst: u64, src: u64, n: usize, _: cuda.abi.Stream) callconv(.c) c_int {
+            @memcpy(@as([*]u8, @ptrFromInt(dst))[0..n], @as([*]const u8, @ptrFromInt(src))[0..n]);
+            return 0;
+        }
+    };
+    var driver: cuda.Driver = undefined;
+    driver.api.cuMemAlloc_v2 = Driver.alloc;
+    driver.api.cuMemFree_v2 = Driver.free;
+    driver.api.cuMemcpyDtoDAsync_v2 = Driver.copy;
+    const ctx: cuda.Context = .{ .d = &driver, .device = 0, .handle = null };
+    const ids: [3 * c + window]u32 = @splat(17);
+    const rings = try gpa.alloc([2][rb]u8, 40 + 3 * 12);
+    defer gpa.free(rings);
+    var ptrs: [76]u64 = undefined;
+    var view: [40]u64 = undefined;
+    for (rings, &ptrs) |*bank, *ptr| ptr.* = @intFromPtr(bank);
+    var raw: [2][2][pb]u8 = undefined;
+    var layers: [40]weights.Layer = @splat(.{ .idx = 0, .ratio = 0 });
+    layers[2].ratio = 2;
+    layers[2].comp_wkv = @as(weights.Linear, undefined);
+    layers[2].idx_wk = @as(weights.Linear, undefined);
+    for ([_]bool{ false, true }) |sharded| for (0..2) |rank| {
+        var m: Model = undefined;
+        m.ctx = &ctx;
+        m.stream = .{ .d = &driver, .handle = null };
+        m.cfg.layers = layers.len;
+        m.cfg.window = window;
+        m.cfg.head_dim = hd;
+        m.cfg.index_head_dim = hd;
+        m.w.layers = &layers;
+        m.eng.w = &m.w;
+        m.eng.c = &m.cfg;
+        m.eng.round_rows = 1;
+        m.streams = 2;
+        m.pool_cap = 16 * c;
+        m.request_cap = 8 * c;
+        m.rank = @intCast(rank);
+        m.loop_adapter = @as(@import("loop.zig").Adapter, undefined);
+        m.loop_adapter.?.control = false;
+        m.kvs = null;
+        m.ahead = null;
+        m.eh = null;
+        m.lead = .{};
+        m.spans = .empty;
+        m.rings = ptrs[0..40];
+        m.extra_rings = ptrs[40..];
+        m.ring_view = &view;
+        m.caches = .{ .slots = 2, .cap = m.pool_cap };
+        if (sharded) m.caches.shard = try shard.Shard.init(m.rank, 2, m.pool_cap, 0);
+        // Only the small planes move on an in-place resume. Give the descriptor
+        // addresses for the extent's four planes so spillLayout validates them.
+        inline for (.{ "comp_codes", "comp_scales", "idx_codes", "idx_scales" }) |field|
+            @field(m.caches, field)[2] = 4096;
+        m.caches.raw_kv[2] = @intFromPtr(&raw[0]);
+        m.caches.raw_score[2] = @intFromPtr(&raw[1]);
+        const layout = try m.spillLayout();
+        const bytes = 76 * rb + 2 * pb;
+        try std.testing.expectEqual(bytes, layout.small_bytes);
+        try std.testing.expectEqual(bytes, m.snapBytes());
+
+        var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null, .loop_max_depth = 4 };
+        defer ln.deinit();
+        var cold = try lanes.Stream.init(gpa, .{ .id = "cold", .prompt = &ids, .max_new = 1, .loop_params = .{ .depth = 2 } });
+        defer cold.deinit(gpa);
+        try ln.fillOpen(&cold);
+        // Save all three chunk ends. Each plane and cut holds distinct bytes on each rank.
+        const bias: u8 = @intCast(1 + 100 * rank);
+        var checkpoints: [3]*Snap = undefined;
+        for (&checkpoints, 0..) |*checkpoint, k| {
+            const cut = (k + 1) * c;
+            ln.fill.?.start = cut;
+            try std.testing.expect(ln.fill.?.shouldKeep(&.{}));
+            const plane_bias = bias + @as(u8, @intCast(k));
+            for (rings, 0..) |*bank, i| @memset(&bank[0], plane_bias + @as(u8, @intCast(i)));
+            @memset(&raw[0][0], plane_bias + 76);
+            @memset(&raw[1][0], plane_bias + 77);
+            checkpoint.* = @ptrCast(@alignCast(try Lanes.snapSaveFn(&ln, &cold, @intCast(cut))));
+        }
+        ln.fill.?.start = ids.len;
+        try std.testing.expect(!ln.fill.?.shouldKeep(&.{}));
+        for (checkpoints, 0..) |sn, k| {
+            try std.testing.expect(ln.usable(sn, sn.at + window, 2));
+            try std.testing.expect(!ln.usable(sn, sn.at + window - 1, 2));
+            const snapshot_bytes: [*]const u8 = @ptrFromInt(sn.buf.ptr);
+            try std.testing.expectEqual(bias + @as(u8, @intCast(k)), snapshot_bytes[0]);
+        }
+        const saved = checkpoints[2];
+        Lanes.releaseFn(&ln, &cold);
+        ln.used[0] = true; // resume the same extent in a different slot
+        for (rings) |*bank| @memset(std.mem.asBytes(bank), 0xee);
+        @memset(std.mem.asBytes(&raw), 0xee);
+        var warm = try lanes.Stream.init(gpa, .{
+            .id = "warm",
+            .prompt = &ids,
+            .max_new = 1,
+            .loop_params = .{ .depth = 2, .cd_space = .logits, .cd_omega = 0.3 },
+            .reuse = .{ .saved = saved, .at = 3 * c },
+        });
+        defer warm.deinit(gpa);
+        try ln.fillOpen(&warm);
+        try std.testing.expect(!warm.reuse_failed and warm.cached == 3 * c);
+        try std.testing.expectEqual(ln.fill.?.replay, ln.fill.?.start);
+        for (rings, 0..) |*bank, i| {
+            try std.testing.expect(std.mem.allEqual(u8, &bank[0], 0xee));
+            try std.testing.expect(std.mem.allEqual(u8, &bank[1], bias + 2 + @as(u8, @intCast(i))));
+        }
+        for (&raw, 0..) |*bank, i| {
+            try std.testing.expect(std.mem.allEqual(u8, &bank[0], 0xee));
+            try std.testing.expect(std.mem.allEqual(u8, &bank[1], bias + 2 + 76 + @as(u8, @intCast(i))));
+        }
+        const snapshot_bytes: [*]const u8 = @ptrFromInt(saved.buf.ptr);
+        const dv: Model.SpillDev = .{ .m = &m };
+        for (layout.smallPlanes(), 0..) |plane, i| {
+            const off = layout.smallOffset(i);
+            const live: [*]const u8 = @ptrFromInt(dv.slotPlane(plane, 1));
+            try std.testing.expectEqualSlices(u8, live[0..plane.slotBytes()], snapshot_bytes[off..][0..plane.slotBytes()]);
+        }
+        Lanes.releaseFn(&ln, &warm);
+        warm.loop_params = .{ .depth = 2, .cd_omega = 0.3 };
+        try ln.fillOpen(&warm);
+        try std.testing.expect(warm.reuse_failed and warm.cached == 0);
+    };
 }

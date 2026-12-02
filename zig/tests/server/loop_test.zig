@@ -116,3 +116,29 @@ test "serve loop flags override individual environment defaults" {
         try std.testing.expectError(error.Usage, server.cli.parse(arena.allocator(), &.{ "model", bad }, &usage));
     }
 }
+
+test "resolved request keys distinguish hidden coda histories and share logits readouts" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var cx: Cx = .{ .a = arena.allocator() };
+    const cfg = try LoopConfig.fromEnv("/adapter", "auto", "3", null, null, 4);
+    const stock = try cfg.resolve(&cx, .null, false);
+    const plain = try cfg.resolve(&cx, .null, true);
+    try std.testing.expectEqual(0, stock.prefixTag());
+    try std.testing.expect(plain.prefixTag() != stock.prefixTag());
+    const bodies = [_][]const u8{
+        "{\"loop_cd_space\":\"logits\",\"loop_cd_omega\":0.3,\"loop_cd_ref\":\"first\",\"loop_cd_margin\":0.5}",
+        "{\"loop_cd_omega\":0.3}",
+        "{\"loop_cd_omega\":0.3,\"loop_cd_ref\":\"first\"}",
+        "{\"loop_cd_omega\":0.30000004}",
+        "{\"loop_depth\":2}",
+        "{\"loop_depth\":4}",
+    };
+    var keys: [bodies.len]u64 = undefined;
+    for (bodies, &keys) |body, *key| key.* = (try cfg.resolve(&cx, (try json.parse(cx.a, body)).ok, true)).prefixTag();
+    try std.testing.expectEqual(plain.prefixTag(), keys[0]);
+    for (keys, 0..) |key, i| {
+        try std.testing.expect(key != 0);
+        for (keys[0..i]) |earlier| try std.testing.expect(key != earlier);
+    }
+}

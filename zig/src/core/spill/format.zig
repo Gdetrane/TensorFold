@@ -24,11 +24,10 @@ comptime {
 pub const Digest = [32]u8;
 pub const zero_digest: Digest = @splat(0);
 
-/// The native spill format's manifest version (bumped on any byte change below). Version 3 (pictures): a point with
-/// media writes 48-byte media entries naming the picture-id scheme its keyed ids were made with (`pictureId`); a text
-/// point is still written, byte for byte, as version 2, and version 2 manifests without media stay valid text points.
-pub const version: u32 = 3;
-/// The version a point without media is written as (and the oldest one read).
+/// Tagged prompt variants use v4. Untagged points retain the v2 text and v3 picture formats.
+pub const version: u32 = 4;
+pub const picture_version: u32 = 3;
+/// The oldest supported format, used by untagged text points.
 pub const text_version: u32 = 2;
 /// The store namespace's version, in the compat digest: unchanged by version 3, so a store's text points survive it.
 /// (A change that cannot read the older points bumps it: the directory name changes and the old store is pruned.)
@@ -206,6 +205,10 @@ fn idsBytes(ids: []const u32) []const u8 {
 /// block's name; only a tail's ids are hashed here. So naming every block costs one small hash a block on top of the
 /// chain, not another pass over the ids. `out` holds ceil(n / block) spans.
 pub fn blockNames(lineage: Lineage, ids_chain: []const Digest, ids: []const u32, block: u32, out: []Span) void {
+    blockNamesTagged(lineage, ids_chain, ids, block, out, 0);
+}
+
+pub fn blockNamesTagged(lineage: Lineage, ids_chain: []const Digest, ids: []const u32, block: u32, out: []Span, prefix_tag: u64) void {
     std.debug.assert(block > 0 and out.len == std.math.divCeil(usize, ids.len, block) catch unreachable);
     std.debug.assert(ids_chain.len == ids.len / block);
     var head: Digest = undefined;
@@ -213,6 +216,8 @@ pub fn blockNames(lineage: Lineage, ids_chain: []const Digest, ids: []const u32,
         var h = Sha256.init(.{});
         h.update("tf-spill/lineage");
         h.update(&lineage.root);
+        // A point shorter than one block has no ids_chain element to carry its tag.
+        if (prefix_tag != 0) h.update(&chainSeed(prefix_tag));
         if (lineage.part) |p| {
             h.update("#part");
             h.update(std.mem.asBytes(&p));
@@ -258,7 +263,15 @@ fn chainStep(prev: *Digest, ids: []const u32) void {
     h.final(prev);
 }
 
-fn chainSeed() Digest {
+pub fn chainSeed(prefix_tag: u64) Digest {
+    if (prefix_tag != 0) {
+        var tag: [8]u8 = undefined;
+        std.mem.writeInt(u64, &tag, prefix_tag, .little);
+        var h = Sha256.init(.{});
+        h.update("tf-spill/tagged-ids");
+        h.update(&tag);
+        return h.finalResult();
+    }
     var d: Digest = undefined;
     Sha256.hash("tf-spill/ids", &d, .{});
     return d;
@@ -268,8 +281,12 @@ fn chainSeed() Digest {
 /// exactly when their first k chain digests agree. Appends to `out`. The one pass over a state's ids: its block
 /// names and its key derive from this chain.
 pub fn chain(gpa: Allocator, ids: []const u32, block: u32, out: *std.ArrayList(Digest)) !void {
+    return chainTagged(gpa, ids, block, out, 0);
+}
+
+pub fn chainTagged(gpa: Allocator, ids: []const u32, block: u32, out: *std.ArrayList(Digest), prefix_tag: u64) !void {
     try out.ensureUnusedCapacity(gpa, ids.len / block);
-    var prev = chainSeed();
+    var prev = chainSeed(prefix_tag);
     var s: usize = 0;
     while (s + block <= ids.len) : (s += block) {
         chainStep(&prev, ids[s .. s + block]);
@@ -280,15 +297,23 @@ pub fn chain(gpa: Allocator, ids: []const u32, block: u32, out: *std.ArrayList(D
 /// A point's key from its id chain (`chain(keyed, block)`): its length, the block size, the last whole block's chain
 /// digest (every id before it), the tail's ids and the media identities (whichever computation produced it).
 pub fn pointKeyChained(ids_chain: []const Digest, keyed: []const u32, block: u32, media: []const Media) Digest {
+    return pointKeyChainedTagged(ids_chain, keyed, block, media, 0);
+}
+
+pub fn pointKeyChainedTagged(ids_chain: []const Digest, keyed: []const u32, block: u32, media: []const Media, prefix_tag: u64) Digest {
     std.debug.assert(block > 0 and ids_chain.len == keyed.len / block);
-    const last = if (ids_chain.len > 0) ids_chain[ids_chain.len - 1] else chainSeed();
+    const last = if (ids_chain.len > 0) ids_chain[ids_chain.len - 1] else chainSeed(prefix_tag);
     return keyOf(last, keyed, ids_chain.len * block, block, media);
 }
 
 /// A point's key from its keyed ids alone (the chain computed here, nothing allocated): equals `pointKeyChained`.
 pub fn pointKey(keyed: []const u32, block: u32, media: []const Media) Digest {
+    return pointKeyTagged(keyed, block, media, 0);
+}
+
+pub fn pointKeyTagged(keyed: []const u32, block: u32, media: []const Media, prefix_tag: u64) Digest {
     std.debug.assert(block > 0);
-    var last = chainSeed();
+    var last = chainSeed(prefix_tag);
     const whole = keyed.len / block;
     for (0..whole) |i| chainStep(&last, keyed[i * block ..][0..block]);
     return keyOf(last, keyed, whole * block, block, media);
@@ -388,6 +413,7 @@ pub const Origin = struct { key: Digest, at: u32 };
 
 /// A point's manifest: the last file written, the only one that makes a point readable.
 pub const Manifest = struct {
+    prefix_tag: u64 = 0,
     key: Digest,
     at: u32,
     block_tokens: u32,
@@ -414,9 +440,10 @@ pub const Manifest = struct {
         m.* = undefined;
     }
 
-    /// The version this manifest is written as: 3 with media, else 2 (a text point's bytes as before).
+    /// Keep the original encoding for existing text and picture namespaces.
     pub fn versionOf(m: *const Manifest) u32 {
-        return if (m.media.len > 0) version else text_version;
+        if (m.prefix_tag != 0) return version;
+        return if (m.media.len > 0) picture_version else text_version;
     }
 
     pub fn encodedLen(m: *const Manifest) u64 {
@@ -455,6 +482,7 @@ pub const Manifest = struct {
         w.int(u32, m.ids_crc);
         w.int(u32, m.small_crc);
         w.int(u64, m.small_bytes);
+        w.int(u64, m.prefix_tag);
         std.debug.assert(w.at <= header_bytes);
         w.at = header_bytes;
         for (m.lineage.forks) |f| {
@@ -498,7 +526,7 @@ pub const Manifest = struct {
         var r: Cursor = .{ .buf = @constCast(raw) };
         if (!std.mem.eql(u8, r.take(8), &magic)) return error.Foreign;
         const ver = r.get(u32);
-        if ((ver != version and ver != text_version) or r.get(u32) != header_bytes) return error.Foreign;
+        if ((ver != version and ver != picture_version and ver != text_version) or r.get(u32) != header_bytes) return error.Foreign;
         if (!std.mem.eql(u8, r.take(32), &compat)) return error.Foreign;
         var m: Manifest = .{ .key = r.take(32)[0..32].*, .at = 0, .block_tokens = 0, .lineage = .{ .root = @splat(0) }, .ids_bytes = 0, .ids_crc = 0, .small_bytes = 0, .small_crc = 0 };
         m.at = r.get(u32);
@@ -522,6 +550,10 @@ pub const Manifest = struct {
         m.ids_crc = r.get(u32);
         m.small_crc = r.get(u32);
         m.small_bytes = r.get(u64);
+        if (ver == version) {
+            m.prefix_tag = r.get(u64);
+            if (m.prefix_tag == 0) return error.Corrupt;
+        }
         if (m.block_tokens != limits.block_tokens) return error.Foreign;
         m.owner_layout = std.enums.fromInt(OwnerLayout, layout) orelse return error.Foreign;
         if (m.flags._ != 0 or has_part > 1 or has_origin > 1) return error.Corrupt;
@@ -531,10 +563,10 @@ pub const Manifest = struct {
         // version 2 points are text points (no build wrote one with media; its ids name no scheme: foreign), version 3
         // points hold pictures and their raw ids
         if (ver == text_version and n_media > 0) return error.Foreign;
-        if (ver == version and (n_media == 0 or !m.flags.has_raw)) return error.Corrupt;
+        if ((ver == picture_version and n_media == 0) or (n_media > 0 and !m.flags.has_raw)) return error.Corrupt;
         const ids_want = @as(u64, m.at) * 4 * (if (m.flags.has_raw) @as(u64, 2) else 1);
         if (m.ids_bytes != ids_want or m.small_bytes > limits.max_small_bytes) return error.Corrupt;
-        const total = header_bytes + @as(u64, n_forks) * fork_bytes + @as(u64, n_media) * (if (ver == version) @as(u64, media_bytes) else media_v2_bytes) +
+        const total = header_bytes + @as(u64, n_forks) * fork_bytes + @as(u64, n_media) * (if (ver >= picture_version) @as(u64, media_bytes) else media_v2_bytes) +
             @as(u64, n_blocks) * block_ref_bytes + @as(u64, n_sections) * section_bytes + trailer_bytes;
         if (raw.len != total) return error.Corrupt;
         const body = raw.len - trailer_bytes;
@@ -660,6 +692,16 @@ fn testIds(gpa: Allocator, n: usize, seed: u64) ![]u32 {
     const ids = try gpa.alloc(u32, n);
     for (ids) |*x| x.* = prng.random().intRangeAtMost(u32, 1, 150000);
     return ids;
+}
+
+test "partial blocks of the same lineage and tokens stay isolated by prefix tag" {
+    const ids = [_]u32{ 17, 91 };
+    const lineage: Lineage = .{ .root = @splat(1) };
+    var a: [1]Span = undefined;
+    var b: [1]Span = undefined;
+    blockNamesTagged(lineage, &.{}, &ids, 16, &a, 2);
+    blockNamesTagged(lineage, &.{}, &ids, 16, &b, 3);
+    try testing.expect(!std.mem.eql(u8, &a[0].name, &b[0].name));
 }
 
 test "block names: shared prefixes of one computation share names, forks diverge at the cut's block" {
@@ -872,6 +914,17 @@ test "manifest versions: a text point is written and read as version 2, a point 
     var pback = try Manifest.parse(gpa, praw, compat, l);
     defer pback.deinit(gpa);
     try testing.expect(pback.media[0].eql(p.media[0]));
+    for ([_]*Manifest{ &t, &p }) |m| {
+        m.prefix_tag = 0x3e99999a0002;
+        const tagged = try m.encode(gpa, compat);
+        defer gpa.free(tagged);
+        try testing.expectEqual(version, std.mem.readInt(u32, tagged[8..12], .little));
+        var back = try Manifest.parse(gpa, tagged, compat, l);
+        defer back.deinit(gpa);
+        try testing.expectEqual(m.prefix_tag, back.prefix_tag);
+        try testing.expectEqual(m.media.len, back.media.len);
+        for (m.media, back.media) |want, got| try testing.expect(got.eql(want));
+    }
     // the compat digest names the namespace, not the manifest version: version 3 keeps a store's text points
     try testing.expectEqual(@as(u32, 2), namespace_version);
 

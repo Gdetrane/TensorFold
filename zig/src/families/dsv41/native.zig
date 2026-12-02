@@ -152,7 +152,7 @@ pub const Snaps = struct {
     /// Rows a resumed prompt pass must still run past a kept state (core/prompt_cache Rules.tail).
     tail: u32 = 0,
     /// Whether a kept state still restores (Lanes.usable): given with the spill tier only.
-    usable: ?*const fn (*anyopaque, *anyopaque, u32) bool = null,
+    usable: ?*const fn (*anyopaque, *anyopaque, u32, u64) bool = null,
 };
 
 /// The rank's model and the backend over it (what `open` hands the server, freed by `deinit`).
@@ -290,8 +290,8 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     var snaps: Snaps = .{ .ptr = &st.lanes, .bytes = L.snapBytesFn, .save = L.snapSaveFn, .restore = L.snapRestoreFn, .drop = L.snapDropFn, .tail = @intCast(st.m.cfg.window) };
     const window: ?usize = if (st.m.kvs != null or st.m.pool_cap != o.context) st.m.window_cap else null;
     var tier: ?spill_tier.prompt_cache.Tier = null;
+    if (o.spill != null or st.m.loop_adapter != null) snaps.usable = L.usableFn;
     if (o.spill != null) {
-        snaps.usable = L.usableFn;
         tier = st.lanes.spill.?.tier();
     }
     const kv_parts: ?lanes.kv_parts.Source = if (st.m.kvs != null) .{ .ctx = &st.lanes, .read = L.kvPartsFn } else null;
@@ -488,7 +488,7 @@ pub fn rankExchange(gpa: std.mem.Allocator, io: std.Io, mo: model.Options, m: *m
     // TF_DS_KV_SHARD's switches every rank's planner takes (carry, twins) and its part size: agreed in `features`
     const kvs: kv_lanes.Settings = if (m.kvs != null) try kv_lanes.Settings.fromEnv(getenvFn) else .{ .carry = false, .twins = false };
     const part_rows: u64 = if (m.caches.shard) |x| x.part else 0;
-    const features = try rank_identity.featureString(&fbuf, .{ .spill = s != null, .spill_min_tokens = if (s) |x| x.min_tokens else 0, .kv_shard = m.kvs != null, .kv_carry = kvs.carry, .twins = kvs.twins, .part_rows = part_rows, .image_cache = image_cache, .streams = @intCast(m.streams), .round_rows = @intCast(m.eng.round_rows), .pool = m.pool_cap, .drafts = m.drafting() });
+    const features = try rank_identity.featureString(&fbuf, .{ .loop_digest = if (m.loop_adapter) |*ad| ad.digest else null, .spill = s != null, .spill_min_tokens = if (s) |x| x.min_tokens else 0, .kv_shard = m.kvs != null, .kv_carry = kvs.carry, .twins = kvs.twins, .part_rows = part_rows, .image_cache = image_cache, .streams = @intCast(m.streams), .round_rows = @intCast(m.eng.round_rows), .pool = m.pool_cap, .drafts = m.drafting() });
     var pbuf: [model.Model.spill.StateLayout.max_encoded]u8 = undefined;
     const lp = try rank_identity.layoutPart(layout, m.world, &pbuf);
     var arena = std.heap.ArenaAllocator.init(gpa);

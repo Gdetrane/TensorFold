@@ -44,7 +44,7 @@ const Sum = struct {
         of(ptr).live -= 1;
         gpa.destroy(@as(*State, @ptrCast(@alignCast(saved))));
     }
-    fn usableFn(ptr: *anyopaque, saved: pc.Saved, _: u32) bool {
+    fn usableFn(ptr: *anyopaque, saved: pc.Saved, _: u32, _: u64) bool {
         return of(ptr).stale != saved;
     }
     /// The live state run on to `to` tokens of `prompt` (a fresh pass's arithmetic).

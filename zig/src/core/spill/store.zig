@@ -93,6 +93,7 @@ pub const SectionSpec = struct { name: []const u8, len: u64 };
 
 /// What `keep` stores.
 pub const Keep = struct {
+    prefix_tag: u64 = 0,
     /// Canonical key ids of [0, at) (the prompt cache's keyed ids, picture keys included).
     keyed: []const u32,
     /// The raw ids when they differ from `keyed` (pictures), else null.
@@ -154,6 +155,7 @@ pub const Completion = union(enum) {
 pub const GuardResult = struct { staged: usize = 0, cancelled: usize = 0 };
 
 pub const Query = struct {
+    prefix_tag: u64 = 0,
     keyed: []const u32,
     media: []const Media = &.{},
     /// Only points longer than this.
@@ -175,6 +177,7 @@ pub const ReadStatus = enum { more, waiting, done, failed };
 pub const ReadError = enum { missing, damaged, io, small, cancelled };
 
 pub const ReadDone = struct {
+    prefix_tag: u64 = 0,
     key: Digest,
     at: u32,
     shared: bool,
@@ -251,6 +254,7 @@ const BlockInfo = struct { crc: u32, sha: Digest, ino: u64, bytes: u64 };
 const Inode = struct { bytes: u64, names: std.ArrayList(Digest) = .empty };
 
 const Point = struct {
+    prefix_tag: u64 = 0,
     key: Digest,
     at: u32,
     shared: bool,
@@ -726,10 +730,10 @@ pub const Store = struct {
         const keyed = try gpa.alloc(u32, m.at);
         defer gpa.free(keyed);
         @memcpy(std.mem.sliceAsBytes(keyed), ids_raw[0 .. m.at * 4]);
-        const ch = try chainOf(gpa, keyed, l.block_tokens);
+        const ch = try chainOf(gpa, keyed, l.block_tokens, m.prefix_tag);
         var ch_owned = true;
         defer if (ch_owned) gpa.free(ch);
-        if (!std.mem.eql(u8, &format.pointKeyChained(ch, keyed, l.block_tokens, m.media), &key)) return error.Corrupt;
+        if (!std.mem.eql(u8, &format.pointKeyChainedTagged(ch, keyed, l.block_tokens, m.media, m.prefix_tag), &key)) return error.Corrupt;
         if (m.media.len > 0) { // a point with pictures: its keyed and raw ids agree with its media (version 3)
             const raw_ids = try gpa.alloc(u32, m.at);
             defer gpa.free(raw_ids);
@@ -738,15 +742,22 @@ pub const Store = struct {
         }
         const spans = try gpa.alloc(format.Span, m.blocks.len);
         defer gpa.free(spans);
-        format.blockNames(m.lineage, ch, keyed, l.block_tokens, spans);
+        format.blockNamesTagged(m.lineage, ch, keyed, l.block_tokens, spans, m.prefix_tag);
         for (m.blocks, spans) |b, sp| {
             if (!std.mem.eql(u8, &b.name, &sp.name)) return error.Corrupt;
             const st = present.get(b.name) orelse return if (unsure.contains(b.name)) error.Io else error.Missing;
             if (st.size != b.bytes and !mut(.recover_no_size_check)) return error.Corrupt;
         }
         const p = try s.makePoint(keyed, ch, m.media, m.lineage, .{
-            .key = key, .at = m.at, .shared = m.flags.shared, .group = m.group, .created_ns = m.created_ns,
-            .has_raw = m.flags.has_raw, .mutable_tail = m.flags.mutable_tail, .origin = m.origin,
+            .prefix_tag = m.prefix_tag,
+            .key = key,
+            .at = m.at,
+            .shared = m.flags.shared,
+            .group = m.group,
+            .created_ns = m.created_ns,
+            .has_raw = m.flags.has_raw,
+            .mutable_tail = m.flags.mutable_tail,
+            .origin = m.origin,
         });
         lineage_owned = false; // the point owns them now
         ch_owned = false;
@@ -764,6 +775,7 @@ pub const Store = struct {
     }
 
     const PointInit = struct {
+        prefix_tag: u64 = 0,
         key: Digest,
         at: u32,
         shared: bool,
@@ -775,10 +787,10 @@ pub const Store = struct {
     };
 
     /// `keyed`'s id chain (gpa-owned): the one pass over a state's ids its key and block names derive from.
-    fn chainOf(gpa: Allocator, keyed: []const u32, block: u32) ![]Digest {
+    fn chainOf(gpa: Allocator, keyed: []const u32, block: u32, prefix_tag: u64) ![]Digest {
         var ch: std.ArrayList(Digest) = .empty;
         errdefer ch.deinit(gpa);
-        try format.chain(gpa, keyed, block, &ch);
+        try format.chainTagged(gpa, keyed, block, &ch, prefix_tag);
         return ch.toOwnedSlice(gpa);
     }
 
@@ -797,14 +809,30 @@ pub const Store = struct {
         const nblocks = std.math.divCeil(usize, keyed.len, block) catch unreachable;
         const spans = try gpa.alloc(format.Span, nblocks);
         defer gpa.free(spans);
-        format.blockNames(lineage, ch, keyed, block, spans);
+        format.blockNamesTagged(lineage, ch, keyed, block, spans, i.prefix_tag);
         const blocks = try gpa.alloc(format.BlockRef, nblocks);
         for (blocks, spans) |*b, sp| b.* = .{ .name = sp.name, .tokens = sp.end - sp.start, .bytes = 0, .crc = 0, .sha = format.zero_digest };
         p.* = .{
-            .key = i.key, .at = i.at, .shared = i.shared, .group = i.group, .used = 0, .created_ns = i.created_ns,
-            .has_raw = i.has_raw, .mutable_tail = i.mutable_tail, .lineage = lineage, .origin = i.origin,
-            .chain = ch, .tail = tail, .media = md, .blocks = blocks, .sections = &.{},
-            .ids_bytes = 0, .ids_crc = 0, .small_bytes = 0, .small_crc = 0,
+            .prefix_tag = i.prefix_tag,
+            .key = i.key,
+            .at = i.at,
+            .shared = i.shared,
+            .group = i.group,
+            .used = 0,
+            .created_ns = i.created_ns,
+            .has_raw = i.has_raw,
+            .mutable_tail = i.mutable_tail,
+            .lineage = lineage,
+            .origin = i.origin,
+            .chain = ch,
+            .tail = tail,
+            .media = md,
+            .blocks = blocks,
+            .sections = &.{},
+            .ids_bytes = 0,
+            .ids_crc = 0,
+            .small_bytes = 0,
+            .small_crc = 0,
         };
         return p;
     }
@@ -898,7 +926,7 @@ pub const Store = struct {
     /// blocks cannot be compared from memory (only the last block's ids are kept): not counted as an extension.
     fn extends(s: *Store, p: *const Point, q: *const Point) bool {
         _ = s;
-        if (q.at >= p.at) return false;
+        if (q.prefix_tag != p.prefix_tag or q.at >= p.at) return false;
         const k = q.chain.len;
         if (k > p.chain.len) return false;
         for (q.chain, p.chain[0..k]) |a, b| if (!std.mem.eql(u8, &a, &b)) return false;
@@ -1266,15 +1294,22 @@ pub const Store = struct {
         if (!s.validKeep(k)) return s.refuse(.invalid);
         // hashing runs before the lock (the writer and readers never wait on it), one pass over the ids: the chain,
         // from which the key and the block names derive
-        const ch = chainOf(gpa, k.keyed, l.block_tokens) catch return s.refuse(.no_staging);
+        const ch = chainOf(gpa, k.keyed, l.block_tokens, k.prefix_tag) catch return s.refuse(.no_staging);
         var ch_owned = true;
         defer if (ch_owned) gpa.free(ch);
-        const key = format.pointKeyChained(ch, k.keyed, l.block_tokens, k.media);
+        const key = format.pointKeyChainedTagged(ch, k.keyed, l.block_tokens, k.media, k.prefix_tag);
         if (s.alreadyKept(key, k.shared)) return .stored;
         var lineage = k.lineage.clone(gpa) catch return s.refuse(.no_staging);
         const p = s.makePoint(k.keyed, ch, k.media, lineage, .{
-            .key = key, .at = at, .shared = k.shared, .group = k.group, .created_ns = 0,
-            .has_raw = k.raw != null, .mutable_tail = at % l.block_tokens != 0, .origin = k.origin,
+            .prefix_tag = k.prefix_tag,
+            .key = key,
+            .at = at,
+            .shared = k.shared,
+            .group = k.group,
+            .created_ns = 0,
+            .has_raw = k.raw != null,
+            .mutable_tail = at % l.block_tokens != 0,
+            .origin = k.origin,
         }) catch {
             lineage.deinit(gpa);
             return s.refuse(.no_staging);
@@ -2188,9 +2223,22 @@ pub const Store = struct {
 
     fn manifestOf(p: *const Point, shared: bool, block_tokens: u32, layout: format.OwnerLayout) format.Manifest {
         return .{
-            .key = p.key, .at = p.at, .block_tokens = block_tokens, .owner_layout = layout, .flags = .{ .shared = shared, .has_raw = p.has_raw, .mutable_tail = p.mutable_tail },
-            .group = p.group, .created_ns = p.created_ns, .lineage = p.lineage, .origin = p.origin, .ids_bytes = p.ids_bytes,
-            .ids_crc = p.ids_crc, .small_bytes = p.small_bytes, .small_crc = p.small_crc, .media = p.media, .blocks = p.blocks,
+            .prefix_tag = p.prefix_tag,
+            .key = p.key,
+            .at = p.at,
+            .block_tokens = block_tokens,
+            .owner_layout = layout,
+            .flags = .{ .shared = shared, .has_raw = p.has_raw, .mutable_tail = p.mutable_tail },
+            .group = p.group,
+            .created_ns = p.created_ns,
+            .lineage = p.lineage,
+            .origin = p.origin,
+            .ids_bytes = p.ids_bytes,
+            .ids_crc = p.ids_crc,
+            .small_bytes = p.small_bytes,
+            .small_crc = p.small_crc,
+            .media = p.media,
+            .blocks = p.blocks,
             .sections = p.sections,
         };
     }
@@ -2258,8 +2306,7 @@ pub const Store = struct {
         }
         const chain = gpa.alloc(Digest, need) catch return null;
         defer gpa.free(chain);
-        var prev: Digest = undefined;
-        std.crypto.hash.sha2.Sha256.hash("tf-spill/ids", &prev, .{});
+        var prev = format.chainSeed(q.prefix_tag);
         for (chain, 0..) |*d, i| {
             var h = std.crypto.hash.sha2.Sha256.init(.{});
             h.update(&prev);
@@ -2293,7 +2340,7 @@ pub const Store = struct {
     }
 
     fn eligible(p: *const Point, q: Query) bool {
-        if (p.at <= q.longer_than or p.at > q.max_at or p.at > q.keyed.len) return false;
+        if (p.prefix_tag != q.prefix_tag or p.at <= q.longer_than or p.at > q.max_at or p.at > q.keyed.len) return false;
         return q.grid == 0 or p.at % q.grid == 0;
     }
 
@@ -2710,7 +2757,7 @@ pub const Store = struct {
             } else {
                 const p = r.point;
                 const lineage = p.lineage.clone(s.gpa) catch return error.OutOfMemory;
-                done = .{ .key = p.key, .at = p.at, .shared = p.shared, .group = p.group, .has_raw = p.has_raw, .lineage = lineage, .origin = p.origin };
+                done = .{ .prefix_tag = p.prefix_tag, .key = p.key, .at = p.at, .shared = p.shared, .group = p.group, .has_raw = p.has_raw, .lineage = lineage, .origin = p.origin };
                 s.counters.loaded += 1;
                 s.counters.loaded_tokens += p.at;
                 result = done;

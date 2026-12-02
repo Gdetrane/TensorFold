@@ -245,7 +245,7 @@ pub const LaneHost = struct {
             if (!cacheable(r)) return;
             const pics = r.images.len > 0; // (the tier records each picture's identity and the prompt's model ids)
             // an image span keyed by its digest (Request.cacheKey)
-            _ = store.keepWith(r.cacheKey(), at, s, r.chunks, .{ .group = job.join.group, .images = pics, .media = if (pics) tierMedia(r) else &.{}, .raw = if (pics) r.prompt else &.{}, .parent = job.parent, .fork = job.fork, .lineage = job.lineage });
+            _ = store.keepWith(r.cacheKey(), at, s, r.chunks, .{ .prefix_tag = r.loop_params.prefixTag(), .group = job.join.group, .images = pics, .media = if (pics) tierMedia(r) else &.{}, .raw = if (pics) r.prompt else &.{}, .parent = job.parent, .fork = job.fork, .lineage = job.lineage });
         }
 
         /// Report a restored prefix or its failed copy; an untouched prefix remains kept.
@@ -269,10 +269,9 @@ pub const LaneHost = struct {
         }
     };
 
-    /// Recurrent requests need per-pass SWA rings absent from stock snapshots.
-    /// Image requests also need content-keyed spans to distinguish their placeholders.
+    /// Image requests need content-keyed spans to distinguish their placeholders.
     fn cacheable(r: *const Request) bool {
-        return !r.loop_params.active() and (r.images.len == 0 or r.cache_key.len == r.prompt.len);
+        return r.images.len == 0 or r.cache_key.len == r.prompt.len;
     }
 
     /// Where a queued request would resume from memory, for the cut-in test (Store.find changes nothing; a state only on
@@ -280,7 +279,7 @@ pub const LaneHost = struct {
     fn resumable(h: *LaneHost, r: *const Request) usize {
         if (!cacheable(r)) return 0;
         const store = h.cache orelse return 0;
-        const e = store.find(r.cacheKey(), r.chunks) orelse return 0;
+        const e = store.findTagged(r.cacheKey(), r.chunks, r.loop_params.prefixTag()) orelse return 0;
         return @min(@as(usize, e.at), r.prompt.len);
     }
 
@@ -628,12 +627,12 @@ pub const LaneHost = struct {
         const r = job.request;
         var reuse: lanes.stream.Reuse = .{};
         // the entry stays alive until the backend restores it: nothing keeps between here and this stream's own pass
-        if (cacheable(r)) if (h.cache) |store| if (store.lookup(h.gpa, r.cacheKey(), r.history_len, r.shared_prefixes, r.chunks)) |l| {
+        if (cacheable(r)) if (h.cache) |store| if (store.lookupTagged(h.gpa, r.cacheKey(), r.history_len, r.shared_prefixes, r.chunks, r.loop_params.prefixTag())) |l| {
             job.entry = l.entry;
             job.kept0 = store.counts.kept;
             job.marks = l.marks;
             reuse = .{ .saved = if (l.entry) |e| e.saved else null, .at = if (l.entry) |e| e.at else 0, .marks = l.marks, .hook = .{ .ptr = job, .at = Job.kept } };
-            if (store.groups) job.join = store.join(r.cacheKey(), l.entry, r.images.len == 0 and r.drafts);
+            if (store.groups) job.join = store.joinTagged(r.cacheKey(), l.entry, r.images.len == 0 and r.drafts, r.loop_params.prefixTag());
             if (l.entry) |e| {
                 job.parent = e.point;
                 job.fork = e.at;
@@ -1128,7 +1127,7 @@ pub const LaneHost = struct {
         if (!cacheable(r)) return false;
         const key = r.cacheKey();
         const now = std.Io.Clock.awake.now(h.io).toNanoseconds();
-        const probe = store.probeMedia(key, r.chunks, r.images.len > 0, tierMedia(r));
+        const probe = store.probeMediaTagged(key, r.chunks, r.images.len > 0, tierMedia(r), r.loop_params.prefixTag());
         if (!job.tried_disk) if (probe.durable) |p| {
             job.tried_disk = true;
             h.lock();
@@ -1145,7 +1144,7 @@ pub const LaneHost = struct {
                     job.deferred_since = null;
                     return true;
                 } else |err| {
-                    const left = store.find(key, r.chunks); // (the room may have evicted probe.memory: never read it now)
+                    const left = store.findTagged(key, r.chunks, r.loop_params.prefixTag()); // (the room may have evicted probe.memory: never read it now)
                     if (h.deferRestore(job, p, left, err, now)) return true;
                     if (h.waitRoom(job, p, err, now)) return true;
                     if (left) |e| {
@@ -1725,7 +1724,7 @@ test "a lane host serves the core's own tokens, in order, and cancels between ro
     try e.submit(3, &chunked_request, .{ .ctx = &chunked, .event = Box.event });
     try std.testing.expectEqual(Reason.cancelled, chunked.wait());
     try std.testing.expectEqual(chunked_request.loop_params, prefill_cancel.seen.?);
-    try std.testing.expect(!LaneHost.cacheable(&chunked_request));
+    try std.testing.expect(LaneHost.cacheable(&chunked_request));
     try std.testing.expect(target.prefill_count <= 3);
     try std.testing.expectEqual(@as(usize, 0), target.lanes.count()); // its lane released
 

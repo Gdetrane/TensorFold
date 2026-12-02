@@ -94,6 +94,28 @@ test "a lane host resumes a conversation from its kept prompt state and reports 
     }
     try std.testing.expectEqual(@as(u64, 1), store.counts.hits);
     try std.testing.expectEqual(@as(usize, 2), store.entries.items.len);
+
+    const mark = r2.history_len;
+    for ([_]struct { params: api.LoopRunParams, cached: u32 }{
+        .{ .params = .{ .depth = 2 }, .cached = 0 },
+        .{ .params = .{ .depth = 2 }, .cached = mark },
+        .{ .params = .{ .depth = 2, .cd_space = .logits, .cd_omega = 0.3 }, .cached = mark },
+        .{ .params = .{ .depth = 2, .cd_omega = 0.3 }, .cached = 0 },
+        .{ .params = .{ .depth = 2, .cd_omega = 0.3 }, .cached = mark },
+        .{ .params = .{ .depth = 3 }, .cached = 0 },
+        .{ .params = .{ .depth = 4 }, .cached = 0 },
+        .{ .params = .{}, .cached = mark },
+    }, 3..) |case, id| {
+        var request = r2;
+        request.loop_params = case.params;
+        var box: Box = .{};
+        defer box.tokens.deinit(gpa);
+        try e.submit(@intCast(id), &request, .{ .ctx = &box, .event = Box.event });
+        try std.testing.expectEqual(Reason.length, box.wait());
+        try std.testing.expectEqual(case.cached, box.cached.?);
+        try std.testing.expectEqualSlices(u32, b2.tokens.items, box.tokens.items);
+    }
+    try std.testing.expectEqual(0, store.counts.failed);
 }
 
 test "a turn's mark evicting the state it resumed from: the hit is reported first and the entry freed once" {

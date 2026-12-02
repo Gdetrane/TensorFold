@@ -61,4 +61,24 @@ __global__ void __launch_bounds__(256) tf_dsv41_tfq3_combine(
     out[static_cast<uint64_t>(row) * dims + c] = acc;
 }
 
+// Both inputs have received their LoRA deltas. Keep an unrotated activation for w2.
+__global__ void tf_dsv41_loop_shared_glu(const __nv_bfloat16* gu, __nv_bfloat16* act,
+                                         uint32_t inter, float limit) {
+    const uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= inter) return;
+    const uint64_t row = blockIdx.y;
+    const uint64_t base = row * 2 * inter + col;
+    act[row * inter + col] = __float2bfloat16_rn(tfq3_glu(
+        __bfloat162float(gu[base]), __bfloat162float(gu[base + inter]), limit, 0));
+}
+
+__global__ void tf_dsv41_loop_add_shared(float* routed, const float* shared,
+                                         const float* weights, uint32_t dims, uint32_t slots) {
+    const uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= dims) return;
+    const uint64_t row = blockIdx.y;
+    const uint64_t i = row * dims + col;
+    routed[i] = __fmaf_rn(weights[(row + 1) * slots - 1], shared[i], routed[i]);
+}
+
 }  // extern "C"

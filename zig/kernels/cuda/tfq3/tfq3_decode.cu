@@ -547,12 +547,26 @@ __device__ __forceinline__ void gu_stage(
     }
 }
 
+// The dense adapted path rounds each inverse-FWHT base and each LoRA delta
+// to BF16 before adding. tfq3_glu rounds the sum, clamps and rounds SwiGLU.
+__device__ __forceinline__ float shared_lora_glu(float g, float u, uint32_t col,
+        const __nv_bfloat16* delta, __nv_bfloat16* act, uint32_t inter, float lim, uint32_t mode) {
+    const float sign = tfq3_sgn(0x9E3779B9u, col);
+    g = __bfloat162float(__float2bfloat16_rn(g * sign)) + __bfloat162float(delta[col]);
+    u = __bfloat162float(__float2bfloat16_rn(u * sign)) + __bfloat162float(delta[inter + col]);
+    const float z = tfq3_glu(g, u, lim, mode);
+    act[col] = __float2bfloat16_rn(z);
+    return z * tfq3_sgn(0x12345678u, col);
+}
+
+template<bool Adapted = false>
 __device__ __forceinline__ void gu_fused_impl(
     const uint32_t* __restrict__ W, const __half* __restrict__ scales, const Tfq3ExpertMeta* __restrict__ metas,
     const Tfq3Tables* __restrict__ T, const __half* __restrict__ X_rot, const uint32_t* __restrict__ place_expert,
     const uint32_t* __restrict__ place_count, const uint32_t* __restrict__ place_members, const uint32_t* __restrict__ n_places,
     uint32_t mstride, uint32_t slot_stride, float* __restrict__ raw, __half* __restrict__ act_rot, uint32_t* __restrict__ ready,
-    uint32_t dims, uint32_t inter, float lim, uint32_t act_mode) {
+    uint32_t dims, uint32_t inter, float lim, uint32_t act_mode, uint32_t shared_expert = 0,
+    const __nv_bfloat16* __restrict__ delta = nullptr, __nv_bfloat16* __restrict__ shared_act = nullptr) {
     using namespace tfq3d;
     constexpr int KS = kGuKS, SPB = kGuSPB;
     __shared__ float part[SPB][kGuKP][4][32];
@@ -599,10 +613,20 @@ __device__ __forceinline__ void gu_fused_impl(
         tfq3_fwht128_simd4(gv, lane);
         tfq3_fwht128_simd4(uv, lane);
         float4 z;
-        z.x = tfq3_glu(gv.x * tfq3_sgn(0x9E3779B9u, r0 + lane + 0u), uv.x * tfq3_sgn(0x9E3779B9u, r0 + lane + 0u), lim, act_mode) * tfq3_sgn(0x12345678u, r0 + lane + 0u);
-        z.y = tfq3_glu(gv.y * tfq3_sgn(0x9E3779B9u, r0 + lane + 32u), uv.y * tfq3_sgn(0x9E3779B9u, r0 + lane + 32u), lim, act_mode) * tfq3_sgn(0x12345678u, r0 + lane + 32u);
-        z.z = tfq3_glu(gv.z * tfq3_sgn(0x9E3779B9u, r0 + lane + 64u), uv.z * tfq3_sgn(0x9E3779B9u, r0 + lane + 64u), lim, act_mode) * tfq3_sgn(0x12345678u, r0 + lane + 64u);
-        z.w = tfq3_glu(gv.w * tfq3_sgn(0x9E3779B9u, r0 + lane + 96u), uv.w * tfq3_sgn(0x9E3779B9u, r0 + lane + 96u), lim, act_mode) * tfq3_sgn(0x12345678u, r0 + lane + 96u);
+        if (Adapted && place_expert[place] == shared_expert) {
+            const uint32_t row = p / slot_stride;
+            const auto* dg = delta + static_cast<uint64_t>(row) * 2u * inter;
+            auto* act = shared_act + static_cast<uint64_t>(row) * inter;
+            z.x = shared_lora_glu(gv.x, uv.x, r0 + lane + 0u, dg, act, inter, lim, act_mode);
+            z.y = shared_lora_glu(gv.y, uv.y, r0 + lane + 32u, dg, act, inter, lim, act_mode);
+            z.z = shared_lora_glu(gv.z, uv.z, r0 + lane + 64u, dg, act, inter, lim, act_mode);
+            z.w = shared_lora_glu(gv.w, uv.w, r0 + lane + 96u, dg, act, inter, lim, act_mode);
+        } else {
+            z.x = tfq3_glu(gv.x * tfq3_sgn(0x9E3779B9u, r0 + lane + 0u), uv.x * tfq3_sgn(0x9E3779B9u, r0 + lane + 0u), lim, act_mode) * tfq3_sgn(0x12345678u, r0 + lane + 0u);
+            z.y = tfq3_glu(gv.y * tfq3_sgn(0x9E3779B9u, r0 + lane + 32u), uv.y * tfq3_sgn(0x9E3779B9u, r0 + lane + 32u), lim, act_mode) * tfq3_sgn(0x12345678u, r0 + lane + 32u);
+            z.z = tfq3_glu(gv.z * tfq3_sgn(0x9E3779B9u, r0 + lane + 64u), uv.z * tfq3_sgn(0x9E3779B9u, r0 + lane + 64u), lim, act_mode) * tfq3_sgn(0x12345678u, r0 + lane + 64u);
+            z.w = tfq3_glu(gv.w * tfq3_sgn(0x9E3779B9u, r0 + lane + 96u), uv.w * tfq3_sgn(0x9E3779B9u, r0 + lane + 96u), lim, act_mode) * tfq3_sgn(0x12345678u, r0 + lane + 96u);
+        }
         tfq3_fwht128_simd4(z, lane);
         __half* dst = act_rot + static_cast<uint64_t>(p) * inter + r0;
         dst[lane + 0u] = __float2half(z.x);
@@ -985,6 +1009,16 @@ __global__ void __launch_bounds__(256, TFQ3D_GU_MINB) tf_tfq3d_gu_fused(
     uint32_t mstride, uint32_t slot_stride, float* __restrict__ raw, __half* __restrict__ act_rot, uint32_t* __restrict__ ready,
     uint32_t dims, uint32_t inter, float lim, uint32_t act_mode) {
     tfq3d::gu_fused_impl(W, scales, metas, T, X_rot, place_expert, place_count, place_members, n_places, mstride, slot_stride, raw, act_rot, ready, dims, inter, lim, act_mode);
+}
+
+__global__ void __launch_bounds__(256, TFQ3D_GU_MINB) tf_tfq3d_gu_fused_adapted(
+    const uint32_t* __restrict__ W, const __half* __restrict__ scales, const Tfq3ExpertMeta* __restrict__ metas,
+    const Tfq3Tables* __restrict__ T, const __half* __restrict__ X_rot, const uint32_t* __restrict__ place_expert,
+    const uint32_t* __restrict__ place_count, const uint32_t* __restrict__ place_members, const uint32_t* __restrict__ n_places,
+    uint32_t mstride, uint32_t slot_stride, float* __restrict__ raw, __half* __restrict__ act_rot, uint32_t* __restrict__ ready,
+    uint32_t dims, uint32_t inter, float lim, uint32_t act_mode, uint32_t shared_expert,
+    const __nv_bfloat16* __restrict__ delta, __nv_bfloat16* __restrict__ shared_act) {
+    tfq3d::gu_fused_impl<true>(W, scales, metas, T, X_rot, place_expert, place_count, place_members, n_places, mstride, slot_stride, raw, act_rot, ready, dims, inter, lim, act_mode, shared_expert, delta, shared_act);
 }
 
 __global__ void __launch_bounds__(TFQ3D_DN_THREADS, TFQ3D_DN_MINB) TFQ3D_DN_FUSED_NAME(

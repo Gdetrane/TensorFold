@@ -269,11 +269,10 @@ pub const LaneHost = struct {
         }
     };
 
-    /// Whether the cache may serve or keep a request: without images always; with them only when the server keyed their
-    /// positions by content (cache_key, one id a position: a kept state is found by tokens, and every picture's positions
-    /// hold the same placeholder). Upstream's server always keys them; TF_DS_IMAGE_CACHE=0 leaves the key empty.
+    /// Recurrent requests need per-pass SWA rings absent from stock snapshots.
+    /// Image requests also need content-keyed spans to distinguish their placeholders.
     fn cacheable(r: *const Request) bool {
-        return r.images.len == 0 or r.cache_key.len == r.prompt.len;
+        return !r.loop_params.active() and (r.images.len == 0 or r.cache_key.len == r.prompt.len);
     }
 
     /// Where a queued request would resume from memory, for the cut-in test (Store.find changes nothing; a state only on
@@ -645,6 +644,7 @@ pub const LaneHost = struct {
         job.proposer = lanes.SuffixLookup.init(h.gpa, .{ .min_match = h.min_match }) catch return h.drop(job, "the drafter could not start");
         job.stream = lanes.Stream.init(h.gpa, .{
             .id = "request",
+            .loop_params = r.loop_params,
             .prompt = r.prompt,
             .max_new = r.max_tokens,
             .eos = r.eos,
@@ -1705,9 +1705,11 @@ test "a lane host serves the core's own tokens, in order, and cancels between ro
         engine: Engine,
         id: Id,
         at: usize,
+        seen: ?api.LoopRunParams = null,
 
-        fn call(ctx: *anyopaque, _: *lanes.Stream, chunk: usize) void {
+        fn call(ctx: *anyopaque, stream: *lanes.Stream, chunk: usize) void {
             const c: *@This() = @ptrCast(@alignCast(ctx));
+            c.seen = stream.loop_params;
             if (chunk == c.at) c.engine.cancel(c.id);
         }
     };
@@ -1719,9 +1721,11 @@ test "a lane host serves the core's own tokens, in order, and cancels between ro
     target.prefill_count = 0;
     target.prefill_hook = CancelPrefill.call;
     target.prefill_hook_ctx = &prefill_cancel;
-    const chunked_request: Request = .{ .prompt = &chunked_prompt, .max_tokens = 1 };
+    const chunked_request: Request = .{ .prompt = &chunked_prompt, .max_tokens = 1, .loop_params = .{ .depth = 3, .cd_ref = .first, .cd_omega = 0.3 } };
     try e.submit(3, &chunked_request, .{ .ctx = &chunked, .event = Box.event });
     try std.testing.expectEqual(Reason.cancelled, chunked.wait());
+    try std.testing.expectEqual(chunked_request.loop_params, prefill_cancel.seen.?);
+    try std.testing.expect(!LaneHost.cacheable(&chunked_request));
     try std.testing.expect(target.prefill_count <= 3);
     try std.testing.expectEqual(@as(usize, 0), target.lanes.count()); // its lane released
 

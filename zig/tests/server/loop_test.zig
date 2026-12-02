@@ -1,0 +1,98 @@
+//! OpenAI JSON overrides and startup policy against the backend's advertised depth.
+const std = @import("std");
+const server = @import("server");
+const LoopConfig = server.server.LoopConfig;
+const LoopParams = server.server.LoopParams;
+const errors = server.errors;
+const Cx = errors.Cx;
+const json = server.json;
+const Value = json.Value;
+
+test "loop overrides resolve per field from raw OpenAI JSON" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var cx: Cx = .{ .a = arena.allocator() };
+    const cfg = try LoopConfig.fromEnv("/adapter", null, "3", "0.3", null, 4);
+    const cases = [_]struct { body: []const u8, thinking: bool, want: LoopParams }{
+        .{ .body = "{}", .thinking = false, .want = .{} },
+        .{ .body = "{}", .thinking = true, .want = .{ .depth = 3, .cd_omega = 0.3 } },
+        .{ .body = "{\"loop_depth\":4,\"loop_cd_omega\":1,\"loop_cd_ref\":\"first\"}", .thinking = false, .want = .{ .depth = 4, .cd_omega = 1, .cd_ref = .first } },
+        .{ .body = "{\"chat_template_kwargs\":{\"loop_depth\":2,\"loop_cd_omega\":0.4,\"loop_cd_ref\":\"first\"}}", .thinking = false, .want = .{ .depth = 2, .cd_omega = 0.4, .cd_ref = .first } },
+        .{ .body = "{\"loop_depth\":4,\"chat_template_kwargs\":{\"loop_depth\":2,\"loop_cd_ref\":\"first\"}}", .thinking = false, .want = .{ .depth = 4, .cd_omega = 0.3, .cd_ref = .first } },
+        .{ .body = "{\"loop_depth\":1,\"loop_cd_omega\":1}", .thinking = true, .want = .{} },
+    };
+    for (cases) |c| try std.testing.expectEqual(c.want, try cfg.resolve(&cx, (try json.parse(cx.a, c.body)).ok, c.thinking));
+}
+
+test "loop modes and the loaded engine's depth limit" {
+    var cx: Cx = .{ .a = std.testing.allocator };
+    const body: Value = .null;
+    for ([_]struct { mode: []const u8, off: u8, on: u8 }{
+        .{ .mode = "off", .off = 1, .on = 1 },
+        .{ .mode = "auto", .off = 1, .on = 2 },
+        .{ .mode = "always", .off = 2, .on = 2 },
+    }) |c| {
+        const cfg = try LoopConfig.fromEnv("/adapter", c.mode, null, null, null, 4);
+        try std.testing.expectEqual(c.off, (try cfg.resolve(&cx, body, false)).depth);
+        try std.testing.expectEqual(c.on, (try cfg.resolve(&cx, body, true)).depth);
+    }
+    const empty = try LoopConfig.fromEnv("", "always", null, null, null, 4);
+    try std.testing.expectEqual(@as(u8, 1), (try empty.resolve(&cx, body, true)).depth);
+    try std.testing.expectError(error.BadLoopDepth, LoopConfig.fromEnv("/x", null, "5", null, null, 4));
+    try std.testing.expectError(error.BadLoopOmega, LoopConfig.fromEnv("/x", null, null, "nan", null, 4));
+    try std.testing.expectError(error.BadLoopMode, LoopConfig.fromEnv("/x", "sometimes", null, null, null, 4));
+    try std.testing.expectError(error.BadLoopRef, LoopConfig.fromEnv("/x", null, null, null, "all", 4));
+}
+
+test "invalid loop controls are OpenAI invalid request errors in either location" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var cx: Cx = .{ .a = arena.allocator() };
+    const cfg = try LoopConfig.fromEnv("/adapter", "off", null, null, null, 3);
+    for ([_][]const u8{
+        "\"loop_depth\":0",       "\"loop_depth\":4",               "\"loop_depth\":5",        "\"loop_depth\":1.5",     "\"loop_depth\":true",       "\"loop_depth\":null",      "\"loop_depth\":\"2\"",
+        "\"loop_cd_omega\":-0.1", "\"loop_cd_omega\":1.0000000001", "\"loop_cd_omega\":false", "\"loop_cd_omega\":null", "\"loop_cd_omega\":\"0.3\"", "\"loop_cd_ref\":\"last\"", "\"loop_cd_ref\":false",
+        "\"loop_cd_ref\":null",
+    }) |bad| {
+        for ([_][]const u8{ "", "\"chat_template_kwargs\":{" }) |prefix| {
+            const raw = try std.mem.concat(cx.a, u8, &.{ "{", prefix, bad, if (prefix.len > 0) "}}" else "}" });
+            try std.testing.expectError(error.Refused, cfg.resolve(&cx, (try json.parse(cx.a, raw)).ok, false));
+            try std.testing.expectEqual(errors.Kind.request, cx.kind);
+            try std.testing.expectEqual(@as(u16, 400), cx.status());
+        }
+    }
+    const opt_in = try cfg.resolve(&cx, (try json.parse(cx.a, "{\"loop_depth\":2}")).ok, false);
+    try std.testing.expectEqual(@as(u8, 2), opt_in.depth);
+    const stock: LoopConfig = .{};
+    try std.testing.expectError(error.Refused, stock.resolve(&cx, (try json.parse(cx.a, "{\"loop_depth\":2}")).ok, false));
+    try std.testing.expectEqual(@as(u16, 400), cx.status());
+    try std.testing.expect(std.mem.indexOf(u8, cx.message, "loaded loop adapter") != null);
+}
+
+test "serve loop flags override individual environment defaults" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("TF_DS_LOOP_DIR", "/env");
+    try env.put("TF_DS_LOOP_MODE", "always");
+    try env.put("TF_DS_LOOP_DEPTH", "4");
+    try env.put("TF_DS_LOOP_CD_OMEGA", "0.5");
+    try env.put("TF_DS_LOOP_CD_REF", "first");
+    var usage: server.cli.Usage = .{};
+    const flags = try server.cli.parse(arena.allocator(), &.{ "model", "--loop-dir=/cli", "--loop-mode", "auto", "--loop-depth", "3", "--loop-cd-omega=0.25", "--loop-cd-ref", "prev" }, &usage);
+    const cfg = try server.serve.configuredLoop(flags, &env, 4);
+    try std.testing.expectEqualStrings("/cli", cfg.dir);
+    try std.testing.expectEqual(.auto, cfg.mode);
+    try std.testing.expectEqual(LoopParams{ .depth = 3, .cd_omega = 0.25 }, cfg.defaults);
+    const inherited = try server.serve.configuredLoop(.{}, &env, 4);
+    try std.testing.expectEqualStrings("/env", inherited.dir);
+    try std.testing.expectEqual(.always, inherited.mode);
+    try std.testing.expectEqual(LoopParams{ .depth = 4, .cd_omega = 0.5, .cd_ref = .first }, inherited.defaults);
+    const disabled = try server.serve.configuredLoop(.{ .loop_dir = "" }, &env, 1);
+    try std.testing.expectEqual(.off, disabled.mode);
+    for ([_][]const u8{ "--loop-depth=5", "--loop-mode=unknown", "--loop-cd-omega=inf", "--loop-cd-ref=last" }) |bad| {
+        try std.testing.expectError(error.Usage, server.cli.parse(arena.allocator(), &.{ "model", bad }, &usage));
+    }
+}

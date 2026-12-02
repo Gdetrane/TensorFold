@@ -33,6 +33,45 @@ const Model = model.Model;
 const max_streams = model.max_streams;
 const max_rows = round.max_rows;
 
+pub const LoopRunParams = if (@hasDecl(model, "LoopRunParams")) model.LoopRunParams else lanes.stream.LoopRunParams;
+pub const CdRef = @FieldType(LoopRunParams, "cd_ref");
+pub const LoopMode = lanes.stream.LoopMode;
+
+fn validLoop(p: LoopRunParams) bool {
+    return p.depth >= 1 and p.depth <= 4 and std.math.isFinite(p.cd_omega) and p.cd_omega >= 0 and p.cd_omega <= 1;
+}
+
+pub fn loopMaxDepth(m: *const Model) u8 {
+    if (@hasField(Model, "loop_adapter")) {
+        if (m.loop_adapter) |*ad| {
+            if (ad.is_zero) return 4;
+            return m.loop_state.max_depth;
+        }
+    }
+    return 1;
+}
+
+/// Stock prompt snapshots lack the extra per-pass rings. A recurrent pass
+/// must both rebuild its prefix and leave the stock snapshot namespace alone.
+pub fn recurrentPrompt(m: *const Model, p: LoopRunParams) bool {
+    if (@hasField(Model, "loop_adapter")) {
+        if (m.loop_adapter) |*ad| return !ad.is_zero and (ad.control or p.active());
+    }
+    return false;
+}
+
+fn fillChunk(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize, p: LoopRunParams) !bool {
+    if (@hasDecl(Model, "fillChunkLoop")) return m.fillChunkLoop(seq, start, n, replay, p);
+    if (p.active()) return error.LoopEngineUnavailable;
+    return m.fillChunk(seq, start, n, replay);
+}
+
+fn verify(m: *Model, rows: round.Rows, absorb: []const bool, p: LoopRunParams) !void {
+    if (@hasDecl(Model, "verifyLoop")) return m.verifyLoop(rows, absorb, p);
+    if (p.active()) return error.LoopEngineUnavailable;
+    return m.verify(rows, absorb);
+}
+
 /// The spill tier on rank 0 (the prompt cache's Tier) and on a follower, over this rank's planes (spill_tier.zig).
 pub const SpillTier = spill_tier.Leader(Model.SpillDev);
 pub const SpillFollower = spill_tier.Follower(Model.SpillDev);
@@ -94,7 +133,7 @@ pub var logits_sha = false;
 pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, rank_wire = 10, fill_resume = 12 };
 
 comptime {
-    std.debug.assert(@intFromEnum(Kind.rank_wire) == @import("rank_wire.zig").lanes_kind);
+    std.debug.assert(@backingInt(Kind.rank_wire) == @import("rank_wire.zig").lanes_kind);
 }
 
 /// A frame being written.
@@ -117,6 +156,15 @@ pub const Wire = struct {
         try w.int(gpa, u32, @intCast(v.len));
         try w.buf.ensureUnusedCapacity(gpa, v.len * 4);
         for (v) |x| try w.int(gpa, i32, x);
+    }
+
+    /// The stock tuple has an empty suffix, preserving the original frame.
+    fn loopParams(w: *Wire, gpa: std.mem.Allocator, p: LoopRunParams) !void {
+        if (std.meta.eql(p, LoopRunParams{})) return;
+        if (!validLoop(p)) return error.BadLoopParams;
+        if (!@hasDecl(rank_wire, "encodeLoopParams")) return error.LoopEngineUnavailable;
+        const bytes = rank_wire.encodeLoopParams(.{ .depth = p.depth, .cd_ref = @fromBackingInt(@intCast(@backingInt(p.cd_ref))), .cd_omega = p.cd_omega });
+        try w.buf.appendSlice(gpa, &bytes);
     }
 
     pub fn deinit(w: *Wire, gpa: std.mem.Allocator) void {
@@ -169,6 +217,16 @@ pub const Reader = struct {
         return v;
     }
 
+    fn loopParams(r: *Reader) !LoopRunParams {
+        const suffix = r.rest();
+        if (suffix.len == 0) return .{};
+        if (!@hasDecl(rank_wire, "decodeLoopParams")) return error.LoopEngineUnavailable;
+        const wire_params = try rank_wire.decodeLoopParams(suffix);
+        const p: LoopRunParams = .{ .depth = wire_params.depth, .cd_ref = @fromBackingInt(@intCast(@backingInt(wire_params.cd_ref))), .cd_omega = wire_params.cd_omega };
+        if (!validLoop(p)) return error.BadLoopParams;
+        return p;
+    }
+
     /// The frame's bytes after those read.
     pub fn rest(r: *Reader) []const u8 {
         const b = r.b[r.at..];
@@ -188,7 +246,7 @@ pub const Reader = struct {
 /// taps go into the drafter, its rows' ids; TF_DS_KV_SHARD: its extent's part (the rank holding its compressed rows;
 /// -1: its base's, which round.Rows.ownerOf derives and checks) and its extent's generation (parts.zig: a follower
 /// refuses a round naming a reused extent).
-pub const Win = struct { slot: usize, base: usize, end: usize, start: usize, absorb: bool, ids: []const i32, part: i64 = -1, gen: u64 = 0 };
+pub const Win = struct { loop_params: LoopRunParams = .{}, slot: usize, base: usize, end: usize, start: usize, absorb: bool, ids: []const i32, part: i64 = -1, gen: u64 = 0 };
 
 // For graph replay, group multi-stream packs up to 16 rows into widths
 // 4/8/12/16. Append at most three causal successors of the LAST window.
@@ -213,7 +271,42 @@ fn graphPadding(wins: []const Win, bound: usize, cap: usize) ?Win {
     if (last.ids.len + n > @import("prompt.zig").ring_extra or
         start + n > (last.end - last.base) -| 2 or
         start + n > @min(cap, round.bucketFor(deepest, cap))) return null;
-    return .{ .slot = last.slot, .base = last.base, .end = last.end, .start = start, .ids = graph_pad_ids[0..n], .absorb = false };
+    return .{ .loop_params = last.loop_params, .slot = last.slot, .base = last.base, .end = last.end, .start = start, .ids = graph_pad_ids[0..n], .absorb = false };
+}
+
+fn checkVerifyParams(slots: []const LoopRunParams, wins: []const Win, params: LoopRunParams) !void {
+    for (wins) |w| {
+        if (w.slot >= slots.len) return error.BadSlot;
+        if (!std.meta.eql(slots[w.slot], params)) return error.LoopParamsMismatch;
+    }
+}
+
+/// Keep the common case on the caller's original buffers. For a mixed round,
+/// group all windows with the same tuple, retaining their original output slices.
+fn verifyGroups(target: anytype, windows: []const be.Window, wins: *[max_streams]Win, out: []be.Verified) !void {
+    const real = wins[0..windows.len];
+    const first = real[0].loop_params;
+    for (real[1..]) |w| {
+        if (!std.meta.eql(first, w.loop_params)) break;
+    } else return target.verifyGroup(first, windows, wins, out);
+
+    var done: [max_streams]bool = @splat(false);
+    var group: [max_streams]Win = undefined;
+    var inputs: [max_streams]be.Window = undefined;
+    var outputs: [max_streams]be.Verified = undefined;
+    for (real, 0..) |w, start| {
+        if (done[start]) continue;
+        var n: usize = 0;
+        for (start..real.len) |i| {
+            if (!std.meta.eql(w.loop_params, real[i].loop_params)) continue;
+            group[n] = real[i];
+            inputs[n] = windows[i];
+            outputs[n] = out[i];
+            done[i] = true;
+            n += 1;
+        }
+        try target.verifyGroup(w.loop_params, inputs[0..n], &group, outputs[0..n]);
+    }
 }
 
 /// The rows of a round (round.Rows' slices point here).
@@ -453,6 +546,7 @@ pub fn parseCalWeight(text: []const u8) !f64 {
 /// A stream's place in the pool and the drafts it holds; TF_DS_KV_SHARD: its planner stream, part and generation
 /// (parts.zig's Live), and whether its first decode round ran (planDecode).
 const Lane = struct {
+    loop_params: LoopRunParams = .{},
     slot: usize,
     base: usize,
     end: usize,
@@ -506,7 +600,7 @@ fn noteStale(sn: *const Snap, why: []const u8) void {
 }
 
 /// A prompt pass between its pieces: the chunk it runs next and what its chunk loop reads.
-const Fill = struct { s: *const lanes.Stream, slot: usize, len: usize, replay: usize, last_end: usize, start: usize, head: bool = false, base: usize = 0, restored: bool = false, part: ?u64 = null };
+const Fill = struct { loop_params: LoopRunParams = .{}, s: *const lanes.Stream, slot: usize, len: usize, replay: usize, last_end: usize, start: usize, head: bool = false, base: usize = 0, restored: bool = false, part: ?u64 = null };
 
 /// How long a request waits for the live stream that holds the kept state it resumes from to end (then it resumes
 /// in place and every kept state stays) before other kept states give their room for a copy of it.
@@ -520,6 +614,7 @@ pub const Lanes = struct {
     m: *Model,
     peer: ?link.Link, // rank 1 (null: one rank); every follower gets each frame (Model.followers)
     vision: ?*@import("vision.zig").Vision = null, // rank 0's tower (a vision checkpoint served with its kit's vision/)
+    loop_max_depth: u8 = 1,
     step: u64 = 0,
     wire: Wire = .{},
     streams: std.AutoHashMapUnmanaged(*const lanes.Stream, Lane) = .empty,
@@ -550,7 +645,7 @@ pub const Lanes = struct {
     rw: ?*rank_wire.Leader = null,
 
     pub fn init(gpa: std.mem.Allocator, m: *Model) Lanes {
-        var ln: Lanes = .{ .gpa = gpa, .m = m, .peer = if (m.world > 1) m.peer() else null };
+        var ln: Lanes = .{ .gpa = gpa, .m = m, .loop_max_depth = loopMaxDepth(m), .peer = if (m.world > 1) m.peer() else null };
         ln.suffix_fill = SuffixFill.parse(getenv("TF_DS_FILL_LANES"), getenv("TF_DS_FILL_MATCH")) catch blk: {
             std.log.warn("invalid TF_DS_FILL_LANES (0..{d}) or TF_DS_FILL_MATCH (1..{d}); suffix extension disabled", .{ SuffixFill.max_width, SuffixFill.max_match });
             break :blk .{};
@@ -908,6 +1003,7 @@ pub const Lanes = struct {
                 try self.wire.int(self.gpa, u64, start);
                 try self.wire.int(self.gpa, u32, @intCast(n));
                 try self.wire.int(self.gpa, u64, f.replay);
+                try self.wire.loopParams(self.gpa, f.loop_params);
                 try self.flush();
             }
             if (self.spill) |t| t.bump(f.base + start, f.base + start + n);
@@ -915,7 +1011,7 @@ pub const Lanes = struct {
                 // TF_DS_KV_SHARD: the stream's twins pinned while its chunk runs (parts.zig setPartial), not between
                 if (f.part) |id| self.kv.?.planner.setPartial(id, true);
                 defer if (f.part) |id| self.kv.?.planner.setPartial(id, false);
-                break :blk try m.fillChunk(seq[0 .. start + n], start, n, f.replay);
+                break :blk try fillChunk(m, seq[0 .. start + n], start, n, f.replay, f.loop_params);
             };
             f.start += n;
             if (s.reuse.hook) |k| if (f.start < len and f.start <= f.replay and (f.start == f.last_end or markEnds(s.reuse.marks, f.start))) k.at(k.ptr, s, @intCast(f.start));
@@ -954,6 +1050,7 @@ pub const Lanes = struct {
         if (try self.begin(.fill_resume)) {
             try self.wire.int(self.gpa, u32, @intCast(f.slot));
             try self.wire.int(self.gpa, u64, l.base);
+            try self.wire.loopParams(self.gpa, l.loop_params);
             try self.flush();
         }
         try self.m.fillBegin(f.slot, l.base);
@@ -968,6 +1065,19 @@ pub const Lanes = struct {
     fn fillOpen(self: *Lanes, s: *lanes.Stream) !void {
         const m = self.m;
         const gpa = self.gpa;
+        var params: LoopRunParams = .{
+            .depth = s.loop_params.depth,
+            .cd_ref = @fromBackingInt(@intCast(@backingInt(s.loop_params.cd_ref))),
+            .cd_omega = s.loop_params.cd_omega,
+        };
+        if (!validLoop(params)) return error.BadLoopParams;
+        if (params.depth > self.loop_max_depth) return error.LoopEngineUnavailable;
+        if (!params.active()) params.cd_omega = 0;
+        if (self.loop_max_depth == 1) params = .{};
+        if (self.loop_max_depth > 1 and recurrentPrompt(m, params)) {
+            // Skipping a stock prefix leaves it usable by another stock request.
+            s.reuse = .{};
+        }
         const ids = s.prompt();
         const len = ids.len;
         if (len == 0) return error.EmptyPrompt;
@@ -1033,7 +1143,7 @@ pub const Lanes = struct {
         };
         // the rows this stream writes are no other kept state's
         if (parted == null) self.staleOver(if (kept != null and !moved) base + kept.?.at else base, base + size, kept);
-        try self.streams.put(gpa, s, .{ .slot = slot, .base = base, .end = base + size, .id = if (parted) |pp| pp.id else 0, .part = if (parted) |pp| pp.part else 0, .gen = if (parted) |pp| pp.gen else 0 });
+        try self.streams.put(gpa, s, .{ .loop_params = params, .slot = slot, .base = base, .end = base + size, .id = if (parted) |pp| pp.id else 0, .part = if (parted) |pp| pp.part else 0, .gen = if (parted) |pp| pp.gen else 0 });
         self.used[slot] = true;
         errdefer {
             _ = self.streams.remove(s);
@@ -1080,6 +1190,7 @@ pub const Lanes = struct {
             try self.wire.int(gpa, u32, @intCast(slot));
             try self.wire.int(gpa, u64, base);
             try self.wire.ids(gpa, seq.items);
+            try self.wire.loopParams(gpa, params);
             try self.flush();
         }
         try m.fillBegin(slot, base);
@@ -1128,7 +1239,7 @@ pub const Lanes = struct {
         // where this pass keeps states: the cache's marks and its last chunk end before the replay (the served lane's
         // kept prompt), each at the chunk end at or before it
         const last_end = @min(replay, len - 1) / model.chunk_rows * model.chunk_rows;
-        self.fill = .{ .s = s, .slot = slot, .len = len, .replay = replay, .last_end = last_end, .start = start, .base = base, .restored = if (kept) |sn| sn.restored else false, .part = if (parted) |pp| pp.id else null };
+        self.fill = .{ .loop_params = params, .s = s, .slot = slot, .len = len, .replay = replay, .last_end = last_end, .start = start, .base = base, .restored = if (kept) |sn| sn.restored else false, .part = if (parted) |pp| pp.id else null };
     }
 
     fn firstFn(ptr: *anyopaque, s: *lanes.Stream, position: u64) anyerror!u64 {
@@ -1153,12 +1264,18 @@ pub const Lanes = struct {
     /// row drawn at its keyed position.
     fn verifyFn(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
         const self = of(ptr);
-        const m = self.m;
-        const gpa = self.gpa;
+        if (windows.len == 0 or windows.len != out.len) return error.BadRound;
         if (windows.len > max_streams) return error.WindowTooWide;
         var ids: [max_streams][max_rows]i32 = undefined;
         var wins: [max_streams]Win = undefined;
         try self.roundWins(windows, &ids, &wins);
+        if (self.loop_max_depth == 1) return self.verifyGroup(.{}, windows, &wins, out);
+        try verifyGroups(self, windows, &wins, out);
+    }
+
+    fn verifyGroup(self: *Lanes, params: LoopRunParams, windows: []const be.Window, wins: *[max_streams]Win, out: []be.Verified) !void {
+        const m = self.m;
+        const gpa = self.gpa;
         var physical = windows.len;
         if (m.graphs != null and m.graphs.?.x4_opt and self.kv == null and self.spill == null) {
             if (graphPadding(wins[0..physical], m.eng.round_rows, m.request_cap)) |pad| {
@@ -1170,13 +1287,14 @@ pub const Lanes = struct {
         if (try self.begin(.verify)) {
             try self.wire.int(gpa, u32, @intCast(physical));
             for (wins[0..physical]) |w| try writeWin(&self.wire, gpa, w, self.kv != null);
+            if (self.loop_max_depth > 1) try self.wire.loopParams(gpa, params);
             try self.flush();
         }
         const t1 = m.now();
         if (self.spill) |t| for (wins[0..windows.len]) |w| t.bump(w.base + w.start, w.base + w.start + w.ids.len);
         const rows = try self.built.build(gpa, &self.seqs, wins[0..physical]);
         const logical_rows = if (physical == windows.len) rows.ids.len else self.built.wins[windows.len].row;
-        try m.verify(rows, self.built.absorb[0..physical]);
+        try verify(m, rows, self.built.absorb[0..physical], params);
         const t2 = m.now();
         // every row greedy: the device's argmax (R tokens back); else the logits for the host's draws
         var greedy = true;
@@ -1229,7 +1347,7 @@ pub const Lanes = struct {
             ids[k][0] = @intCast(w.pending);
             for (l.held[0..w.held], 0..) |t, j| ids[k][1 + j] = @intCast(t);
             for (w.tokens, 0..) |t, j| ids[k][1 + w.held + j] = @intCast(t);
-            wins[k] = .{ .slot = l.slot, .base = l.base, .end = l.end, .start = start, .absorb = self.m.drafting() and w.stream.drafts, .ids = ids[k][0..rows], .part = if (self.kv != null) l.part else -1, .gen = l.gen };
+            wins[k] = .{ .loop_params = l.loop_params, .slot = l.slot, .base = l.base, .end = l.end, .start = start, .absorb = self.m.drafting() and w.stream.drafts, .ids = ids[k][0..rows], .part = if (self.kv != null) l.part else -1, .gen = l.gen };
         }
         if (self.kv) |kvp| try self.kvRound(kvp, windows);
     }
@@ -1434,6 +1552,7 @@ pub const Lanes = struct {
         const self = of(ptr);
         const s: *const lanes.Stream = @ptrCast(@alignCast(owner orelse return error.NoStream));
         const l = self.streams.getPtr(s) orelse return error.UnknownStream;
+        if (self.loop_max_depth > 1 and recurrentPrompt(self.m, l.loop_params)) return error.LoopSnapshotUnavailable;
         if (at == 0 or at % model.chunk_rows != 0 or at > s.prompt_len -| self.m.cfg.window) return error.NotAChunkEnd;
         const sn = try self.gpa.create(Snap);
         errdefer self.gpa.destroy(sn);
@@ -2000,6 +2119,8 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
         sd.quiesce();
     };
     var fill_base: usize = 0;
+    var slot_params: [max_streams]LoopRunParams = @splat(.{});
+    const max_depth = loopMaxDepth(m);
     // TF_DS_KV_SHARD: this rank's copy of the parts' planner, fed rank 0's ops; with the spill tier its stage, stale
     // and move ops guard this rank's own writes and its transfers bump their destinations (kv_lanes.SpillHooks)
     const kvf: ?*kv_lanes.Follower = if (m.kvs != null) try kv_lanes.Follower.init(gpa, m.rank, kvConfig(m), try kv_lanes.Settings.fromEnv(getenv), modelDev(m)) else null;
@@ -2048,6 +2169,8 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
                 if (slot >= max_streams) return error.BadSlot;
                 img_rows.clearRetainingCapacity();
                 try r.ids(gpa, &seqs[slot]);
+                slot_params[slot] = try r.loopParams();
+                if (slot_params[slot].depth > max_depth) return error.LoopEngineUnavailable;
                 fill_base = @intCast(base);
                 if (spill) |sd| sd.bumpSlot(slot);
                 if (m.fillBegin(slot, @intCast(base))) {
@@ -2059,6 +2182,7 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
                 slot = try r.int(u32);
                 const base = try r.int(u64);
                 if (slot >= max_streams) return error.BadSlot;
+                if (!std.meta.eql(slot_params[slot], try r.loopParams())) return error.LoopParamsMismatch;
                 fill_base = @intCast(base); // the paused pass's extent, for the spill tier's bumps (not a new prompt: no bumpSlot)
                 if (m.fillBegin(slot, @intCast(base))) {
                     if (kvf) |k| try k.fillBegin(slot, @intCast(base)); // (its twins' view again, as rank 0 binds it at its resume)
@@ -2069,11 +2193,13 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
                 const start: usize = @intCast(try r.int(u64));
                 const n: usize = try r.int(u32);
                 const replay: usize = @intCast(try r.int(u64));
+                const params = try r.loopParams();
+                if (!std.meta.eql(slot_params[slot], params)) return error.LoopParamsMismatch;
                 if (start + n > seqs[slot].items.len) return error.BadChunk;
                 if (m.fill_seq.len == 0) m.fill_seq = seqs[slot].items; // a piece after a round: the read-ahead again
                 if (spill) |sd| sd.bump(fill_base + start, fill_base + start + n);
                 // an error that parts the ranks (an Engram read this rank could not make) ends the follower; rank 0 ends the pair
-                if (m.fillChunk(seqs[slot].items[0 .. start + n], start, n, replay)) |_| {} else |err| try roundRefused(err);
+                if (fillChunk(m, seqs[slot].items[0 .. start + n], start, n, replay, params)) |_| {} else |err| try roundRefused(err);
             },
             .verify => {
                 const nw = try r.int(u32);
@@ -2084,10 +2210,12 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
                     // TF_DS_KV_SHARD: a round naming a reused extent (its part or generation not the planner's) fails closed
                     if (kvf) |kf| try kf.checkWin(wins[k].slot, wins[k].base, wins[k].end, @intCast(wins[k].part), wins[k].gen);
                 }
+                const params = try r.loopParams();
+                if (max_depth > 1) try checkVerifyParams(&slot_params, wins[0..nw], params);
                 const rows = try built.build(gpa, &seqs, wins[0..nw]);
                 if (spill) |sd| for (wins[0..nw]) |w| sd.bump(w.base + w.start, w.base + w.start + w.ids.len);
                 const captures_before = if (m.prof and m.graphs != null) m.graphs.?.captures else 0;
-                m.verify(rows, built.absorb[0..nw]) catch |err| {
+                verify(m, rows, built.absorb[0..nw], params) catch |err| {
                     try roundRefused(err);
                     continue;
                 };
@@ -2351,8 +2479,8 @@ test "a restore's destination is held back from placement, never a victim and ne
     loading.restored = true;
     try std.testing.expect(ln.usable(&loading, 8 * c));
     // with the tier off nothing spill-related runs: the frame kinds before it keep their values
-    try std.testing.expectEqual(@as(u8, 9), @intFromEnum(Kind.done));
-    try std.testing.expectEqual(@as(u8, 10), @intFromEnum(Kind.rank_wire));
+    try std.testing.expectEqual(@as(u8, 9), @backingInt(Kind.done));
+    try std.testing.expectEqual(@as(u8, 10), @backingInt(Kind.rank_wire));
     try std.testing.expect(std.enums.fromInt(Kind, 11) == null); // (round 2's spill notes are rank_wire ops now)
     try std.testing.expect(ln.spill == null);
 }
@@ -2856,7 +2984,7 @@ test "spill + shard: an owner-sharded reserve lands only on the follower planner
     const hold: kv_lanes.WireOp = .{ .hold = .{ .id = 77, .part = 1, .base = 40 * c, .size = 8 * c, .gen = gen } };
     try kf.shardOps(h, .{ .owner_epoch = 2, .index = 0, .last = true, .ops = &.{hold} });
     // a spill side not yet agreed (no store): what passes the hold check reaches it and is refused there
-    const shapes = [_]spill_tier_state.LayerShape{ .{ .ratio = 1, .kv = true, .idx = true } };
+    const shapes = [_]spill_tier_state.LayerShape{.{ .ratio = 1, .kv = true, .idx = true }};
     const raw = try spill_tier_state.StateLayout.init(&shapes, .{ .block_tokens = c, .window = 8, .ring_extra = 4, .raw_rows = 4, .head_dim = 64, .index_head_dim = 64 }, .owner_sharded);
     const layout = try raw.withParts(32 * c);
     const sf = try MiniSpill.create(gpa, std.testing.io, 1, miniFx(1), null, .{ .dev = .{}, .layout = layout, .gens = try spill_tier_state.Generations.init(gpa, cfg.cap, c), .settings = .{ .dir = "/nonexistent", .gib = 1 }, .max_tokens = @intCast(32 * c), .staging = &.{}, .events = &.{} });
@@ -2885,6 +3013,7 @@ test "spill + shard: an owner-sharded reserve lands only on the follower planner
 
 test "a calibrated DSpark pass is charged once per drafted window" {
     var m: Model = undefined;
+    if (@hasField(Model, "loop_adapter")) m.loop_adapter = null;
     m.world = 1;
     m.streams = 1;
     m.eng.round_rows = 16;
@@ -3042,4 +3171,89 @@ test "graph padding stays within the bucket and extent and never absorbs synthet
     wins[1].end = 2048;
     wins[1].start = 1022;
     try std.testing.expect(graphPadding(wins[0..2], 16, 2048) == null);
+}
+
+test "verify groups use the full loop tuple and write each draw to its caller's buffer" {
+    const Probe = struct {
+        sizes: [4]usize = @splat(0),
+        count: usize = 0,
+        original: []const be.Window,
+
+        fn verifyGroup(self: *@This(), params: LoopRunParams, windows: []const be.Window, wins: *[max_streams]Win, out: []be.Verified) !void {
+            if (windows.len == self.original.len) try std.testing.expectEqual(self.original.ptr, windows.ptr);
+            for (windows, wins[0..windows.len], out) |w, win, o| {
+                try std.testing.expectEqual(params, win.loop_params);
+                try std.testing.expectEqual(w.pending, win.slot);
+                o.sampled[0] = 100 + w.pending;
+            }
+            self.sizes[self.count] = windows.len;
+            self.count += 1;
+        }
+    };
+    const t2: LoopRunParams = .{ .depth = 2 };
+    const pushed: LoopRunParams = .{ .depth = 2, .cd_omega = 0.3 };
+    var m: Model = undefined;
+    m.dr = null;
+    var ln = testLanes(&m);
+    defer ln.streams.deinit(ln.gpa);
+    var streams: [4]lanes.Stream = undefined;
+    var ids: [max_streams][max_rows]i32 = undefined;
+    var windows: [4]be.Window = undefined;
+    var wins: [max_streams]Win = undefined;
+    var draws: [4]u32 = undefined;
+    var out: [4]be.Verified = undefined;
+    for (&windows, &out, 0..) |*w, *o, i| {
+        w.* = .{ .stream = &streams[i], .pending = @intCast(i), .held = 0, .tokens = &.{}, .parents = null, .positions = &.{1} };
+        streams[i].cache_len = 0;
+        try ln.streams.put(ln.gpa, &streams[i], .{ .slot = i, .base = i * 16, .end = (i + 1) * 16 });
+        o.* = .{ .sampled = draws[i..][0..1], .drafts = &.{} };
+    }
+    const Case = struct { params: [4]LoopRunParams, sizes: []const usize };
+    for ([_]Case{
+        .{ .params = @splat(.{}), .sizes = &.{4} },
+        .{ .params = @splat(t2), .sizes = &.{4} },
+        .{ .params = .{ t2, .{}, t2, .{} }, .sizes = &.{ 2, 2 } },
+        .{ .params = .{ .{}, t2, pushed, .{ .depth = 2, .cd_omega = 0.3, .cd_ref = .first } }, .sizes = &.{ 1, 1, 1, 1 } },
+    }) |case| {
+        var probe: Probe = .{ .original = &windows };
+        @memset(&draws, 0);
+        for (case.params, &streams) |params, *stream| ln.streams.getPtr(stream).?.loop_params = params;
+        try ln.roundWins(&windows, &ids, &wins);
+        try verifyGroups(&probe, &windows, &wins, &out);
+        try std.testing.expectEqualSlices(usize, case.sizes, probe.sizes[0..probe.count]);
+        try std.testing.expectEqualSlices(u32, &.{ 100, 101, 102, 103 }, &draws);
+    }
+}
+
+test "the stock frame carries no loop bytes and recurrent frames round trip the full tuple" {
+    const gpa = std.testing.allocator;
+    var w: Wire = .{};
+    defer w.deinit(gpa);
+    try w.loopParams(gpa, .{});
+    try std.testing.expectEqual(@as(usize, 0), w.buf.items.len);
+    var reader: Reader = .{ .b = w.buf.items };
+    try std.testing.expectEqual(LoopRunParams{}, try reader.loopParams());
+    const p: LoopRunParams = .{ .depth = 3, .cd_ref = .first, .cd_omega = 0.3 };
+    if (!@hasDecl(rank_wire, "encodeLoopParams")) {
+        try std.testing.expectError(error.LoopEngineUnavailable, w.loopParams(gpa, p));
+        return;
+    }
+    try w.loopParams(gpa, p);
+    reader = .{ .b = w.buf.items };
+    try std.testing.expectEqual(p, try reader.loopParams());
+    var invalid = [_]u8{ 2, 0, 0, 0, 0, 0 };
+    std.mem.writeInt(u32, invalid[2..6], @bitCast(@as(f32, 1.01)), .little);
+    reader = .{ .b = &invalid };
+    try std.testing.expectError(error.BadLoopParams, reader.loopParams());
+}
+
+test "the follower rejects a verify for another slot's prefill tuple" {
+    const p: LoopRunParams = .{ .depth = 2, .cd_omega = 0.3, .cd_ref = .first };
+    const slots = [_]LoopRunParams{ .{}, p };
+    var win: Win = .{ .slot = 1, .base = 0, .end = 16, .start = 1, .ids = &.{0}, .absorb = false };
+    try checkVerifyParams(&slots, &.{win}, p);
+    win.slot = 0;
+    try std.testing.expectError(error.LoopParamsMismatch, checkVerifyParams(&slots, &.{win}, p));
+    win.slot = slots.len;
+    try std.testing.expectError(error.BadSlot, checkVerifyParams(&slots, &.{win}, p));
 }

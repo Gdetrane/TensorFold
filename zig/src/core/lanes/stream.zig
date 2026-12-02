@@ -51,12 +51,71 @@ fn cycleAt(head: []const u32, tail: []const u32, n: usize) ?u32 {
     return null;
 }
 
+/// The shortest exact period, or zero for a vocabulary collapse without an exact period.
+pub fn detectThinkCollapse(head: []const u32, tail: []const u32, n: usize) ?u32 {
+    const width = 256;
+    if (n < loop_warm_in + width) return null;
+    const start = n - width;
+    var joined: [width]u32 = undefined;
+    const window = blk: {
+        if (n <= head.len) break :blk head[start..n];
+        if (start >= head.len) break :blk tail[start - head.len .. n - head.len];
+        const left = head[start..];
+        @memcpy(joined[0..left.len], left);
+        @memcpy(joined[left.len..], tail[0 .. n - head.len]);
+        break :blk &joined;
+    };
+    for (1..17) |period| {
+        if (window[width - 1] != window[width - 1 - period]) continue;
+        const need = @max(64, 12 * period);
+        if (std.mem.eql(u32, window[width - need .. width - period], window[width - need + period ..])) return @intCast(period);
+    }
+
+    // Stride by committed position so speculative batch boundaries cannot shift the cut.
+    if (n % 8 != 0) return null;
+    // Intern at most 30 tokens as IDs 1..30. Zero marks an empty hash slot.
+    const max_vocab = 30;
+    var keys: [64]u32 = undefined;
+    var ids: [64]u8 = @splat(0);
+    var used: u8 = 0;
+    var bigrams: [max_vocab + 1][max_vocab + 1]u8 = @splat(@splat(0));
+    var previous: u8 = 0;
+    var peak: u8 = 0;
+    for (window, 0..) |token, i| {
+        var slot: u6 = @intCast((token *% 0x9e3779b9) >> 26);
+        while (ids[slot] != 0 and keys[slot] != token) slot +%= 1;
+        if (ids[slot] == 0) {
+            if (used == max_vocab) return null;
+            used += 1;
+            keys[slot] = token;
+            ids[slot] = used;
+        }
+        const id = ids[slot];
+        if (i > 0) {
+            const count = &bigrams[previous][id];
+            count.* += 1; // at most 255 adjacent pairs in the window
+            peak = @max(peak, count.*);
+        }
+        previous = id;
+    }
+    return if (peak >= 18) 0 else null;
+}
+
+fn guardActive(s: *const Stream) bool {
+    return (s.loop_guard or s.think_collapse_guard) and s.think_open and s.think_end >= 0 and s.loop_period == null;
+}
+
+fn guardAt(s: *const Stream, head: []const u32, tail: []const u32, n: usize) ?u32 {
+    return if (s.think_collapse_guard) detectThinkCollapse(head, tail, n) else cycleAt(head, tail, n);
+}
+
 /// Return the first token index in a candidate batch that would fire the guard.
 pub fn loopCut(s: *const Stream, tokens: []const u32) ?usize {
-    if (!s.loop_guard or !s.think_open or s.think_end < 0 or s.loop_period != null) return null;
+    if (!guardActive(s)) return null;
+    const emitted = s.emitted();
     for (tokens, 0..) |token, i| {
         if (@as(i64, token) == s.think_end) return null;
-        if (cycleAt(s.emitted(), tokens, s.emitted().len + i + 1) != null) return i;
+        if (guardAt(s, emitted, tokens, emitted.len + i + 1) != null) return i;
     }
     return null;
 }
@@ -175,8 +234,9 @@ pub const Spec = struct {
     think_budget: u32 = 0,
     think_close: []const u32 = &.{},
     think_end: i64 = -1,
-    think_open: ?bool = null, // null: open when a budget is set (the server's rule)
+    think_open: ?bool = null, // null: a budget or a guard with a close marker opens the block
     loop_guard: bool = false,
+    think_collapse_guard: bool = false,
     chunks: []const u32 = &.{}, // where prefill chunks start after 0 (Python's PrefillPlan); empty: the backend's step
     reuse: Reuse = .{},
     images: []const Image = &.{}, // in prompt order; the caller's until the stream is released
@@ -216,6 +276,7 @@ pub const Stream = struct {
     think_end: i64,
     think_open: bool,
     loop_guard: bool,
+    think_collapse_guard: bool = false,
     loop_period: ?u32 = null,
     chunks: []const u32,
     reuse: Reuse = .{},
@@ -270,6 +331,7 @@ pub const Stream = struct {
     gate: ?call_gate.Gate = null,
 
     pub fn init(gpa: Allocator, spec: Spec) !Stream {
+        const collapse_guard = spec.think_collapse_guard and spec.loop_params.active();
         var s: Stream = .{
             .id = spec.id,
             .loop_params = spec.loop_params,
@@ -284,8 +346,9 @@ pub const Stream = struct {
             .think_budget = spec.think_budget,
             .think_close = spec.think_close,
             .think_end = spec.think_end,
-            .think_open = spec.think_open orelse (spec.think_budget > 0 or (spec.loop_guard and spec.think_end >= 0)),
+            .think_open = spec.think_open orelse (spec.think_budget > 0 or ((spec.loop_guard or collapse_guard) and spec.think_end >= 0)),
             .loop_guard = spec.loop_guard,
+            .think_collapse_guard = collapse_guard,
             .chunks = spec.chunks,
             .reuse = spec.reuse,
             .images = spec.images,
@@ -477,7 +540,7 @@ pub const Stream = struct {
             landed += 1;
             if (s.gate) |*g| g.observe(gpa, t) catch return error.OutOfMemory;
             if (@as(i64, t) == s.think_end) s.think_open = false;
-            const fire = if (s.loop_guard and s.think_open and s.think_end >= 0 and s.loop_period == null) detectLoop(s.emitted()) else null;
+            const fire = if (guardActive(s)) guardAt(s, s.emitted(), &.{}, s.emitted().len) else null;
             if (s.isEos(t) or s.stopped()) {
                 s.finished = true;
                 s.reason = .stop;
@@ -548,4 +611,67 @@ test "loop guard fires, closes thinking, and latches once" {
     try std.testing.expect(!s.finished and s.force.items.len == 0);
     _ = try s.commit(gpa, &.{8});
     try std.testing.expect(!s.finished and s.loop_period.? == 1);
+}
+
+test "think collapse requires the calibrated suffix for each exact period" {
+    var tokens: [321]u32 = undefined;
+    for (1..17) |period| {
+        for (&tokens, 0..) |*t, i| t.* = @intCast(1000 + i);
+        const need = @max(64, 12 * period);
+        for (tokens[tokens.len - need ..], 0..) |*t, i| t.* = @intCast(i % period);
+        // One token short, with high diversity elsewhere so the vocabulary rule cannot fire.
+        try std.testing.expectEqual(null, detectThinkCollapse(&tokens, &.{}, 320));
+        for ([_]usize{ 0, 64, 65, 66, 287, 320, 321 }) |split|
+            try std.testing.expectEqual(@as(?u32, @intCast(period)), detectThinkCollapse(tokens[0..split], tokens[split..], 321));
+    }
+    @memset(&tokens, 1);
+    try std.testing.expectEqual(null, detectThinkCollapse(&tokens, &.{}, 319));
+    try std.testing.expectEqual(@as(?u32, 1), detectThinkCollapse(&tokens, &.{}, 320));
+}
+
+test "think collapse needs both 30 or fewer tokens and at least 18 identical bigrams" {
+    var tokens: [320]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(i % 28);
+    // Two distinct token IDs hash to slot 63, so the second probe wraps to slot zero.
+    const pair = [_]u32{ 0x100058, 0x10008f };
+    for (tokens[64..99], 0..) |*t, i| t.* = pair[i % 2];
+    try std.testing.expectEqual(null, detectThinkCollapse(&tokens, &.{}, 320)); // 17 instances
+    tokens[99] = pair[1];
+    try std.testing.expectEqual(@as(?u32, 0), detectThinkCollapse(tokens[0..99], tokens[99..], 320));
+    tokens[319] = 100;
+    try std.testing.expectEqual(null, detectThinkCollapse(&tokens, &.{}, 320)); // 31 distinct
+}
+
+test "natural think close suppresses a collapse in the candidate batch" {
+    const gpa = std.testing.allocator;
+    var s = try Stream.init(gpa, .{ .id = "closed", .prompt = &.{1}, .max_new = 500, .loop_params = .{ .depth = 2 }, .think_collapse_guard = true, .think_close = &.{128822}, .think_end = 128822 });
+    defer s.deinit(gpa);
+    const prefix: [319]u32 = @splat(7);
+    _ = try s.commit(gpa, &prefix);
+    const batch = [_]u32{ 128822, 7, 7 };
+    try std.testing.expectEqual(null, loopCut(&s, &batch));
+    try std.testing.expectEqual(batch.len, try s.commit(gpa, &batch));
+    try std.testing.expect(!s.think_open and s.loop_period == null and s.force.items.len == 0);
+}
+
+test "loopCut and commit escape at the same stride inside a speculative batch" {
+    const gpa = std.testing.allocator;
+    var tokens: [337]u32 = undefined;
+    // At 320 the trailing window still has 33 distinct IDs. At 328 it has 25.
+    for (tokens[0..76], 0..) |*t, i| t.* = @intCast(1000 + i);
+    for (tokens[76..], 0..) |*t, i| t.* = switch (i % 3) {
+        0 => 0,
+        1 => 1,
+        else => @intCast(2 + i / 3 % 19),
+    };
+    for ([_]usize{ 0, 76, 318, 321, 327 }) |split| {
+        var s = try Stream.init(gpa, .{ .id = "split", .prompt = &.{1}, .max_new = 500, .loop_params = .{ .depth = 2 }, .think_collapse_guard = true, .think_close = &.{128822}, .think_end = 128822 });
+        defer s.deinit(gpa);
+        _ = try s.commit(gpa, tokens[0..split]);
+        const cut = loopCut(&s, tokens[split..]).?;
+        try std.testing.expectEqual(327 - split, cut);
+        try std.testing.expectEqual(cut + 1, try s.commit(gpa, tokens[split..]));
+        try std.testing.expectEqual(@as(?u32, 0), s.loop_period);
+        try std.testing.expectEqualSlices(u32, &.{128822}, s.force.items);
+    }
 }

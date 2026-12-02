@@ -240,8 +240,7 @@ test "re-entry restores the immutable anchor, lag and inherited index selection"
 pub fn addLoopInputs(e: *const Engine, li: usize, n: usize, x: u64, qa: u64, kv: u64) !void {
     const r = e.recurrent.?;
     const l = &r.adapter.layers[li];
-    try loop.addLoraBf16(r.adapter, r.scratch, e.s, l, .wq_a, @intCast(n), .{ .ptr = x }, .{ .ptr = qa });
-    try loop.addLoraBf16(r.adapter, r.scratch, e.s, l, .wkv, @intCast(n), .{ .ptr = x }, .{ .ptr = kv });
+    try loop.addLoraQkv(r.adapter, r.scratch, e.s, l, @intCast(n), x, qa, kv);
 }
 
 pub fn loopQ(e: *const Engine, li: usize, n: usize, qr: u64, q: u64, pos: u64, rope: Rope) !void {

@@ -5,14 +5,14 @@
 //! layerFor selects the core/coda LoRA; applyEntry takes a one-based re-entry
 //! pass. applyLoopCd takes the caller's selected previous/first reference.
 //!
-//! Use addLoraBf16 on the unrotated wq_a/wkv inputs before normalization.
+//! Use addLoraQkv on the unrotated wq_a/wkv input before normalization.
 //! For wq_b disable the base epilogue's RoPE; addLoraWqBWithRope rotates the
 //! corrected BF16 q once. For addLoraWoA use the inverse-RoPE BF16 rows
 //! in ch.o or rd.o [row,group,K]. In owner-sharded rounds these must also
 //! include the peer-owned rows (or use the fetch path). The FP16 rd.xhwo
 //! exchanged by stock owner mode loses precision at BF16 add boundaries.
-//! Pass wo_b.suh and rd.xb to refresh the base wo_b rotation from the
-//! corrected BF16 rd.u. wo_b LoRA may read rd.u or the refreshed rd.xb.
+//! Small rounds use DecodeWo across the two EXL3 linears. Its corrected
+//! BF16 wo_a values feed both the wo_b input rotation and its LoRA A.
 //! addLoraF32 also supports grouped rd.xhwo with the dual folded weights.
 //! Add wo_b and shared-down to rank-local FP32 partials before gatherF32.
 //! Add shared gate/up before activation, using the unrotated input to each.
@@ -96,6 +96,12 @@ const Kernels = struct {
     add: cuda.Function,
     shared_project: cuda.Function,
     shared_add: cuda.Function,
+    qkv_add: cuda.Function,
+    qkv_project: cuda.Function,
+    decode_project: cuda.Function,
+    owner_project: cuda.Function,
+    q_add_rope: cuda.Function,
+    wo_add_rotate: cuda.Function,
     rotate: cuda.Function,
     rope: cuda.Function,
     fn init(m: cuda.Module) !Kernels {
@@ -109,6 +115,12 @@ const Kernels = struct {
             .add = try m.function("tf_dsv41_lora_add"),
             .shared_project = try m.function("tf_dsv41_shared_project"),
             .shared_add = try m.function("tf_dsv41_shared_add"),
+            .qkv_add = try m.function("tf_dsv41_qkv_add"),
+            .qkv_project = try m.function("tf_dsv41_qkv_project"),
+            .decode_project = try m.function("tf_dsv41_decode_project"),
+            .owner_project = try m.function("tf_dsv41_owner_project"),
+            .q_add_rope = try m.function("tf_dsv41_q_add_rope"),
+            .wo_add_rotate = try m.function("tf_dsv41_wo_add_rotate"),
             .rotate = try m.function("tf_dsv41_loop_rotate"),
             .rope = try m.function("tf_dsv41_loop_rope"),
         };
@@ -507,9 +519,13 @@ pub fn applyEntry(a: *const Adapter, sc: Scratch, s: cuda.Stream, pass: usize, r
     if (rows > 16) {
         try launch(a.kernels.entry_tiled, s, .{ .x = ER / 32, .y = (streams + 15) / 16 }, 128, .{ state, anchor, sc.stats, e.a, sc.buf.ptr, streams });
     } else {
-        try launch(a.kernels.entry_project, s, .{ .x = ER / 16 * n, .y = (streams + 3) / 4 }, 128, .{ state, anchor, sc.stats, e.a, sc.buf.ptr, streams, n });
+        try launch(a.kernels.entry_project, s, .{ .x = n, .y = ER / 32, .z = rows }, 256, .{ state, anchor, sc.stats, e.a, sc.buf.ptr });
     }
-    try launch(a.kernels.entry, s, .{ .x = D / 256, .y = streams }, 256, .{ anchor, state, e.gs, e.gm, e.b, sc.stats, sc.buf.ptr, out, n });
+    // At one token, separate HC rows expose more blocks for B. Larger decode
+    // windows reuse a float4 panel across their four HC streams.
+    const tile_hc = rows > 1 and rows <= 16;
+    const threads: u32 = if (tile_hc) 128 else 256;
+    try launch(a.kernels.entry, s, .{ .x = D / threads, .y = if (tile_hc) rows else streams }, threads, .{ anchor, state, e.gs, e.gm, e.b, sc.stats, sc.buf.ptr, out, n });
 }
 pub fn applyLoopCd(a: *const Adapter, s: cuda.Stream, p: LoopRunParams, rows: u32, final: u64, ref: u64, out: u64) !void {
     if (rows == 0 or rows > 2048) return error.BadLoopRows;
@@ -526,21 +542,34 @@ pub const Input = struct {
 };
 pub const Output = struct { ptr: u64, stride: u32 = 0 };
 
-fn addLora(a: *const Adapter, sc: Scratch, s: cuda.Stream, layer: *const Layer, site: Site, rows: u32, x: Input, y: Output, fp32: bool) !void {
-    try sc.check(rows);
-    if (a.is_zero) return;
-    const w = layer.get(site);
+fn decodeTiles(rows: u32) u32 {
+    return if (rows < 8) rows else (rows + 3) / 4;
+}
+
+fn projectLora(a: *const Adapter, sc: Scratch, s: cuda.Stream, w: Pair, rows: u32, x: Input) !u32 {
     const rotated = x.dtype == .rotated_f16;
     const wa = if (rotated) w.rotated_a else w.a;
     if (wa == 0) return error.LoopRotationNotPrepared;
     const min_x_stride = if (rotated) w.k else w.k * w.groups;
     const xs = if (x.stride != 0) x.stride else min_x_stride;
-    const ys = if (y.stride != 0) y.stride else w.n * w.groups;
-    if (xs < min_x_stride or ys < w.n * w.groups or
-        xs > 0x7fffffff / (rows * w.groups) or ys > 0x7fffffff / rows) return error.BadLoopStride;
+    if (xs < min_x_stride or xs > 0x7fffffff / (rows * w.groups)) return error.BadLoopStride;
     const xg = if (rotated) xs * rows else w.k;
     const n = parts(rows, w.k);
+    if (rows <= 16 and x.dtype == .bf16 and (w.k == 1280 or w.k == 4096)) {
+        try launch(a.kernels.decode_project, s, .{ .x = n, .y = decodeTiles(rows), .z = w.groups }, 128, .{ x.ptr, wa, sc.buf.ptr, rows, xs, xg });
+        return n;
+    }
     try launch(a.kernels.project, s, .{ .x = n, .y = (rows + 3) / 4, .z = w.groups }, 128, .{ x.ptr, wa, sc.buf.ptr, rows, w.k, xs, xg, @backingInt(x.dtype), n });
+    return n;
+}
+
+fn addLora(a: *const Adapter, sc: Scratch, s: cuda.Stream, layer: *const Layer, site: Site, rows: u32, x: Input, y: Output, fp32: bool) !void {
+    try sc.check(rows);
+    if (a.is_zero) return;
+    const w = layer.get(site);
+    const ys = if (y.stride != 0) y.stride else w.n * w.groups;
+    if (ys < w.n * w.groups or ys > 0x7fffffff / rows) return error.BadLoopStride;
+    const n = try projectLora(a, sc, s, w, rows, x);
     try launch(a.kernels.add, s, .{ .x = (w.n + 255) / 256, .y = rows, .z = w.groups }, 256, .{ sc.buf.ptr, w.b, y.ptr, w.n, ys, w.n, @as(u32, @intFromBool(fp32)), n, a.lora_scale });
 }
 pub fn addLoraBf16(a: *const Adapter, sc: Scratch, s: cuda.Stream, l: *const Layer, site: Site, rows: u32, x: Input, y: Output) !void {
@@ -550,18 +579,82 @@ pub fn addLoraBf16(a: *const Adapter, sc: Scratch, s: cuda.Stream, l: *const Lay
 pub fn addLoraF32(a: *const Adapter, sc: Scratch, s: cuda.Stream, l: *const Layer, site: Site, rows: u32, x: Input, y: Output) !void {
     try addLora(a, sc, s, l, site, rows, x, y, true);
 }
+/// Attention's x, qa, kv are separate contiguous BF16 buffers on both decode and prefill.
+pub fn addLoraQkv(a: *const Adapter, sc: Scratch, s: cuda.Stream, l: *const Layer, rows: u32, x: u64, qa: u64, kv: u64) !void {
+    try sc.check(rows);
+    if (a.is_zero) return;
+    if (rows > 16) {
+        try addLoraBf16(a, sc, s, l, .wq_a, rows, .{ .ptr = x }, .{ .ptr = qa });
+        return addLoraBf16(a, sc, s, l, .wkv, rows, .{ .ptr = x }, .{ .ptr = kv });
+    }
+    const q = l.get(.wq_a);
+    const k = l.get(.wkv);
+    const n = parts(rows, D);
+    try launch(a.kernels.qkv_project, s, .{ .x = n, .y = decodeTiles(rows) }, 128, .{ x, q.a, k.a, sc.buf.ptr, rows });
+    try launch(a.kernels.qkv_add, s, .{ .x = (q.n + k.n) / 128, .y = rows }, 128, .{ sc.buf.ptr, q.b, k.b, qa, kv, a.lora_scale });
+}
+
 pub const Rope = struct { cos: u64, sin: u64, pos: u64, head_dim: u32, rd: u32 };
 pub fn addLoraWqBWithRope(a: *const Adapter, sc: Scratch, s: cuda.Stream, l: *const Layer, rows: u32, x: Input, q: u64, rope: Rope) !void {
     const n = l.get(.wq_b).n;
     if (rope.head_dim == 0 or n % rope.head_dim != 0 or rope.rd == 0 or rope.rd % 2 != 0 or rope.rd > @min(rope.head_dim, 2048)) return error.BadLoopRope;
+    if (!a.is_zero and rows <= 16 and rope.head_dim == 512 and rope.rd == 64) {
+        try sc.check(rows);
+        if (x.dtype == .rotated_f16) return error.LoopNeedsUnrotatedInput;
+        const w = l.get(.wq_b);
+        _ = try projectLora(a, sc, s, w, rows, x);
+        return launch(a.kernels.q_add_rope, s, .{ .x = n / 128, .y = rows }, 128, .{ sc.buf.ptr, w.b, q, rope.cos, rope.sin, rope.pos, a.lora_scale });
+    }
     try addLoraBf16(a, sc, s, l, .wq_b, rows, x, .{ .ptr = q });
     try launch(a.kernels.rope, s, .{ .x = n / rope.head_dim, .y = rows }, rope.rd / 2, .{ q, rope.cos, rope.sin, rope.pos, rope.head_dim, rope.rd });
 }
 pub const RotateOutput = struct { suh: u64, xb: u64 };
 pub fn addLoraWoA(a: *const Adapter, sc: Scratch, s: cuda.Stream, l: *const Layer, rows: u32, x: Input, u: u64, refresh: ?RotateOutput) !void {
+    if (refresh) |r| {
+        if (!a.is_zero and rows <= 16) {
+            try sc.check(rows);
+            if (x.dtype == .rotated_f16) return error.LoopNeedsUnrotatedInput;
+            const w = l.get(.wo_a);
+            _ = try projectLora(a, sc, s, w, rows, x);
+            return launch(a.kernels.wo_add_rotate, s, .{ .x = w.n / 256, .y = rows, .z = w.groups }, 256, .{ sc.buf.ptr, w.b, u, r.suh, r.xb, a.lora_scale, @as(u64, 0), @as(u64, 0) });
+        }
+    }
     try addLoraBf16(a, sc, s, l, .wo_a, rows, x, .{ .ptr = u });
     if (refresh) |r| try launch(a.kernels.rotate, s, .{ .x = l.get(.wo_b).k / 128, .y = rows }, 128, .{ u, r.suh, r.xb });
 }
+
+/// Split-K partials live across the two base EXL3 linears on the same stream.
+/// Both regions fit inside the existing (larger) rank-128 entry scratch.
+pub const DecodeWo = struct {
+    adapter: *const Adapter,
+    layer: *const Layer,
+    stream: cuda.Stream,
+    rows: u32,
+    mid_a: u64,
+    mid_b: u64,
+
+    pub fn project(a: *const Adapter, sc: Scratch, s: cuda.Stream, l: *const Layer, rows: u32, o: u64, owner: ?RotateOutput) !DecodeWo {
+        try sc.check(rows);
+        if (rows > 16 or a.is_zero) return error.BadLoopProjection;
+        const w = l.get(.wo_a);
+        const n = parts(rows, w.k);
+        if (owner) |rot| {
+            try launch(a.kernels.owner_project, s, .{ .x = n, .y = decodeTiles(rows), .z = w.groups }, 128, .{ o, w.a, sc.buf.ptr, rot.suh, rot.xb, rows });
+        } else _ = try projectLora(a, sc, s, w, rows, .{ .ptr = o });
+        return .{ .adapter = a, .layer = l, .stream = s, .rows = rows, .mid_a = sc.buf.ptr, .mid_b = sc.buf.ptr + w.groups * rows * n * LR * 4 };
+    }
+
+    pub fn rotate(p: DecodeWo, u: u64, rot: RotateOutput) !void {
+        const w = p.layer.get(.wo_a);
+        try launch(p.adapter.kernels.wo_add_rotate, p.stream, .{ .x = w.n / 256, .y = p.rows, .z = w.groups }, 256, .{ p.mid_a, w.b, u, rot.suh, rot.xb, p.adapter.lora_scale, p.layer.get(.wo_b).a, p.mid_b });
+    }
+
+    pub fn add(p: DecodeWo, pa: u64) !void {
+        const w = p.layer.get(.wo_b);
+        try launch(p.adapter.kernels.add, p.stream, .{ .x = w.n / 256, .y = p.rows }, 256, .{ p.mid_b, w.b, pa, w.n, w.n, w.n, @as(u32, 1), parts(p.rows, w.k), p.adapter.lora_scale });
+    }
+};
+
 /// BF16 gate/up destinations can be separate or adjacent slices of a strided row.
 pub fn addLoraSharedGateUp(a: *const Adapter, sc: Scratch, s: cuda.Stream, l: *const Layer, rows: u32, x: Input, gate: Output, up: Output) !void {
     try sc.check(rows);
@@ -641,7 +734,72 @@ test "mapped adapter header releases its host allocations on close and error" {
     try std.testing.expectError(error.BadLoopTensorCount, checkedFile(gpa, io, path, 2));
 }
 
-test "real adapter load, rotations and unload release host allocations" {
+// Compare the outputs consumed by both base EXL3 linears and by gatherF32.
+// The reference materializes corrected BF16 u and rotates each owner group
+// separately. The fused path must also transpose owner rows into [group,row,K].
+fn checkDecodeAttention(adapter: *const Adapter, d: *const cuda.Driver) !void {
+    const gpa = std.testing.allocator;
+    const max_rows = 16;
+    const groups = local_groups;
+    const k = shape(.wo_a).k;
+    const uw = shape(.wo_b).localK();
+    const qa = shape(.wq_a).n;
+    const kv = shape(.wkv).n;
+    const row_bytes = (qa + kv + groups * k + uw) * 2 + D * 4;
+    const host = try gpa.alloc(u16, max_rows * groups * k);
+    defer gpa.free(host);
+    var prng = std.Random.DefaultPrng.init(1017);
+    for (host) |*v| v.* = 0x3e00 | (prng.random().int(u16) & 0x81ff);
+    var x = try cuda.DeviceBuffer.alloc(d, host.len * 2);
+    defer x.free();
+    try x.upload(0, std.mem.sliceAsBytes(host));
+    var signs = try cuda.DeviceBuffer.alloc(d, groups * k * 2);
+    defer signs.free();
+    try signs.fill32(0xb8004000, null);
+    var u = try cuda.DeviceBuffer.alloc(d, max_rows * uw * 2);
+    defer u.free();
+    var outputs = try cuda.DeviceBuffer.alloc(d, max_rows * row_bytes);
+    defer outputs.free();
+    const reference = try gpa.alloc(u8, outputs.len);
+    defer gpa.free(reference);
+    const actual = try gpa.alloc(u8, outputs.len);
+    defer gpa.free(actual);
+    var sc = try Scratch.init(d, max_rows);
+    defer sc.deinit();
+    const s: cuda.Stream = .{ .d = d, .handle = null };
+    const l = &adapter.layers[adapter.core_start];
+    for ([_]u32{ 1, 2, 3, 4, 8, 9, 12, 16 }) |rows| {
+        const q = outputs.ptr;
+        const key = q + rows * qa * 2;
+        const xh = key + rows * kv * 2;
+        const xb = xh + rows * groups * k * 2;
+        const pa = xb + rows * uw * 2;
+        for ([_]bool{ false, true }) |fused| {
+            try outputs.fill32(0, null);
+            try u.copyFrom(0, x.ptr, rows * uw * 2, null);
+            const rot: RotateOutput = .{ .suh = signs.ptr, .xb = xb };
+            if (fused) {
+                try addLoraQkv(adapter, sc, s, l, rows, x.ptr, q, key);
+                const p = try DecodeWo.project(adapter, sc, s, l, rows, x.ptr, .{ .suh = signs.ptr, .xb = xh });
+                try p.rotate(u.ptr, rot);
+                try p.add(pa);
+            } else {
+                try addLoraBf16(adapter, sc, s, l, .wq_a, rows, .{ .ptr = x.ptr }, .{ .ptr = q });
+                try addLoraBf16(adapter, sc, s, l, .wkv, rows, .{ .ptr = x.ptr }, .{ .ptr = key });
+                for (0..groups) |g| for (0..rows) |r| {
+                    try launch(adapter.kernels.rotate, s, .{ .x = @intCast(k / 128) }, 128, .{ x.ptr + (r * groups + g) * k * 2, signs.ptr + g * k * 2, xh + (g * rows + r) * k * 2 });
+                };
+                try addLoraBf16(adapter, sc, s, l, .wo_a, rows, .{ .ptr = x.ptr }, .{ .ptr = u.ptr });
+                try launch(adapter.kernels.rotate, s, .{ .x = @intCast(uw / 128), .y = rows }, 128, .{ u.ptr, rot.suh, rot.xb });
+                try addLoraF32(adapter, sc, s, l, .wo_b, rows, .{ .ptr = u.ptr }, .{ .ptr = pa });
+            }
+            try outputs.download(0, (if (fused) actual else reference)[0 .. rows * row_bytes]);
+        }
+        try std.testing.expectEqualSlices(u8, reference[0 .. rows * row_bytes], actual[0 .. rows * row_bytes]);
+    }
+}
+
+test "real adapter shards preserve fused attention outputs and release allocations" {
     const dir = std.c.getenv("TF_DS_LOOP_DIR") orelse return error.SkipZigTest;
     const fatbin = std.c.getenv("TF_DS_LOOP_TEST_FATBIN") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -673,5 +831,6 @@ test "real adapter load, rotations and unload release host allocations" {
         try std.testing.expectError(error.BadLoopRotation, prepareRotations(&adapter, a, &layers));
         layers[adapter.core_start + 1] = layout;
         try prepareRotations(&adapter, a, &layers);
+        try checkDecodeAttention(&adapter, &d);
     }
 }

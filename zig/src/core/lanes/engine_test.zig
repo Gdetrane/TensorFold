@@ -62,6 +62,8 @@ const GuardCase = struct {
     drafts: bool = true,
     think_budget: u32 = 0,
     loop_guard: bool = true,
+    think_collapse_guard: bool = false,
+    loop_depth: u8 = 1,
     think_open: ?bool = null,
     cycle_after: usize = 70,
     pattern: []const u32 = &.{ 11, 12, 13 },
@@ -90,7 +92,7 @@ fn runGuard(cases: []const GuardCase, step_limit: usize) ![]GuardOut {
     defer gpa.free(proposers);
     for (cases, streams, proposers) |item, *s, *p| {
         p.* = try SuffixLookup.init(gpa, .{ .min_match = 4 });
-        s.* = try sm.Stream.init(gpa, .{ .id = "guard", .prompt = item.prompt, .max_new = item.max_new, .eos = &.{96}, .drafts = item.drafts, .proposer = p.proposer(), .think_budget = item.think_budget, .think_close = &.{ 90, 91, 92 }, .think_end = 91, .think_open = item.think_open, .loop_guard = item.loop_guard });
+        s.* = try sm.Stream.init(gpa, .{ .id = "guard", .prompt = item.prompt, .max_new = item.max_new, .eos = &.{96}, .drafts = item.drafts, .proposer = p.proposer(), .think_budget = item.think_budget, .think_close = &.{ 90, 91, 92 }, .think_end = 91, .think_open = item.think_open, .loop_guard = item.loop_guard, .think_collapse_guard = item.think_collapse_guard, .loop_params = .{ .depth = item.loop_depth } });
     }
     defer for (streams, proposers) |*s, *p| {
         s.deinit(gpa);
@@ -167,6 +169,31 @@ test "the loop guard matches drafted and plain, reports its period, and answers 
     const off = try runGuard(&.{.{ .prompt = &p2, .loop_guard = false, .think_open = true }}, 5000);
     defer freeGuard(off);
     try std.testing.expect(off[0].finished and off[0].reason == .length and off[0].emitted.len == 400);
+}
+
+test "looped quasi-periodic thinking escapes to content and EOS in plain, drafted and mixed-depth rounds" {
+    // Final / Good / Now / Final / Good / End / Final / Good / Okay, each followed by a stop and newline.
+    var pattern: [27]u32 = undefined;
+    for ([_]u32{ 11, 12, 13, 11, 12, 14, 11, 12, 15 }, 0..) |word, i|
+        pattern[3 * i ..][0..3].* = .{ word, 16, 17 };
+    const guarded: GuardCase = .{ .prompt = &p2, .pattern = &pattern, .cycle_after = 64, .loop_guard = false, .think_collapse_guard = true, .loop_depth = 2 };
+    var plain = guarded;
+    plain.drafts = false;
+    var stock = guarded;
+    stock.loop_depth = 1;
+    const shared = try runGuard(&.{ guarded, stock }, 5000);
+    defer freeGuard(shared);
+    const serial = try runGuard(&.{plain}, 5000);
+    defer freeGuard(serial);
+    try std.testing.expectEqualSlices(u32, serial[0].emitted, shared[0].emitted);
+    try std.testing.expectEqual(@as(?u32, 0), shared[0].period);
+    try std.testing.expectEqualSlices(u32, &.{ 90, 91, 92, 40, 41, 42, 96 }, shared[0].emitted[320..]);
+    try std.testing.expect(shared[0].finished and shared[0].reason == .stop);
+    try std.testing.expect(shared[1].period == null and shared[1].reason == .length);
+    stock.think_collapse_guard = false;
+    const reference = try runGuard(&.{stock}, 5000);
+    defer freeGuard(reference);
+    try std.testing.expectEqualSlices(u32, reference[0].emitted, shared[1].emitted);
 }
 
 test "a cycle in the answer does not refire or reclose" {

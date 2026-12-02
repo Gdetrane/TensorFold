@@ -96,6 +96,8 @@ pub const Request = struct {
     structure: ?Structure = null,
     /// Stop a short exact cycle while the think block is open.
     loop_guard: bool = false,
+    /// Escape an exact cycle or a vocabulary collapse during recurrent reasoning.
+    think_collapse_guard: bool = false,
 
     /// What the prompt cache matches and keeps under: `cache_key`, or the prompt when it has none.
     pub fn cacheKey(r: *const Request) []const u32 {
@@ -114,7 +116,7 @@ pub const Stats = struct {
     min_rows: u32 = 0,
     prefill_widths: []const u32 = &.{},
     prefill_raised: []const bool = &.{},
-    /// The loop period that ended or interrupted the think block, if any.
+    /// Detected think-loop period, or zero for a vocabulary collapse without an exact period.
     loop_period: ?u32 = null,
     /// Prompt prefill duration measured by the engine host, in seconds.
     prefill_seconds: ?f64 = null,

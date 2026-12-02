@@ -117,6 +117,35 @@ test "serve loop flags override individual environment defaults" {
     }
 }
 
+test "think escape defaults on for adapters and accepts only 0 or 1 from CLI or environment" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var listed = false;
+    for (server.cli.env) |name| if (std.mem.eql(u8, name, "TF_DS_LOOP_THINK_ESCAPE")) {
+        listed = true;
+        break;
+    };
+    try std.testing.expect(listed);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    try std.testing.expect(!(try server.serve.configuredLoop(.{}, &env, 1)).think_escape);
+    try env.put("TF_DS_LOOP_DIR", "/adapter");
+    try std.testing.expect((try server.serve.configuredLoop(.{}, &env, 4)).think_escape);
+    var usage: server.cli.Usage = .{};
+    const on = try server.cli.parse(arena.allocator(), &.{ "model", "--loop-think-escape", "1" }, &usage);
+    const off = try server.cli.parse(arena.allocator(), &.{ "model", "--loop-think-escape=0" }, &usage);
+    try env.put("TF_DS_LOOP_THINK_ESCAPE", "0");
+    try std.testing.expect(!(try server.serve.configuredLoop(.{}, &env, 4)).think_escape);
+    try std.testing.expect((try server.serve.configuredLoop(on, &env, 4)).think_escape);
+    try env.put("TF_DS_LOOP_THINK_ESCAPE", "1");
+    try std.testing.expect((try server.serve.configuredLoop(.{}, &env, 4)).think_escape);
+    try std.testing.expect(!(try server.serve.configuredLoop(off, &env, 4)).think_escape);
+    try env.put("TF_DS_LOOP_THINK_ESCAPE", "2");
+    try std.testing.expectError(error.BadLoopThinkEscape, server.serve.configuredLoop(.{}, &env, 4));
+    try std.testing.expectError(error.Usage, server.cli.parse(arena.allocator(), &.{ "model", "--loop-think-escape=2" }, &usage));
+}
+
 test "resolved request keys distinguish hidden coda histories and share logits readouts" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

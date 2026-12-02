@@ -22,7 +22,7 @@ pub fn installHangup() void {
 
 pub const Store = struct {
     gpa: Allocator,
-    static: []Key,
+    static: std.ArrayList(Key) = .empty,
     path: ?[]const u8,
     metrics_open: bool,
     mutex: std.Io.Mutex = .init,
@@ -34,10 +34,11 @@ pub const Store = struct {
 
     /// ``keys`` from --api-key, ``environment`` from TENSORFOLD_API_KEY; errors carry Python's message.
     pub fn init(gpa: Allocator, keys: []const []const u8, environment: []const u8, path: ?[]const u8, metrics_open: bool, problem: *[]const u8) !Store {
-        var static: std.ArrayList(Key) = .empty;
+        var store: Store = .{ .gpa = gpa, .path = path, .metrics_open = metrics_open };
+        errdefer store.deinit();
         for (keys, 1..) |key, i| {
             const d = digest(key) orelse return fail(problem, "API keys must be nonempty text without whitespace");
-            try static.append(gpa, .{ .digest = d, .label = try std.fmt.allocPrint(gpa, "cli-{d}", .{i}) });
+            try store.appendStatic(d, "cli", i);
         }
         var it = std.mem.splitScalar(u8, environment, ',');
         var i: usize = 0;
@@ -46,9 +47,8 @@ pub const Store = struct {
             const key = std.mem.trim(u8, raw, " \t\r\n\x0b\x0c");
             if (key.len == 0) continue;
             const d = digest(key) orelse return fail(problem, "API keys must be nonempty text without whitespace");
-            try static.append(gpa, .{ .digest = d, .label = try std.fmt.allocPrint(gpa, "env-{d}", .{i}) });
+            try store.appendStatic(d, "env", i);
         }
-        var store: Store = .{ .gpa = gpa, .static = static.items, .path = path, .metrics_open = metrics_open };
         if (path != null) {
             store.readFile(problem) catch |e| switch (e) {
                 error.Unsafe => {
@@ -62,13 +62,26 @@ pub const Store = struct {
         return store;
     }
 
+    fn appendStatic(s: *Store, hash: [32]u8, source: []const u8, index: usize) !void {
+        try s.static.ensureUnusedCapacity(s.gpa, 1);
+        const label = try std.fmt.allocPrint(s.gpa, "{s}-{d}", .{ source, index });
+        s.static.appendAssumeCapacity(.{ .digest = hash, .label = label });
+    }
+
+    pub fn deinit(s: *Store) void {
+        if (s.file_arena) |*arena| arena.deinit();
+        for (s.static.items) |key| s.gpa.free(key.label);
+        s.static.deinit(s.gpa);
+        s.* = undefined;
+    }
+
     fn fail(problem: *[]const u8, message: []const u8) error{KeyFile} {
         problem.* = message;
         return error.KeyFile;
     }
 
     pub fn enabled(s: *const Store) bool {
-        return s.static.len > 0 or s.path != null;
+        return s.static.items.len > 0 or s.path != null;
     }
 
     /// Reads the key file, replacing the file's keys; Unsafe for an OS error, Invalid with ``problem`` set.
@@ -177,7 +190,7 @@ pub const Store = struct {
         }
         candidates[1] = if (x_api_key) |value| headerDigest(a, value) else emptyDigest();
         var label: ?[]const u8 = null;
-        for ([_][]Key{ s.static, s.file }) |keys| for (keys) |key| {
+        for ([_][]Key{ s.static.items, s.file }) |keys| for (keys) |key| {
             var matched = false;
             for (candidates) |c| matched = std.crypto.timing_safe.eql([32]u8, key.digest, c) or matched;
             if (matched and label == null) label = key.label;
@@ -295,7 +308,16 @@ test "the key file: refused while others can read it, read at 0600, reread after
     try std.testing.expectError(error.KeyFile, Store.init(a, &.{}, "", path, false, &problem));
     try std.testing.expect(std.mem.indexOf(u8, problem, "chmod 600") != null);
     try std.testing.expectEqual(@as(c_int, 0), std.c.fchmodat(posix.AT.FDCWD, path, 0o600, 0));
-    var s = try Store.init(a, &.{}, "", path, false, &problem);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(alloc: Allocator, file: []const u8) !void {
+            var message: []const u8 = "";
+            var store = try Store.init(alloc, &.{"fixture-cli"}, "fixture-env", file, false, &message);
+            defer store.deinit();
+            try std.testing.expect(store.enabled());
+        }
+    }.run, .{path});
+    var s = try Store.init(std.testing.allocator, &.{"fixture-cli"}, "fixture-env", path, false, &problem);
+    defer s.deinit();
     try std.testing.expectEqualStrings("ops", s.match(a, "Bearer sk-one", null).?);
     const seen = meta(-1, path).?;
     try std.testing.expectEqual(@as(u64, 12), seen.size);

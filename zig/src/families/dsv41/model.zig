@@ -1465,11 +1465,11 @@ pub const Model = struct {
     pub fn fillChunkLoop(m: *Model, seq: []const i32, start: usize, n: usize, requested_replay: usize, params: LoopRunParams) !bool {
         const p = try m.checkLoop(params);
         const active = m.eng.recurrent != null and (p.active() or m.eng.recurrent.?.adapter.control);
-        if (active) return m.fillChunkImpl(true, seq, start, n, if (m.loop_state.adapter.is_zero) requested_replay else 0, p);
+        if (active) return m.fillChunkImpl(true, seq, start, n, requested_replay, p);
         return m.fillChunkImpl(false, seq, start, n, requested_replay, .{});
     }
 
-    fn fillChunkImpl(m: *Model, comptime recurrent: bool, seq: []const i32, start: usize, n: usize, replay: usize, params: LoopRunParams) !bool {
+    fn fillChunkImpl(m: *Model, comptime recurrent: bool, seq: []const i32, start: usize, n: usize, absorb_floor: usize, params: LoopRunParams) !bool {
         if (n == 0 or n > chunk_rows or seq.len != start + n) return error.BadChunk;
         const e = &m.eng;
         if (e.tq) |t| if (t.trace) |tr| tr.begin(.prompt); // tfq3.Trace: a new pass
@@ -1517,7 +1517,7 @@ pub const Model = struct {
         const prelude_end = if (recurrent) m.loop_state.rings.first else c.layers;
         for (0..prelude_end) |li| {
             if (li == c.layers / 2 and (!recurrent or m.loop_state.adapter.is_zero)) {
-                if (!try prompt.replayCut(e, ch, &m.view, &shared, li, replay, m.host_pos)) {
+                if (!try prompt.replayCut(e, ch, &m.view, &shared, li, absorb_floor, m.host_pos)) {
                     // encoder-only: no synchronize either (as at the chunk's end below), so the next chunk's host steps
                     // run while this one's last layers do; the profile alone waits
                     if (pt) |t| {
@@ -1526,7 +1526,7 @@ pub const Model = struct {
                     }
                     return false;
                 }
-                floor = replay;
+                floor = absorb_floor;
                 kv_done = li;
             }
             if (e.w.layers[li].engram_wkv != null) {
@@ -1592,10 +1592,14 @@ pub const Model = struct {
         try prompt.head(e, ch);
         if (pt) |t| try t.mark(m.stream, .head);
         if (m.dr) |*dr| {
-            // its taps (the tap layers side by side) into the slot's drafter rings
-            const dw = c.hidden;
-            for (0..c.dspark_taps.slice().len) |j| try e.ops.copyRows(e.s, prompt.tapRows(e, ch, j), dw * 2, dr.at + j * dw * 2, dr.taps_w * 2, dw * 2, ch.n);
-            try dr.absorb(e, ch, &m.dpool.?, m.fill_slot, dr.at, ch.n, ch.start);
+            if (draftTapTail(ch.start, ch.n, absorb_floor, c.window)) |tail| {
+                const row_bytes = c.hidden * 2;
+                for (0..c.dspark_taps.slice().len) |j| {
+                    const src = prompt.tapRows(e, ch, j) + tail.off * row_bytes;
+                    try e.ops.copyRows(e.s, src, row_bytes, dr.at + j * row_bytes, dr.taps_w * 2, row_bytes, tail.keep);
+                }
+                try dr.absorb(e, ch, &m.dpool.?, m.fill_slot, dr.at, tail.keep, tail.lo);
+            }
         }
         // no synchronize: the next chunk's host steps (its first Engram layer's hashing, table reads and decode, ~0.14 s
         // at 2,048 rows) run while this chunk's kernels do; readers of the results (the prompt's logits) synchronize.
@@ -1759,6 +1763,58 @@ pub const Model = struct {
         try dr.pass(&m.eng, &m.ch, pool, tokens, q0, slots, steps, null);
     }
 };
+
+const DraftTapTail = struct { lo: usize, off: usize, keep: usize };
+
+// Recurrent prefill can retain the whole chunk for its target SWA rings. The drafter stages
+// at most one window of taps, starting at an absolute position at or past the requested replay.
+fn draftTapTail(start: usize, rows: usize, absorb_floor: usize, window: usize) ?DraftTapTail {
+    const end = start + rows;
+    const lo = @max(start, absorb_floor, end -| window);
+    if (lo >= end) return null;
+    return .{ .lo = lo, .off = lo - start, .keep = end - lo };
+}
+
+test "DSpark prompt tap tail fits one window for every supported chunk size" {
+    const window = 128;
+    for (1..chunk_rows + 1) |rows| {
+        const keep = @min(rows, window);
+        const off = rows - keep;
+        const expected: DraftTapTail = .{ .lo = off, .off = off, .keep = keep };
+        try std.testing.expectEqual(expected, draftTapTail(0, rows, 0, window).?);
+        try std.testing.expectEqual(expected, draftTapTail(0, rows, off, window).?);
+    }
+}
+
+test "DSpark prompt tap tail matches stock replay across chunk and prefix boundaries" {
+    const window = 128;
+    const Case = struct { total: usize, start: usize, rows: usize, tail: ?DraftTapTail };
+    const cases = [_]Case{
+        .{ .total = 2100, .start = 0, .rows = 2048, .tail = .{ .lo = 1972, .off = 1972, .keep = 76 } },
+        .{ .total = 2100, .start = 2048, .rows = 52, .tail = .{ .lo = 2048, .off = 0, .keep = 52 } },
+        .{ .total = 2176, .start = 0, .rows = 2048, .tail = null },
+        .{ .total = 2176, .start = 2048, .rows = 128, .tail = .{ .lo = 2048, .off = 0, .keep = 128 } },
+        .{ .total = 4096, .start = 0, .rows = 2048, .tail = null },
+        .{ .total = 4096, .start = 2048, .rows = 2048, .tail = .{ .lo = 3968, .off = 1920, .keep = 128 } },
+        // Resume at the 2048-token prefix before the replay floor, then finish the prompt.
+        .{ .total = 4100, .start = 2048, .rows = 2048, .tail = .{ .lo = 3972, .off = 1924, .keep = 124 } },
+        .{ .total = 4100, .start = 4096, .rows = 4, .tail = .{ .lo = 4096, .off = 0, .keep = 4 } },
+    };
+    for (cases) |case| {
+        const replay = case.total -| window;
+        try std.testing.expectEqual(case.tail, draftTapTail(case.start, case.rows, replay, window));
+
+        // replayCut discards the first rows and compacts the surviving rows to offset zero.
+        const first = @max(case.start, replay) - case.start;
+        if (first >= case.rows) {
+            try std.testing.expect(case.tail == null);
+            continue;
+        }
+        const compacted: DraftTapTail = .{ .lo = case.start + first, .off = 0, .keep = case.rows - first };
+        try std.testing.expectEqual(compacted, draftTapTail(case.start + first, case.rows - first, replay, window).?);
+        try std.testing.expectEqual(case.tail.?, DraftTapTail{ .lo = compacted.lo, .off = first + compacted.off, .keep = compacted.keep });
+    }
+}
 
 test "ordinary depth one selects stock and global zero still exercises every requested pass" {
     var m: Model = undefined;

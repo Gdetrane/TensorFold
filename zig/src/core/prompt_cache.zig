@@ -40,7 +40,7 @@ pub const Snapshots = struct {
         /// Whether `saved` still restores for a prompt of `len` tokens (not stale: the family's own rule); null: always.
         /// dsv41 hands Lanes.usable here with its tier (snaps list membership, `stale`, its grid and window).
         /// Lookups pass the rest over before comparing lengths, so a stale long state never shadows a usable one.
-        usable: ?*const fn (ptr: *anyopaque, saved: Saved, len: u32) bool = null,
+        usable: ?*const fn (ptr: *anyopaque, saved: Saved, len: u32, prefix_tag: u64) bool = null,
     };
 };
 
@@ -57,6 +57,7 @@ pub const Snapshots = struct {
 
 /// A durable point the tier holds and found for a prompt (its ids are the store's keyed ids, pictures' keys included).
 pub const Point = struct {
+    prefix_tag: u64 = 0,
     /// The tier's name for the point while it lives (a digest of the point on disk).
     id: u64,
     /// Prompt tokens the state stands after, and the ids it covers (`at` plus the store's lookahead).
@@ -72,6 +73,7 @@ pub const Point = struct {
 /// A durable lookup: the longest point whose ids are a prefix of `key`, `beyond < at <= max_at`, and on `grid` when
 /// set (the native eligibility rule; the store checks the answer again).
 pub const Want = struct {
+    prefix_tag: u64 = 0,
     key: []const u32,
     beyond: u32,
     max_at: u32,
@@ -144,6 +146,7 @@ pub fn mediaKeys(key: []const u32, n: usize, media: []const Media) bool {
 
 /// A kept state the tier writes (enqueued at keep). `saved` stays the family's: the tier reads it until `release`.
 pub const Kept = struct {
+    prefix_tag: u64 = 0,
     saved: Saved,
     /// Its ids (`at` plus lookahead), valid during the call only.
     key: []const u32,
@@ -427,6 +430,7 @@ pub const Rules = struct {
 };
 
 pub const Entry = struct {
+    prefix_tag: u64 = 0,
     tokens: []u32, // the state's tokens and `lookahead` more
     at: u32,
     saved: Saved,
@@ -455,6 +459,7 @@ pub const Probe = struct { memory: ?*Entry = null, durable: ?Point = null };
 
 /// What a keep records beyond the state: its conversation, pictures and lineage (the tier writes them with it).
 pub const KeepInfo = struct {
+    prefix_tag: u64 = 0,
     group: u64 = 0,
     images: bool = false,
     media: []const Media = &.{}, // with pictures: each one's identity and the prompt's model ids (Kept's, for the tier)
@@ -540,7 +545,7 @@ pub const Store = struct {
     /// Room for `bytes` of new storage beside the kept states, the restores in flight and the spare storage: spare that
     /// is in the way trimmed first, then states evicted (never `skip`; `prompt`'s superseded ones first), trimming
     /// again after each since a dropped state's storage may come back spare. False: the budget cannot hold it.
-    fn makeRoom(s: *Store, bytes: u64, skip: ?*Entry, prompt: []const u32) bool {
+    fn makeRoom(s: *Store, bytes: u64, skip: ?*Entry, prompt: []const u32, prefix_tag: u64) bool {
         // never evict for room that evicting everything evictable could not make
         if (s.restoring_bytes + bytes + (if (skip) |e| e.bytes else 0) > s.budget) return false;
         while (true) {
@@ -550,7 +555,7 @@ pub const Store = struct {
                 f(s.family.ptr, s.budget -| s.held -| s.restoring_bytes -| bytes);
                 if (s.spare() < free_) continue;
             };
-            s.remove(s.victimBut(skip, prompt) orelse return false);
+            s.remove(s.victimBut(skip, prompt, prefix_tag) orelse return false);
             s.counts.evicted += 1;
         }
     }
@@ -563,16 +568,20 @@ pub const Store = struct {
     /// Whether a kept state still restores for a prompt of `len` tokens: the family's own rule, then the native one
     /// (both only where set: a family without them keeps the old behaviour).
     fn live(s: *const Store, e: *const Entry, len: usize) bool {
-        if (s.family.vtable.usable) |f| if (!f(s.family.ptr, e.saved, @intCast(@min(len, std.math.maxInt(u32))))) return false;
+        if (s.family.vtable.usable) |f| if (!f(s.family.ptr, e.saved, @intCast(@min(len, std.math.maxInt(u32))), e.prefix_tag)) return false;
         if (s.rules.grid == 0 and s.rules.window == 0) return true;
         return s.rules.eligible(e.at, len);
     }
 
     /// The longest kept state `prompt` resumes exactly: its tokens a prefix of the prompt, at least one row and `tail` left.
     pub fn find(s: *Store, prompt: []const u32, starts: []const u32) ?*Entry {
+        return s.findTagged(prompt, starts, 0);
+    }
+
+    pub fn findTagged(s: *Store, prompt: []const u32, starts: []const u32, prefix_tag: u64) ?*Entry {
         var best: ?*Entry = null;
         for (s.entries.items) |e| {
-            if (e.tokens.len > prompt.len or e.at >= prompt.len or @as(usize, e.at) + s.rules.tail > prompt.len or !s.usable(e.at, starts)) continue;
+            if (e.prefix_tag != prefix_tag or e.tokens.len > prompt.len or e.at >= prompt.len or @as(usize, e.at) + s.rules.tail > prompt.len or !s.usable(e.at, starts)) continue;
             if (best != null and e.at <= best.?.at) continue;
             const n = e.tokens.len;
             if (prompt[n - 1] != e.tokens[n - 1] or !std.mem.eql(u32, prompt[0..n], e.tokens)) continue;
@@ -590,15 +599,19 @@ pub const Store = struct {
     /// `probe` for a prompt with pictures: `images` (it holds some) and each one's identity go to the tier's lookup
     /// (Want.images, Want.media), so a point is found only for the same pictures in the same places.
     pub fn probeMedia(s: *Store, key: []const u32, starts: []const u32, images: bool, media: []const Media) Probe {
-        const m = s.find(key, starts);
+        return s.probeMediaTagged(key, starts, images, media, 0);
+    }
+
+    pub fn probeMediaTagged(s: *Store, key: []const u32, starts: []const u32, images: bool, media: []const Media, prefix_tag: u64) Probe {
+        const m = s.findTagged(key, starts, prefix_tag);
         const t = s.tier orelse return .{ .memory = m };
         const have: u32 = if (m) |e| e.at else 0;
         s.stats.disk_lookups += 1;
         const max_at = s.rules.maxAt(key.len) orelse return .{ .memory = m };
         if (max_at <= have) return .{ .memory = m };
-        const want: Want = .{ .key = key, .beyond = have, .max_at = max_at, .grid = s.rules.grid, .lookahead = s.rules.lookahead, .images = images, .media = media };
+        const want: Want = .{ .prefix_tag = prefix_tag, .key = key, .beyond = have, .max_at = max_at, .grid = s.rules.grid, .lookahead = s.rules.lookahead, .images = images, .media = media };
         const p = t.vtable.lookup(t.ptr, &want) orelse return .{ .memory = m };
-        if (!s.pointFits(p, key, starts, have)) return .{ .memory = m };
+        if (p.prefix_tag != prefix_tag or !s.pointFits(p, key, starts, have)) return .{ .memory = m };
         s.stats.disk_hits += 1;
         return .{ .memory = m, .durable = p };
     }
@@ -639,7 +652,7 @@ pub const Store = struct {
     /// it as restoreBegin does when the budget cannot hold both: a restore that can start always beats the shorter
     /// state. After a refusal `have` may be gone: look it up again (Store.find), never through the old pointer.
     pub fn restoreBeginOver(s: *Store, p: Point, key: []const u32, o: Over) !*Restore {
-        for (s.restoring.items) |r| if (r.point.id == p.id) {
+        for (s.restoring.items) |r| if (r.point.id == p.id and r.point.prefix_tag == p.prefix_tag) {
             s.stats.restores_shared += 1;
             return r;
         };
@@ -652,7 +665,7 @@ pub const Store = struct {
         const bytes = s.pointBytes(p);
         s.refused_for = .none;
         const spare_have = if (o.have) |e| s.restoring_bytes + bytes + e.bytes <= s.budget else false;
-        const made = s.makeRoom(bytes, if (spare_have) o.have else null, key) or (spare_have and s.makeRoom(bytes, null, key));
+        const made = s.makeRoom(bytes, if (spare_have) o.have else null, key, p.prefix_tag) or (spare_have and s.makeRoom(bytes, null, key, p.prefix_tag));
         if (!made) {
             if (!o.again) s.stats.restores_refused += 1;
             // the room failed with nothing spared: only what the restores in flight hold stands in the way
@@ -728,12 +741,12 @@ pub const Store = struct {
         const bytes = if (bytes0 > 0) bytes0 else s.pointBytes(r.point);
         s.restoring_bytes -= r.bytes; // (zeroed: endRestore then releases nothing more)
         r.bytes = 0;
-        for (s.entries.items, 0..) |e, i| if (e.at == r.point.at and std.mem.eql(u32, e.tokens, r.key)) {
+        for (s.entries.items, 0..) |e, i| if (e.prefix_tag == r.point.prefix_tag and e.at == r.point.at and std.mem.eql(u32, e.tokens, r.key)) {
             if (s.live(e, r.key.len)) return s.unadopted(saved); // a usable copy came meanwhile: it wins
             s.remove(i); // the stale twin goes (its storage back to the family), the restore takes its place
             break;
         };
-        if (!s.makeRoom(bytes, null, r.key)) return s.unadopted(saved);
+        if (!s.makeRoom(bytes, null, r.key, r.point.prefix_tag)) return s.unadopted(saved);
         const e = s.gpa.create(Entry) catch return s.unadopted(saved);
         const tokens = s.gpa.dupe(u32, r.key) catch {
             s.gpa.destroy(e);
@@ -751,7 +764,7 @@ pub const Store = struct {
             return s.unadopted(saved);
         };
         s.clock += 1;
-        e.* = .{ .tokens = tokens, .at = r.point.at, .saved = saved, .bytes = bytes, .born = @intCast(r.key.len), .used = s.clock, .last = last, .shared = r.point.shared, .group = r.point.group, .point = r.point.id, .restored = true, .lineage = lin };
+        e.* = .{ .tokens = tokens, .at = r.point.at, .prefix_tag = r.point.prefix_tag, .saved = saved, .bytes = bytes, .born = @intCast(r.key.len), .used = s.clock, .last = last, .shared = r.point.shared, .group = r.point.group, .point = r.point.id, .restored = true, .lineage = lin };
         s.entries.append(s.gpa, e) catch {
             e.point = null; // the point stays the tier's; only the memory copy goes
             s.free(e);
@@ -840,13 +853,19 @@ pub const Store = struct {
         };
         const from = if (ok) e.at else 0;
         s.resumed(e, prompt, ok);
-        s.reserve(prompt, null, l.marks); // restored: the state it resumed may go too (a peer restores before it drops)
+        s.reserve(prompt, null, l.marks, 0); // restored: the state it resumed may go too (a peer restores before it drops)
         return .{ .from = from, .marks = l.marks };
     }
 
     /// begin without the restore, for backends that restore inside their own prompt pass and then call `resumed`.
     pub fn lookup(s: *Store, a: Allocator, prompt: []const u32, history_len: u32, shared: []const u32, starts: []const u32) !Lookup {
-        const e = s.recall(prompt, starts, s.find(prompt, starts));
+        return s.lookupTagged(a, prompt, history_len, shared, starts, 0);
+    }
+
+    pub fn lookupTagged(s: *Store, a: Allocator, prompt: []const u32, history_len: u32, shared: []const u32, starts: []const u32, prefix_tag: u64) !Lookup {
+        const mem = s.findTagged(prompt, starts, prefix_tag);
+        // Legacy learned files have no variant identity. The native spill tier does.
+        const e = if (prefix_tag == 0) s.recall(prompt, starts, mem) else mem;
         if (e == null) s.counts.misses += 1;
         const marks_ = try s.fitting(a, try s.marks(a, prompt, if (e) |x| x.at else 0, history_len, shared, starts, if (e) |x| x.last else &.{}));
         for (shared) |w| { // the shared cuts this pass keeps: their states serve other conversations too
@@ -855,18 +874,18 @@ pub const Store = struct {
             const m = if (s.rules.planned) floorStart(starts, w) else w;
             if (std.mem.indexOfScalar(u32, marks_, m) == null) continue;
             const at = if (s.rules.planned) m else s.rules.floorGrid(w);
-            if (at > 0) s.noteShared(prompt[0 .. at + s.rules.lookahead]);
+            if (at > 0) s.noteShared(prompt[0 .. at + s.rules.lookahead], prefix_tag);
         }
-        s.reserve(prompt, e, marks_);
+        s.reserve(prompt, e, marks_, prefix_tag);
         return .{ .entry = e, .marks = marks_ };
     }
 
     /// Room for every state the pass keeps, made before it: a peer that mirrors the keeps hears of these evictions with the request.
-    fn reserve(s: *Store, prompt: []const u32, from: ?*Entry, marks_: []const u32) void {
+    fn reserve(s: *Store, prompt: []const u32, from: ?*Entry, marks_: []const u32, prefix_tag: u64) void {
         var need: u64 = 0;
         for (marks_) |at| need += s.family.vtable.bytes(s.family.ptr, at);
         while (s.held + s.restoring_bytes + need > s.budget) {
-            const i = s.victimBut(from, prompt) orelse return;
+            const i = s.victimBut(from, prompt, prefix_tag) orelse return;
             s.remove(i);
             s.counts.evicted += 1;
         }
@@ -874,18 +893,22 @@ pub const Store = struct {
 
     /// A kept state a peer could not resume goes, so later prompts do not ask for it again.
     pub fn forget(s: *Store, prompt: []const u32, at: u32) void {
-        for (s.entries.items, 0..) |e, i| if (e.at == at and e.tokens.len <= prompt.len and std.mem.eql(u32, e.tokens, prompt[0..e.tokens.len])) {
+        s.forgetTagged(prompt, at, 0);
+    }
+
+    pub fn forgetTagged(s: *Store, prompt: []const u32, at: u32, prefix_tag: u64) void {
+        for (s.entries.items, 0..) |e, i| if (e.prefix_tag == prefix_tag and e.at == at and e.tokens.len <= prompt.len and std.mem.eql(u32, e.tokens, prompt[0..e.tokens.len])) {
             s.counts.failed += 1;
             return s.remove(i);
         };
     }
 
-    fn sharedKey(tokens: []const u32) u64 {
-        return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(tokens));
+    fn sharedKey(tokens: []const u32, prefix_tag: u64) u64 {
+        return std.hash.Wyhash.hash(prefix_tag, std.mem.sliceAsBytes(tokens));
     }
 
-    fn noteShared(s: *Store, tokens: []const u32) void {
-        const k = sharedKey(tokens);
+    fn noteShared(s: *Store, tokens: []const u32, prefix_tag: u64) void {
+        const k = sharedKey(tokens, prefix_tag);
         if (std.mem.indexOfScalar(u64, s.shared_keys.items, k) != null) return;
         if (s.shared_keys.items.len == SHARED_KEYS) _ = s.shared_keys.orderedRemove(0);
         s.shared_keys.append(s.gpa, k) catch {};
@@ -959,8 +982,12 @@ pub const Store = struct {
         const n = @as(usize, at) + s.rules.lookahead;
         if (at == 0 or n > prompt.len) return false;
         s.clock += 1;
-        const shared = std.mem.indexOfScalar(u64, s.shared_keys.items, sharedKey(prompt[0..n])) != null;
-        for (s.entries.items) |e| if (e.at == at and std.mem.eql(u32, e.tokens, prompt[0..n])) {
+        const shared = std.mem.indexOfScalar(u64, s.shared_keys.items, sharedKey(prompt[0..n], info.prefix_tag)) != null;
+        for (s.entries.items, 0..) |e, i| if (e.prefix_tag == info.prefix_tag and e.at == at and std.mem.eql(u32, e.tokens, prompt[0..n])) {
+            if (s.family.vtable.usable) |usable_fn| if (!usable_fn(s.family.ptr, e.saved, @intCast(prompt.len), info.prefix_tag)) {
+                s.remove(i);
+                break;
+            };
             e.used = s.clock; // the same state again: no copy
             if (shared and !e.shared) if (e.point) |p| if (s.tier) |t| if (t.vtable.share) |f| { // now a shared prefix, on disk too
                 f(t.ptr, p);
@@ -984,7 +1011,7 @@ pub const Store = struct {
                 if (s.family.vtable.trim) |f| f(s.family.ptr, s.budget -| s.held -| s.restoring_bytes -| bytes); // spare that cannot take this state goes before any state
                 if (s.spare() < free_) continue;
             }
-            s.remove(s.victimBut(null, prompt).?); // its storage may come back spare and take this state
+            s.remove(s.victimBut(null, prompt, info.prefix_tag).?); // its storage may come back spare and take this state
             s.counts.evicted += 1;
         }
         if (s.entries.items.len == 0) if (s.family.vtable.trim) |f| f(s.family.ptr, s.budget -| s.restoring_bytes -| bytes);
@@ -1020,7 +1047,7 @@ pub const Store = struct {
             return s.fail(at, error.OutOfMemory);
         };
         const charged = if (s.family.vtable.charged) |f| f(s.family.ptr, saved) else bytes;
-        e.* = .{ .tokens = tokens, .at = at, .saved = saved, .bytes = charged, .born = @intCast(prompt.len), .used = s.clock, .last = last, .shared = shared, .group = info.group, .images = info.images, .lineage = lin };
+        e.* = .{ .tokens = tokens, .prefix_tag = info.prefix_tag, .at = at, .saved = saved, .bytes = charged, .born = @intCast(prompt.len), .used = s.clock, .last = last, .shared = shared, .group = info.group, .images = info.images, .lineage = lin };
         s.entries.append(s.gpa, e) catch {
             s.free(e);
             return s.fail(at, error.OutOfMemory);
@@ -1028,10 +1055,10 @@ pub const Store = struct {
         s.held += charged;
         s.counts.kept += 1;
         if (s.tier) |t| { // write at keep: the tier stages the state's bytes between rounds
-            e.point = t.vtable.keep(t.ptr, &.{ .saved = saved, .key = tokens, .at = at, .bytes = charged, .group = info.group, .shared = shared, .images = info.images, .media = info.media, .raw = info.raw, .parent = info.parent, .fork = info.fork, .lineage = lin });
+            e.point = t.vtable.keep(t.ptr, &.{ .prefix_tag = e.prefix_tag, .saved = saved, .key = tokens, .at = at, .bytes = charged, .group = info.group, .shared = shared, .images = info.images, .media = info.media, .raw = info.raw, .parent = info.parent, .fork = info.fork, .lineage = lin });
             if (e.point != null) s.stats.writes_enqueued += 1;
         }
-        if (shared) s.learn(e, starts);
+        if (shared and e.prefix_tag == 0) s.learn(e, starts);
         if (s.family.vtable.trim) |f| f(s.family.ptr, s.budget -| s.held -| s.restoring_bytes); // spare storage only inside what the budget leaves
         return true;
     }
@@ -1060,7 +1087,7 @@ pub const Store = struct {
         const read = s.family.vtable.read orelse return have;
         const m = im.best(prompt, starts, s.rules.planned, if (have) |x| x.at else 0) orelse return have;
         const bytes = s.family.vtable.bytes(s.family.ptr, m.at);
-        if (!s.makeRoom(bytes, have, prompt)) return have;
+        if (!s.makeRoom(bytes, have, prompt, 0)) return have;
         const e = s.gpa.create(Entry) catch return have;
         e.* = .{ .tokens = &.{}, .at = m.at, .saved = undefined, .bytes = bytes, .born = @intCast(prompt.len), .used = s.clock, .last = &.{}, .shared = true };
         e.tokens = s.gpa.dupe(u32, m.tokens) catch return s.drop(e, have, false);
@@ -1100,13 +1127,13 @@ pub const Store = struct {
     }
 
     /// The entry to free first, never `skip` (a pass's resume): one a later prompt extends (never a shared cut), oldest first; else the oldest.
-    fn victimBut(s: *const Store, skip: ?*Entry, prompt: []const u32) ?usize {
+    fn victimBut(s: *const Store, skip: ?*Entry, prompt: []const u32, prefix_tag: u64) ?usize {
         var best: ?usize = null;
         for (s.entries.items, 0..) |e, i| {
             if (e.shared or e == skip) continue; // a shared cut is evicted only as the least recently used
-            const now = prompt.len > e.born and prompt.len > e.tokens.len and std.mem.eql(u32, prompt[0..e.tokens.len], e.tokens); // this prompt extends it
+            const now = e.prefix_tag == prefix_tag and prompt.len > e.born and prompt.len > e.tokens.len and std.mem.eql(u32, prompt[0..e.tokens.len], e.tokens); // this prompt extends it
             const moved_on = now or for (s.entries.items) |o| {
-                if (o != e and o.born > e.born and o.tokens.len > e.tokens.len and std.mem.eql(u32, o.tokens[0..e.tokens.len], e.tokens)) break true;
+                if (o.prefix_tag == e.prefix_tag and o != e and o.born > e.born and o.tokens.len > e.tokens.len and std.mem.eql(u32, o.tokens[0..e.tokens.len], e.tokens)) break true;
             } else false;
             if (moved_on and (best == null or e.used < s.entries.items[best.?].used)) best = i;
         }
@@ -1127,10 +1154,14 @@ pub const Store = struct {
     /// chat_match reply tokens names it (`matchable`: no pictures and drafted, as the source requires); else a new
     /// conversation. Deterministic in the entries' use order. Off (group 0) unless `groups`.
     pub fn join(s: *Store, prompt: []const u32, hit: ?*const Entry, matchable: bool) Join {
+        return s.joinTagged(prompt, hit, matchable, 0);
+    }
+
+    pub fn joinTagged(s: *Store, prompt: []const u32, hit: ?*const Entry, matchable: bool, prefix_tag: u64) Join {
         if (!s.groups) return .{};
         const source: Join.Source = if (hit) |e| (if (e.shared) .shared else .other) else .nothing;
         if (hit) |e| if (s.ownHit(e, prompt)) return .{ .group = e.group, .source = .other };
-        if (matchable) if (s.continuedChat(prompt)) |c| return .{
+        if (matchable) if (s.continuedChatTagged(prompt, prefix_tag)) |c| return .{
             .group = c.group,
             .continued = true,
             .prior_len = @intCast(c.tokens.len),
@@ -1158,9 +1189,13 @@ pub const Store = struct {
     /// The own kept state whose conversation `prompt` continues (continued_chat): most recently used first; a later
     /// entry wins a tie of use. Shared, restored, pictured and forgotten conversations' states are passed over.
     pub fn continuedChat(s: *const Store, prompt: []const u32) ?*Entry {
+        return s.continuedChatTagged(prompt, 0);
+    }
+
+    fn continuedChatTagged(s: *const Store, prompt: []const u32, prefix_tag: u64) ?*Entry {
         var best: ?*Entry = null;
         for (s.entries.items) |c| {
-            if (c.shared or c.restored or c.images or c.group == 0) continue;
+            if (c.prefix_tag != prefix_tag or c.shared or c.restored or c.images or c.group == 0) continue;
             const root = s.roots.get(c.group) orelse continue;
             const n = @as(usize, root) + chat_match;
             if (c.last.len < n or prompt.len < n or c.last[n - 1] != prompt[n - 1] or !std.mem.eql(u32, c.last[0..n], prompt[0..n])) continue;
@@ -1238,4 +1273,38 @@ fn floorStart(starts: []const u32, at: u32) u32 {
 test {
     _ = @import("prompt_cache_test.zig");
     _ = @import("prompt_cache_tier_test.zig");
+}
+
+test "identical keyed tokens and cuts retain independent prompt states" {
+    const Family = struct {
+        fn bytes(_: *anyopaque, _: u32) u64 {
+            return 1;
+        }
+        fn save(_: *anyopaque, owner: ?*anyopaque, _: u32) !Saved {
+            return owner.?;
+        }
+        fn restore(_: *anyopaque, _: ?*anyopaque, _: Saved) !void {}
+        fn drop(_: *anyopaque, _: Saved) void {}
+    };
+    const tokens = [_]u32{ 1, 2, 3, 4, 5, 6 };
+    var states = [_]u8{ 0, 1, 2, 3, 4 };
+    var store = Store.init(std.testing.allocator, .{ .ptr = &states, .vtable = &.{
+        .bytes = Family.bytes,
+        .save = Family.save,
+        .restore = Family.restore,
+        .drop = Family.drop,
+    } }, .{ .grid = 2, .window = 1 }, states.len);
+    defer store.deinit();
+    const tags = [_]u64{ 0, 2, 3, 4, 0x3e99999a0002 };
+    for (tags, &states) |tag, *state| {
+        try std.testing.expect(store.probeMediaTagged(&tokens, &.{}, false, &.{}, tag).memory == null);
+        try std.testing.expect(store.keepWith(&tokens, 4, state, &.{}, .{ .prefix_tag = tag }));
+    }
+    for (tags, &states) |tag, *state| {
+        const hit = try store.lookupTagged(std.testing.allocator, &tokens, 0, &.{}, &.{}, tag);
+        defer std.testing.allocator.free(hit.marks);
+        try std.testing.expect(hit.entry.?.saved == @as(Saved, state));
+        store.forgetTagged(&tokens, 4, tag);
+    }
+    try std.testing.expectEqual(0, store.entries.items.len);
 }

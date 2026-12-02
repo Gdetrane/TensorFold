@@ -74,21 +74,41 @@ const Job = struct {
     // with the prompt cache (the spill tier on): the state it resumed, the pass's lineage, where it keeps
     store: ?*pcache.Store = null,
     entry: ?*pcache.Entry = null,
+    parent: ?u64 = null,
+    fork: u32 = 0,
     lineage: []pcache.Fork = &.{},
     restored: u32 = 0,
     // the ids the cache keys it by (the prompt; with pictures each one's positions made from its rows' SHA-256, as the
     // server makes them from its payload: recipe 0006) and each picture's identity for the tier
     key: []const u32 = &.{},
     media: []const pcache.Media = &.{},
+
+    // A new chunk checkpoint can evict the resumed entry. Consume it once,
+    // before the first keep, and retain only the durable lineage for later cuts.
+    fn reportReuse(j: *Job) void {
+        const e = j.entry orelse return;
+        const st = j.store.?;
+        j.entry = null;
+        j.stream.reuse.saved = null;
+        const ok = !j.stream.reuse_failed and j.stream.cached == e.at;
+        if (ok) {
+            j.parent = e.point;
+            j.fork = e.at;
+        } else {
+            st.gpa.free(j.lineage);
+            j.lineage = st.passLineage(null) catch &.{};
+        }
+        st.resumed(e, j.key, ok);
+    }
 };
 
 /// The prompt cache's keep at a chunk end the pass reached (Stream.reuse.hook), with the lane host's lineage rule.
 fn keepHook(ptr: *anyopaque, s: *lanes.Stream, at: u32) void {
     const j: *Job = @ptrCast(@alignCast(ptr));
     const st = j.store orelse return;
-    const e = if (s.reuse_failed) null else j.entry;
+    j.reportReuse();
     const pics = j.media.len > 0;
-    _ = st.keepWith(j.key, at, s, &.{}, .{ .lineage = j.lineage, .parent = if (e) |x| x.point else null, .fork = if (e) |x| x.at else 0, .images = pics, .media = j.media, .raw = if (pics) j.req.prompt else &.{} });
+    _ = st.keepWith(j.key, at, s, &.{}, .{ .prefix_tag = s.loop_params.prefixTag(), .lineage = j.lineage, .parent = j.parent, .fork = j.fork, .images = pics, .media = j.media, .raw = if (pics) j.req.prompt else &.{} });
 }
 
 /// The tier's writes drained (bounded), then every memory state forgotten: the next hit comes from disk.
@@ -100,7 +120,7 @@ fn dropMemory(io: std.Io, st: *pcache.Store) void {
     }
     while (st.entries.items.len > 0) {
         const e = st.entries.items[0];
-        st.forget(e.tokens, e.at);
+        st.forgetTagged(e.tokens, e.at, e.prefix_tag);
     }
 }
 
@@ -353,14 +373,14 @@ pub fn main(init: std.process.Init) !u8 {
         while (admitted < reqs.len and core.activeCount() < par) {
             const r = &reqs[admitted];
             const j = &jobs[admitted];
-            j.* = .{ .req = r, .index = admitted, .proposer = try lanes.SuffixLookup.init(gpa, .{ .min_match = 4 }), .stream = undefined, .began = std.Io.Timestamp.now(io, .awake), .store = if (r.loop_depth > 1 or dsv41.lanes.recurrentPrompt(m, .{})) null else store };
+            j.* = .{ .req = r, .index = admitted, .proposer = try lanes.SuffixLookup.init(gpa, .{ .min_match = 4 }), .stream = undefined, .began = std.Io.Timestamp.now(io, .awake), .store = store };
             var reuse: lanes.stream.Reuse = .{};
             const images = try imageRows(a, io, r.images, m.cfg.hidden);
             if (j.store) |st| {
                 try cacheKey(a, r.prompt, images, j);
                 if (r.drop_memory) dropMemory(io, st);
                 // a durable point longer than memory: restored first (the lane host parks the request meanwhile)
-                const pr = st.probeMedia(j.key, &.{}, images.len > 0, j.media);
+                const pr = st.probeMediaTagged(j.key, &.{}, images.len > 0, j.media, r.loopParams().prefixTag());
                 if (pr.durable) |p| if (st.restoreBegin(p, j.key)) |rs| {
                     var got = st.restorePoll(rs, 40 * std.time.ns_per_ms);
                     while (got == .pending) : (got = st.restorePoll(rs, 40 * std.time.ns_per_ms)) {
@@ -369,7 +389,7 @@ pub fn main(init: std.process.Init) !u8 {
                     if (got == .adopted) j.restored = p.at;
                     try w.print("{{\"rank\": 0, \"request\": {d}, \"restore\": \"{s}\", \"at\": {d}}}\n", .{ admitted, @tagName(got), p.at });
                 } else |err| try w.print("{{\"rank\": 0, \"request\": {d}, \"restore_refused\": \"{s}\"}}\n", .{ admitted, @errorName(err) });
-                const look = try st.lookup(a, j.key, @intCast(r.prompt.len), &.{}, &.{});
+                const look = try st.lookupTagged(a, j.key, @intCast(r.prompt.len), &.{}, &.{}, r.loopParams().prefixTag());
                 j.entry = look.entry;
                 j.lineage = try st.passLineage(look.entry);
                 reuse = .{ .saved = if (look.entry) |e| e.saved else null, .at = if (look.entry) |e| e.at else 0, .marks = look.marks, .hook = .{ .ptr = j, .at = keepHook } };
@@ -392,7 +412,7 @@ pub fn main(init: std.process.Init) !u8 {
                 try w.flush();
                 return 1;
             };
-            if (j.store) |st| if (j.entry) |e| st.resumed(e, j.key, !j.stream.reuse_failed);
+            j.reportReuse();
             try w.print("{{\"rank\": 0, \"request\": {d}, \"name\": \"{s}\", \"prompt_tokens\": {d}, \"cached\": {d}, \"restored\": {d}, \"prefill_s\": {d:.2}}}\n", .{ j.index, r.name, r.prompt.len, j.stream.cached, j.restored, seconds(j.began, io) });
             try w.flush();
         }

@@ -279,6 +279,7 @@ pub fn followerIds(seq: []const i32, at: u32, media: []const format.Media, place
 
 /// What a keep stores on a rank.
 pub const KeepArgs = struct {
+    prefix_tag: u64 = 0,
     keyed: []const u32, // [0, at)
     key: Digest, // format.pointKey(keyed[0..at], block tokens, media): the caller's, hashed once
     at: u32,
@@ -470,7 +471,7 @@ pub fn Side(comptime Dev: type) type {
             self.writes.ensureUnusedCapacity(self.gpa, 1) catch return .refused;
             self.copies.ensureUnusedCapacity(self.gpa, 1) catch return .refused;
             const sections = [_]spill.store.SectionSpec{.{ .name = section_name, .len = self.layout.small_bytes }};
-            const r = self.store.keep(.{ .keyed = k.keyed[0..at], .raw = if (k.raw) |x| x[0..at] else null, .media = k.media, .lineage = k.lineage, .origin = k.origin, .shared = k.shared, .group = k.group, .sections = &sections, .source = .{ .id = k.snap, .generation = pin.stamp } });
+            const r = self.store.keep(.{ .prefix_tag = k.prefix_tag, .keyed = k.keyed[0..at], .raw = if (k.raw) |x| x[0..at] else null, .media = k.media, .lineage = k.lineage, .origin = k.origin, .shared = k.shared, .group = k.group, .sections = &sections, .source = .{ .id = k.snap, .generation = pin.stamp } });
             switch (r) {
                 .stored => return .stored,
                 .queued => |q| {
@@ -892,7 +893,7 @@ pub fn keepOrigin(m: rank_wire.Keep) ?format.Origin {
 pub const Dest = struct { saved: *anyopaque, id: u64, base: usize, buf: u64, gen: u64 = 0, size: usize = 0 };
 /// A kept state as the tier needs it. `part`: TF_DS_KV_SHARD, its part (parts.Planner.saltOf: the salt its blocks
 /// are named by; null when unsharded, or when the planner does not hold it: then it is not written).
-pub const SnapInfo = struct { id: u64, base: usize, at: usize, buf: u64, slot: u32, part: ?u8 = null };
+pub const SnapInfo = struct { prefix_tag: u64 = 0, id: u64, base: usize, at: usize, buf: u64, slot: u32, part: ?u8 = null };
 
 /// Rank 0's family side (lanes.zig's Lanes).
 pub const Family = struct {
@@ -903,7 +904,7 @@ pub const Family = struct {
     /// `part`: owner_sharded, the point's recorded part (its owner's codes are there): the destination lies in it.
     reserve: *const fn (ptr: *anyopaque, at: usize, room: usize, part: ?u8) anyerror!Dest,
     /// The restored state is installed on every rank: usable from now (Lanes.usable).
-    install: *const fn (ptr: *anyopaque, saved: *anyopaque) void,
+    install: *const fn (ptr: *anyopaque, saved: *anyopaque, prefix_tag: u64) void,
     /// A restore that did not commit: its state removed and freed.
     discard: *const fn (ptr: *anyopaque, saved: *anyopaque) void,
     info: *const fn (ptr: *anyopaque, saved: *anyopaque) SnapInfo,
@@ -930,7 +931,7 @@ pub fn Leader(comptime Dev: type) type {
         /// `ready_at`: when rank 0's own copies finished (its status polls begin); `asked_at`: its last status ask.
         /// `copied`: the followers' least copied blocks at the last status.
         const Job = struct { rx: *Rx, txn: u64, point: pc.Point, saved: *anyopaque, sent: u32 = 0, ready_at: u64 = 0, asked_at: u64 = 0, copied: u32 = 0 };
-        const PointRef = struct { key: Digest, at: u32, room: u32 = 0, part: ?u32 = null }; // room: the last lookup's prompt length; part: its salt
+        const PointRef = struct { prefix_tag: u64, key: Digest, at: u32, room: u32 = 0, part: ?u32 = null }; // room: the last lookup's prompt length; part: its salt
         const Noted = struct { key: Digest };
 
         gpa: Allocator,
@@ -1201,13 +1202,13 @@ pub fn Leader(comptime Dev: type) type {
                 self.misses += 1;
                 return null;
             };
-            const hit = self.side.store.lookup(.{ .keyed = want.key, .media = asFormat(want.media), .longer_than = want.beyond, .max_at = want.max_at, .grid = want.grid }) orelse {
+            const hit = self.side.store.lookup(.{ .prefix_tag = want.prefix_tag, .keyed = want.key, .media = asFormat(want.media), .longer_than = want.beyond, .max_at = want.max_at, .grid = want.grid }) orelse {
                 self.misses += 1;
                 return null;
             };
             const id = pointId(hit.key);
-            self.points.put(self.gpa, id, .{ .key = hit.key, .at = hit.at, .room = @intCast(@min(want.key.len, std.math.maxInt(u32))), .part = hit.part }) catch return null;
-            return .{ .id = id, .at = hit.at, .tokens = hit.at + want.lookahead, .bytes = 0, .group = hit.group, .shared = hit.shared };
+            self.points.put(self.gpa, id, .{ .prefix_tag = want.prefix_tag, .key = hit.key, .at = hit.at, .room = @intCast(@min(want.key.len, std.math.maxInt(u32))), .part = hit.part }) catch return null;
+            return .{ .prefix_tag = want.prefix_tag, .id = id, .at = hit.at, .tokens = hit.at + want.lookahead, .bytes = 0, .group = hit.group, .shared = hit.shared };
         }
 
         fn keepFn(ptr: *anyopaque, kept: *const pc.Kept) ?u64 {
@@ -1230,7 +1231,7 @@ pub fn Leader(comptime Dev: type) type {
                 };
             }
             const info = self.fam.info(self.fam.ptr, kept.saved);
-            if (info.at != at) return null;
+            if (info.prefix_tag != kept.prefix_tag or info.at != at) return null;
             var forks: std.ArrayList(format.Fork) = .empty;
             defer forks.deinit(self.gpa);
             var lin = self.toLineage(kept.lineage, &forks) catch return null;
@@ -1241,9 +1242,9 @@ pub fn Leader(comptime Dev: type) type {
             if (self.side.layout.owner_layout == .owner_sharded) lin = lin.inPart(info.part orelse return null);
             const origin: ?format.Origin = if (kept.parent) |p| (if (self.points.get(p)) |r| .{ .key = r.key, .at = kept.fork } else null) else null;
             const keyed = kept.key[0..at];
-            const key = format.pointKey(keyed, bt, pics.media);
+            const key = format.pointKeyTagged(keyed, bt, pics.media, info.prefix_tag);
             const raw: ?[]const u32 = if (pics.media.len > 0) kept.raw[0..at] else null;
-            const r = self.side.keepPoint(.{ .keyed = keyed, .key = key, .at = at, .base = info.base, .snap = info.id, .buf = info.buf, .lineage = lin, .origin = origin, .shared = kept.shared, .group = kept.group, .raw = raw, .media = pics.media });
+            const r = self.side.keepPoint(.{ .prefix_tag = info.prefix_tag, .keyed = keyed, .key = key, .at = at, .base = info.base, .snap = info.id, .buf = info.buf, .lineage = lin, .origin = origin, .shared = kept.shared, .group = kept.group, .raw = raw, .media = pics.media });
             if (r == .refused) return null;
             if (pics.media.len > 0) self.pictures_kept += 1;
             const id = pointId(key);
@@ -1251,6 +1252,7 @@ pub fn Leader(comptime Dev: type) type {
             if (!gop.found_existing) gop.value_ptr.room = 0;
             // (a dedup keeps the stored point's part: the same ids kept again from another part are the same key)
             if (!gop.found_existing or r == .queued) gop.value_ptr.part = lin.part;
+            gop.value_ptr.prefix_tag = kept.prefix_tag;
             gop.value_ptr.key = key;
             gop.value_ptr.at = at;
             // the keep for a dedup (.stored) too: a follower whose own store pruned or never wrote the point writes it
@@ -1360,7 +1362,7 @@ pub fn Leader(comptime Dev: type) type {
             // a restore that cannot start
             if (self.jobs.count() >= self.max_restores) return error.TooManyRestores;
             const ref = self.points.get(point.id) orelse return error.UnknownPoint;
-            if (point.at != ref.at or point.at % side.bt != 0) return error.BadPoint;
+            if (point.prefix_tag != ref.prefix_tag or point.at != ref.at or point.at % side.bt != 0) return error.BadPoint;
             const blocks: u32 = point.at / side.bt;
             // owner_sharded: back into the part the point was written from (its owner holds the codes there); the
             // store's own record, never the lookup's alone
@@ -1550,7 +1552,7 @@ pub fn Leader(comptime Dev: type) type {
             const lin = self.fromLineage(done_.lineage) catch &.{};
             _ = self.jobs.remove(id);
             side.rxDrop(rx);
-            self.fam.install(self.fam.ptr, job.saved);
+            self.fam.install(self.fam.ptr, job.saved, done_.prefix_tag);
             const saved = job.saved;
             self.gpa.destroy(job);
             return .{ .ready = .{ .saved = saved, .bytes = 0, .lineage = lin } };
@@ -1567,14 +1569,16 @@ pub fn Leader(comptime Dev: type) type {
 // -- followers ------------------------------------------------------------------------------------------------------
 
 /// A follower's family side (lanes.follow over its kept states).
+pub const TaggedBuffer = struct { ptr: u64, prefix_tag: u64 };
+
 pub const FollowerFamily = struct {
     ptr: *anyopaque,
     /// A device buffer for kept state `id` (a restore's destination; not visible to snap_restore until installed).
     reserve: *const fn (ptr: *anyopaque, id: u64) anyerror!u64,
-    install: *const fn (ptr: *anyopaque, id: u64) anyerror!void,
+    install: *const fn (ptr: *anyopaque, id: u64, prefix_tag: u64) anyerror!void,
     discard: *const fn (ptr: *anyopaque, id: u64) void,
     /// Kept state `id`'s buffer (null: none).
-    buf: *const fn (ptr: *anyopaque, id: u64) ?u64,
+    buf: *const fn (ptr: *anyopaque, id: u64) ?TaggedBuffer,
     /// The ids of a slot's prompt as this rank holds them (Lanes.seqs; pictures' positions negative).
     ids: *const fn (ptr: *anyopaque, slot: u32) []const i32,
 };
@@ -1712,9 +1716,9 @@ pub fn Follower(comptime Dev: type) type {
             // this rank's sequence (pictures' positions negative) with the kept pictures' keyed ids and placeholder
             if (!followerIds(ids, m.at, media, placeholder, self.keyed.items, if (media.len > 0) self.raw.items else null)) return if (media.len > 0) self.skipPictures() else self.skip();
             // the point is rank 0's: this rank's ids must name the same one, or a restore could never agree on it
-            if (!std.mem.eql(u8, &format.pointKey(self.keyed.items, s.bt, media), &m.point)) return self.skip();
+            if (!std.mem.eql(u8, &format.pointKeyTagged(self.keyed.items, s.bt, media, buf.prefix_tag), &m.point)) return self.skip();
             const lin = keepLineage(m, self.forks) catch return self.skip();
-            const r = s.keepPoint(.{ .keyed = self.keyed.items, .key = m.point, .at = m.at, .base = @intCast(m.base), .snap = m.kept, .buf = buf, .lineage = lin, .origin = keepOrigin(m), .shared = m.shared, .group = m.group, .raw = if (media.len > 0) self.raw.items else null, .media = media });
+            const r = s.keepPoint(.{ .prefix_tag = buf.prefix_tag, .keyed = self.keyed.items, .key = m.point, .at = m.at, .base = @intCast(m.base), .snap = m.kept, .buf = buf.ptr, .lineage = lin, .origin = keepOrigin(m), .shared = m.shared, .group = m.group, .raw = if (media.len > 0) self.raw.items else null, .media = media });
             if (r != .refused and media.len > 0) self.pictures_kept += 1; // (as rank 0 counts its own: Leader.keepFn)
         }
 
@@ -1956,7 +1960,7 @@ pub fn Follower(comptime Dev: type) type {
             d.lineage.deinit(self.gpa);
             s.rxDrop(kv.value.rx);
             if (!self.fam_live) return error.SpillNotAttached;
-            try self.fam.install(self.fam.ptr, kv.value.snap);
+            try self.fam.install(self.fam.ptr, kv.value.snap, d.prefix_tag);
         }
 
         pub fn abort(self: *Self, h: Head, m: rank_wire.Abort) !void {

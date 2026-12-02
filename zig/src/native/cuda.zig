@@ -487,8 +487,8 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.O
             // the spill tier (off by default: nothing below runs then)
             if (@hasField(@TypeOf(loaded), "tier")) {
                 const store = &h.cache.?;
+                if (@hasField(@TypeOf(sn), "usable")) h.snap_vt.usable = sn.usable;
                 if (loaded.tier) |t| {
-                    if (@hasField(@TypeOf(sn), "usable")) h.snap_vt.usable = sn.usable;
                     var seed: [4]u8 = undefined;
                     io.random(&seed);
                     store.setTier(t, std.mem.readInt(u32, &seed, .little));

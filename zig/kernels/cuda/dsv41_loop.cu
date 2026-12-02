@@ -77,7 +77,7 @@ __device__ void project(const void *x, const bf16 *anchor, const float *stats,
     const int end = parts == 1 ? k : min(start + 256, k);
     float acc[4] = {};
     for (int j = start + stripe; j < end; j += 8) {
-        float w = a[(g * k + j) * rank + tile * 16 + col];
+        float w = a[j * rank + tile * 16 + col];
         #pragma unroll
         for (int t = 0; t < 4; ++t) {
             int r = r0 + t;
@@ -161,7 +161,16 @@ extern "C" __global__ void tf_dsv41_entry_project(const bf16 *state, const bf16 
 
 extern "C" __global__ void tf_dsv41_lora_project(const void *x, const float *a, float *mid,
         int rows, int k, int x_row, int x_group, int dtype, int parts) {
-    project<false>(x, nullptr, nullptr, a, mid, rows, k, 16, x_row, x_group, dtype, parts);
+    project<false>(x, nullptr, nullptr, a + blockIdx.z * k * 16, mid, rows, k, 16,
+                   x_row, x_group, dtype, parts);
+}
+
+// The shared gate and up projections read the same BF16 activation. Use the
+// grid's Z dimension to select the matrix and its own [row,part,16] scratch.
+extern "C" __global__ void tf_dsv41_shared_project(const bf16 *x, const float *gate_a,
+        const float *up_a, float *mid, int rows, int parts) {
+    project<false>(x, nullptr, nullptr, blockIdx.z ? up_a : gate_a, mid, rows, D, 16,
+                   D, 0, 0, parts);
 }
 
 template<int Rank>
@@ -207,22 +216,35 @@ extern "C" __global__ void tf_dsv41_loop_cd_bf16(const bf16 *final, const bf16 *
 
 // Grouped and ordinary linears share the same epilogue. Trainer BF16 sites
 // add a BF16 delta to a BF16 base; row-parallel partial sums stay FP32.
-extern "C" __global__ void tf_dsv41_lora_add(const float *mid, const float *b, void *y,
-        int n, int y_row, int y_group, int fp32_out, int parts, float scale) {
+__device__ void lora_add(const float *mid, const float *b, void *y, int n,
+                         int y_row, int fp32_out, int parts, float scale) {
     __shared__ float z[16];
-    int r = blockIdx.y, g = blockIdx.z, j = blockIdx.x * blockDim.x + threadIdx.x;
-    reduce_parts(mid, z, g * gridDim.y + r, parts);
+    int r = blockIdx.y, j = blockIdx.x * blockDim.x + threadIdx.x;
+    reduce_parts(mid, z, blockIdx.z * gridDim.y + r, parts);
     if (j >= n) return;
     float delta = 0;
     #pragma unroll
-    for (int l = 0; l < 16; ++l) delta = fmaf(z[l], b[(g * 16 + l) * n + j], delta);
-    int idx = r * y_row + g * y_group + j;
+    for (int l = 0; l < 16; ++l) delta = fmaf(z[l], b[l * n + j], delta);
+    int idx = r * y_row + j;
     if (fp32_out) static_cast<float *>(y)[idx] += scale * delta;
     else {
         bf16 *base = static_cast<bf16 *>(y) + idx;
         *base = __float2bfloat16_rn(__bfloat162float(*base) +
                                     __bfloat162float(__float2bfloat16_rn(scale * delta)));
     }
+}
+
+extern "C" __global__ void tf_dsv41_lora_add(const float *mid, const float *b, void *y,
+        int n, int y_row, int y_group, int fp32_out, int parts, float scale) {
+    int g = blockIdx.z;
+    char *dst = static_cast<char *>(y) + g * y_group * (fp32_out ? sizeof(float) : sizeof(bf16));
+    lora_add(mid, b + g * 16 * n, dst, n, y_row, fp32_out, parts, scale);
+}
+
+extern "C" __global__ void tf_dsv41_shared_add(const float *mid, const float *gate_b,
+        const float *up_b, bf16 *gate_up, int n, int parts, float scale) {
+    bool u = blockIdx.z != 0;
+    lora_add(mid, u ? up_b : gate_b, gate_up + blockIdx.z * n, n, 2 * n, 0, parts, scale);
 }
 
 // Refresh the base wo_b input after adding LoRA to the stored BF16 wo_a output.

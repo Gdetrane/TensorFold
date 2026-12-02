@@ -656,6 +656,7 @@ pub const LaneHost = struct {
             .think_close = r.think_close,
             .think_end = if (r.think_end) |t| t else -1,
             .loop_guard = r.loop_guard,
+            .think_collapse_guard = r.think_collapse_guard,
             .call = if (r.call) |c| .{
                 .opener = c.opener,
                 .think_open = if (c.think_open) |t| t else -1,
@@ -796,7 +797,7 @@ pub const LaneHost = struct {
     fn loneFits(h: *LaneHost, job: *Job) bool {
         const r = job.request;
         const lone = h.lone orelse return false;
-        if ((r.sampling != null and !lone.sampled) or !r.drafts or r.think_budget > 0 or r.loop_guard or r.call != null or r.structure != null) return false;
+        if ((r.sampling != null and !lone.sampled) or !r.drafts or r.think_budget > 0 or r.loop_guard or job.stream.think_collapse_guard or r.call != null or r.structure != null) return false;
         h.lock();
         defer h.unlock();
         return h.admitted.items.len == 1 and h.queued.items.len == 0 and h.cancels.items.len == 0 and h.core.activeCount() == 0 and h.waitingCount() == 0;
@@ -1748,6 +1749,17 @@ test "a lane host serves the core's own tokens, in order, and cancels between ro
     try std.testing.expectEqual(Reason.cancelled, lone.wait());
     try std.testing.expect(target.prefill_count <= 3);
     try std.testing.expectEqual(@as(usize, 0), target.lanes.count());
+
+    // A guarded request needs the lane commit and forced-token queue even as the only request.
+    target.prefill_hook = null;
+    target.cycle_after = 0;
+    target.probe_prompt = prompt.len;
+    var escaped: Box = .{};
+    defer escaped.tokens.deinit(gpa);
+    const guarded: Request = .{ .prompt = &prompt, .max_tokens = 400, .loop_params = .{ .depth = 2 }, .think_collapse_guard = true, .think_close = &.{ 90, 91, 92 }, .think_end = 91, .eos = &.{96} };
+    try e.submit(5, &guarded, .{ .ctx = &escaped, .event = Box.event });
+    try std.testing.expectEqual(Reason.stop, escaped.wait());
+    try std.testing.expectEqualSlices(u32, &.{ 90, 91, 92, 40, 41, 42, 96 }, escaped.tokens.items[320..]);
 }
 
 test "prefill interleave: a decoding stream keeps getting tokens and its cancel lands during another's prompt pass" {

@@ -43,6 +43,9 @@ const Request = struct {
     name: []const u8 = "",
     prompt: []const u32,
     max_tokens: u32,
+    loop_depth: u8 = 1,
+    loop_cd_omega: f32 = 0,
+    loop_cd_ref: lanes.stream.CdRef = .prev,
     seed: ?u64 = null,
     temperature: f64 = 0,
     top_k: u32 = 20,
@@ -50,6 +53,10 @@ const Request = struct {
     expect_sha: ?[]const u8 = null,
     images: []const ImageRows = &.{}, // a vision request: its spans' rows ready (zrec_v3req.py from a recording)
     drop_memory: bool = false, // with the spill tier: its writes drained, then every memory state dropped first
+
+    fn loopParams(r: Request) lanes.stream.LoopRunParams {
+        return .{ .depth = r.loop_depth, .cd_ref = r.loop_cd_ref, .cd_omega = r.loop_cd_omega };
+    }
 };
 
 /// An image span of a request's prompt and its rows: bf16 [tokens, hidden] from row `row` of `rows_file`.
@@ -339,10 +346,10 @@ pub fn main(init: std.process.Init) !u8 {
         while (admitted < reqs.len and core.activeCount() < par) {
             const r = &reqs[admitted];
             const j = &jobs[admitted];
-            j.* = .{ .req = r, .index = admitted, .proposer = try lanes.SuffixLookup.init(gpa, .{ .min_match = 4 }), .stream = undefined, .began = std.Io.Timestamp.now(io, .awake), .store = store };
+            j.* = .{ .req = r, .index = admitted, .proposer = try lanes.SuffixLookup.init(gpa, .{ .min_match = 4 }), .stream = undefined, .began = std.Io.Timestamp.now(io, .awake), .store = if (r.loop_depth > 1 or dsv41.lanes.recurrentPrompt(m, .{})) null else store };
             var reuse: lanes.stream.Reuse = .{};
             const images = try imageRows(a, io, r.images, m.cfg.hidden);
-            if (store) |st| {
+            if (j.store) |st| {
                 try cacheKey(a, r.prompt, images, j);
                 if (r.drop_memory) dropMemory(io, st);
                 // a durable point longer than memory: restored first (the lane host parks the request meanwhile)
@@ -362,6 +369,7 @@ pub fn main(init: std.process.Init) !u8 {
             }
             j.stream = try lanes.Stream.init(gpa, .{
                 .id = r.name,
+                .loop_params = r.loopParams(),
                 .prompt = r.prompt,
                 .images = images,
                 .max_new = r.max_tokens,
@@ -377,7 +385,7 @@ pub fn main(init: std.process.Init) !u8 {
                 try w.flush();
                 return 1;
             };
-            if (store) |st| if (j.entry) |e| st.resumed(e, j.key, !j.stream.reuse_failed);
+            if (j.store) |st| if (j.entry) |e| st.resumed(e, j.key, !j.stream.reuse_failed);
             try w.print("{{\"rank\": 0, \"request\": {d}, \"name\": \"{s}\", \"prompt_tokens\": {d}, \"cached\": {d}, \"restored\": {d}, \"prefill_s\": {d:.2}}}\n", .{ j.index, r.name, r.prompt.len, j.stream.cached, j.restored, seconds(j.began, io) });
             try w.flush();
         }

@@ -154,7 +154,7 @@ fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value) errors.Refused!Plan {
         input.temperature = if (t == .float) t.float else std.fmt.parseFloat(f64, t.int) catch 0;
     };
     const sampling = try json.newObject(cx.a);
-    for ([_][]const u8{ "temperature", "top_p", "top_k", "min_p", "seed", "priority", "draft", "thinking_budget", "ignore_eos", "stop" } ++ grammar.fields) |k| if (body.get(k)) |v| try sampling.put(cx.a, k, v);
+    for ([_][]const u8{ "temperature", "top_p", "top_k", "min_p", "seed", "priority", "draft", "thinking_budget", "ignore_eos", "stop", "chat_template_kwargs" } ++ grammar.fields ++ @import("server.zig").loop_fields) |k| if (body.get(k)) |v| try sampling.put(cx.a, k, v);
     try grammar.refusal(cx, body);
     if (input.tools.len > 0 and try tool_specs.choiceRequiresCall(cx.a, body.get("tool_choice"))) try sampling.put(cx.a, "tool_call_required", .{ .bool = true });
     const thinking = try fields.thinkingFields(cx, body, srv.effort_levels);
@@ -649,4 +649,67 @@ const Run = struct {
 
 fn roleDelta(a: Allocator) Allocator.Error!Value {
     return chat.deltaOf(a, "role", "assistant");
+}
+
+test "OpenAI routes submit the effective loop tuple and refuse invalid controls before streaming" {
+    const harness = @import("late_system_test.zig");
+    const api = @import("engine_api");
+    const Capture = struct {
+        params: ?api.LoopRunParams = null,
+
+        fn submit(ctx: *anyopaque, id: api.Id, request: *const api.Request, sink: api.Sink) api.SubmitError!void {
+            const c: *@This() = @ptrCast(@alignCast(ctx));
+            c.params = request.loop_params;
+            sink.event(sink.ctx, id, &.{ .prefilled = 0 });
+            sink.event(sink.ctx, id, &.{ .tokens = &.{'x'} });
+            sink.event(sink.ctx, id, &.{ .finished = .{ .reason = .stop } });
+        }
+        fn cancel(_: *anyopaque, _: api.Id) void {}
+        fn info(_: *anyopaque) api.Info {
+            return .{ .loop_max_depth = 4 };
+        }
+        fn status(_: *anyopaque, out: *api.Status, _: []u32) void {
+            out.* = .{};
+        }
+        fn memory(_: *anyopaque, _: bool) ?api.Memory {
+            return null;
+        }
+    };
+    var capture: Capture = .{};
+    const engine: api.Engine = .{ .ctx = &capture, .vtable = &.{ .submit = Capture.submit, .cancel = Capture.cancel, .info = Capture.info, .status = Capture.status, .memory = Capture.memory } };
+    var text: harness.DropLate = .{};
+    const gpa = std.testing.allocator;
+    const srv = try Server.init(gpa, std.testing.io, engine, text.text(), .{
+        .served_name = "m",
+        .model_ids = &.{"m"},
+        .loop = try @import("server.zig").LoopConfig.fromEnv("/adapter", null, "3", "0.3", null, 4),
+    }, null);
+    defer srv.deinit();
+    const chat_input = "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]";
+    const C = struct { path: []const u8 = "/v1/chat/completions", fields: []const u8, want: ?api.LoopRunParams };
+    for ([_]C{
+        .{ .fields = chat_input, .want = .{ .depth = 3, .cd_omega = 0.3 } },
+        .{ .fields = chat_input ++ ",\"reasoning_effort\":\"none\"", .want = .{} },
+        .{ .fields = chat_input ++ ",\"chat_template_kwargs\":{\"enable_thinking\":false}", .want = .{} },
+        .{ .fields = chat_input ++ ",\"chat_template_kwargs\":{\"enable_thinking\":false,\"loop_depth\":4,\"loop_cd_omega\":0.8,\"loop_cd_ref\":\"first\"}", .want = .{ .depth = 4, .cd_omega = 0.8, .cd_ref = .first } },
+        .{ .fields = chat_input ++ ",\"loop_depth\":2,\"loop_cd_ref\":\"prev\",\"chat_template_kwargs\":{\"loop_depth\":4,\"loop_cd_ref\":\"first\",\"loop_cd_omega\":0.2}", .want = .{ .depth = 2, .cd_omega = 0.2 } },
+        .{ .path = "/v1/completions", .fields = "\"prompt\":\"hi\"", .want = .{} },
+        .{ .path = "/v1/responses", .fields = "\"input\":\"hi\",\"store\":false,\"loop_depth\":2,\"loop_cd_omega\":0", .want = .{ .depth = 2 } },
+        .{ .fields = chat_input ++ ",\"stream\":true,\"loop_depth\":0", .want = null },
+        .{ .fields = chat_input ++ ",\"stream\":true,\"chat_template_kwargs\":{\"loop_cd_omega\":5}", .want = null },
+    }) |case| {
+        capture.params = null;
+        const body = try std.fmt.allocPrint(gpa, "{{{s}}}", .{case.fields});
+        defer gpa.free(body);
+        const got = try harness.exchange(srv, case.path, body);
+        defer gpa.free(got.body);
+        try std.testing.expectEqual(@as(u16, if (case.want != null) 200 else 400), got.status);
+        try std.testing.expectEqual(case.want, capture.params);
+        if (case.want == null) try std.testing.expect(std.mem.indexOf(u8, got.body, "invalid_request_error") != null);
+    }
+    srv.config.loop = .{};
+    const got = try harness.exchange(srv, "/v1/chat/completions", "{" ++ chat_input ++ ",\"loop_depth\":2}");
+    defer gpa.free(got.body);
+    try std.testing.expectEqual(@as(u16, 400), got.status);
+    try std.testing.expect(std.mem.indexOf(u8, got.body, "loaded loop adapter") != null);
 }

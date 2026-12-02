@@ -65,33 +65,25 @@ extern "C" __global__ void tf_dsv41_loop_norm(const bf16 *anchor, const bf16 *st
 
 // One CTA projects up to four rows onto 16 latent columns. Eight independent
 // K stripes per column coalesce reads of A. Decode also splits K across CTAs.
-template<bool Entry>
-__device__ void project(const void *x, const bf16 *anchor, const float *stats,
-                        const float *a, float *mid, int rows, int k, int rank,
+__device__ void project(const void *x, const float *a, float *mid, int rows, int k,
                         int x_row, int x_group, int dtype, int parts) {
     __shared__ float sums[4][8][16];
     const int col = threadIdx.x % 16, stripe = threadIdx.x / 16;
-    const int tile = blockIdx.x / parts, part = blockIdx.x % parts;
+    const int part = blockIdx.x;
     const int g = blockIdx.z, r0 = blockIdx.y * 4;
     const int start = parts == 1 ? 0 : part * 256;
     const int end = parts == 1 ? k : min(start + 256, k);
     float acc[4] = {};
     for (int j = start + stripe; j < end; j += 8) {
-        float w = a[j * rank + tile * 16 + col];
+        float w = a[j * 16 + col];
         #pragma unroll
         for (int t = 0; t < 4; ++t) {
             int r = r0 + t;
             if (r >= rows) continue;
-            float v;
-            if (Entry) {
-                const bf16 *p = j < D ? static_cast<const bf16 *>(x) : anchor;
-                v = __bfloat162float(p[r * D + j % D]) / stats[3 * r + (j >= D)];
-            } else {
-                int i = r * x_row + g * x_group + j;
-                v = dtype == 0 ? __bfloat162float(static_cast<const bf16 *>(x)[i])
-                  : dtype == 1 ? __half2float(static_cast<const half *>(x)[i])
-                               : static_cast<const float *>(x)[i];
-            }
+            int i = r * x_row + g * x_group + j;
+            float v = dtype == 0 ? __bfloat162float(static_cast<const bf16 *>(x)[i])
+                    : dtype == 1 ? __half2float(static_cast<const half *>(x)[i])
+                                 : static_cast<const float *>(x)[i];
             acc[t] = fmaf(v, w, acc[t]);
         }
     }
@@ -103,7 +95,7 @@ __device__ void project(const void *x, const bf16 *anchor, const float *stats,
         float sum = 0;
         #pragma unroll
         for (int z = 0; z < 8; ++z) sum += sums[stripe][z][col];
-        mid[(((g * rows + r0 + stripe) * parts + part) * rank) + tile * 16 + col] = sum;
+        mid[((g * rows + r0 + stripe) * parts + part) * 16 + col] = sum;
     }
 }
 
@@ -155,22 +147,153 @@ extern "C" __global__ void tf_dsv41_entry_project_tiled(const bf16 *state, const
 }
 
 extern "C" __global__ void tf_dsv41_entry_project(const bf16 *state, const bf16 *anchor,
-        const float *stats, const float *a, float *mid, int rows, int parts) {
-    project<true>(state, anchor, stats, a, mid, rows, 2 * D, ER, 0, 0, 0, parts);
+        const float *stats, const float *a, float *mid) {
+    // Four HC streams of one token share a 256x32 weight panel. Normalize
+    // their input once per panel, retaining the original eight K stripes.
+    constexpr int parts = 2 * D / 256;
+    __shared__ float x[HC][256], sums[HC][8][32];
+    int tid = threadIdx.x, stripe = tid / 32, lane = tid % 32;
+    int part = blockIdx.x, col = blockIdx.y * 32 + lane, row = blockIdx.z * HC;
+    int k = part * 256;
+    bool second = k >= D;
+    const bf16 *src = second ? anchor : state;
+    #pragma unroll
+    for (int h = 0; h < HC; ++h)
+        x[h][tid] = __bfloat162float(src[(row + h) * D + k % D + tid]) / stats[(row + h) * 3 + second];
+    __syncthreads();
+    float acc[HC] = {};
+    #pragma unroll 8
+    for (int j = 0; j < 256; j += 8) {
+        float w = a[(k + j + stripe) * ER + col];
+        #pragma unroll
+        for (int h = 0; h < HC; ++h) acc[h] = fmaf(x[h][j + stripe], w, acc[h]);
+    }
+    #pragma unroll
+    for (int h = 0; h < HC; ++h) sums[h][stripe][lane] = acc[h];
+    __syncthreads();
+    if (stripe < HC) {
+        float z = 0;
+        #pragma unroll
+        for (int s = 0; s < 8; ++s) z += sums[stripe][s][lane];
+        mid[((row + stripe) * parts + part) * ER + col] = z;
+    }
 }
 
 extern "C" __global__ void tf_dsv41_lora_project(const void *x, const float *a, float *mid,
         int rows, int k, int x_row, int x_group, int dtype, int parts) {
-    project<false>(x, nullptr, nullptr, a + blockIdx.z * k * 16, mid, rows, k, 16,
-                   x_row, x_group, dtype, parts);
+    project(x, a + blockIdx.z * k * 16, mid, rows, k, x_row, x_group, dtype, parts);
+}
+
+// Two warps rotate a 256-column BF16 panel (staged as exact FP32 values).
+// The owner matches rot_many's contracted first butterfly. The wo_b
+// refresh matches loop_rotate's separately rounded FP32 products.
+template<bool Owner>
+__device__ void rotate_panel(const float *x, const half *suh, half *out) {
+    int tid = threadIdx.x;
+    if (tid >= 64) return;
+    int lane = tid % 32, k = 4 * tid;
+    float p1 = x[k + 1] * __half2float(suh[k + 1]);
+    float p3 = x[k + 3] * __half2float(suh[k + 3]);
+    float sa = __half2float(suh[k]), sb = __half2float(suh[k + 2]);
+    float a0 = Owner ? fmaf(x[k], sa, p1) : x[k] * sa + p1;
+    float a1 = Owner ? fmaf(x[k], sa, -p1) : x[k] * sa - p1;
+    float b0 = Owner ? fmaf(x[k + 2], sb, p3) : x[k + 2] * sb + p3;
+    float b1 = Owner ? fmaf(x[k + 2], sb, -p3) : x[k + 2] * sb - p3;
+    float v[4] = {a0 + b0, a1 + b1, a0 - b0, a1 - b1};
+    #pragma unroll
+    for (int step = 1; step < 32; step *= 2) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float peer = __shfl_xor_sync(0xffffffff, v[j], step);
+            v[j] = lane & step ? peer - v[j] : v[j] + peer;
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) out[k + j] = __float2half_rn(v[j] * 0.08838834764831845f);
+}
+
+// Each CTA stages a 256-column K panel for one or four BF16 rows.
+// The two half-warps per warp compute adjacent K stripes in Wave 1 order.
+// For paired inputs their second matrix uses the same activation register.
+template<int Rows, bool Paired, bool Owner>
+__device__ void decode_tile(const bf16 *x, const float *a, const float *a2, float *mid,
+                            int rows, int xs, int xg, const half *suh, half *xh) {
+    constexpr int width = 256;
+    constexpr int sites = Paired ? 2 : 1;
+    __shared__ float xt[Rows][width], sums[sites][Rows][8][16];
+    int tid = threadIdx.x, stripe = tid / 16, col = tid % 16;
+    int r = blockIdx.y * Rows, g = blockIdx.z, part = blockIdx.x, parts = gridDim.x;
+    int k0 = part * width;
+    const bf16 *src = x + r * xs + g * xg + k0;
+    #pragma unroll
+    for (int t = 0; t < Rows; ++t) {
+        bool valid = Rows == 1 || r + t < rows;
+        xt[t][tid] = valid ? __bfloat162float(src[t * xs + tid]) : 0.f;
+        xt[t][tid + 128] = valid ? __bfloat162float(src[t * xs + tid + 128]) : 0.f;
+    }
+    __syncthreads();
+    int wi = ((g * parts + part) * width + stripe) * 16 + col;
+    float v[Rows] = {}, v2[Rows] = {};
+    #pragma unroll 8
+    for (int j = 0; j < width; j += 8) {
+        float w = a[wi + j * 16], w2 = Paired ? a2[wi + j * 16] : 0.f;
+        #pragma unroll
+        for (int t = 0; t < Rows; ++t) {
+            float xv = xt[t][j + stripe];
+            v[t] = fmaf(xv, w, v[t]);
+            if (Paired) v2[t] = fmaf(xv, w2, v2[t]);
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < Rows; ++t) {
+        sums[0][t][stripe][col] = v[t];
+        if (Paired) sums[1][t][stripe][col] = v2[t];
+    }
+    __syncthreads();
+    int t = stripe % Rows, site = stripe / Rows;
+    if (site < sites && r + t < rows) {
+        float z = 0;
+        #pragma unroll
+        for (int s = 0; s < 8; ++s) z += sums[site][t][s][col];
+        mid[(((g + site) * rows + r + t) * parts + part) * 16 + col] = z;
+    }
+    // The owner received exact BF16 rows. Two warps rotate the same staged
+    // panel into EXL3's [group,row,K] layout, one FWHT tile per warp.
+    if (Owner) {
+        #pragma unroll
+        for (int i = 0; i < Rows; ++i) {
+            if (r + i < rows) rotate_panel<true>(xt[i], suh + g * xg + k0, xh + (g * rows + r + i) * xg + k0);
+        }
+    }
+}
+
+template<bool Paired, bool Owner = false>
+__device__ void decode_project(const bf16 *x, const float *a, const float *a2, float *mid,
+                               int rows, int xs, int xg, const half *suh = nullptr, half *xh = nullptr) {
+    if (gridDim.y == rows) decode_tile<1, Paired, Owner>(x, a, a2, mid, rows, xs, xg, suh, xh);
+    else decode_tile<4, Paired, Owner>(x, a, a2, mid, rows, xs, xg, suh, xh);
+}
+
+extern "C" __global__ void tf_dsv41_decode_project(const bf16 *x, const float *a, float *mid,
+        int rows, int xs, int xg) {
+    decode_project<false>(x, a, nullptr, mid, rows, xs, xg);
+}
+
+extern "C" __global__ void tf_dsv41_qkv_project(const bf16 *x, const float *qa, const float *kv,
+        float *mid, int rows) {
+    decode_project<true>(x, qa, kv, mid, rows, D, 0);
+}
+
+extern "C" __global__ void tf_dsv41_owner_project(const bf16 *o, const float *a, float *mid,
+        const half *suh, half *xh, int rows) {
+    decode_project<false, true>(o, a, nullptr, mid, rows, 4 * 4096, 4096, suh, xh);
 }
 
 // The shared gate and up projections read the same BF16 activation. Use the
 // grid's Z dimension to select the matrix and its own [row,part,16] scratch.
 extern "C" __global__ void tf_dsv41_shared_project(const bf16 *x, const float *gate_a,
         const float *up_a, float *mid, int rows, int parts) {
-    project<false>(x, nullptr, nullptr, blockIdx.z ? up_a : gate_a, mid, rows, D, 16,
-                   D, 0, 0, parts);
+    project(x, blockIdx.z ? up_a : gate_a, mid, rows, D, D, 0, 0, parts);
 }
 
 template<int Rank>
@@ -184,19 +307,55 @@ __device__ void reduce_parts(const float *mid, float (&z)[Rank], int row, int pa
     __syncthreads();
 }
 
+__device__ HCOutput entry_out(const bf16 *anchor, const bf16 *state, const float *gs,
+                              const float *gm, const float *stats, int row, int j, float delta) {
+    int idx = row * D + j, gate = (row % HC) * D + j;
+    float a = __bfloat162float(anchor[idx]), s = __bfloat162float(state[idx]);
+    float shat = (s / stats[3 * row]) * stats[3 * row + 2];
+    return round_hc((a + tanhf(gs[gate]) * (shat - a)) + gm[gate] * delta);
+}
+
 extern "C" __global__ void tf_dsv41_loop_entry_bf16(const bf16 *anchor, const bf16 *state,
         const float *gs, const float *gm, const float *b, const float *stats,
         const float *mid, HCOutput *out, int parts) {
+    if (blockDim.x == 128) {
+        constexpr int panels = 2 * D / 256;
+        __shared__ float latent[HC][ER];
+        int tid = threadIdx.x, first = blockIdx.y * HC, h = tid / 32;
+        // All lanes reduce a latent column in split-K order. Four warps
+        // then reuse the B panel, one HC row per warp, four outputs per lane.
+        #pragma unroll
+        for (int t = 0; t < HC; ++t) {
+            const float *p = mid + (first + t) * panels * ER + tid;
+            float z = p[0];
+            #pragma unroll 8
+            for (int part = 1; part < panels; ++part) z += p[part * ER];
+            latent[t][tid] = z;
+        }
+        __syncthreads();
+        int row = first + h, j = 128 * blockIdx.x + 4 * (tid % 32);
+        float delta[4] = {};
+        #pragma unroll 8
+        for (int l = 0; l < ER; ++l) {
+            float4 w = *reinterpret_cast<const float4 *>(b + l * D + j);
+            float z = latent[h][l];
+            delta[0] = fmaf(z, w.x, delta[0]);
+            delta[1] = fmaf(z, w.y, delta[1]);
+            delta[2] = fmaf(z, w.z, delta[2]);
+            delta[3] = fmaf(z, w.w, delta[3]);
+        }
+        #pragma unroll
+        for (int t = 0; t < 4; ++t)
+            out[row * D + j + t] = entry_out(anchor, state, gs, gm, stats, row, j + t, delta[t]);
+        return;
+    }
     __shared__ float z[ER];
     int row = blockIdx.y, j = blockIdx.x * blockDim.x + threadIdx.x;
     reduce_parts(mid, z, row, parts);
     if (j >= D) return;
     float delta = 0;
     for (int l = 0; l < ER; ++l) delta = fmaf(z[l], b[l * D + j], delta);
-    int idx = row * D + j, gate = (row % HC) * D + j;
-    float a = __bfloat162float(anchor[idx]), s = __bfloat162float(state[idx]);
-    float shat = (s / stats[3 * row]) * stats[3 * row + 2];
-    out[idx] = round_hc((a + tanhf(gs[gate]) * (shat - a)) + gm[gate] * delta);
+    out[row * D + j] = entry_out(anchor, state, gs, gm, stats, row, j, delta);
 }
 
 extern "C" __global__ void tf_dsv41_loop_cd_bf16(const bf16 *final, const bf16 *ref,
@@ -216,6 +375,17 @@ extern "C" __global__ void tf_dsv41_loop_cd_bf16(const bf16 *final, const bf16 *
 
 // Grouped and ordinary linears share the same epilogue. Trainer BF16 sites
 // add a BF16 delta to a BF16 base; row-parallel partial sums stay FP32.
+__device__ float lora_delta(const float *z, const float *b, int n, int j, float scale) {
+    float delta = 0;
+    #pragma unroll
+    for (int l = 0; l < 16; ++l) delta = fmaf(z[l], b[l * n + j], delta);
+    return scale * delta;
+}
+
+__device__ bf16 corrected(bf16 base, float delta) {
+    return __float2bfloat16_rn(__bfloat162float(base) + __bfloat162float(__float2bfloat16_rn(delta)));
+}
+
 template<bool WriteDelta = false>
 __device__ void lora_add(const float *mid, const float *b, void *y, int n,
                          int y_row, int fp32_out, int parts, float scale) {
@@ -223,16 +393,13 @@ __device__ void lora_add(const float *mid, const float *b, void *y, int n,
     int r = blockIdx.y, j = blockIdx.x * blockDim.x + threadIdx.x;
     reduce_parts(mid, z, blockIdx.z * gridDim.y + r, parts);
     if (j >= n) return;
-    float delta = 0;
-    #pragma unroll
-    for (int l = 0; l < 16; ++l) delta = fmaf(z[l], b[l * n + j], delta);
+    float delta = lora_delta(z, b, n, j, scale);
     int idx = r * y_row + j;
-    if constexpr (WriteDelta) static_cast<bf16 *>(y)[idx] = __float2bfloat16_rn(scale * delta);
-    else if (fp32_out) static_cast<float *>(y)[idx] += scale * delta;
+    if constexpr (WriteDelta) static_cast<bf16 *>(y)[idx] = __float2bfloat16_rn(delta);
+    else if (fp32_out) static_cast<float *>(y)[idx] += delta;
     else {
         bf16 *base = static_cast<bf16 *>(y) + idx;
-        *base = __float2bfloat16_rn(__bfloat162float(*base) +
-                                    __bfloat162float(__float2bfloat16_rn(scale * delta)));
+        *base = corrected(*base, delta);
     }
 }
 
@@ -253,6 +420,77 @@ extern "C" __global__ void tf_dsv41_shared_add(const float *mid, const float *ga
 extern "C" __global__ void tf_dsv41_shared_delta(const float *mid, const float *gate_b,
         const float *up_b, bf16 *delta, int n, int parts, float scale) {
     lora_add<true>(mid, blockIdx.z ? up_b : gate_b, delta + blockIdx.z * n, n, 2 * n, 0, parts, scale);
+}
+
+// Two disjoint destinations. A block covers 128 columns of either wq_a or wkv.
+extern "C" __global__ void tf_dsv41_qkv_add(const float *mid, const float *qb,
+        const float *kvb, bf16 *qa, bf16 *kv, float scale) {
+    constexpr int parts = D / 256;
+    bool key = blockIdx.x >= 1280 / 128;
+    int n = key ? 512 : 1280;
+    int j = (blockIdx.x - (key ? 1280 / 128 : 0)) * 128 + threadIdx.x;
+    __shared__ float z[16];
+    reduce_parts(mid, z, key * gridDim.y + blockIdx.y, parts);
+    bf16 *base = (key ? kv : qa) + blockIdx.y * n + j;
+    *base = corrected(*base, lora_delta(z, key ? kvb : qb, n, j, scale));
+}
+
+// One lane per column; adjacent lanes exchange the rounded corrected q in
+// the rotary tail. All loads precede the in-place store for that pair.
+extern "C" __global__ void tf_dsv41_q_add_rope(const float *mid, const float *b, bf16 *q,
+        const float *cs, const float *sn, const int64_t *pos, float scale) {
+    constexpr int n = 16384, hd = 512, rd = 64;
+    __shared__ float z[16];
+    int r = blockIdx.y, j = blockIdx.x * blockDim.x + threadIdx.x;
+    reduce_parts(mid, z, r, 1280 / 256);
+    bf16 *base = q + r * n + j;
+    bf16 v = corrected(*base, lora_delta(z, b, n, j, scale));
+    if (j % hd >= hd - rd) {
+        float me = __bfloat162float(v), other = __shfl_xor_sync(0xffffffff, me, 1);
+        int64_t phase = pos[r] * (rd / 2) + (j % rd) / 2;
+        float x = (j & 1) ? other : me, y = (j & 1) ? me : other;
+        float rotated = (j & 1) ? fmaf(x, sn[phase], y * cs[phase])
+                                : fmaf(x, cs[phase], -(y * sn[phase]));
+        v = __float2bfloat16_rn(rotated);
+    }
+    *base = v;
+}
+
+// One CTA owns a 256-column K panel of wo_b (two independent FWHT tiles).
+// Its corrected BF16 register feeds both consumers. The standalone wrapper
+// materializes u; the decode chain writes the wo_b A partial in its place.
+extern "C" __global__ void tf_dsv41_wo_add_rotate(const float *mid, const float *b,
+        bf16 *u, const half *suh, half *xb, float scale, const float *next_a, float *next_mid) {
+    constexpr int n = 1024, groups = 4;
+    int r = blockIdx.y, g = blockIdx.z, i = threadIdx.x;
+    int j = blockIdx.x * 256 + i, col = g * n + j, idx = r * groups * n + col;
+    __shared__ float z[16], tile[256], sums[128];
+    reduce_parts(mid, z, g * gridDim.y + r, 4096 / 256);
+    bf16 v = corrected(u[idx], lora_delta(z, b + g * 16 * n, n, j, scale));
+    float raw = __bfloat162float(v);
+    if (!next_mid) u[idx] = v;
+    tile[i] = raw;
+    __syncthreads();
+    rotate_panel<false>(tile, suh + col - i, xb + idx - i);
+    if (next_mid) {
+        int stripe = i / 16, lane = i % 16;
+        int part = col / 256;
+        if (i < 128) {
+            float acc = 0;
+            #pragma unroll 8
+            for (int k = stripe; k < 256; k += 8)
+                acc = fmaf(tile[k], next_a[(part * 256 + k) * 16 + lane], acc);
+            sums[i] = acc;
+        }
+        __syncthreads();
+        if (i < 16) {
+            float sum = 0;
+            #pragma unroll
+            for (int s = 0; s < 8; ++s) sum += sums[s * 16 + i];
+            next_mid[(r * (groups * n / 256) + part) * 16 + i] = sum;
+        }
+    }
+>>>>>>> r28/w2-attn
 }
 
 // Refresh the base wo_b input after adding LoRA to the stored BF16 wo_a output.

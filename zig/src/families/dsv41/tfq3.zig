@@ -31,6 +31,7 @@ const cuda = @import("cuda");
 const dio = @import("core").direct_io;
 const fmt = @import("tfq3_format.zig");
 const cublas = @import("cublas.zig");
+const loop = @import("loop.zig");
 const weights = @import("weights.zig");
 const exl3_experts = @import("exl3_experts.zig");
 
@@ -493,6 +494,51 @@ pub fn dwShapeOk(dims: usize, inter: usize, experts: usize) bool {
     const n = inter / 128;
     return 3 * ((g + 3) / 4) < g and 2 * ((n + 2) / 3) < n;
 }
+
+/// Adapted passes materialize the ordinary BF16 activation before the down projection.
+pub const LoopEpilogue = struct {
+    glu: cuda.Function,
+    add_shared: cuda.Function,
+    inv: cuda.Function,
+
+    pub fn init(module: cuda.Module) !LoopEpilogue {
+        return .{ .glu = try module.function("tf_dsv41_loop_shared_glu"), .add_shared = try module.function("tf_dsv41_loop_add_shared"), .inv = try module.function("tf_tfq3_fwht_y") };
+    }
+
+    pub fn activate(k: LoopEpilogue, s: cuda.Stream, gu: u64, act: u64, rows: usize, inter: usize, limit: f32) !void {
+        var a: cuda.Args = .{};
+        a.add(gu);
+        a.add(act);
+        a.add(u(inter));
+        a.add(limit);
+        try launch(k.glu, s, .{ (inter + 255) / 256, rows }, 256, 0, &a);
+    }
+
+    pub fn combineShared(k: LoopEpilogue, s: cuda.Stream, partial: u64, shared: u64, wts: u64, rows: usize, dims: usize) !void {
+        var a: cuda.Args = .{};
+        a.add(partial);
+        a.add(shared);
+        a.add(wts);
+        a.add(u(dims));
+        a.add(u(routed_slots + 1));
+        try launch(k.add_shared, s, .{ (dims + 255) / 256, rows }, 256, 0, &a);
+    }
+};
+
+pub const SharedLora = struct {
+    ad: *const loop.Adapter,
+    sc: loop.Scratch,
+    layer: *const loop.Layer,
+    ep: LoopEpilogue,
+    x: u64,
+
+    pub fn gateUp(l: SharedLora, s: cuda.Stream, rows: usize, i: usize, gu: u64) !void {
+        try loop.addLoraSharedGateUp(l.ad, l.sc, s, l.layer, u(rows), .{ .ptr = l.x }, .{ .ptr = gu, .stride = u(2 * i) }, .{ .ptr = gu + 2 * i, .stride = u(2 * i) });
+    }
+    pub fn down(l: SharedLora, s: cuda.Stream, rows: usize, act: u64, partial: u64) !void {
+        try loop.addLoraSharedDown(l.ad, l.sc, s, l.layer, u(rows), .{ .ptr = act }, .{ .ptr = partial });
+    }
+};
 
 /// What a TFQ3 engine runs on: the kernels, the codebook, the dispatch rows and a scratch, plus the shared expert's
 /// one-slot views of the chunk's EXL3 scratches.
@@ -988,6 +1034,19 @@ pub fn canUseSharedFast(t: *const Engine, lay: Layer, r: usize) bool {
 
 /// Opt 2 fast dense shared expert (`r >= 128`, reusing `t.sc.xrot` and borrowing `t.sc.ey` BEFORE `routedNoFwht` writes it).
 pub fn sharedTfq3Fast(t: *const Engine, s: cuda.Stream, lay: Layer, r: usize, limit: f32) !void {
+    return sharedDense(false, t, s, lay, r, limit, undefined);
+}
+
+/// Run shared expert 384 while ey still holds temporary dense weight and GEMM buffers.
+/// The six routed slots subsequently reuse ey, consuming the original rotated x.
+pub fn adaptedMoe(t: *const Engine, s: cuda.Stream, lay: Layer, l: SharedLora, x: u64, pick: u64, wts: u64, out: u64, r: usize, limit: f32) !void {
+    try fwhtX(t, s, lay.dims, x, lay.dims, r);
+    try sharedDense(true, t, s, lay, r, limit, l);
+    try routedNoFwht(t, s, lay, pick, r, limit);
+    try combine(t, s, lay.dims, lay.experts, pick, wts, out, r);
+}
+
+fn sharedDense(comptime adapted: bool, t: *const Engine, s: cuda.Stream, lay: Layer, r: usize, limit: f32, l: SharedLora) !void {
     if (!lay.has_fused_shared) return error.Tfq3NoFusedShared;
     const blas = t.blas orelse return error.Tfq3SharedFastUnavailable;
     const dq = t.k.dequant_f16 orelse return error.Tfq3SharedFastUnavailable;
@@ -1016,14 +1075,34 @@ pub fn sharedTfq3Fast(t: *const Engine, s: cuda.Stream, lay: Layer, r: usize, li
     try blas.gemmF16ToF32(t.sc.xrot, w_f16, c_buf, r, d, 2 * i, shared_dequant_alpha);
 
     // 3. Fused inv-FWHT + SwiGLU + fwd-FWHT -> t.sc.act [r, I] fp16
-    a = .{};
-    a.add(c_buf);
-    a.add(t.sc.act);
-    a.add(u(r));
-    a.add(u(i));
-    a.add(limit);
-    a.add(@as(u32, act_mode));
-    try launch(glu_k, s, .{ i / 128, row_blks }, 256, 0, &a);
+    // act has at least six slot planes. The first is rotated FP16, the next
+    // two hold gate/up and the fourth holds the unrotated BF16 activation.
+    const gu = t.sc.act + 2 * r * i;
+    const act = gu + 4 * r * i;
+    if (adapted) {
+        a = .{};
+        a.add(c_buf);
+        a.add(gu);
+        for ([_]usize{ r, 2 * i, 2 * i, i, 0, 1, 0 }) |v| a.add(u(v));
+        try launch(l.ep.inv, s, .{ 2 * i / 128, r }, 32, 0, &a);
+        try l.gateUp(s, r, i, gu);
+        try l.ep.activate(s, gu, act, r, i, limit);
+        a = .{};
+        a.add(act);
+        a.add(t.sc.act);
+        a.add(u(i));
+        a.add(u(i));
+        try launch(t.k.fwht_x, s, .{ i / 128, r }, 32, 0, &a);
+    } else {
+        a = .{};
+        a.add(c_buf);
+        a.add(t.sc.act);
+        a.add(u(r));
+        a.add(u(i));
+        a.add(limit);
+        a.add(@as(u32, act_mode));
+        try launch(glu_k, s, .{ i / 128, row_blks }, 256, 0, &a);
+    }
 
     // 4. Dequant down [D, I] fp16 (64x prescaled)
     a = .{};
@@ -1045,6 +1124,7 @@ pub fn sharedTfq3Fast(t: *const Engine, s: cuda.Stream, lay: Layer, r: usize, li
     a.add(u(r));
     a.add(u(d));
     try launch(dn_k, s, .{ d / 128, row_blks }, 256, 0, &a);
+    if (adapted) try l.down(s, r, act, t.sc.shared);
 }
 
 /// Slot 6 (expert index `lay.experts`) from a 385-expert TFPW layer into `t.sc.shared`, reusing `t.sc.xrot`

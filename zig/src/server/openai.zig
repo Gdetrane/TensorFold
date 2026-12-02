@@ -688,6 +688,11 @@ test "OpenAI routes submit the effective loop tuple and refuse invalid controls 
     const chat_input = "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]";
     const C = struct { path: []const u8 = "/v1/chat/completions", fields: []const u8, want: ?api.LoopRunParams };
     for ([_]C{
+        .{ .fields = chat_input ++ ",\"loop_cd_space\":\"logits\",\"chat_template_kwargs\":{\"loop_cd_margin\":0.125}", .want = .{ .depth = 3, .cd_omega = 0.3, .cd_space = .logits, .cd_margin = 0.125 } },
+        .{ .fields = chat_input ++ ",\"loop_depth\":1,\"loop_cd_space\":\"logits\",\"loop_cd_margin\":0.9", .want = .{} },
+        .{ .fields = chat_input ++ ",\"loop_cd_omega\":0,\"loop_cd_space\":\"logits\",\"loop_cd_margin\":1", .want = .{ .depth = 3 } },
+        .{ .fields = chat_input ++ ",\"loop_cd_space\":\"other\"", .want = null },
+        .{ .path = "/v1/responses", .fields = "\"input\":\"hi\",\"store\":false,\"loop_cd_margin\":1.1", .want = null },
         .{ .fields = chat_input, .want = .{ .depth = 3, .cd_omega = 0.3 } },
         .{ .fields = chat_input ++ ",\"reasoning_effort\":\"none\"", .want = .{} },
         .{ .fields = chat_input ++ ",\"chat_template_kwargs\":{\"enable_thinking\":false}", .want = .{} },

@@ -15,6 +15,8 @@ const prompt = @import("prompt.zig");
 const loop = prompt.loop;
 const LoopIdentity = @import("rank_wire.zig").LoopIdentity;
 pub const LoopRunParams = loop.LoopRunParams;
+// cuBLAS GEAM supports C == A for contiguous, untransposed matrices.
+const Geam = *const fn (cublas.Handle, cublas.Op, cublas.Op, c_int, c_int, *const f32, u64, c_int, *const f32, u64, c_int, u64, c_int) callconv(.c) cublas.Status;
 const engram_lead = @import("engram_lead.zig");
 const prompt2d = @import("prompt2d.zig");
 const router_cuda = @import("router_cuda.zig");
@@ -84,6 +86,7 @@ pub const Options = struct {
     window_rows: usize = prompt_rows.default_window, // a chunk under these rows takes the MoE decode window (TF_DS_PROMPT_WINDOW_ROWS; every rank alike)
     gemm_rows: usize = prompt_rows.default_gemm, // a chunk over these rows takes the prefill GEMM (TF_DS_PROMPT_GEMM_ROWS; every rank alike)
     streams: usize = draft.default_streams, // the pool's streams (--parallel; the four-node lane's 16)
+    loop_round_ms: ?[]const f64 = null,
     round_ms: ?[]const f64 = null, // the lane core's round costs by rows (TF_DS_ROUND_MS; null: the served ROUND_MS)
     vision_bias: ?[]const u8 = null, // gate_bias_vl.safetensors (null: the kit's vision/): the image-span routing bias
 };
@@ -101,6 +104,7 @@ pub const Model = struct {
     window_rows: usize, // Options.window_rows
     gemm_rows: usize, // Options.gemm_rows
     draft_costs: draft.Costs,
+    loop_verify_ms: ?[]const f64,
     pool_cap: usize,
     cache_dir: std.Io.Dir,
     cache_file: std.Io.File,
@@ -127,6 +131,7 @@ pub const Model = struct {
     ch: prompt.Chunk,
     caches: prompt.Caches,
     blas: cublas.Blas,
+    logit_blend: ?Geam,
     rings: []u64, // each layer's window rings, max_streams slots
     ring_view: []u64, // a filling stream's slot of them
     rd: round.Round,
@@ -224,6 +229,7 @@ pub const Model = struct {
         m.window_rows = o.window_rows;
         m.gemm_rows = o.gemm_rows;
         m.draft_costs = try draft.Costs.fromEnv(a, o.round_ms);
+        m.loop_verify_ms = try draft.Costs.loopVerify(a, o.loop_round_ms);
         m.pool_cap = o.pool; // (agree, below, compares it with the other rank's)
         m.fill_slot = 0;
         m.prof = false;
@@ -262,6 +268,7 @@ pub const Model = struct {
         m.loop_buffers = null;
         m.seed_zero_fill = false;
         m.loop_aux = null;
+        m.logit_blend = null;
         const d = ctx.d;
         m.cfg = try Config.read(a, io, o.model_dir);
         const c = &m.cfg;
@@ -748,6 +755,7 @@ pub const Model = struct {
             break;
         };
         if (workspace == 0) workspace = try m.arena.take(2 * state_bytes);
+        if ((c.layers - ad.core_end) * m.eng.ringBytes() > state_bytes) return error.BadLoopLayers;
         m.loop_state = .{
             .adapter = ad,
             .rings = .{ .first = ad.core_start, .end = ad.core_end, .extra = m.extra_rings },
@@ -801,10 +809,12 @@ pub const Model = struct {
     }
 
     fn checkLoop(m: *const Model, p: LoopRunParams) !LoopRunParams {
-        if (p.depth < 1 or p.depth > 4 or !std.math.isFinite(p.cd_omega)) return error.BadLoopParams;
+        if (p.depth < 1 or p.depth > 4 or !std.math.isFinite(p.cd_omega) or p.cd_omega < 0 or p.cd_omega > 1 or !std.math.isFinite(p.cd_margin) or p.cd_margin < 0 or p.cd_margin > 1) return error.BadLoopParams;
         const ad = m.loop_adapter orelse return if (p.active()) error.NoLoopAdapter else .{};
         if (!p.active() and !ad.control) return .{};
-        return p;
+        // Identical passes have identical logits. Bypass arithmetic (including rounding) under ZERO.
+        if (ad.is_zero and p.logitCd()) return .{ .depth = p.depth };
+        return p.canonical();
     }
 
     pub fn close(m: *Model) void {
@@ -1561,6 +1571,7 @@ pub const Model = struct {
             }
             try m.fillLayer(false, li, m.ring_view[li], &shared, taps, floor, kv_done != null and kv_done.? == li);
         }
+        var ref_selection: prompt.Shared = .{};
         if (recurrent) {
             const r = &m.loop_state;
             if (r.adapter.is_zero) try m.seedZeroHistory(params.depth);
@@ -1583,13 +1594,26 @@ pub const Model = struct {
                     }
                 }
                 try prompt.materialize(e, ch);
-                try r.finishPass(e, params, p, ch.n, &ch.h, &ch.h_alt);
+                if (params.logitCd()) {
+                    if (params.referencePass(p)) {
+                        // Only the last row reaches the prompt head. Decode buffers are idle during fill.
+                        const last = ch.n - 1;
+                        const bytes = c.hc * c.hidden * 2;
+                        try prompt.copy(e, ch.h + last * bytes, r.cd_ref, bytes);
+                        try prompt.copy(e, ch.pre + last * c.hc * 4, m.rd.pre, c.hc * 4);
+                        ref_selection = shared;
+                        const width = (shared.kk orelse 0) * 8;
+                        if (width != 0 and m.w.layers[r.rings.end].idx_wq_b == null)
+                            try prompt.copy(e, ch.cidx + last * width, m.rd.cidx, width);
+                    }
+                } else try r.finishPass(e, params, p, ch.n, &ch.h, &ch.h_alt);
             }
             for (r.rings.end..c.layers) |li| {
                 if (r.adapter.is_zero) try m.fillLayer(false, li, m.ring_view[li], &shared, taps, floor, false) else try m.fillLayer(true, li, m.ring_view[li], &shared, taps, floor, false);
             }
         }
         try prompt.head(e, ch);
+        if (recurrent and params.logitCd()) m.promptLogitCd(params, ref_selection, floor) catch |err| return m.readoutError(err);
         if (pt) |t| try t.mark(m.stream, .head);
         if (m.dr) |*dr| {
             if (draftTapTail(ch.start, ch.n, absorb_floor, c.window)) |tail| {
@@ -1611,6 +1635,40 @@ pub const Model = struct {
         return true;
     }
 
+    /// Re-evaluate the prompt head's last position and preserve the original chunk's
+    /// taps, position range and head destination for its callers.
+    fn promptLogitCd(m: *Model, params: LoopRunParams, selection: prompt.Shared, floor: usize) !void {
+        const ch = &m.ch;
+        var omega: [1]f32 = undefined;
+        try m.logitWeights(ch.head_g, params, &omega);
+        if (omega[0] == 0) return;
+        const e = &m.eng;
+        const last = ch.n - 1;
+        const r = &m.loop_state;
+        var row = ch.*;
+        row.start += last;
+        row.n = 1;
+        row.pending = false;
+        row.pool += last * row.pool_ms;
+        row.head_g = m.rd.logits;
+        // Keep the 16-byte alignment required by the one-row Triton specializations.
+        row.pos = m.rd.inputs;
+        try prompt.copy(e, ch.pos + last * 8, row.pos, 8);
+        try prompt.copy(e, r.cd_ref, row.h, e.c.hc * e.c.hidden * 2);
+        try prompt.copy(e, m.rd.pre, row.pre, e.c.hc * 4);
+        var shared = selection;
+        if (m.w.layers[r.rings.end].idx_wq_b == null) {
+            const bytes = (selection.kk orelse 0) * 8;
+            if (bytes != 0) try prompt.copy(e, m.rd.cidx, row.cidx, bytes);
+        }
+        var scratch: [@import("config.zig").max_layers]u64 = undefined;
+        try round.copyCodaRings(e, m.ring_view, 0, &scratch);
+        for (r.rings.end..e.c.layers) |li|
+            try m.fillLayerRows(true, &row, li, scratch[li], &shared, false, floor, false);
+        try prompt.head(e, &row);
+        try m.blendLogits(ch.head_g, row.head_g, omega[0]);
+    }
+
     /// At a bounded replay cut or a stock prefix restore, every zero-gate pass
     /// starts with exactly the physical history visible to the base pass.
     fn seedZeroHistory(m: *Model, depth: u8) !void {
@@ -1625,9 +1683,12 @@ pub const Model = struct {
     }
 
     fn fillLayer(m: *Model, comptime adapted: bool, li: usize, ring: u64, shared: *prompt.Shared, taps: bool, floor: usize, kv_done: bool) !void {
+        return m.fillLayerRows(adapted, &m.ch, li, ring, shared, taps, floor, kv_done);
+    }
+
+    fn fillLayerRows(m: *Model, comptime adapted: bool, ch: *prompt.Chunk, li: usize, ring: u64, shared: *prompt.Shared, taps: bool, floor: usize, kv_done: bool) !void {
         const e = &m.eng;
         const c = e.c;
-        const ch = &m.ch;
         const pt = m.ptimer;
         // a DSpark tap reads the streams after the layer's Engram (_forward_k's order)
         const tap_index = if (taps) std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li)) else null;
@@ -1666,6 +1727,7 @@ pub const Model = struct {
         if (m.prof) try m.stream.synchronize(); // (the GPU idle, so the issue time shows whether the host keeps it fed)
         const t0 = m.now();
         try round.forwardLoop(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.request_cap, null, if (m.graphs) |*g| g else null, p);
+        if (p.logitCd()) m.roundLogitCd(rows, p) catch |err| return m.readoutError(err);
         if (m.prof) {
             m.t_enqueue = m.now() - t0;
             try m.stream.synchronize();
@@ -1698,6 +1760,57 @@ pub const Model = struct {
         }
         try m.stream.synchronize();
         if (m.prof) m.t_absorb = m.now() - t1;
+    }
+
+    fn readoutError(m: *Model, err: anyerror) anyerror {
+        if (m.world == 1) return err;
+        // The peer may already be waiting for the decision or a reference-layer gather.
+        std.log.err("rank {d} logit readout failed ({s}), ending TP pair", .{ m.rank, @errorName(err) });
+        _ = m.comm.abort();
+        return error.CommAborted;
+    }
+
+    fn roundLogitCd(m: *Model, rows: round.Rows, p: LoopRunParams) !void {
+        var weights_buf: [round.max_rows]f32 = undefined;
+        const omegas = weights_buf[0..rows.ids.len];
+        try m.logitWeights(m.rd.logits, p, omegas);
+        for (omegas, 0..) |omega, i| {
+            if (omega == 0) continue;
+            try round.referenceCoda(&m.eng, &m.rd, &m.ch, &m.caches, m.rings, rows, i);
+            try m.blendLogits(m.rd.logits + i * m.vocab * 4, m.ch.head_g, omega);
+        }
+    }
+
+    /// Rank zero chooses all row weights from the gathered, untempered logits. Replicate
+    /// its decision before either rank branches into a Coda containing collectives.
+    fn logitWeights(m: *Model, logits: u64, p: LoopRunParams, out: []f32) !void {
+        @memset(out, p.cd_omega);
+        if (p.cd_margin == 0) return;
+        const e = &m.eng;
+        if (m.rank == 0) {
+            const scores = m.logits[0 .. out.len * m.vocab];
+            try m.readLogits(logits, scores);
+            for (out, 0..) |*w, i| w.* = adaptiveWeight(scores[i * m.vocab ..][0..m.vocab], p.cd_omega, p.cd_margin);
+        }
+        if (m.world == 1) return;
+        try prompt.upload(e, m.amax, out.ptr, out.len * 4);
+        try e.comm.allGather(m.amax, m.rd.hg, out.len, .f32, e.s);
+        if (m.rank != 0) try m.readLogits(m.rd.hg, out);
+    }
+
+    fn readLogits(m: *Model, src: u64, dst: []f32) !void {
+        try m.stream.synchronize();
+        try m.ctx.d.check(m.ctx.d.api.cuMemcpyDtoH_v2(dst.ptr, src, dst.len * 4), "cuMemcpyDtoH");
+    }
+
+    fn blendLogits(m: *Model, final: u64, reference: u64, omega: f32) !void {
+        const geam = m.logit_blend orelse m.blas.lib.lookup(Geam, "cublasSgeam") orelse return error.MissingSymbol;
+        m.logit_blend = geam;
+        const width: c_int = @intCast(m.vocab);
+        const alpha: f32 = 1 + omega;
+        const beta: f32 = -omega;
+        if (geam(m.blas.handle, .n, .n, width, 1, &alpha, final, width, &beta, reference, width, final, width) != 0)
+            return error.CublasFailed;
     }
 
     /// The rounds' GPU clocks (a profile): the forward's start and each stretch's ends, for its gaps.
@@ -1763,6 +1876,122 @@ pub const Model = struct {
         try dr.pass(&m.eng, &m.ch, pool, tokens, q0, slots, steps, null);
     }
 };
+
+/// Full-vocabulary softmax in a max-shifted frame. Tied maxima represent two tokens.
+fn adaptiveWeight(logits: []const f32, omega: f32, threshold: f32) f32 {
+    if (threshold == 0) return omega;
+    var best: f32 = -std.math.inf(f32);
+    var second = best;
+    for (logits) |z| {
+        second = @max(second, @min(best, z));
+        best = @max(best, z);
+    }
+    if (!std.math.isFinite(best)) return 0;
+    if (best == second) return omega;
+    const runner_up = @exp(@as(f64, second) - best);
+    const gap = 1 - runner_up;
+    // Each remaining exponential is at most the runner-up's. This lower bound
+    // can certify a confident row without exponentiating the entire vocabulary.
+    const max_total = 1 + @as(f64, @floatFromInt(logits.len - 1)) * runner_up;
+    if (gap / max_total >= threshold) return 0;
+    var total: f64 = 0;
+    for (logits) |z| total += @exp(@as(f64, z) - best);
+    const margin: f32 = @floatCast(gap / total);
+    return if (margin < threshold) omega * (1 - margin) else 0;
+}
+
+test "Eq 4 uses the full softmax margin, strict cutoff, and unguided logits" {
+    const z = [_]f32{ @log(@as(f32, 4)), @log(@as(f32, 2)), 0, 0 };
+    // Probabilities 4/8 and 2/8, so a cutoff of 1/4 is exactly on the boundary.
+    try std.testing.expectEqual(@as(f32, 0), adaptiveWeight(&z, 0.5, 0.25));
+    const omega = adaptiveWeight(&z, 0.5, 0.3);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.375), omega, 1e-6);
+    try std.testing.expectEqual(@as(f32, 0.5), adaptiveWeight(&z, 0.5, 0));
+    try std.testing.expectEqual(@as(f32, 0.5), adaptiveWeight(&.{ 1000, 1000, 999 }, 0.5, 0.01));
+    try std.testing.expectEqual(@as(f32, 0), adaptiveWeight(&.{ -1000, 1000, 0 }, 0.5, 0.9));
+    var guided = z;
+    const ref = [_]f32{ 0, 3, -1, 1 };
+    const Blas = struct {
+        fn geam(_: cublas.Handle, a: cublas.Op, b: cublas.Op, width: c_int, rows: c_int, alpha: *const f32, final: u64, lda: c_int, beta: *const f32, reference: u64, ldb: c_int, dst: u64, ldc: c_int) callconv(.c) cublas.Status {
+            if (a != .n or b != .n or rows != 1 or width != lda or ldb != ldc or ldc != width or final != dst) return 7;
+            const f: [*]f32 = @ptrFromInt(final);
+            const r: [*]const f32 = @ptrFromInt(reference);
+            for (0..@intCast(width)) |i| f[i] = alpha.* * f[i] + beta.* * r[i];
+            return 0;
+        }
+    };
+    var m: Model = undefined;
+    m.blas.handle = null;
+    m.logit_blend = Blas.geam;
+    m.vocab = z.len;
+    try m.blendLogits(@intFromPtr(&guided), @intFromPtr(&ref), omega);
+    for (z, ref, guided) |f, r, got| try std.testing.expectApproxEqAbs(f + 0.375 * (f - r), got, 1e-6);
+}
+
+test "both TP ranks take rank zero's adaptive row decisions and fixed CD has no decision collective" {
+    const Fake = struct {
+        var calls: usize = 0;
+        var leader: [2]f32 = undefined;
+        fn sync(_: cuda.abi.Stream) callconv(.c) c_int {
+            return 0;
+        }
+        fn download(dst: ?*anyopaque, src: u64, n: usize) callconv(.c) c_int {
+            const out: [*]u8 = @ptrCast(dst.?);
+            const in: [*]const u8 = @ptrFromInt(src);
+            @memcpy(out[0..n], in[0..n]);
+            return 0;
+        }
+        fn upload(dst: u64, src: ?*const anyopaque, n: usize, _: cuda.abi.Stream) callconv(.c) c_int {
+            const out: [*]u8 = @ptrFromInt(dst);
+            const in: [*]const u8 = @ptrCast(src.?);
+            @memcpy(out[0..n], in[0..n]);
+            return 0;
+        }
+        fn gather(send: u64, recv: u64, count: usize, ty: cuda.nccl.DataType, _: cuda.nccl.Comm, _: cuda.abi.Stream) callconv(.c) c_int {
+            std.debug.assert(count == 2 and ty == .f32);
+            const src: [*]const f32 = @ptrFromInt(send);
+            const dst: [*]f32 = @ptrFromInt(recv);
+            if (calls == 0) leader = src[0..2].*;
+            @memcpy(dst[0..2], &leader);
+            calls += 1;
+            return 0;
+        }
+    };
+    Fake.calls = 0;
+    var driver: cuda.Driver = undefined;
+    driver.api.cuMemcpyDtoH_v2 = Fake.download;
+    driver.api.cuMemcpyHtoDAsync_v2 = Fake.upload;
+    driver.api.cuStreamSynchronize = Fake.sync;
+    const ctx: cuda.Context = .{ .d = &driver, .device = 0, .handle = null };
+    var comm: @import("comm.zig").Comm = .{ .lib = undefined, .comm = null, .world = 2, .rank = 0 };
+    comm.lib.api.ncclAllGather = Fake.gather;
+    var m: Model = undefined;
+    m.ctx = &ctx;
+    m.stream = .{ .d = &driver, .handle = null };
+    m.eng.d = &driver;
+    m.eng.s = m.stream;
+    m.eng.comm = &comm;
+    m.world = 2;
+    m.vocab = 3;
+    var host: [6]f32 = undefined;
+    m.logits = &host;
+    var send: [2]f32 = undefined;
+    var recv: [4]f32 = undefined;
+    m.amax = @intFromPtr(&send);
+    m.rd.hg = @intFromPtr(&recv);
+    var p: LoopRunParams = .{ .depth = 2, .cd_space = .logits, .cd_omega = 0.5, .cd_margin = 0.2 };
+    const logits = [_]f32{ 3, 3, 0, -1, 0, 10 };
+    var out: [2]f32 = undefined;
+    for (0..2) |rank| {
+        m.rank = @intCast(rank);
+        try m.logitWeights(if (rank == 0) @intFromPtr(&logits) else 0, p, &out);
+        try std.testing.expectEqualSlices(f32, &.{ 0.5, 0 }, &out);
+    }
+    p.cd_margin = 0;
+    try m.logitWeights(0, p, &out);
+    try std.testing.expectEqualSlices(f32, &.{ 0.5, 0.5 }, &out);
+    try std.testing.expectEqual(@as(usize, 2), Fake.calls);
+}
 
 const DraftTapTail = struct { lo: usize, off: usize, keep: usize };
 

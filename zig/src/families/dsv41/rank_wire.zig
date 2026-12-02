@@ -39,37 +39,64 @@ test "ranks agree on adapter presence, load status and the complete digest" {
 }
 
 /// Suffix of lanes' fill_chunk and verify headers. Fixed byte order, no ABI padding.
-pub const loop_params_bytes = 6;
+const hidden_bytes = 6;
+pub const loop_params_bytes = 11;
 
-pub fn encodeLoopParams(p: loop.LoopRunParams) [loop_params_bytes]u8 {
-    var bytes: [loop_params_bytes]u8 = undefined;
+pub fn encodeLoopParams(p: loop.LoopRunParams, bytes: *[loop_params_bytes]u8) []u8 {
     bytes[0] = p.depth;
     bytes[1] = @backingInt(p.cd_ref);
     std.mem.writeInt(u32, bytes[2..6], @bitCast(p.cd_omega), .little);
+    if (!p.logitCd()) return bytes[0..hidden_bytes];
+    bytes[6] = @backingInt(p.cd_space);
+    std.mem.writeInt(u32, bytes[7..11], @bitCast(p.cd_margin), .little);
     return bytes;
 }
 
 pub fn decodeLoopParams(bytes: []const u8) !loop.LoopRunParams {
-    if (bytes.len != loop_params_bytes or bytes[0] < 1 or bytes[0] > 4 or bytes[1] > 1)
+    if ((bytes.len != hidden_bytes and bytes.len != loop_params_bytes) or bytes[0] < 1 or bytes[0] > 4 or bytes[1] > 1)
         return error.BadLoopParams;
     const omega: f32 = @bitCast(std.mem.readInt(u32, bytes[2..6], .little));
-    if (!std.math.isFinite(omega)) return error.BadLoopParams;
-    return .{ .depth = bytes[0], .cd_ref = @fromBackingInt(@intCast(bytes[1])), .cd_omega = omega };
+    if (!std.math.isFinite(omega) or omega < 0 or omega > 1) return error.BadLoopParams;
+    var p: loop.LoopRunParams = .{ .depth = bytes[0], .cd_ref = @fromBackingInt(@intCast(bytes[1])), .cd_omega = omega };
+    if (bytes.len == loop_params_bytes) {
+        if (bytes[6] != @backingInt(loop.CdSpace.logits) or !p.cdActive()) return error.BadLoopParams;
+        p.cd_space = .logits;
+        p.cd_margin = @bitCast(std.mem.readInt(u32, bytes[7..11], .little));
+        if (!std.math.isFinite(p.cd_margin) or p.cd_margin < 0 or p.cd_margin > 1) return error.BadLoopParams;
+    }
+    return p.canonical();
 }
 
 test "loop header has a stable little-endian wire representation" {
     const p: loop.LoopRunParams = .{ .depth = 3, .cd_ref = .first, .cd_omega = 0.3 };
-    var bytes = encodeLoopParams(p);
-    try std.testing.expectEqualSlices(u8, &.{ 3, 1, 0x9a, 0x99, 0x99, 0x3e }, &bytes);
-    try std.testing.expectEqual(p, try decodeLoopParams(&bytes));
+    var storage: [loop_params_bytes]u8 = undefined;
+    const bytes = encodeLoopParams(p, &storage);
+    try std.testing.expectEqualSlices(u8, &.{ 3, 1, 0x9a, 0x99, 0x99, 0x3e }, bytes);
+    try std.testing.expectEqual(p, try decodeLoopParams(bytes));
     try std.testing.expectError(error.BadLoopParams, decodeLoopParams(bytes[0..5]));
     bytes[0] = 0;
-    try std.testing.expectError(error.BadLoopParams, decodeLoopParams(&bytes));
+    try std.testing.expectError(error.BadLoopParams, decodeLoopParams(bytes));
     bytes[0] = 4;
     bytes[1] = 2;
-    try std.testing.expectError(error.BadLoopParams, decodeLoopParams(&bytes));
+    try std.testing.expectError(error.BadLoopParams, decodeLoopParams(bytes));
     try std.testing.expectError(error.BadLoopParams, decodeLoopParams(&.{ 1, 0, 0, 0, 0x80, 0x7f }));
 }
+test "adaptive wire tuple preserves the cutoff and rejects malformed extensions" {
+    const p: loop.LoopRunParams = .{ .depth = 4, .cd_space = .logits, .cd_ref = .first, .cd_margin = 0.25, .cd_omega = 0.5 };
+    var storage: [loop_params_bytes]u8 = undefined;
+    const bytes = encodeLoopParams(p, &storage);
+    try std.testing.expectEqualSlices(u8, &.{ 4, 1, 0, 0, 0, 0x3f, 1, 0, 0, 0x80, 0x3e }, bytes);
+    try std.testing.expectEqual(p, try decodeLoopParams(bytes));
+    for ([_]usize{ 5, 7, 8, 10 }) |n| try std.testing.expectError(error.BadLoopParams, decodeLoopParams(bytes[0..n]));
+    bytes[6] = 2;
+    try std.testing.expectError(error.BadLoopParams, decodeLoopParams(bytes));
+    bytes[6] = 1;
+    for ([_]f32{ -0.1, 1.01, std.math.nan(f32), std.math.inf(f32) }) |bad| {
+        std.mem.writeInt(u32, bytes[7..][0..4], @bitCast(bad), .little);
+        try std.testing.expectError(error.BadLoopParams, decodeLoopParams(bytes));
+    }
+}
+
 const link = @import("link.zig");
 const fingerprint = @import("fingerprint.zig");
 const parts = @import("parts.zig");
@@ -365,7 +392,7 @@ fn put(w: *W, comptime T: type, v: T) !void {
     switch (@typeInfo(T)) {
         .int => try w.int(WireInt(T), v),
         .bool => try w.int(u8, @intFromBool(v)),
-        .@"enum" => |e| try put(w, e.tag_type, @intFromEnum(v)),
+        .@"enum" => |e| try put(w, e.tag_type, @backingInt(v)),
         .optional => |o| if (v) |x| {
             try w.int(u8, 1);
             try put(w, o.child, x);
@@ -501,7 +528,7 @@ fn putExchange(w: *W, x: *const fingerprint.Exchange) !void {
     try w.int(u16, x.n);
     for (x.entries()) |e| {
         try w.int(u16, e.id);
-        try w.int(u8, @intFromEnum(e.scope));
+        try w.int(u8, @backingInt(e.scope));
         try w.bytes(&e.digest);
     }
 }
@@ -549,7 +576,7 @@ pub fn encode(buf: []u8, head: Head, msg: Msg) ![]u8 {
     var w: W = .{ .buf = buf[0..@min(buf.len, limit)] };
     try w.int(u16, magic);
     try w.int(u16, version);
-    try w.int(u8, @intFromEnum(head.op));
+    try w.int(u8, @backingInt(head.op));
     try w.int(u8, 0);
     try w.int(u16, head.from);
     try w.int(u64, head.epoch);
@@ -1487,7 +1514,7 @@ fn randDigest(rnd: std.Random) Digest {
 fn randEnum(comptime E: type, rnd: std.Random) E {
     const vals = @typeInfo(E).@"enum".field_values;
     const i = rnd.uintLessThan(usize, vals.len);
-    inline for (vals, 0..) |v, j| if (i == j) return @enumFromInt(v);
+    inline for (vals, 0..) |v, j| if (i == j) return @fromBackingInt(@intCast(v));
     unreachable;
 }
 
@@ -1628,7 +1655,7 @@ fn randHead(op: Op, rnd: std.Random) Head {
 const all_ops = blk: {
     const vals = @typeInfo(Op).@"enum".field_values;
     var out: [vals.len]Op = undefined;
-    for (vals, 0..) |v, i| out[i] = @enumFromInt(v);
+    for (vals, 0..) |v, i| out[i] = @fromBackingInt(@intCast(v));
     break :blk out;
 };
 
@@ -1708,7 +1735,7 @@ test "garbled frames never decode to something else, random bytes never crash th
         if (i % 2 == 0 and n >= header_len) {
             std.mem.writeInt(u16, buf[0..2], magic, .little);
             std.mem.writeInt(u16, buf[2..4], version, .little);
-            buf[4] = @intFromEnum(all_ops[rnd.uintLessThan(usize, all_ops.len)]);
+            buf[4] = @backingInt(all_ops[rnd.uintLessThan(usize, all_ops.len)]);
             buf[5] = 0;
         }
         if (decodeInto(buf[0..n], bufs)) |f| {
@@ -2039,7 +2066,7 @@ const Peer = struct {
             };
             if (bytes.len == 0) return; // the test's "done"
             p.frames += 1;
-            const is_has = bytes.len > 4 and bytes[4] == @intFromEnum(Op.has);
+            const is_has = bytes.len > 4 and bytes[4] == @backingInt(Op.has);
             if (is_has) {
                 if (p.hases < p.delays_ms.len and p.delays_ms[p.hases] > 0)
                     std.Io.sleep(testing.io, .fromMilliseconds(p.delays_ms[p.hases]), .awake) catch {};
@@ -2051,12 +2078,12 @@ const Peer = struct {
                 };
                 return;
             }
-            if (p.side.silent and bytes.len > 4 and bytes[4] == @intFromEnum(Op.has)) {
+            if (p.side.silent and bytes.len > 4 and bytes[4] == @backingInt(Op.has)) {
                 // a stuck rank: takes the ask, answers nothing, holds the link open
                 std.Io.sleep(testing.io, .fromMilliseconds(600), .awake) catch {};
                 return;
             }
-            if (p.side.garble and bytes.len > 4 and bytes[4] == @intFromEnum(Op.has)) {
+            if (p.side.garble and bytes.len > 4 and bytes[4] == @backingInt(Op.has)) {
                 l.send("XX garbage") catch {};
                 return;
             }

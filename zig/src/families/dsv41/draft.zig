@@ -711,17 +711,14 @@ pub const r23_round_ms = blk: {
     break :blk ms;
 };
 
-pub fn parseRoundMs(a: std.mem.Allocator, text: []const u8) ![]const f64 {
-    var ms: std.ArrayList(f64) = .empty;
-    defer ms.deinit(a);
-    var it = std.mem.splitScalar(u8, text, ',');
-    while (it.next()) |part| {
-        const v = std.fmt.parseFloat(f64, std.mem.trim(u8, part, " ")) catch return error.BadRoundMs;
-        if (!std.math.isFinite(v) or v <= 0) return error.BadRoundMs;
-        try ms.append(a, v);
-    }
-    return ms.toOwnedSlice(a);
-}
+/// Provisional recurrent costs; replace with measured per-width milliseconds on the target.
+pub const r28_t2_round_ms = blk: {
+    var ms = r23_round_ms;
+    for (&ms) |*v| v.* *= 1.25;
+    break :blk ms;
+};
+
+pub const parseRoundMs = @import("lanes").config.parseRoundMs;
 
 pub const Costs = struct {
     verify: []const f64,
@@ -729,6 +726,24 @@ pub const Costs = struct {
 
     pub fn fromEnv(a: std.mem.Allocator, cli: ?[]const f64) !Costs {
         return resolve(a, cli, env("TF_DS_ROUND_MS"), env("TF_DS_R23_CURVE"), env("TF_DS_DRAFT_MS"));
+    }
+
+    pub fn loopVerify(a: std.mem.Allocator, cli: ?[]const f64) !?[]const f64 {
+        return resolveLoop(a, cli, env("TF_DS_LOOP_ROUND_MS"), env("TF_DS_R23_CURVE"));
+    }
+
+    fn resolveLoop(a: std.mem.Allocator, cli: ?[]const f64, table: ?[]const u8, preset: ?[]const u8) !?[]const f64 {
+        if (cli) |ms| {
+            if (ms.len == 0) return error.BadRoundMs;
+            for (ms) |v| if (!std.math.isFinite(v) or v <= 0) return error.BadRoundMs;
+            return ms;
+        }
+        if (table) |s| return try parseRoundMs(a, s);
+        return if (std.mem.eql(u8, preset orelse "", "1")) &r28_t2_round_ms else null;
+    }
+
+    pub fn forDepth(base: Costs, depth_value: u8, recurrent: ?[]const f64) Costs {
+        return .{ .verify = if (depth_value >= 2) recurrent orelse base.verify else base.verify, .pass_ms = base.pass_ms };
     }
 
     fn env(name: [:0]const u8) ?[]const u8 {
@@ -792,6 +807,21 @@ test "draft depths and pass steps as multi.py takes them" {
 fn notPorted(src: std.builtin.SourceLocation) error{NotPortedYet} {
     std.debug.print("{{\"not_ported\": \"{s}:{d}\"}}\n", .{ src.file, src.line });
     return error.NotPortedYet;
+}
+
+test "depth-one costs stay stock and a measured recurrent curve prices wider drafts" {
+    const a = std.testing.allocator;
+    const base: Costs = .{ .verify = &r23_round_ms, .pass_ms = 2 };
+    const custom = (try Costs.resolveLoop(a, null, "30,31,32", "1")).?;
+    defer a.free(custom);
+    const conf = [_]f32{ 0.85, -0.75 };
+    try std.testing.expectEqual(@as(usize, 1), chooseK(base.forDepth(1, custom), &conf, 2, 1, 5, 16));
+    try std.testing.expectEqual(@as(usize, 2), chooseK(base.forDepth(2, custom), &conf, 2, 1, 5, 16));
+    const estimate = (try Costs.resolveLoop(a, null, null, "1")).?;
+    for (r23_round_ms, estimate) |stock, loop_ms| try std.testing.expectEqual(stock * 1.25, loop_ms);
+    try std.testing.expectEqualSlices(f64, &.{42}, (try Costs.resolveLoop(a, &.{42}, "3,4", "1")).?);
+    try std.testing.expectEqual(null, try Costs.resolveLoop(a, null, null, "0"));
+    for ([_][]const u8{ "", "0", "nan", "2,", "inf" }) |bad| try std.testing.expectError(error.BadRoundMs, Costs.resolveLoop(a, null, bad, null));
 }
 
 test "DSpark verify and pass costs select depth and preserve explicit table precedence" {

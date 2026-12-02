@@ -61,9 +61,9 @@ test "invalid loop controls are OpenAI invalid request errors in either location
     var cx: Cx = .{ .a = arena.allocator() };
     const cfg = try LoopConfig.fromEnv("/adapter", "off", null, null, null, 3);
     for ([_][]const u8{
-        "\"loop_depth\":0",       "\"loop_depth\":4",               "\"loop_depth\":5",        "\"loop_depth\":1.5",     "\"loop_depth\":true",       "\"loop_depth\":null",      "\"loop_depth\":\"2\"",
-        "\"loop_cd_omega\":-0.1", "\"loop_cd_omega\":1.0000000001", "\"loop_cd_omega\":false", "\"loop_cd_omega\":null", "\"loop_cd_omega\":\"0.3\"", "\"loop_cd_ref\":\"last\"", "\"loop_cd_ref\":false",
-        "\"loop_cd_ref\":null",
+        "\"loop_depth\":0",       "\"loop_depth\":4",               "\"loop_depth\":5",            "\"loop_depth\":1.5",      "\"loop_depth\":true",       "\"loop_depth\":null",      "\"loop_depth\":\"2\"",
+        "\"loop_cd_omega\":-0.1", "\"loop_cd_omega\":1.0000000001", "\"loop_cd_omega\":false",     "\"loop_cd_omega\":null",  "\"loop_cd_omega\":\"0.3\"", "\"loop_cd_ref\":\"last\"", "\"loop_cd_ref\":false",
+        "\"loop_cd_ref\":null",   "\"loop_cd_space\":false",        "\"loop_cd_space\":\"other\"", "\"loop_cd_margin\":-0.1", "\"loop_cd_margin\":1.1",    "\"loop_cd_margin\":null",  "\"loop_cd_margin\":\"0.5\"",
     }) |bad| {
         for ([_][]const u8{ "", "\"chat_template_kwargs\":{" }) |prefix| {
             const raw = try std.mem.concat(cx.a, u8, &.{ "{", prefix, bad, if (prefix.len > 0) "}}" else "}" });
@@ -91,8 +91,11 @@ test "serve loop flags override individual environment defaults" {
     try env.put("TF_DS_LOOP_DEPTH", "4");
     try env.put("TF_DS_LOOP_CD_OMEGA", "0.5");
     try env.put("TF_DS_LOOP_CD_REF", "first");
+    try env.put("TF_DS_LOOP_CD_SPACE", "logits");
+    try env.put("TF_DS_LOOP_CD_MARGIN", "0.5");
     var usage: server.cli.Usage = .{};
-    const flags = try server.cli.parse(arena.allocator(), &.{ "model", "--loop-dir=/cli", "--loop-mode", "auto", "--loop-depth", "3", "--loop-cd-omega=0.25", "--loop-cd-ref", "prev" }, &usage);
+    const flags = try server.cli.parse(arena.allocator(), &.{ "model", "--loop-dir=/cli", "--loop-mode", "auto", "--loop-depth", "3", "--loop-cd-omega=0.25", "--loop-cd-ref", "prev", "--loop-cd-space", "hidden", "--loop-cd-margin", "0", "--loop-round-ms", "23,25" }, &usage);
+    try std.testing.expectEqualStrings("23,25", flags.loop_round_ms.?);
     const cfg = try server.serve.configuredLoop(flags, &env, 4);
     try std.testing.expectEqualStrings("/cli", cfg.dir);
     try std.testing.expectEqual(.auto, cfg.mode);
@@ -100,10 +103,16 @@ test "serve loop flags override individual environment defaults" {
     const inherited = try server.serve.configuredLoop(.{}, &env, 4);
     try std.testing.expectEqualStrings("/env", inherited.dir);
     try std.testing.expectEqual(.always, inherited.mode);
-    try std.testing.expectEqual(LoopParams{ .depth = 4, .cd_omega = 0.5, .cd_ref = .first }, inherited.defaults);
+    try std.testing.expectEqual(LoopParams{ .depth = 4, .cd_omega = 0.5, .cd_ref = .first, .cd_space = .logits, .cd_margin = 0.5 }, inherited.defaults);
+    try env.put("TF_DS_LOOP_CD_MARGIN", "inf");
+    try std.testing.expectError(error.BadLoopMargin, server.serve.configuredLoop(.{}, &env, 4));
+    try env.put("TF_DS_LOOP_CD_MARGIN", "0");
+    try env.put("TF_DS_LOOP_CD_SPACE", "wrong");
+    try std.testing.expectError(error.BadLoopSpace, server.serve.configuredLoop(.{}, &env, 4));
+    try env.put("TF_DS_LOOP_CD_SPACE", "hidden");
     const disabled = try server.serve.configuredLoop(.{ .loop_dir = "" }, &env, 1);
     try std.testing.expectEqual(.off, disabled.mode);
-    for ([_][]const u8{ "--loop-depth=5", "--loop-mode=unknown", "--loop-cd-omega=inf", "--loop-cd-ref=last" }) |bad| {
+    for ([_][]const u8{ "--loop-depth=5", "--loop-mode=unknown", "--loop-cd-omega=inf", "--loop-cd-ref=last", "--loop-cd-space=unknown", "--loop-cd-margin=nan", "--loop-cd-margin=1.1", "--loop-round-ms=12,0" }) |bad| {
         try std.testing.expectError(error.Usage, server.cli.parse(arena.allocator(), &.{ "model", bad }, &usage));
     }
 }

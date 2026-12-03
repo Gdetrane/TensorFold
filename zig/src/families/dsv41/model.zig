@@ -1411,7 +1411,7 @@ pub const Model = struct {
     fn loadVisionBias(m: *Model, path: []const u8) !void {
         const core = @import("core");
         var f = try core.safetensors.File.open(m.gpa, m.io, path);
-        defer f.close(m.io);
+        defer f.closeAndEvict(m.io);
         var nb: [64]u8 = undefined;
         for (m.w.layers, 0..) |*lay, i| {
             const t = f.get(try std.fmt.bufPrint(&nb, "layers.{d}.ffn.gate.bias_vl", .{i})) orelse return error.MissingVisionBias;

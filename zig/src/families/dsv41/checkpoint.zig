@@ -39,7 +39,7 @@ pub const Shards = struct {
         var sh: Shards = .{ .gpa = gpa, .files = try gpa.alloc(st.File, paths.items.len) };
         var n: usize = 0;
         errdefer {
-            for (sh.files[0..n]) |*f| f.close(io);
+            for (sh.files[0..n]) |*f| f.closeAndEvict(io);
             gpa.free(sh.files);
             sh.names.deinit(gpa);
         }
@@ -53,7 +53,7 @@ pub const Shards = struct {
     }
 
     pub fn close(sh: *Shards, io: std.Io) void {
-        for (sh.files) |*f| f.close(io);
+        for (sh.files) |*f| f.closeAndEvict(io);
         sh.gpa.free(sh.files);
         sh.names.deinit(sh.gpa);
         sh.* = undefined;

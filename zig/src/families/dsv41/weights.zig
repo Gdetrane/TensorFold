@@ -730,7 +730,10 @@ pub fn loadDense(gpa: std.mem.Allocator, d: *const cuda.Driver, src: Source, c: 
     var pf_chunks: [][2]u64 = &.{};
     defer gpa.free(pf_chunks);
     var pf_on = false;
-    defer if (pf_on) pf.finish();
+    defer {
+        if (pf_on) pf.finish();
+        if (src == .cache) @import("core").page_cache.evictPageCache(src.cache.file.handle);
+    }
     if (src == .cache and Prefetch.on()) {
         const rc = src.cache;
         pf_chunks = try Prefetch.plan(gpa, rc.index, Prefetch.chunk);

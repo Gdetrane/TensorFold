@@ -138,7 +138,13 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
         std.debug.print("tensorfold: invalid loop configuration ({s})\n", .{@errorName(err)});
         return 2;
     };
+    const prediction = @import("prediction.zig").enabled(env(s.environ, "TF_DS_COPY_PREDICTION")) catch {
+        std.debug.print("tensorfold: TF_DS_COPY_PREDICTION expects 0 or 1\n", .{});
+        return 2;
+    };
+    if (prediction) log.line("OpenAI predicted outputs enabled (65536 tokens maximum)", .{});
     const config: server_mod.Config = .{
+        .copy_prediction = prediction,
         .served_name = s.served,
         .model_ids = ids.items,
         .default_max_tokens = args.max_tokens,

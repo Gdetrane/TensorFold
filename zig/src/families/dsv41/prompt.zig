@@ -170,7 +170,10 @@ pub const Recurrent = struct {
     pub fn finishPass(r: *const Recurrent, e: *const Engine, params: loop.LoopRunParams, p: usize, rows: usize, h: *u64, spare: *u64) !void {
         if (!params.cdActive()) return;
         if (p + 1 == params.depth) {
-            try loop.applyLoopCd(r.adapter, e.s, params, @intCast(rows), h.*, r.cd_ref, spare.*);
+            if (r.scratch.copy_exact) {
+                const stride = e.c.hc * e.c.hidden * 2;
+                for (0..rows) |i| try loop.applyLoopCd(r.adapter, e.s, params, 1, h.* + i * stride, r.cd_ref + i * stride, spare.* + i * stride);
+            } else try loop.applyLoopCd(r.adapter, e.s, params, @intCast(rows), h.*, r.cd_ref, spare.*);
             std.mem.swap(u64, h, spare);
         } else if (p == (if (params.cd_ref == .first) @as(usize, 0) else @as(usize, params.depth) - 2)) {
             try copy(e, h.*, r.cd_ref, rows * e.c.hc * e.c.hidden * 2);
@@ -208,6 +211,7 @@ test "re-entry restores the immutable anchor, lag and inherited index selection"
     var r: Recurrent = undefined;
     r.adapter = &ad;
     r.scratch.capacity = 1;
+    r.scratch.copy_exact = false;
     r.anchor = @intFromPtr(&buffers[2]);
     r.cd_ref = @intFromPtr(&buffers[3]);
     r.anchor_pre = @intFromPtr(&saved_pre);
@@ -286,7 +290,10 @@ pub const Engine = struct {
     mhc_dec: ?*const mhc.Kernels = null,
     mhc_pf: ?*const mhc.Kernels = null,
     mhc_defer: bool = false,
+    copy_exact: bool = false,
+    swa_extra: usize = ring_extra,
     round_rows: usize = 16, // a concurrent round's rows at most (TF_DS_ROUND_ROWS; round.max_rows at most)
+    plain_cap: usize = 0, // baseline round capacity for cuBLAS shape selection
     plain_rows: usize = 0, // a mixed pack's plain linear runs over at least these rows (TF_DS_PLAIN_ROWS; model.zig sets it)
     window_rows: usize = prompt_rows.default_window, // a chunk under these rows takes the MoE decode window (TF_DS_PROMPT_WINDOW_ROWS)
     gemm_rows: usize = prompt_rows.default_gemm, // a chunk over these rows takes the prefill GEMM (TF_DS_PROMPT_GEMM_ROWS)
@@ -313,7 +320,7 @@ pub const Engine = struct {
 
     /// A sequence's window ring for one layer: bf16 [window + RING_EXTRA, head_dim].
     pub fn ringBytes(e: *const Engine) usize {
-        return (e.c.window + ring_extra) * e.c.head_dim * 2;
+        return (e.c.window + e.swa_extra) * e.c.head_dim * 2;
     }
 };
 
@@ -507,7 +514,7 @@ pub const Chunk = struct {
         ch.pa = try a.take(cap * d * 4);
         ch.ga = try a.take(e.world * cap * d * 4);
         ch.neg = try a.take(cap * 8);
-        ch.ring_idx = try a.take((c.window + ring_extra) * 8);
+        ch.ring_idx = try a.take((c.window + e.swa_extra) * 8);
         ch.rslot = try a.take(ring_extra * 8);
         ch.pm_ = try a.take(ring_extra * hl * tri_attn.attn_splits * 4);
         ch.pl_ = try a.take(ring_extra * hl * tri_attn.attn_splits * 4);
@@ -616,6 +623,17 @@ pub const Chunk = struct {
                 if (l.plain != 0) max_plain_n = @max(max_plain_n, l.n);
             }
         }
+        if (e.plain_cap != 0) if (e.w.dspark) |ds| {
+            const l = ds.main_proj;
+            if (l.plain != 0) {
+                max_plain_n = @max(max_plain_n, l.n);
+                max_xk = @max(max_xk, l.k);
+            }
+            for (ds.blocks) |lay| if (lay.wkv.plain != 0) {
+                max_plain_n = @max(max_plain_n, lay.wkv.n);
+                max_xk = @max(max_xk, lay.wkv.k);
+            };
+        };
         ch.ws = .{ .xh = try a.take(cap * max_xk * 2), .w = try a.take(max_kn * 2), .h = try a.take(128 * 128 * 2) };
         ch.blas_ws = try a.take(cublas.Blas.workspace_bytes);
         // a plain (mixed pack) linear's fp32 output: its bf16 result, then ops.toF32
@@ -775,7 +793,34 @@ pub fn counterOf(ch: *const Chunk, l: weights.Linear) !u64 {
 /// beside other streams, or under the draft block (TF_DS_PLAIN_ROWS=0 turns the padding off).
 fn plainRows(e: *const Engine, m: usize) usize {
     if (e.plain_rows <= m) return m;
-    return @min(e.plain_rows, e.round_rows);
+    return @min(e.plain_rows, if (e.plain_cap != 0) e.plain_cap else e.round_rows);
+}
+
+fn groupedPlain(e: *const Engine, ch: *const Chunk, l: weights.Linear, x: u64, y: u64, ty: exl3_linear.DType, rows: usize) !void {
+    if (!e.copy_exact) {
+        const mp = plainRows(e, rows);
+        try e.blas.linearBf16(x, l.plain, if (ty == .bf16) y else ch.plain_tmp, mp, l.k, l.n);
+        if (ty != .bf16) try e.ops.toF32(e.s, ch.plain_tmp, y, mp * l.n);
+        return;
+    }
+    const width = plainRows(e, 1);
+    var at: usize = 0;
+    while (at < rows) {
+        const take = @min(width, rows - at);
+        var src = x + at * l.k * 2;
+        const dst = y + at * l.n * @as(usize, if (ty == .bf16) 2 else 4);
+        if (take < width) {
+            try copy(e, src, ch.ws.xh, take * l.k * 2);
+            try fill(e, ch.ws.xh + take * l.k * 2, 0, (width - take) * l.k * 2);
+            src = ch.ws.xh;
+        }
+        const tmp = ty != .bf16 or take < width;
+        try e.blas.linearBf16(src, l.plain, if (tmp) ch.plain_tmp else dst, width, l.k, l.n);
+        if (ty != .bf16) {
+            try e.ops.toF32(e.s, ch.plain_tmp, dst, take * l.n);
+        } else if (tmp) try copy(e, ch.plain_tmp, dst, take * l.n * 2);
+        at += take;
+    }
 }
 
 /// Exl3Group(ls) on m (1..128) rows (linear.py): one rot_many launch rotating every layer's input rows xs[i] (bf16,
@@ -803,18 +848,12 @@ pub fn grouped(e: *const Engine, ch: *const Chunk, m: usize, ls: []const weights
     }
     if (n_calls > 0) {
         try exl3_linear.rotMany(e.lin, e.s, calls[0..n_calls], m, true);
-        try exl3_linear.glinear(e.lin, e.s, calls[0..n_calls], m, ch.gz, true, true);
+        try exl3_linear.glinearRows(e.lin, e.s, calls[0..n_calls], m, ch.gz, true, true, e.copy_exact);
     }
-    const mp = plainRows(e, m);
     for (plain[0..n_plain]) |i| {
         const l = ls[i];
-        if (ldxs[i] != @as(usize, l.k) or ldos[i] != @as(usize, l.n)) return error.UnsupportedPlainLinear;
-        if (types[i] == .bf16) {
-            try e.blas.linearBf16(xs[i], l.plain, outs[i], mp, @as(usize, l.k), @as(usize, l.n));
-        } else {
-            try e.blas.linearBf16(xs[i], l.plain, ch.plain_tmp, mp, @as(usize, l.k), @as(usize, l.n));
-            try e.ops.toF32(e.s, ch.plain_tmp, outs[i], mp * @as(usize, l.n));
-        }
+        if (ldxs[i] != l.k or ldos[i] != l.n) return error.UnsupportedPlainLinear;
+        try groupedPlain(e, ch, l, xs[i], outs[i], types[i], m);
     }
 }
 
@@ -838,16 +877,10 @@ pub fn groupedRotated(e: *const Engine, ch: *const Chunk, m: usize, calls: []exl
         }
     }
     for (exl3[0..n_exl3]) |*c| c.counters = try counterOf(ch, c.layer);
-    if (n_exl3 > 0) try exl3_linear.glinear(e.lin, e.s, exl3[0..n_exl3], m, ch.gz, true, true);
-    const mp = plainRows(e, m);
+    if (n_exl3 > 0) try exl3_linear.glinearRows(e.lin, e.s, exl3[0..n_exl3], m, ch.gz, true, true, e.copy_exact);
     for (plain[0..n_plain]) |c| {
-        if (c.x == 0 or c.xh != 0 or c.ldx != @as(i64, c.layer.k) or c.ldy != @as(i64, c.layer.n)) return error.UnsupportedPlainLinear;
-        if (c.y_dtype == .bf16) {
-            try e.blas.linearBf16(c.x, c.layer.plain, c.y, mp, @as(usize, c.layer.k), @as(usize, c.layer.n));
-        } else {
-            try e.blas.linearBf16(c.x, c.layer.plain, ch.plain_tmp, mp, @as(usize, c.layer.k), @as(usize, c.layer.n));
-            try e.ops.toF32(e.s, ch.plain_tmp, c.y, mp * @as(usize, c.layer.n));
-        }
+        if (c.x == 0 or c.xh != 0 or c.ldx != c.layer.k or c.ldy != c.layer.n) return error.UnsupportedPlainLinear;
+        try groupedPlain(e, ch, c.layer, c.x, c.y, c.y_dtype, m);
     }
 }
 
@@ -1126,7 +1159,7 @@ pub fn attentionImpl(comptime adapted: bool, e: *const Engine, ch: *Chunk, cs: *
     const hl = e.heads();
     // _cs: the layer's RoPE kind (compressed layers rotate by the compressed table) for every rotation it makes
     const rope = if (lay.ratio != 0) e.compressed else e.plain;
-    const ring_rows = c.window + ring_extra;
+    const ring_rows = c.window + e.swa_extra;
     // ring mode (a chunk of RING_EXTRA rows or fewer): the rows' keys into the ring first, the attention reads the ring.
     // With replay_floor, not when the window reaches below `floor` (the replay's cut: below it the ring holds the slot's
     // previous request's keys): such a chunk reads by the gather path from the floor, as one large chunk's rows would
@@ -1219,7 +1252,8 @@ pub fn attentionImpl(comptime adapted: bool, e: *const Engine, ch: *Chunk, cs: *
     // ring[pos[-keep:] % R] = kv[-keep:] (ring mode wrote them before the attention)
     const keep: usize = if (ring_mode) 0 else @min(n, ring_rows);
     if (keep > 0) {
-        var idx: [256]i64 = undefined;
+        var idx: [256 + 48]i64 = undefined;
+        if (keep > idx.len) return error.WindowTooLong;
         for (0..keep) |j| idx[j] = @intCast((start + n - keep + j) % ring_rows);
         try upload(e, ch.ring_idx, &idx, keep * 8);
         try e.ops.scatterRows(e.s, kv + (n - keep) * hd * 2, hd * 2, ch.ring_idx, ring, hd * 2, hd * 2, keep);

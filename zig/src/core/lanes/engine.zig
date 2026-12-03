@@ -316,7 +316,7 @@ pub const Engine = struct {
         var plans = [_]Plan{try win.plan(e, s, copied)};
         if (plans[0].kind == .head and e.cfg.node_probabilities) try win.allocate(e, &plans);
         const plan = plans[0];
-        const early = e.cfg.family_mtp and s.drafts and plan.kind != .forced and e.cfg.speculate_early and plan.parents == null;
+        const early = e.cfg.family_mtp and s.drafts and plan.kind != .forced and plan.kind != .indexed_copy and e.cfg.speculate_early and plan.parents == null;
         const windows = [_]be.Window{try win.build(e, plan, early)};
         const rows = windows[0].rows();
         var out = [_]be.Verified{.{ .sampled = try a.alloc(u32, rows), .drafts = try a.alloc(u32, rows - 1) }};
@@ -333,7 +333,9 @@ pub const Engine = struct {
                 try e.askDrafts(&.{.{ .stream = s, .follow = o.follow, .rows = o.path, .start = plan.position, .position = s.cache_len + 1, .depth = d, .early = true }});
             } else {
                 if (early) if (e.backend.vtable.unspeculate) |undo| try undo(e.backend.ptr, s);
-                try e.draftLate(s, plan.position, o.follow, o.path, null);
+                if (plan.kind == .indexed_copy and !s.finished and s.force.items.len == 0) {
+                    s.deferred_head = plan.position;
+                } else try e.draftLate(s, plan.position, o.follow, o.path, null);
             }
             if (plan.kind == .head or (plan.kind == .none and e.cfg.plain_guard)) {
                 const ms = e.clock.elapsedMs(.cost);
@@ -493,8 +495,10 @@ pub const Engine = struct {
         s.rounds += 1;
         const landed = try s.commit(e.gpa, committed.items);
         const got = committed.items[0..landed];
-        if (s.finished and got.len < path.len) path = path[0 .. got.len + 1];
+        if (s.finished and got.len < path.len)
+            path = path[0..if (s.copy_index.used()) got.len else got.len + 1];
         const keep = path.len;
+        if (p.kind == .indexed_copy) s.copy_index.observe(e.cfg.solo_copy, rows - 1, keep - 1, s.context.items.len);
         s.cache_len += keep;
         s.pending = committed.items[keep - 1];
         const chain = accept.isChain(parents);
@@ -514,6 +518,17 @@ pub const Engine = struct {
         var w = win.who(s);
         const d: u32 = @intCast(try e.rule.headDepth(&w, budget, win.probe(e)));
         try e.askDrafts(&.{.{ .stream = s, .follow = follow, .rows = path, .start = start, .position = s.cache_len + 1, .depth = d }});
+    }
+
+    /// DSpark absorbed every target tap in verify. Only its proposal pass can
+    /// wait until the next planner knows whether this stream still runs alone.
+    pub fn resumeHead(e: *Engine, s: *Stream) anyerror!void {
+        const start = s.deferred_head orelse return;
+        s.deferred_head = null;
+        const n: usize = @intCast(s.cache_len - start);
+        const path = try e.arena.allocator().alloc(u32, n);
+        for (path, 0..) |*r, i| r.* = @intCast(i);
+        try e.draftLate(s, start, s.emitted()[s.emitted().len - n ..], path, null);
     }
 
     fn askDrafts(e: *Engine, requests: []const be.DraftRequest) !void {

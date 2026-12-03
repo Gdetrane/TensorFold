@@ -31,6 +31,10 @@ pub const Fake = struct {
     lanes: std.AutoHashMapUnmanaged(*Stream, Lane) = .empty,
     drawn: std.ArrayList(u32) = .empty, // handle -> token
     rounds: u64 = 0,
+    verify_hook: ?struct {
+        ptr: *anyopaque,
+        call: *const fn (*anyopaque, usize, be.Window, be.Verified) void,
+    } = null,
     cycle_after: ?usize = null,
     probe_prompt: usize = 0,
     pattern: []const u32 = &.{ 11, 12, 13 },
@@ -210,6 +214,7 @@ pub const Fake = struct {
                 if (w.positions[r] != l.history.items.len) return error.PositionMismatch;
                 o.sampled[r] = x.targetNext(l.history.items, w.stream.sampling, w.positions[r]);
             }
+            if (x.verify_hook) |h| h.call(h.ptr, windows.len, w, o);
             l.history.shrinkRetainingCapacity(l.base);
             try l.history.appendSlice(x.gpa, l.rows.items); // a chain keeps every row unless rolled back
         }

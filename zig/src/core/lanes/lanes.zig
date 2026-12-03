@@ -4,6 +4,7 @@ const std = @import("std");
 pub const table = @import("table.zig");
 pub const allocate = @import("allocate.zig");
 pub const accept = @import("accept.zig");
+pub const copy_index = @import("copy_index.zig");
 pub const proposer = @import("proposer.zig");
 pub const sampling = @import("sampling.zig");
 pub const fill = @import("fill.zig");

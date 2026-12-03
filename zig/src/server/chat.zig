@@ -37,6 +37,7 @@ pub const Input = struct {
     token_ids: bool = false,
     /// The image parts' bytes in prompt order (their placeholders in the messages' text), for an engine with vision.
     images: []const []const u8 = &.{},
+    prediction: []const u32 = &.{},
 };
 
 /// A streamed piece: content text (a string) or a delta object (reasoning or tool calls). ``call`` says whether the
@@ -199,6 +200,7 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
     const drafts = srv.config.use_drafts and !(draft_field != null and draft_field.? == .bool and !draft_field.?.bool);
     var request: api.Request = .{
         .prompt = rendered.ids,
+        .prediction = input.prediction,
         .images = rendered.images,
         .cache_key = rendered.cache_key,
         .cache_media = rendered.media,

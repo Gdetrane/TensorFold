@@ -22,7 +22,7 @@ const cuda = @import("cuda");
 const dsv41 = @import("dsv41");
 const lanes = @import("lanes");
 
-const usage = "usage: tf-dsv41-lanes MODEL_DIR CACHE_DIR RANK WORLD MASTER_IP PORT KIT_DIR --requests FILE [--parallel N] [--pool P] [--drafts 0|1] [--arena-gib G] [--engram DIR --token-map FILE] [--rdma DEVICES --rdma-kernels FATBIN] [--graphs 0|1 [--graph-cap N]] [--fix-k K] [--round-rows R] [--streams S] [--spill-dir DIR --spill-gib G [--spill-min-free-gib F] [--spill-min-tokens T] [--spill-quota Q] [--spill-staging-mib M] [--prompt-cache-gib G]]\n";
+const usage = "usage: tf-dsv41-lanes MODEL_DIR CACHE_DIR RANK WORLD MASTER_IP PORT KIT_DIR --requests FILE [--parallel N] [--pool P] [--drafts 0|1] [--arena-gib G] [--engram DIR --token-map FILE] [--rdma DEVICES --rdma-kernels FATBIN] [--graphs 0|1 [--graph-cap N]] [--fix-k K] [--round-rows R] [--serial 0|1] [--logits-sha 0|1] [--decode-logits-sha 0|1] [--streams S] [--spill-dir DIR --spill-gib G [--spill-min-free-gib F] [--spill-min-tokens T] [--spill-quota Q] [--spill-staging-mib M] [--prompt-cache-gib G]]\n";
 
 const pcache = dsv41.spill_tier.prompt_cache;
 
@@ -42,6 +42,7 @@ fn spillEnv(name: [:0]const u8) ?[]const u8 {
 const Request = struct {
     name: []const u8 = "",
     prompt: []const u32,
+    prediction: []const u32 = &.{},
     max_tokens: u32,
     loop_depth: u8 = 1,
     loop_cd_omega: f32 = 0,
@@ -205,6 +206,8 @@ pub fn main(init: std.process.Init) !u8 {
             o.rdma_kernels = val;
         } else if (std.mem.eql(u8, key, "--vision-bias")) {
             o.vision_bias = val;
+        } else if (std.mem.eql(u8, key, "--decode-logits-sha")) {
+            dsv41.lanes.decode_logits_sha = !std.mem.eql(u8, val, "0");
         } else if (std.mem.eql(u8, key, "--logits-sha")) {
             dsv41.lanes.logits_sha = !std.mem.eql(u8, val, "0");
         } else if (std.mem.eql(u8, key, "--prompt-cache-gib")) {
@@ -398,6 +401,7 @@ pub fn main(init: std.process.Init) !u8 {
                 .id = r.name,
                 .loop_params = r.loopParams(),
                 .prompt = r.prompt,
+                .prediction = r.prediction[0..@min(r.prediction.len, 65536)],
                 .images = images,
                 .max_new = r.max_tokens,
                 .eos = &eos,

@@ -13,7 +13,7 @@ const Stream = @import("stream.zig").Stream;
 const Value = ev.Value;
 const f = ev.f;
 
-pub const Kind = enum { forced, copy, head, fill, none };
+pub const Kind = enum { forced, copy, indexed_copy, head, fill, none };
 
 /// One stream's window as planned, then as allocated (Python's plan lists).
 pub const Plan = struct {
@@ -37,6 +37,18 @@ pub const Plan = struct {
 pub fn plan(e: *Engine, s: *Stream, copied: ?[]const u32) !Plan {
     const a = e.arena.allocator();
     var p: Plan = .{ .stream = s, .position = s.cache_len, .kind = .none };
+    var copy: []const u32 = &.{};
+    if (e.cfg.solo_copy.rows != 0) {
+        if (e.alone and s.drafts and s.images.len == 0 and s.force.items.len == 0) {
+            var room: usize = @intCast(@max(0, s.draftRoom()));
+            if (e.backend.vtable.copy_room) |bound| room = @min(room, bound(e.backend.ptr, s));
+            copy = try s.copy_index.propose(e.gpa, e.cfg.solo_copy, s.prediction, s.context.items, room);
+            if (copy.len != 0) p.kind = .indexed_copy;
+        }
+        if (s.deferred_head != null) {
+            if (copy.len == 0) try e.resumeHead(s) else s.deferred_head = null;
+        }
+    }
     const queued = s.next;
     s.next = null;
     defer if (queued) |q| {
@@ -52,10 +64,11 @@ pub fn plan(e: *Engine, s: *Stream, copied: ?[]const u32) !Plan {
         p.forced = forced;
         p.tokens = forced;
     } else {
-        var copy: []const u32 = &.{};
-        if (copied) |c| copy = c else if (s.drafts) copy = try copyProposal(e, s);
+        if (copy.len == 0) {
+            if (copied) |c| copy = c else if (s.drafts) copy = try copyProposal(e, s);
+        }
         if (copy.len > 0) {
-            p.kind = .copy;
+            if (p.kind != .indexed_copy) p.kind = .copy;
             p.tokens = try a.dupe(u32, copy);
         } else if (s.drafts and queued != null) {
             const q = queued.?;
@@ -77,7 +90,7 @@ pub fn plan(e: *Engine, s: *Stream, copied: ?[]const u32) !Plan {
             if (p.count() > 0) p.kind = .head;
         }
     }
-    if (e.cfg.fill_lanes > 0 and s.drafts and p.kind != .forced and (p.parents == null or p.lanes != null)) try fillLanes(e, s, &p);
+    if (e.cfg.fill_lanes > 0 and s.drafts and p.kind != .forced and p.kind != .indexed_copy and (p.parents == null or p.lanes != null)) try fillLanes(e, s, &p);
     try trail.event(e, &.{ f("ev", trail.str("plan")), f("stream", trail.str(s.id)), f("kind", trail.str(@tagName(p.kind))), f("n", trail.int(p.count())), f("tree", .{ .bool = p.parents != null }) });
     return p;
 }
@@ -236,7 +249,7 @@ pub fn build(e: *Engine, p: Plan, early: bool) !be.Window {
     const ds = try accept.depths(a, parents);
     const positions = try a.alloc(u64, rows);
     for (positions, ds) |*x, d| x.* = p.position + 1 + d;
-    return .{ .stream = p.stream, .pending = p.stream.pending.?, .held = p.held, .tokens = p.tokens, .parents = if (p.parents != null) parents else null, .positions = positions, .early = early };
+    return .{ .stream = p.stream, .pending = p.stream.pending.?, .held = p.held, .tokens = p.tokens, .parents = if (p.parents != null) parents else null, .positions = positions, .indexed_copy = p.kind == .indexed_copy, .early = early };
 }
 
 pub fn rowParents(e: *Engine, w: be.Window) ![]const i32 {

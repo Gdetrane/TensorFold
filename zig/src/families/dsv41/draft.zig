@@ -60,7 +60,7 @@ pub const Pool = struct {
     pub fn init(e: *const Engine, a: *prompt.Arena, slots: usize) !Pool {
         const ds = e.w.dspark orelse return error.NoDrafter;
         if (ds.blocks.len > max_stages or slots > max_streams) return error.DrafterTooLarge;
-        var p: Pool = .{ .stages = ds.blocks.len, .slots = slots, .ring = e.c.window + ring_extra, .hd = e.c.head_dim };
+        var p: Pool = .{ .stages = ds.blocks.len, .slots = slots, .ring = e.c.window + e.swa_extra, .hd = e.c.head_dim };
         for (0..p.stages) |j| {
             p.rings[j] = try a.take(p.planeBytes());
             try prompt.fill(e, p.rings[j], 0, p.planeBytes());
@@ -359,7 +359,7 @@ pub const Drafter = struct {
         // the confidence head
         dr.conf_kernel = try e.ops.family.function("tf_dspark_conf_kernel");
         // absorbs
-        const ring = c.window + ring_extra;
+        const ring = c.window + e.swa_extra;
         dr.at = try a.take(ring * dr.taps_w * 2);
         dr.ay = try a.take(ring * d * 2);
         dr.ax = try a.take(ring * d * 2);
@@ -433,7 +433,7 @@ pub const Drafter = struct {
         }
         try dr.copyTaps(e, source, span, at - span);
         try prompt.upload(e, dr.apos, &indices, (row_offset + n) * 8);
-        if (dr.graphs) |g| return g.run(dr, e, ch, pool, .{ .absorb = n });
+        if (!e.copy_exact) if (dr.graphs) |g| return g.run(dr, e, ch, pool, .{ .absorb = n });
         try dr.absorbBody(e, ch, pool, n);
     }
 
@@ -653,7 +653,7 @@ pub const Drafter = struct {
             off += R * wo.k;
         }
         try exl3_linear.rotMany(e.lin, e.s, calls[0..lay.groups], R, true);
-        try exl3_linear.glinear(e.lin, e.s, calls[0..lay.groups], R, ch.gz, true, true);
+        try exl3_linear.glinearRows(e.lin, e.s, calls[0..lay.groups], R, ch.gz, true, true, e.copy_exact);
         var cb = [_]exl3_linear.Call{.{ .layer = lay.wo_b, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = dr.xb, .y = dr.pa, .ldy = @intCast(lay.wo_b.n), .y_dtype = .f32, .counters = 0 }};
         try prompt.groupedRotated(e, ch, R, &cb);
     }

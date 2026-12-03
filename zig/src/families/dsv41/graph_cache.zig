@@ -72,6 +72,7 @@ pub fn Lru(comptime K: type, comptime V: type) type {
 
 /// Every host control that selects kernel arguments or a different sequence of launches.
 pub const Key = struct {
+    copy_exact: bool = false,
     rows: u32,
     bucket: u64,
     stretch: u32,
@@ -84,12 +85,14 @@ pub const Key = struct {
 
 test "recurrent graphs distinguish depth, exact omega and reference" {
     const base = key(1, 1024, 2);
-    var keys: [5]Key = @splat(base);
+    var keys: [6]Key = @splat(base);
     for (keys[1..]) |*k| k.loop_depth = 2;
     keys[2].loop_depth = 3;
     keys[3].loop_cd_bits = @bitCast(@as(f32, 0.3));
     keys[4] = keys[3];
     keys[4].loop_cd_ref = 1;
+    keys[5] = keys[4];
+    keys[5].copy_exact = true;
     var cache = Lru(Key, usize).init(0);
     defer cache.deinit(std.testing.allocator);
     for (keys, 0..) |k, i| _ = try cache.put(std.testing.allocator, k, i);

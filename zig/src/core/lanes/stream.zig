@@ -237,6 +237,7 @@ pub const Spec = struct {
     loop_params: LoopRunParams = .{},
     id: []const u8,
     prompt: []const u32,
+    prediction: []const u32 = &.{},
     max_new: u32,
     eos: []const u32 = &.{},
     sampling: ?Sampling = null,
@@ -277,6 +278,7 @@ pub const Stream = struct {
     loop_params: LoopRunParams = .{},
     id: []const u8,
     prompt_len: usize,
+    prediction: []const u32 = &.{}, // borrowed from the request until finished, like eos and images
     max_new: u32,
     eos: []const u32,
     sampling: ?Sampling,
@@ -340,6 +342,8 @@ pub const Stream = struct {
     cal_sum: f64 = 0.0, // (0: no round yet)
     cal_c: f64 = 1.0, // the per-draft survival the last verified round solved for
     cal_rounds: u64 = 0, // calibrated verifies, for the log
+    copy_index: @import("copy_index.zig").Matcher = .{},
+    deferred_head: ?u64 = null,
     copy_width: ?u32 = null,
     gate: ?call_gate.Gate = null,
 
@@ -349,6 +353,7 @@ pub const Stream = struct {
             .id = spec.id,
             .loop_params = spec.loop_params,
             .prompt_len = spec.prompt.len,
+            .prediction = spec.prediction,
             .max_new = spec.max_new,
             .eos = spec.eos,
             .sampling = spec.sampling,
@@ -390,7 +395,9 @@ pub const Stream = struct {
         s.served = null;
         s.granted = null;
         s.cal_n = 0;
+        s.deferred_head = null;
         s.copy_width = null;
+        s.copy_index.deinit(gpa);
     }
 
     pub fn dropHeld(s: *Stream, gpa: Allocator) void {

@@ -64,6 +64,7 @@ pub const Structure = struct {
 pub const Request = struct {
     loop_params: LoopRunParams = .{},
     prompt: []const u32,
+    prediction: []const u32 = &.{},
     /// The prompt's images in order, each span inside the prompt (its positions hold the image token).
     images: []const Image = &.{},
     /// The tokens the prompt cache matches, each image span spelled by its image's digest; empty: the prompt itself.

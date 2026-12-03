@@ -177,6 +177,11 @@ pub fn rotMany(k: *const Kernels, stream: cuda.Stream, calls: []const Call, m: u
 /// The glinear launches of a group (Exl3Group.rotated, with each call's folds): each (bits, codebook, warps) set in
 /// first-seen order, its split layers' partials in z (fp32, SK * M * N floats each, in order).
 pub fn glinear(k: *const Kernels, stream: cuda.Stream, calls: []const Call, m: usize, z: u64, pdl: bool, discard: bool) !void {
+    return glinearRows(k, stream, calls, m, z, pdl, discard, false);
+}
+
+pub fn glinearRows(k: *const Kernels, stream: cuda.Stream, calls: []const Call, m: usize, z: u64, pdl: bool, discard: bool, copy_exact: bool) !void {
+    const variant_rows = if (copy_exact) 1 else m;
     const mode: dense3.Mode = if (k.dense) |d| d.mode else .{};
     var done: [gmax]bool = @splat(false);
     for (calls, 0..) |first, i| {
@@ -219,8 +224,8 @@ pub fn glinear(k: *const Kernels, stream: cuda.Stream, calls: []const Call, m: u
         }
         a.discard = @intFromBool(discard and any_z);
         const w: usize = @intFromBool(pf.wk == 8);
-        const v = dense3.variant(mode, first.layer.lanes, first.layer.k2, m);
-        const cf = dense3.clusterVariant(mode, first.layer.lanes, m);
+        const v = dense3.variant(mode, first.layer.lanes, first.layer.k2, variant_rows);
+        const cf = dense3.clusterVariant(mode, first.layer.lanes, variant_rows);
         const f = (if (cluster != 0)
             k.dense.?.clustered[@backingInt(cf)][first.layer.k2]
         else if (v) |kind|

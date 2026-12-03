@@ -645,6 +645,7 @@ pub const LaneHost = struct {
             .id = "request",
             .loop_params = r.loop_params,
             .prompt = r.prompt,
+            .prediction = r.prediction,
             .max_new = r.max_tokens,
             .eos = r.eos,
             .sampling = r.sampling,

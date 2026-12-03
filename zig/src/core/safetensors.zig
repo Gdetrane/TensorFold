@@ -156,7 +156,17 @@ pub const File = struct {
     }
 
     pub fn close(self: *File, io: Io) void {
+        self.closeWith(io, false);
+    }
+
+    /// Once the tensors have been copied, unmap first so their pages can be reclaimed.
+    pub fn closeAndEvict(self: *File, io: Io) void {
+        self.closeWith(io, true);
+    }
+
+    fn closeWith(self: *File, io: Io, evict: bool) void {
         self.map.destroy(io);
+        if (evict) @import("page_cache.zig").evictPageCache(self.file.handle);
         self.file.close(io);
         self.arena.deinit();
         self.* = undefined;

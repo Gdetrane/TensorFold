@@ -48,7 +48,7 @@ const Sources = struct {
         errdefer sources.close(io);
         const a = sources.arena.allocator();
         const index_path = try std.fs.path.join(a, &.{ dir, "model.safetensors.index.json" });
-        const text = try std.Io.Dir.cwd().readFileAlloc(io, index_path, a, .limited(1 << 26));
+        const text = try core.page_cache.readFileAllocAndEvict(io, index_path, a, .limited(1 << 26));
         const map = try std.json.parseFromSliceLeaky(std.json.Value, a, text, .{});
         const wm = map.object.get("weight_map") orelse return error.NoWeightMap;
         var it = wm.object.iterator();
@@ -73,7 +73,7 @@ const Sources = struct {
     }
 
     fn close(s: *Sources, io: std.Io) void {
-        for (s.files.items) |*f| f.close(io);
+        for (s.files.items) |*f| f.closeAndEvict(io);
         s.files.deinit(s.gpa);
         for (s.paths.items) |p| s.gpa.free(p);
         s.paths.deinit(s.gpa);

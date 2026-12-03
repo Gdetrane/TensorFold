@@ -225,7 +225,7 @@ fn finite(f: f32) bool {
 
 fn checkedFile(gpa: std.mem.Allocator, io: std.Io, path: []const u8, count: usize) !st.File {
     var f = try st.File.open(gpa, io, path);
-    errdefer f.close(io);
+    errdefer f.closeAndEvict(io);
     if (f.names.count() != count) return error.BadLoopTensorCount;
     const offsets = try gpa.dupe(st.Entry, f.names.values());
     defer gpa.free(offsets);
@@ -340,7 +340,7 @@ fn readPart(p: *Packer, io: std.Io, a: std.mem.Allocator, dir: []const u8, name:
     if (cfg.rank != LR or cfg.wo_a_groups != group_count or cfg.alpha != scale * LR or cfg.expert_adapter_layers.len != 0) return error.BadLoopConfig;
     const path = try std.fs.path.join(a, &.{ dir, name, "adapter.safetensors" });
     var f = try checkedFile(p.gpa, io, path, (end - start) * 2 * (sites.len - 1 + group_count));
-    defer f.close(io);
+    defer f.closeAndEvict(io);
     for (start..end) |li| {
         for (sites) |site| layers[li].pairs[@backingInt(site)] = try readPair(p, &f, li, rank, shape(site), zero);
     }
@@ -408,7 +408,7 @@ pub fn loadDir(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: [
     {
         const entry_path = try std.fs.path.join(a, &.{ dir, "entry.safetensors" });
         var f = try checkedFile(gpa, io, entry_path, @as(usize, m.passes - 1) * 4);
-        defer f.close(io);
+        defer f.closeAndEvict(io);
         try readEntries(&p, &f, m, flags, result.entries[0 .. m.passes - 1]);
     }
     try readPart(&p, io, a, dir, "core", m.adapters.core, m.lora_scale, start, end, rank, flags.zero, &result.layers);

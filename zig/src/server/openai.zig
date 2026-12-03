@@ -116,6 +116,7 @@ pub fn replyModel(srv: *const Server, body: Value) []const u8 {
 
 const Plan = struct {
     input: chat.Input,
+    prediction: ?@import("prediction.zig").Content,
     stream: bool,
     separate_usage: bool,
     policy: tool_stream.Policy,
@@ -140,6 +141,10 @@ fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value) errors.Refused!Plan {
         input.messages = try messages.normalizeImages(cx, (try messages.maskControls(cx.a, srv.text, m)).?, "system", srv.needs_user_after_tool, take);
     };
     input.images = images.list.items;
+    const prediction = if (is_chat and srv.config.copy_prediction and input.images.len == 0)
+        @import("prediction.zig").Content.parse(body.get("prediction") orelse .null)
+    else
+        null;
     if (!is_chat and input.messages.array.len == 0) input.prompt = try legacyPrompt(srv, cx, body.get("prompt"));
     input.token_ids = if (body.get("return_token_ids")) |v| v.truthy() else false;
     // ``body.get("max_tokens") or body.get("max_completion_tokens")``: both are ints or None by now
@@ -169,6 +174,7 @@ fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value) errors.Refused!Plan {
     const options = body.get("stream_options");
     return .{
         .input = input,
+        .prediction = prediction,
         .stream = if (body.get("stream")) |s| s.truthy() else false,
         .separate_usage = options != null and options.? == .object and json.truthyField(options.?, "include_usage"),
         .policy = policy,
@@ -227,6 +233,15 @@ pub fn run(srv: *Server, a: Allocator, out: Out, gone: Gone, is_chat: bool, raw:
         out.vt.reply(out.ctx, cx.status(), wrapError(a, body) catch return);
         return;
     };
+    if (p.prediction) |prediction| {
+        const ticket = srv.gate.enter(srv.io, srv.gate.need(prediction.size), gone) catch return;
+        defer srv.gate.leave(srv.io, ticket);
+        p.input.prediction = prediction.tokens(srv.gpa, a, srv.text) catch {
+            cx.message = "out of memory";
+            out.vt.reply(out.ctx, 500, wrapError(a, errorOther(a, cx.message) catch return) catch return);
+            return;
+        };
+    }
     p.input.id = id;
     var r: Run = .{ .srv = srv, .a = a, .out = out, .is_chat = is_chat, .plan = p, .id = id, .created = std.Io.Clock.real.now(srv.io).toSeconds() };
     if (p.stream) r.stream(gone, field) else r.whole(gone, field);

@@ -74,6 +74,7 @@ pub const Probe = struct {
 /// end) of positions; or a concurrent round's (MultiDecoder: several streams' windows, each window's rows contiguous):
 /// each row's pool slot and its stream's extent, and each window's first row with its stream's ids through the window.
 pub const Rows = struct {
+    copy_exact: bool = false,
     ids: []const i64,
     pos: []const i64,
     base: i64 = 0,
@@ -696,7 +697,7 @@ pub const Round = struct {
 fn setGlue(e: *const Engine, rd: *Round, rows: Rows) !void {
     const R = rows.ids.len;
     var hg: [glue_n * max_rows]i64 = @splat(0);
-    const rs: i64 = @intCast(e.c.window + ring_extra);
+    const rs: i64 = @intCast(e.c.window + e.swa_extra);
     const raw: i64 = raw_rows;
     for (0..R) |i| {
         const p = rows.pos[i];
@@ -773,11 +774,16 @@ fn shardRound(e: *const Engine, rd: *Round, rows: Rows, kv: *shard_ops.KvShard) 
     var owners: [max_rows]u32 = undefined;
     for (0..R) |i| owners[i] = try rows.ownerOf(i, kv.sh);
     const view: shard_ring.View = .{ .owners = owners[0..R] };
+    const sizes = ringSizes(e);
+    const mode = if (rows.copy_exact and kv.mode == .auto)
+        kv.cost.choose(try shard_ring.counts(.{ .owners = owners[0..1] }), sizes, tri.decode_rows)
+    else
+        kv.mode;
     const d = try shard_ring.decide(.{
         .view = view,
-        .mode = kv.mode,
+        .mode = mode,
         .cost = kv.cost,
-        .sizes = ringSizes(e),
+        .sizes = sizes,
         .decode_rows = tri.decode_rows,
         .ring = kv.use_ring and rd.rlist != 0,
         .fit_fetch = rd.fit_fetch,
@@ -829,7 +835,7 @@ fn attention(comptime adapted: bool, e: *const Engine, rd: *Round, ch: *const Ch
     const ratio: usize = lay.ratio;
     const rope = ropeOf(e, lay);
 
-    const ring_rows = c.window + ring_extra;
+    const ring_rows = c.window + e.swa_extra;
     const pos = rd.pos;
     // attn_in: wq_a, wkv and (a kv source of a compressed layer) the compressor's, one group
     const has_comp = ratio != 0 and lay.comp_wkv != null;
@@ -1078,7 +1084,7 @@ fn attention(comptime adapted: bool, e: *const Engine, rd: *Round, ch: *const Ch
     }
     // The owner returned the exact inverse-RoPE BF16 rows for LoRA. Refresh the
     // base EXL3 input rotation after the select, including the peer-owned rows.
-    const wo = if (adapted and R <= 16) blk: {
+    const wo = if (adapted and (R <= 16 or e.copy_exact)) blk: {
         const r = e.recurrent.?;
         break :blk try prompt.loop.DecodeWo.project(r.adapter, r.scratch, e.s, &r.adapter.layers[li], @intCast(R), rd.o, if (mode == .owner) .{ .suh = rd.wo_suh[li], .xb = rd.xhwo } else null);
     } else null;
@@ -1314,37 +1320,19 @@ fn moe(comptime adapted: bool, e: *const Engine, rd: *Round, ch: *const Chunk, l
     const R = rd.r;
     const sl = e.slots();
     const shared_id = prompt.sharedId(e, lay);
-    if (e.router != null and R <= 16) {
-        try e.router.?.run(e.s, .{
-            .x = rd.x,
-            .w = lay.gate_w,
-            .bias = lay.gate_b,
-            .pick = rd.pick,
-            .wts = rd.mw,
-            .logits = rd.gl,
-            .count = rd.router_count,
-            .rows = @intCast(R),
-            .shared_id = @intCast(shared_id),
-            .scale = c.routed_scaling,
-        });
-    } else {
-        const kc = try tri_norm.rowmmGate(e.t, rd.x, c.hidden, lay.gate_w, rd.gl, R, c.hidden, c.experts);
-        try tri_norm.route(e.t, rd.gl, kc, lay.gate_b, c.top_k, c.routed_scaling, shared_id, rd.pick, rd.mw, R, c.experts, sl);
-    }
+    try route(e, rd, lay, shared_id, R);
     try rd.mark(e, .m_rt);
-    if (adapted) {
-        try prompt.loopExperts(e, ch, li, R, rd.x, rd.pick, rd.mw, rd.pm, true);
-    } else if (lay.tfq3) |tl| {
-        // arm T: the routed slots from TFPW, the shared expert's decode window alone, the slot-order combine
-        try tfq3.moe(e.tq orelse return error.Tfq3NotReady, .round, e.ex, e.s, tl, lay.experts, true, ch.xsd, null, rd.x, c.hidden, rd.pick, rd.mw, rd.pm, R, c.swiglu_limit);
-    } else if (e.two) |tw| {
-        // 2D (round2d.experts, the profile's marks between): gate / up, the intermediate's exchange, down
-        try exl3_experts2d.decodeGateUp(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.pm, R, c.swiglu_limit);
-        try rd.mark(e, .m_gu);
-        try tw.catRank(e, ch.xsd.xd, tw.xd_full, R * ch.xsd.slots, tw.gu, 2);
-        try rd.mark(e, .m_x);
-        try exl3_experts2d.decodeDown(e.ex, e.s, lay.experts, ch.xsd, tw.xd_full, rd.pick, rd.mw, rd.pm, R);
-    } else try exl3_experts.decode(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.pm, R, c.swiglu_limit);
+    // Without DW the TFQ3 backend switches from slot kernels to grouped GEMM.
+    // Stay on the one-row backend, including the adapted fallback.
+    var width = R;
+    if (e.copy_exact) if (lay.tfq3) |tl| {
+        const t = e.tq.?;
+        const dw = if (adapted) tfq3.canUseDwFusedAdapted(t, tl, true, 1) else tfq3.useDw(t, true, 1);
+        width = @min(R, if (dw) t.dw.?.rows else @max(1, t.slot_rows));
+    };
+    var at: usize = 0;
+    while (at < R) : (at += width)
+        try experts(adapted, e, rd, ch, li, rd.x + at * c.hidden * 2, rd.pick + at * sl * 4, rd.mw + at * sl * 4, rd.pm + at * c.hidden * 4, @min(width, R - at));
     // the prefetch behind the experts: the next layer's attention mix and input linears (an Engram layer: the first
     // 4 MiB of its wkv), after the last layer the head
     if (li + 1 < e.w.layers.len) {
@@ -1355,6 +1343,52 @@ fn moe(comptime adapted: bool, e: *const Engine, rd: *Round, ch: *const Chunk, l
             try rd.prefetch(e, &.{ .{ nx.hc_attn[0], hcFnBytes(c) }, linearBytes(nx.wq_a), linearBytes(nx.wkv), if (nx.comp_wkv) |x| linearBytes(x) else .{ 0, 0 }, if (nx.comp_wgate) |x| linearBytes(x) else .{ 0, 0 }, linearBytes(nx.wq_b) }, prefetch_budget);
         }
     } else try rd.prefetch(e, &.{linearBytes(e.w.head)}, prefetch_budget);
+}
+
+fn route(e: *const Engine, rd: *Round, lay: weights.Layer, shared_id: usize, rows: usize) !void {
+    const c = e.c;
+    const sl = e.slots();
+    if (e.router != null and (rows <= 16 or e.copy_exact)) {
+        // router_narrow uses the same explicit RN operations and warp shuffle
+        // tree in every template. Only the number of independent rows varies.
+        var at: usize = 0;
+        while (at < rows) : (at += 16) try e.router.?.run(e.s, .{
+            .x = rd.x + at * c.hidden * 2,
+            .w = lay.gate_w,
+            .bias = lay.gate_b,
+            .pick = rd.pick + at * sl * 4,
+            .wts = rd.mw + at * sl * 4,
+            .logits = rd.gl,
+            .count = rd.router_count,
+            .rows = @intCast(@min(16, rows - at)),
+            .shared_id = @intCast(shared_id),
+            .scale = c.routed_scaling,
+        });
+        return;
+    }
+    const width = if (e.copy_exact) 1 else rows;
+    const kc = try tri_norm.rowmmGate(e.t, rd.x, c.hidden, lay.gate_w, rd.gl, width, c.hidden, c.experts);
+    // Keep the R=1 GEMV's reduction and alignment. The selector acts independently per row.
+    for (width..rows) |i| _ = try tri_norm.rowmmGate(e.t, rd.x + i * c.hidden * 2, c.hidden, lay.gate_w, rd.gl + i * @max(1, kc) * c.experts * 4, 1, c.hidden, c.experts);
+    try tri_norm.route(e.t, rd.gl, kc, lay.gate_b, c.top_k, c.routed_scaling, shared_id, rd.pick, rd.mw, rows, c.experts, sl);
+}
+
+fn experts(comptime adapted: bool, e: *const Engine, rd: *Round, ch: *const Chunk, li: usize, x: u64, pick: u64, mw: u64, pm: u64, R: usize) !void {
+    const c = e.c;
+    const lay = e.w.layers[li];
+    if (adapted) {
+        try prompt.loopExperts(e, ch, li, R, x, pick, mw, pm, true);
+    } else if (lay.tfq3) |tl| {
+        // arm T: the routed slots from TFPW, the shared expert's decode window alone, the slot-order combine
+        try tfq3.moe(e.tq orelse return error.Tfq3NotReady, .round, e.ex, e.s, tl, lay.experts, true, ch.xsd, null, x, c.hidden, pick, mw, pm, R, c.swiglu_limit);
+    } else if (e.two) |tw| {
+        // 2D (round2d.experts, the profile's marks between): gate / up, the intermediate's exchange, down
+        try exl3_experts2d.decodeGateUp(e.ex, e.s, lay.experts, ch.xsd, x, c.hidden, pick, mw, pm, R, c.swiglu_limit);
+        try rd.mark(e, .m_gu);
+        try tw.catRank(e, ch.xsd.xd, tw.xd_full, R * ch.xsd.slots, tw.gu, 2);
+        try rd.mark(e, .m_x);
+        try exl3_experts2d.decodeDown(e.ex, e.s, lay.experts, ch.xsd, tw.xd_full, pick, mw, pm, R);
+    } else try exl3_experts.decode(e.ex, e.s, lay.experts, ch.xsd, x, c.hidden, pick, mw, pm, R, c.swiglu_limit);
 }
 
 /// An EXL3 linear's words: their first byte and length (k * n values of k2 / 2 bits).
@@ -1615,7 +1649,9 @@ pub fn forwardLoop(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Ca
         }
         try rd.clock(e, Round.clock_wait);
         if (graphs) |g| {
-            try g.run(stretchKey(R, rd.bucket, sn, rd.smode, params), e, rd, ch, cs, rings, &cy, li, end, upload);
+            var key = stretchKey(R, rd.bucket, sn, rd.smode, params);
+            key.copy_exact = rows.copy_exact;
+            try g.run(key, e, rd, ch, cs, rings, &cy, li, end, upload);
         } else try stretch(e, rd, ch, cs, rings, &cy, li, end, probe, params);
         try rd.clock(e, Round.clock_tail);
         if (!ahead) try engramAhead(e, eh orelse return error.NoEngramTables, seq, rows, &ah);
@@ -1735,6 +1771,7 @@ test "reference Coda writes stay private across layers, ring wrap and stream slo
     r.rings.end = 1;
     r.anchor = @intFromPtr(&private);
     var e: Engine = undefined;
+    e.swa_extra = prompt.ring_extra;
     e.d = &drv;
     e.s = .{ .d = &drv, .handle = null };
     e.c = &c;
@@ -1834,10 +1871,10 @@ inline fn layerRange(comptime adapted: bool, collect_taps: bool, e: *const Engin
         const taps = c.dspark_taps.slice();
         const tapped = collect_taps and std.mem.indexOfScalar(u16, taps, @intCast(l)) != null;
         const tap_dst = if (tapped) rd.taps + ntap * d * 2 else 0;
-        h = try mix(e, rd, h, &spare, &pending, lay.hc_attn, pre, lay.attn_norm, rd.pre_a, R, tap_dst);
+        h = try mix(e, rd, ch, h, &spare, &pending, lay.hc_attn, pre, lay.attn_norm, rd.pre_a, R, tap_dst);
         try rd.mark(e, .mix_attn);
         if (tapped) {
-            if (e.mhc_dec == null or !mhc.supported(.decode, R)) try tri_basic.tap(t, h, tap_dst, taps.len * d, R, d);
+            if (e.mhc_dec == null or (!e.copy_exact and !mhc.supported(.decode, R))) try tri_basic.tap(t, h, tap_dst, taps.len * d, R, d);
             ntap += 1;
         }
         try Probe.check(probe, .attn_in, l, rd.x);
@@ -1849,7 +1886,7 @@ inline fn layerRange(comptime adapted: bool, collect_taps: bool, e: *const Engin
         try rd.mark(e, .gather_a);
         try Probe.check(probe, .attn_gather, l, rd.ga);
         pending = rd.ga;
-        h = try mix(e, rd, h, &spare, &pending, lay.hc_ffn, rd.pre_a, lay.ffn_norm, pre_f, R, 0);
+        h = try mix(e, rd, ch, h, &spare, &pending, lay.hc_ffn, rd.pre_a, lay.ffn_norm, pre_f, R, 0);
         try rd.mark(e, .mix_ffn);
         try Probe.check(probe, .moe_in, l, rd.x);
         try moe(adapted, e, rd, ch, l);
@@ -1884,9 +1921,44 @@ inline fn layerRange(comptime adapted: bool, collect_taps: bool, e: *const Engin
 
 /// rounds.py pre_mix: hc_pre2 of the streams h with the pending gathered partials posted in (into the spare buffer,
 /// which becomes the streams), the Sinkhorn half deferred to the side stream (this one); returns the streams.
-fn mix(e: *const Engine, rd: *Round, h: u64, spare: *u64, pending: *?u64, params: [3]u64, pre_in: u64, norm: u64, pre_out: u64, R: usize, tap_dst: u64) !u64 {
+fn mix(e: *const Engine, rd: *Round, ch: *const Chunk, h: u64, spare: *u64, pending: *?u64, params: [3]u64, pre_in: u64, norm: u64, pre_out: u64, R: usize, tap_dst: u64) !u64 {
     const c = e.c;
     try rd.joinSide(e);
+    if (e.copy_exact and R > 1) {
+        // Use the serial launch for Triton (RB and argument specializations).
+        // The CUDA boundary uses one row per CTA for widths below eight.
+        const width: usize = if (e.mhc_dec != null) 4 else 1;
+        const stride = c.hidden * 4;
+        const original = spare.*;
+        var at: usize = 0;
+        while (at < R) {
+            const n = @min(width, R - at);
+            var view = rd.*;
+            view.x += at * c.hidden * 2;
+            view.post += at * c.hc * 4;
+            view.comb += at * c.hc * c.hc * 4;
+            var gathered: ?u64 = null;
+            if (pending.*) |g| {
+                try e.ops.copyRows(e.s, g + at * stride, R * stride, ch.ga, n * stride, n * stride, e.world);
+                gathered = ch.ga;
+            }
+            const offset = at * c.hc * c.hidden * 2;
+            var alt = original + offset;
+            const tap = if (tap_dst != 0) tap_dst + at * c.dspark_taps.slice().len * c.hidden * 2 else 0;
+            _ = try mixBody(e, &view, h + offset, &alt, &gathered, params, pre_in + at * c.hc * 4, norm, pre_out + at * c.hc * 4, n, tap);
+            try view.joinSide(e);
+            at += n;
+        }
+        if (pending.* == null) return h;
+        pending.* = null;
+        spare.* = h;
+        return original;
+    }
+    return mixBody(e, rd, h, spare, pending, params, pre_in, norm, pre_out, R, tap_dst);
+}
+
+fn mixBody(e: *const Engine, rd: *Round, h: u64, spare: *u64, pending: *?u64, params: [3]u64, pre_in: u64, norm: u64, pre_out: u64, R: usize, tap_dst: u64) !u64 {
+    const c = e.c;
     if (e.mhc_dec) |kernels| {
         if (mhc.supported(.decode, R)) {
             var args = mhc.Args.init(c, rd, R, h, spare.*, pending.*, params, pre_in, norm, pre_out, tap_dst, c.dspark_taps.slice().len * c.hidden);
@@ -1994,6 +2066,58 @@ fn stamp(eh: *const prompt.EngramHost) u64 {
     return @intCast(std.Io.Timestamp.now(io, .awake).nanoseconds);
 }
 
+test "wide scatter keeps the serial SWA history and compressor pair across wrap and every prefix keep" {
+    const Upload = struct {
+        fn run(dst: u64, src: ?*const anyopaque, bytes: usize, _: cuda.abi.Stream) callconv(.c) c_int {
+            const out: [*]u8 = @ptrFromInt(dst);
+            const in: [*]const u8 = @ptrCast(src.?);
+            @memcpy(out[0..bytes], in[0..bytes]);
+            return 0;
+        }
+    };
+    var drv: cuda.Driver = undefined;
+    drv.api.cuMemcpyHtoDAsync_v2 = Upload.run;
+    var c: @import("config.zig").Config = undefined;
+    c.window = 128;
+    var e: Engine = undefined;
+    e.c = &c;
+    e.d = &drv;
+    e.s = .{ .d = &drv, .handle = null };
+    e.swa_extra = max_rows;
+    e.kv = null;
+    const ring = 128 + max_rows;
+    const start = 4 * ring - 3;
+    var glue: [glue_n * max_rows]i64 = undefined;
+    var inputs: [5 * max_rows]i64 = undefined;
+    var rd: Round = undefined;
+    rd.glue = @intFromPtr(&glue);
+    rd.inputs = @intFromPtr(&inputs);
+    var pos: [max_rows]i64 = undefined;
+    const slots: [max_rows]i64 = @splat(1);
+    for (&pos, start..) |*p, n| p.* = @intCast(n);
+    for (17..max_rows + 1) |width| {
+        try setGlue(&e, &rd, .{ .ids = pos[0..width], .pos = pos[0..width], .slots = slots[0..width], .base = 2048, .end = 4096 });
+        var swa: [2 * ring]usize = @splat(0);
+        var raw: [2 * raw_rows]usize = @splat(0);
+        for (start - ring..start) |p| {
+            swa[ring + p % ring] = p;
+            raw[raw_rows + p % raw_rows] = p;
+        }
+        for (start..start + width, 0..) |p, i| {
+            swa[@intCast(glue[@as(usize, @backingInt(Glue.wslot)) * max_rows + i])] = p;
+            raw[@intCast(glue[@as(usize, @backingInt(Glue.rslot)) * max_rows + i])] = p;
+            try std.testing.expectEqual(@as(i64, @intCast((p + 1) / 2)), glue[@as(usize, @backingInt(Glue.vis2)) * max_rows + i]);
+            const target = if (p % 2 == 1) 1024 + p / 2 else 2047;
+            try std.testing.expectEqual(@as(i64, @intCast(target)), glue[@as(usize, @backingInt(Glue.ctarget2)) * max_rows + i]);
+        }
+        for (1..width + 1) |keep| {
+            const next = start + keep;
+            for (next - c.window..next) |p| try std.testing.expectEqual(p, swa[ring + p % ring]);
+            if (next % 2 != 0) try std.testing.expectEqual(next - 1, raw[raw_rows + (next - 1) % raw_rows]);
+        }
+    }
+}
+
 test "context buckets as graph.py makes them" {
     try std.testing.expectEqual(@as(usize, 1024), bucketFor(1, 1 << 20));
     try std.testing.expectEqual(@as(usize, 4096), bucketFor(2230, 1 << 20));
@@ -2030,6 +2154,7 @@ test "CUDA graph Engram uploads use fresh pinned bytes and positional glue on ev
     var cfg: @import("config.zig").Config = undefined;
     cfg.window = 128;
     var e: Engine = undefined;
+    e.swa_extra = prompt.ring_extra;
     e.d = &d;
     e.s = stream;
     e.round_rows = 16;

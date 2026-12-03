@@ -15,6 +15,7 @@ pub const Window = struct {
     tokens: []const u32, // drafts known on the host (forced, copied, tree); empty when held > 0
     parents: ?[]const i32, // each row's parent row (row 0: -1) for a tree; null for a chain
     positions: []const u64, // the absolute position each row's draw is keyed at
+    indexed_copy: bool = false,
     early: bool = false, // also draft each row's first head draft behind the verify (speculate_early)
 
     pub fn rows(w: Window) usize {
@@ -65,6 +66,8 @@ pub const Backend = struct {
         draft: *const fn (ptr: *anyopaque, requests: []const DraftRequest) anyerror!void,
         /// Undo an early speculation whose round was cut (the drafts come from a late request instead).
         unspeculate: ?*const fn (ptr: *anyopaque, s: *Stream) anyerror!void = null,
+        /// Physical rows available before a change of verify shape (context bucket).
+        copy_room: ?*const fn (ptr: *anyopaque, s: *Stream) usize = null,
         /// Each held draft's chance of landing, for heads that give them; false when it has none.
         probabilities: ?*const fn (ptr: *anyopaque, s: *Stream, out: []f64) anyerror!bool = null,
         /// A tree head's held drafts as host tokens and parents (gpa-owned), read where Python reads them.

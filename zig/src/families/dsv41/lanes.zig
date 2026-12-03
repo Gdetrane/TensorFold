@@ -82,6 +82,8 @@ pub const SpillFollower = spill_tier.Follower(Model.SpillDev);
 
 comptime {
     // parts.zig keeps lanes' block and growth slack (it is self-contained so `zig test` runs it alone)
+    std.debug.assert(lanes.copy_index.max_rows <= round.max_rows and lanes.copy_index.max_rows <= draft.max_absorb);
+    std.debug.assert(lanes.copy_index.max_rows + 2 <= @import("prompt.zig").raw_rows);
     std.debug.assert(parts.chunk_rows == model.chunk_rows and parts.growth_rows == growth_rows);
 }
 
@@ -125,6 +127,7 @@ pub const image_piece = 32 << 10;
 
 /// A gate's diagnostic (the tools' --logits-sha 1): each prompt's logits' sha256 on stderr.
 pub var logits_sha = false;
+pub var decode_logits_sha = false;
 
 /// The primitives rank 0 sends rank 1 (each frame: kind u8, step u64, its fields little-endian).
 /// fill_resume (TF_FILL_CHUNKS' pieces) is 12: 11 stays unused (a frame of it is BadFrame), both ranks run one build.
@@ -134,7 +137,7 @@ pub var logits_sha = false;
 /// shard_xfer/shard_finish, the digest checks). Both on together share one rank_wire Leader (Lanes.rw, rank 0) and
 /// one Follower a follower (PairFollower): one Tracker sees every frame of the pair. (Kind 11, the untracked spill
 /// notes of round 2, is gone: a frame of it is BadFrame.)
-pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, rank_wire = 10, fill_resume = 12 };
+pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, rank_wire = 10, fill_resume = 12, copy_verify = 13 };
 
 comptime {
     std.debug.assert(@backingInt(Kind.rank_wire) == @import("rank_wire.zig").lanes_kind);
@@ -653,6 +656,7 @@ pub const Lanes = struct {
     cal_log: u32 = 0, // TF_DS_T25_CAL_LOG: every n-th calibrated verify of a stream prints to stderr (0: off)
     no_copies: bool = false, // TF_DS_NO_COPIES=1: a drafted stream proposes no suffix-lookup copy windows
     suffix_fill: SuffixFill = .{},
+    solo_copy: lanes.copy_index.Config = .{},
     drawn: [ring]u32 = undefined,
     next: u64 = 0,
     snaps: std.ArrayList(*Snap) = .empty, // kept prompt states, oldest first
@@ -674,6 +678,7 @@ pub const Lanes = struct {
 
     pub fn initDepth(gpa: std.mem.Allocator, m: *Model, default_depth: u8) Lanes {
         var ln: Lanes = .{ .gpa = gpa, .m = m, .loop_max_depth = loopMaxDepth(m), .peer = if (m.world > 1) m.peer() else null };
+        ln.solo_copy = m.copy_config;
         ln.suffix_fill = SuffixFill.parse(getenv("TF_DS_FILL_LANES"), getenv("TF_DS_FILL_MATCH")) catch blk: {
             std.log.warn("invalid TF_DS_FILL_LANES (0..{d}) or TF_DS_FILL_MATCH (1..{d}); suffix extension disabled", .{ SuffixFill.max_width, SuffixFill.max_match });
             break :blk .{};
@@ -705,6 +710,7 @@ pub const Lanes = struct {
     }
 
     const base_vtable: be.Backend.VTable = .{
+        .copy_room = copyRoom,
         .prefill = prefillFn,
         .prefill_part = prefillPartFn,
         .first = firstFn,
@@ -729,7 +735,9 @@ pub const Lanes = struct {
     /// windows in one forward of at most 16 rows (four streams), the drafter's chances, the served lane's round ms.
     pub fn facts(self: *const Lanes) lanes.Model {
         const drafting = self.m.drafting();
+        const batch_rows = if (self.solo_copy.rows == 0) self.m.eng.round_rows else self.m.batch_rows;
         return .{
+            .solo_copy = self.solo_copy,
             .exact_width = window_rows,
             .gpu_tokens = false,
             .mtp = drafting,
@@ -744,12 +752,17 @@ pub const Lanes = struct {
             .copy_proposals = !(drafting and self.no_copies), // opt-in: the draft head proposes; the Python engine makes no copies either
             .streams_exact = true,
             .hidden_rows = true,
-            .batch_rows = @intCast(self.m.eng.round_rows),
+            .batch_rows = @intCast(batch_rows),
             .max_streams = @intCast(self.m.streams),
-            .shared_costs = self.sc[0..self.m.eng.round_rows],
+            .shared_costs = self.sc[0..batch_rows],
             .draft_probabilities = drafting,
             .draft_streams = drafting,
         };
+    }
+
+    fn copyRoom(ptr: *anyopaque, s: *lanes.Stream) usize {
+        const start: usize = @intCast(s.cache_len);
+        return round.bucketFor(start + 1, of(ptr).m.request_cap) -| start;
     }
 
     fn of(ptr: *anyopaque) *Lanes {
@@ -1097,7 +1110,7 @@ pub const Lanes = struct {
         const ids = s.prompt();
         const len = ids.len;
         if (len == 0) return error.EmptyPrompt;
-        const size = std.mem.alignForward(usize, len + s.max_new + m.eng.round_rows + 2, model.chunk_rows);
+        const size = std.mem.alignForward(usize, len + s.max_new + (if (self.solo_copy.rows == 0) m.eng.round_rows else m.batch_rows) + 2, model.chunk_rows);
         if (size > m.request_cap) return error.PromptTooLong; // (the pool's, unless TF_DS_POOL or TF_DS_KV_SHARD part it)
         // TF_DS_KV_SHARD: parts.zig's planner places the extent inside one part (placeParts: part-local placeSoft and
         // eviction, borrowed twins, carries, live moves) and the lane carries its part into every round (Win.part)
@@ -1299,7 +1312,8 @@ pub const Lanes = struct {
             }
         }
         const t0 = m.now();
-        if (try self.begin(.verify)) {
+        const copying = windows[0].indexed_copy;
+        if (try self.begin(if (copying) .copy_verify else .verify)) {
             try self.wire.int(gpa, u32, @intCast(physical));
             for (wins[0..physical]) |w| try writeWin(&self.wire, gpa, w, self.kv != null);
             if (self.loop_max_depth > 1) try self.wire.loopParams(gpa, params);
@@ -1307,7 +1321,8 @@ pub const Lanes = struct {
         }
         const t1 = m.now();
         if (self.spill) |t| for (wins[0..windows.len]) |w| t.bump(w.base + w.start, w.base + w.start + w.ids.len);
-        const rows = try self.built.build(gpa, &self.seqs, wins[0..physical]);
+        var rows = try self.built.build(gpa, &self.seqs, wins[0..physical]);
+        rows.copy_exact = copying;
         const logical_rows = if (physical == windows.len) rows.ids.len else self.built.wins[windows.len].row;
         try verify(m, rows, self.built.absorb[0..physical], params);
         const t2 = m.now();
@@ -1319,7 +1334,7 @@ pub const Lanes = struct {
             };
         }
         const tokens: []const u32 = if (greedy) try m.roundArgmax(logical_rows) else &.{};
-        const logits: []const f32 = if (greedy) &.{} else try m.roundLogits(logical_rows);
+        const logits: []const f32 = if (greedy and !decode_logits_sha) &.{} else try m.roundLogits(logical_rows);
         if (m.ringFailed()) return error.RingFailed; // (robustness: a graph's collect gave up on a dead peer's flags)
         const t3 = m.now();
         defer if (self.prof) |*p| {
@@ -1339,6 +1354,16 @@ pub const Lanes = struct {
             const l = self.streams.getPtr(w.stream).?;
             @memcpy(o.drafts[0..w.held], l.held[0..w.held]);
             @memcpy(o.drafts[w.held..][0..w.tokens.len], w.tokens);
+            if (decode_logits_sha) {
+                // Reachable chain prefixes only. EOS and forced cuts can cause a
+                // position to be revisited; the qualifier keeps its last visit.
+                for (0..w.rows()) |r| {
+                    var digest: [32]u8 = undefined;
+                    std.crypto.hash.sha2.Sha256.hash(std.mem.sliceAsBytes(logits[(row0 + r) * V ..][0..V]), &digest, .{});
+                    std.debug.print("{{\"decode_logits\":\"{s}\",\"position\":{d},\"rows\":{d},\"copy\":{},\"sha256\":\"{s}\"}}\n", .{ w.stream.id, w.positions[r], w.rows(), w.indexed_copy, std.fmt.bytesToHex(digest, .lower) });
+                    if (r < o.drafts.len and o.drafts[r] != o.sampled[r]) break;
+                }
+            }
             l.nheld = 0;
             l.suffix_count = 0;
         }
@@ -1354,7 +1379,9 @@ pub const Lanes = struct {
             const l = self.streams.getPtr(w.stream) orelse return error.UnknownStream;
             l.resumeCopy(w.stream);
             const rows = w.rows();
-            if (rows > @max(window_rows, self.suffix_fill.rows)) return error.WindowTooWide;
+            if (w.indexed_copy) {
+                if (windows.len != 1 or w.held != 0 or w.parents != null or rows > self.solo_copy.rows) return error.BadCopyWindow;
+            } else if (rows > @max(window_rows, self.suffix_fill.rows)) return error.WindowTooWide;
             if (w.positions.len != rows) return error.PositionMismatch;
             const start: usize = @intCast(w.stream.cache_len);
             for (w.positions, 0..) |p, r| if (p != start + 1 + r) return error.PositionMismatch;
@@ -2175,6 +2202,7 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
             9 => .done,
             10 => .rank_wire,
             12 => .fill_resume,
+            13 => .copy_verify,
             else => return error.BadFrame,
         };
         if (try r.int(u64) != step) return error.OutOfStep;
@@ -2224,9 +2252,9 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
                 // an error that parts the ranks (an Engram read this rank could not make) ends the follower; rank 0 ends the pair
                 if (fillChunk(m, seqs[slot].items[0 .. start + n], start, n, replay, params)) |_| {} else |err| try roundRefused(err);
             },
-            .verify => {
+            .verify, .copy_verify => {
                 const nw = try r.int(u32);
-                if (nw == 0 or nw > max_streams) return error.BadFrame;
+                if (nw == 0 or nw > max_streams or (kind == .copy_verify and nw != 1)) return error.BadFrame;
                 var wins: [max_streams]Win = undefined;
                 for (0..nw) |k| {
                     wins[k] = try readWin(&r, gpa, &win_ids[k], kvf != null);
@@ -2235,7 +2263,8 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
                 }
                 const params = try r.loopParams();
                 if (max_depth > 1) try checkVerifyParams(&slot_params, wins[0..nw], params);
-                const rows = try built.build(gpa, &seqs, wins[0..nw]);
+                var rows = try built.build(gpa, &seqs, wins[0..nw]);
+                rows.copy_exact = kind == .copy_verify;
                 if (spill) |sd| for (wins[0..nw]) |w| sd.bump(w.base + w.start, w.base + w.start + w.ids.len);
                 const captures_before = if (m.prof and m.graphs != null) m.graphs.?.captures else 0;
                 verify(m, rows, built.absorb[0..nw], params) catch |err| {
@@ -3039,6 +3068,7 @@ test "a calibrated DSpark pass is charged once per drafted window" {
     if (@hasField(Model, "loop_adapter")) m.loop_adapter = null;
     m.world = 1;
     m.streams = 1;
+    m.copy_config = .{};
     m.eng.round_rows = 16;
     var dr: draft.Drafter = undefined;
     dr.n = 5;
@@ -3161,6 +3191,51 @@ test "a suffix proposal travels through the lane planner, keyed draws and prefix
     try std.testing.expect(s.proposer == null);
     backend.release(&s);
     try std.testing.expectEqual(lookup.proposer().ptr, s.proposer.?.ptr);
+}
+
+test "wide TP2 copy frames rebuild identical rows after full, partial and zero accepts" {
+    const a = std.testing.allocator;
+    var seqs: [2][max_streams]std.ArrayList(i32) = @splat(@splat(.empty));
+    defer for (&seqs) |*rank| for (rank) |*seq| seq.deinit(a);
+    var built: [2]Built = .{ .{}, .{} };
+    var wire: Wire = .{};
+    defer wire.deinit(a);
+    var ids: [max_rows]i32 = undefined;
+    var recvd: std.ArrayList(i32) = .empty;
+    defer recvd.deinit(a);
+    for ([_]u8{ 1, 2 }) |depth| {
+        const params: LoopRunParams = .{ .depth = depth };
+        const slot = 1;
+        var start: usize = 173; // wrap the 176-row SWA and the 64-row compressor ring
+        for (&seqs) |*rank| {
+            try rank[slot].resize(a, start);
+            @memset(rank[slot].items, 0);
+        }
+        for (17..max_rows + 1) |width| for ([_]usize{ 1, width / 2, width }) |keep| {
+            for (ids[0..width], 0..) |*id, r| id.* = @intCast(start + r + keep);
+            const w: Win = .{ .slot = slot, .base = 8192, .end = 16384, .start = start, .ids = ids[0..width], .absorb = true, .part = 1, .gen = 17 };
+            try wire.begin(a, .copy_verify, start);
+            try wire.int(a, u32, 1);
+            try writeWin(&wire, a, w, true);
+            if (depth > 1) try wire.loopParams(a, params);
+            var reader: Reader = .{ .b = wire.buf.items };
+            try std.testing.expectEqual(@backingInt(Kind.copy_verify), try reader.int(u8));
+            try std.testing.expectEqual(start, try reader.int(u64));
+            try std.testing.expectEqual(1, try reader.int(u32));
+            const peer = try readWin(&reader, a, &recvd, true);
+            try std.testing.expectEqualDeep(params, try reader.loopParams());
+            try std.testing.expectEqual(reader.b.len, reader.at);
+            try std.testing.expectEqual(w.gen, peer.gen);
+            const left = try built[0].build(a, &seqs[0], &.{w});
+            const right = try built[1].build(a, &seqs[1], &.{peer});
+            try std.testing.expectEqualSlices(i64, left.pos, right.pos);
+            try std.testing.expectEqualSlices(i64, left.ids, right.ids);
+            try std.testing.expectEqualSlices(i64, left.parts.?, right.parts.?);
+            try std.testing.expectEqualSlices(i32, left.windows.?[0].seq, right.windows.?[0].seq);
+            try std.testing.expectEqualSlices(i32, ids[0..width], right.windows.?[0].seq[start..]);
+            start += keep;
+        };
+    }
 }
 
 test "graph padding stays within the bucket and extent and never absorbs synthetic rows" {
@@ -3341,6 +3416,7 @@ test "a looped fill resumes another slot with every pass ring and both raw plane
         m.w.layers = &layers;
         m.eng.w = &m.w;
         m.eng.c = &m.cfg;
+        m.eng.swa_extra = prompt.ring_extra;
         m.eng.round_rows = 1;
         m.streams = 2;
         m.pool_cap = 16 * c;

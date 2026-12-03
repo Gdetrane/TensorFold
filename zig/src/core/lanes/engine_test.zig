@@ -217,3 +217,130 @@ test "a cut-in needs picture rows only for a picture ending past its resume poin
     try std.testing.expect(Engine.picturesPast(&img, 0)); // a fresh pass
     try std.testing.expect(!Engine.picturesPast(&.{}, 0));
 }
+
+const Replay = struct {
+    widths: [49]usize = @splat(0),
+    full: usize = 0,
+    partial: usize = 0,
+    zero: usize = 0,
+    shared: usize = 0,
+    invalid: bool = false,
+    depth: u8,
+    joint: bool = false,
+
+    fn verify(ptr: *anyopaque, streams: usize, w: @import("backend.zig").Window, o: @import("backend.zig").Verified) void {
+        const r: *Replay = @ptrCast(@alignCast(ptr));
+        if (streams > 1) r.shared += 1;
+        if (!w.indexed_copy) return;
+        if (r.joint or streams != 1 or w.held != 0 or w.parents != null or w.stream.loop_params.depth != r.depth or w.rows() > 48) {
+            r.invalid = true;
+            return;
+        }
+        r.widths[w.rows()] += 1;
+        var kept: usize = 0;
+        while (kept < o.drafts.len and o.drafts[kept] == o.sampled[kept]) kept += 1;
+        if (kept == 0) r.zero += 1 else if (kept < o.drafts.len) r.partial += 1 else r.full += 1;
+    }
+};
+
+/// A second request joins immediately after a copy round, then finishes and returns the first lane to solo.
+fn replay(spec: sm.Spec, rows: u8, join: bool, record: *Replay) ![]u32 {
+    var cfg = try model();
+    defer cfg.deinit(gpa);
+    cfg.solo_copy.rows = rows;
+    cfg.pipelined = false;
+    var target: fake.Fake = .{ .gpa = gpa, .verify_hook = .{ .ptr = record, .call = Replay.verify } };
+    defer target.deinit();
+    var clock: fake.FixedClock = .{};
+    var engine = Engine.init(gpa, &cfg, target.backend(), clock.clock());
+    defer engine.deinit();
+    var s = try sm.Stream.init(gpa, spec);
+    defer s.deinit(gpa);
+    var peer = try sm.Stream.init(gpa, .{ .id = "peer", .prompt = &p2, .max_new = 8, .loop_params = .{ .depth = 1 } });
+    defer peer.deinit(gpa);
+    try engine.addStream(&s);
+    try engine.step();
+    if (join) try engine.addStream(&peer);
+    while (engine.activeCount() > 0) {
+        record.joint = engine.activeCount() > 1;
+        try engine.step();
+    }
+    try std.testing.expect(!record.invalid);
+    if (record.full + record.partial + record.zero != 0 and !join) {
+        try std.testing.expectEqual(s.context.items.len - 1, s.cache_len);
+        try std.testing.expectEqual(s.emitted()[s.emitted().len - 1], s.pending.?);
+    }
+    return gpa.dupe(u32, s.emitted());
+}
+
+test "solo copy replays serial draws at both depths across widths, rejects and shared DSpark steps" {
+    for ([_]u8{ 1, 2 }) |depth| for ([_]?Sampling{ null, .{ .seed = 19, .temperature = 0.8, .top_k = 17, .top_p = 0.95 } }) |sampling| {
+        var spec: sm.Spec = .{ .id = "copy", .prompt = &p1, .max_new = 238, .sampling = sampling, .drafts = false, .loop_params = .{ .depth = depth } };
+        var record: Replay = .{ .depth = depth };
+        const serial = try replay(spec, 0, false, &record);
+        defer gpa.free(serial);
+        const prediction = try std.mem.concat(gpa, u32, &.{ spec.prompt, serial });
+        defer gpa.free(prediction);
+        spec.drafts = true;
+        spec.prediction = prediction;
+        for (17..49) |width| {
+            record = .{ .depth = depth };
+            const got = try replay(spec, @intCast(width), false, &record);
+            defer gpa.free(got);
+            try std.testing.expectEqualSlices(u32, serial, got);
+            try std.testing.expect(record.widths[width] > 0 and record.full > 0);
+        }
+        for ([_]usize{ 1, 7 }) |wrong| {
+            prediction[spec.prompt.len + wrong] += 1000;
+            record = .{ .depth = depth };
+            const got = try replay(spec, 48, false, &record);
+            defer gpa.free(got);
+            try std.testing.expectEqualSlices(u32, serial, got);
+            try std.testing.expect(if (wrong == 1) record.zero > 0 else record.partial > 0);
+            try std.testing.expect(record.widths[48] > 0);
+            prediction[spec.prompt.len + wrong] -= 1000;
+        }
+        record = .{ .depth = depth };
+        const shared = try replay(spec, 48, true, &record);
+        defer gpa.free(shared);
+        try std.testing.expectEqualSlices(u32, serial, shared);
+        try std.testing.expect(record.shared > 0 and record.widths[16] > 0 and record.widths[48] > 0);
+    };
+}
+
+test "EOS, stop checker and thinking close inside a copy match one-row commits" {
+    const Stop = struct {
+        fn at(ptr: *anyopaque, ids: []const u32) bool {
+            const n: *const usize = @ptrCast(@alignCast(ptr));
+            return ids.len == n.*;
+        }
+    };
+    var limit: usize = 35;
+    var record: Replay = .{ .depth = 2 };
+    const spec: sm.Spec = .{ .id = "cut", .prompt = &p1, .max_new = 140, .drafts = false, .loop_params = .{ .depth = 2 } };
+    const full = try replay(spec, 0, false, &record);
+    defer gpa.free(full);
+    const pred = try std.mem.concat(gpa, u32, &.{ spec.prompt, full });
+    defer gpa.free(pred);
+    for (0..3) |case| {
+        var s = spec;
+        switch (case) {
+            0 => s.eos = full[34..35],
+            1 => s.stop_check = .{ .ptr = &limit, .check = Stop.at },
+            else => {
+                s.think_budget = 34;
+                s.think_end = 601;
+                s.think_close = &.{ 600, 601, 602 };
+            },
+        }
+        const baseline = try replay(s, 0, false, &record);
+        defer gpa.free(baseline);
+        s.drafts = true;
+        s.prediction = pred;
+        record = .{ .depth = 2 };
+        const got = try replay(s, 48, false, &record);
+        defer gpa.free(got);
+        try std.testing.expectEqualSlices(u32, baseline, got);
+        try std.testing.expect(record.full > 0);
+    }
+}

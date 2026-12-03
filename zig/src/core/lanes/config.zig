@@ -24,6 +24,7 @@ pub const default_prior = [_]f64{ 0.85, 0.75, 0.7, 0.65, 0.6, 0.55, 0.5, 0.5, 0.
 
 /// What a backend reports about its loaded model: the attributes the Python engine reads at setup.
 pub const Model = struct {
+    solo_copy: @import("copy_index.zig").Config = .{},
     solo_head_overhead_ms: ?f64 = null, // fixed overhead for a lone head window; null keeps the live estimate
     draft_cal: f64 = 0.0, // the weight of a round in each stream's realised-over-predicted draft survival (0: off)
     cal_log: u32 = 0, // print every n-th calibrated verify of a stream to stderr (0: off)
@@ -51,6 +52,7 @@ pub const Model = struct {
 };
 
 pub const Config = struct {
+    solo_copy: @import("copy_index.zig").Config = .{},
     solo_head_overhead_ms: ?f64 = null, // fixed overhead for a lone head window; null keeps the live estimate
     draft_cal: f64 = 0.0, // Model.draft_cal
     cal_log: u32 = 0, // Model.cal_log
@@ -143,6 +145,7 @@ pub const Config = struct {
             .solo_head_overhead_ms = m.solo_head_overhead_ms,
             .draft_cal = m.draft_cal,
             .cal_log = m.cal_log,
+            .solo_copy = m.solo_copy,
             .copy_proposals = m.copy_proposals,
         };
     }

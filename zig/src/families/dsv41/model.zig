@@ -92,6 +92,8 @@ pub const Options = struct {
 };
 
 pub const Model = struct {
+    copy_config: @import("lanes").copy_index.Config = .{},
+    batch_rows: usize = round.default_rows,
     gpa: std.mem.Allocator,
     host: std.heap.ArenaAllocator, // allocations that live as long as the model
     io: std.Io,
@@ -361,12 +363,18 @@ pub const Model = struct {
         };
         errdefer if (m.loop_adapter) |*ad| ad.deinit();
         if (m.loop_adapter) |*ad| m.loop_digest = ad.digest;
-        const ag = try agree(m, o, want_mode, want_pool, want_window, loop_error);
+        const copying = @import("lanes").copy_index.Config.parse(envOf("TF_DS_COPY_ROWS"), envOf("TF_DS_COPY_MATCH"));
+        m.copy_config = copying catch .{};
+        m.batch_rows = o.round_rows;
+        const copy_bits: u64 = if (copying) |cfg| (if (cfg.rows == 0) 0 else @as(u64, cfg.rows) | (@as(u64, cfg.match) << 8)) else |_| 0xffff;
+        const ag = try agree(m, o, want_mode, want_pool, want_window, loop_error, copy_bits);
         const mode = ag.mode;
         const pool = ag.pool;
         const window = ag.window;
         m.pool_cap = pool;
         if (mode != .off and (o.world != 2 or sp.pair != null)) return error.KvShardNeedsTwoRanks;
+        if (o.round_rows < round.default_rows or o.round_rows > round.max_rows) return error.BadRoundRows;
+        const capacity = @max(o.round_rows, m.copy_config.rows);
         const pl = try shard.plan(pool, window, o.round_rows, o.world, mode != .off);
         // (with the spill tier: spillLayout is owner_sharded with the part size, so its compat digest and block lineage
         // carry the owner layout and the part salt; spill_state packs a sharded plane's part-local rows)
@@ -481,10 +489,14 @@ pub const Model = struct {
             for (dense3.widths) |w| m.pf_lanes.unpack[w][exl3_linear.codebook_mul1] = m.dense.?.unpack[w];
             m.eng.pf_lanes = &m.pf_lanes;
         }
-        m.eng.round_rows = o.round_rows;
+        m.eng.round_rows = capacity;
+        m.eng.swa_extra = std.mem.alignForward(usize, @max(prompt.ring_extra, m.copy_config.rows), 16);
+        if (m.rank == 0 and m.copy_config.rows != 0)
+            std.log.info("dsv41: solo copy rows={d} match={d} ring slack={d}", .{ m.copy_config.rows, m.copy_config.match, m.eng.swa_extra });
         m.eng.window_rows = m.window_rows;
         m.eng.gemm_rows = m.gemm_rows;
         m.eng.plain_rows = o.plain_rows;
+        m.eng.plain_cap = if (m.copy_config.rows != 0) o.round_rows else 0;
         // (null until set below: registered first, so an error inside the block frees what it made)
         errdefer if (m.tq_bufs) |*bs| for (bs) |*b| b.free();
         errdefer if (m.tq_dw_bufs) |*bs| for (bs) |*b| b.free();
@@ -591,7 +603,7 @@ pub const Model = struct {
             m.eh = try prompt.EngramHost.init(a, c, engram.Hasher.init(c.*, map, mult), &m.tables.?, m.epool.?, sp.rank, sp.world, chunk_rows);
             if (o.engram_aio) {
                 // a round's reads, 2 x 12 x its rows at most: 1,024 slots for each 16 rows of the round-row setting
-                m.aio = try engram_aio.Aio.init(gpa, io, 1024 * ((o.round_rows + 15) / 16));
+                m.aio = try engram_aio.Aio.init(gpa, io, 1024 * ((capacity + 15) / 16));
                 m.eh.?.aio = m.aio;
                 // a prompt chunk's reads (2 x 12 x 2,048 at most): a ring of 4,096 slots (32 MiB), 1,024 rows a batch
                 m.paio = try engram_aio.Aio.init(gpa, io, 4096);
@@ -652,7 +664,7 @@ pub const Model = struct {
     /// (KvShardMismatch, on both at once), a window given on both must match, and a rank without one takes rank 0's
     /// (the follower lane has no --context). Ranks on different prompt rows refuse too (PromptRowsMismatch): they would
     /// launch different kernels for one chunk and sum wrong partials.
-    fn agree(m: *Model, o: Options, want_mode: anyerror!shard.Mode, want_pool: anyerror!usize, want_window: anyerror!?usize, loop_error: ?anyerror) !Agreed {
+    fn agree(m: *Model, o: Options, want_mode: anyerror!shard.Mode, want_pool: anyerror!usize, want_window: anyerror!?usize, loop_error: ?anyerror, copy_bits: u64) !Agreed {
         const n: usize = 9;
         const bad_setting: u64 = 0xff;
         const identity: LoopIdentity = .{
@@ -663,7 +675,7 @@ pub const Model = struct {
             if (want_mode) |x| @backingInt(x) else |_| bad_setting,
             if (want_pool) |x| x else |_| 0,
             if (want_window) |x| x orelse 0 else |_| bad_setting,
-            o.round_rows,
+            o.round_rows | (copy_bits << 32),
             o.window_rows,
             o.gemm_rows,
             @backingInt(identity.state),
@@ -684,6 +696,8 @@ pub const Model = struct {
         const own_window = try want_window;
         if (loop_error) |err| return err;
         for (all[0..o.world]) |r| {
+            if (r[3] >> 32 == 0xffff) return error.BadCopyConfig;
+            if (r[3] >> 32 != copy_bits) return error.CopyConfigMismatch;
             if (r[0] == bad_setting or r[1] == 0 or r[2] == bad_setting) return error.KvShardMismatch;
             if (r[0] != all[0][0] or r[1] != all[0][1] or r[3] != all[0][3]) return error.KvShardMismatch;
             if (r[4] != all[0][4] or r[5] != all[0][5]) return error.PromptRowsMismatch;
@@ -1228,7 +1242,7 @@ pub const Model = struct {
             s.* = .{ .ratio = if (kv) lay.ratio else 0, .kv = kv, .idx = kv and lay.idx_wk != null, .raw = kv and lay.ratio > 1 };
         }
         const sh = m.caches.shard;
-        const raw = try spill.StateLayout.init(shapes[0..layers.len], spill.Geometry.of(m.eng.c, chunk_rows, prompt.ring_extra, prompt.raw_rows), if (sh != null) .owner_sharded else .replicated);
+        const raw = try spill.StateLayout.init(shapes[0..layers.len], spill.Geometry.of(m.eng.c, chunk_rows, m.eng.swa_extra, prompt.raw_rows), if (sh != null) .owner_sharded else .replicated);
         var l = if (sh) |x| try raw.withParts(x.part) else raw;
         for (0..m.extra_rings.len) |j| {
             const i = l.n_block + l.n_small;
@@ -1722,11 +1736,21 @@ pub const Model = struct {
 
     pub fn verifyLoop(m: *Model, rows: round.Rows, absorb: []const bool, params: LoopRunParams) !void {
         const p = try m.checkLoop(params);
+        if (rows.copy_exact and (rows.windows == null or rows.windows.?.len != 1 or rows.ids.len > m.copy_config.rows)) return error.BadCopyWindow;
+        if (rows.copy_exact) {
+            m.eng.copy_exact = true;
+            if (m.eng.recurrent != null) m.loop_state.scratch.copy_exact = true;
+        }
+        defer if (rows.copy_exact) {
+            m.eng.copy_exact = false;
+            if (m.eng.recurrent != null) m.loop_state.scratch.copy_exact = false;
+        };
         m.joinAhead(); // a prompt chunk's Engram read-ahead shares the host buffers a round's Engram reads use
         const e = &m.eng;
         if (m.prof) try m.stream.synchronize(); // (the GPU idle, so the issue time shows whether the host keeps it fed)
         const t0 = m.now();
-        try round.forwardLoop(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.request_cap, null, if (m.graphs) |*g| g else null, p);
+        const graph = if (rows.copy_exact and !m.copy_config.captureWidth(rows.ids.len)) null else if (m.graphs) |*g| g else null;
+        try round.forwardLoop(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.request_cap, null, graph, p);
         if (p.logitCd()) m.roundLogitCd(rows, p) catch |err| return m.readoutError(err);
         if (m.prof) {
             m.t_enqueue = m.now() - t0;
@@ -2061,7 +2085,8 @@ test "ordinary depth one selects stock and global zero still exercises every req
 }
 
 test "snapshot moves every pass to another slot and leaves the source live" {
-    const rb = (8 + prompt.ring_extra) * 2;
+    const slack = round.max_rows;
+    const rb = (8 + slack) * 2;
     var storage: [5][2][rb]u8 = undefined;
     var ptrs: [5]u64 = undefined;
     for (&storage, &ptrs, 0..) |*bank, *ptr, i| {
@@ -2091,6 +2116,7 @@ test "snapshot moves every pass to another slot and leaves the source live" {
     m.cfg.window = 8;
     m.cfg.head_dim = 1;
     m.eng.c = &m.cfg;
+    m.eng.swa_extra = slack;
     m.eng.d = &driver;
     m.eng.s = m.stream;
     var snap: [5 * rb]u8 = undefined;

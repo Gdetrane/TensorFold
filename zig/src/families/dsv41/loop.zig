@@ -497,6 +497,21 @@ pub const Scratch = struct {
     buf: cuda.DeviceBuffer,
     capacity: u32,
     stats: u64,
+    copy_exact: bool = false,
+
+    fn decode(sc: Scratch, rows: u32) bool {
+        return rows <= 16 or sc.copy_exact;
+    }
+
+    fn parts(sc: Scratch, rows: u32, k: u32) u32 {
+        return if (sc.decode(rows)) (k + 255) / 256 else 1;
+    }
+
+    fn tiles(sc: Scratch, rows: u32) u32 {
+        // gridDim.y == rows selects the single-row projection in the kit.
+        return if (sc.copy_exact or rows < 8) rows else (rows + 3) / 4;
+    }
+
     pub fn bytes(rows: usize) !usize {
         if (rows == 0 or rows > 2048) return error.BadLoopRows;
         const split = @as(usize, @min(rows, 16)) * HC * ER * (2 * D / 256);
@@ -515,6 +530,18 @@ pub const Scratch = struct {
     }
 };
 
+test "wide copy keeps serial projection splits and fits the recurrent entry workspace" {
+    const cap = 2048; // model.chunk_rows, the loaded adapter workspace
+    const sc: Scratch = .{ .buf = undefined, .stats = 0, .capacity = cap, .copy_exact = true };
+    const available = try Scratch.bytes(cap) - cap * HC * 3 * @sizeOf(f32);
+    for (17..49) |r| {
+        const rows: u32 = @intCast(r);
+        try std.testing.expectEqual(sc.parts(1, 2 * D), sc.parts(rows, 2 * D));
+        try std.testing.expectEqual(rows, sc.tiles(rows));
+        try std.testing.expect(r * HC * sc.parts(rows, 2 * D) * ER * @sizeOf(f32) <= available);
+    }
+}
+
 fn launch(f: cuda.Function, s: cuda.Stream, grid: cuda.Dim3, threads: u32, values: anytype) !void {
     var args: cuda.Args = .{};
     inline for (values) |v| args.add(v);
@@ -526,25 +553,24 @@ fn copy(s: cuda.Stream, dest: u64, src: u64, n: usize) !void {
 fn meanFactor(streams: u32) f32 {
     return @as(f32, @floatFromInt(streams)) / @as(f32, @floatFromInt(streams * D));
 }
-fn parts(rows: u32, k: u32) u32 {
-    return if (rows <= 16) (k + 255) / 256 else 1;
-}
 
 pub fn applyEntry(a: *const Adapter, sc: Scratch, s: cuda.Stream, pass: usize, rows: u32, anchor: u64, state: u64, out: u64) !void {
     try sc.check(rows);
     const e = try a.entryFor(pass);
     const streams = rows * HC;
     if (e.is_zero) return copy(s, out, anchor, streams * D * 2);
-    const n = parts(rows, 2 * D);
-    try launch(a.kernels.norm, s, .{ .x = streams }, @intCast(rmsLanes(D, streams)), .{ anchor, state, sc.stats, meanFactor(streams) });
-    if (rows > 16) {
+    const n = sc.parts(rows, 2 * D);
+    if (@as(usize, streams) * n * ER * 4 > sc.stats - sc.buf.ptr) return error.BadLoopRows;
+    const norm_streams = if (sc.copy_exact) HC else streams;
+    try launch(a.kernels.norm, s, .{ .x = streams }, @intCast(rmsLanes(D, norm_streams)), .{ anchor, state, sc.stats, meanFactor(norm_streams) });
+    if (!sc.decode(rows)) {
         try launch(a.kernels.entry_tiled, s, .{ .x = ER / 32, .y = (streams + 15) / 16 }, 128, .{ state, anchor, sc.stats, e.a, sc.buf.ptr, streams });
     } else {
         try launch(a.kernels.entry_project, s, .{ .x = n, .y = ER / 32, .z = rows }, 256, .{ state, anchor, sc.stats, e.a, sc.buf.ptr });
     }
     // At one token, separate HC rows expose more blocks for B. Larger decode
     // windows reuse a float4 panel across their four HC streams.
-    const tile_hc = rows > 1 and rows <= 16;
+    const tile_hc = !sc.copy_exact and rows > 1 and rows <= 16;
     const threads: u32 = if (tile_hc) 128 else 256;
     try launch(a.kernels.entry, s, .{ .x = D / threads, .y = if (tile_hc) rows else streams }, threads, .{ anchor, state, e.gs, e.gm, e.b, sc.stats, sc.buf.ptr, out, n });
 }
@@ -563,9 +589,6 @@ pub const Input = struct {
 };
 pub const Output = struct { ptr: u64, stride: u32 = 0 };
 
-fn decodeTiles(rows: u32) u32 {
-    return if (rows < 8) rows else (rows + 3) / 4;
-}
 
 fn projectLora(a: *const Adapter, sc: Scratch, s: cuda.Stream, w: Pair, rows: u32, x: Input) !u32 {
     const rotated = x.dtype == .rotated_f16;
@@ -575,9 +598,9 @@ fn projectLora(a: *const Adapter, sc: Scratch, s: cuda.Stream, w: Pair, rows: u3
     const xs = if (x.stride != 0) x.stride else min_x_stride;
     if (xs < min_x_stride or xs > 0x7fffffff / (rows * w.groups)) return error.BadLoopStride;
     const xg = if (rotated) xs * rows else w.k;
-    const n = parts(rows, w.k);
-    if (rows <= 16 and x.dtype == .bf16 and (w.k == 1280 or w.k == 4096)) {
-        try launch(a.kernels.decode_project, s, .{ .x = n, .y = decodeTiles(rows), .z = w.groups }, 128, .{ x.ptr, wa, sc.buf.ptr, rows, xs, xg });
+    const n = sc.parts(rows, w.k);
+    if (sc.decode(rows) and x.dtype == .bf16 and (w.k == 1280 or w.k == 4096)) {
+        try launch(a.kernels.decode_project, s, .{ .x = n, .y = sc.tiles(rows), .z = w.groups }, 128, .{ x.ptr, wa, sc.buf.ptr, rows, xs, xg });
         return n;
     }
     try launch(a.kernels.project, s, .{ .x = n, .y = (rows + 3) / 4, .z = w.groups }, 128, .{ x.ptr, wa, sc.buf.ptr, rows, w.k, xs, xg, @backingInt(x.dtype), n });
@@ -604,14 +627,14 @@ pub fn addLoraF32(a: *const Adapter, sc: Scratch, s: cuda.Stream, l: *const Laye
 pub fn addLoraQkv(a: *const Adapter, sc: Scratch, s: cuda.Stream, l: *const Layer, rows: u32, x: u64, qa: u64, kv: u64) !void {
     try sc.check(rows);
     if (a.is_zero) return;
-    if (rows > 16) {
+    if (!sc.decode(rows)) {
         try addLoraBf16(a, sc, s, l, .wq_a, rows, .{ .ptr = x }, .{ .ptr = qa });
         return addLoraBf16(a, sc, s, l, .wkv, rows, .{ .ptr = x }, .{ .ptr = kv });
     }
     const q = l.get(.wq_a);
     const k = l.get(.wkv);
-    const n = parts(rows, D);
-    try launch(a.kernels.qkv_project, s, .{ .x = n, .y = decodeTiles(rows) }, 128, .{ x, q.a, k.a, sc.buf.ptr, rows });
+    const n = sc.parts(rows, D);
+    try launch(a.kernels.qkv_project, s, .{ .x = n, .y = sc.tiles(rows) }, 128, .{ x, q.a, k.a, sc.buf.ptr, rows });
     try launch(a.kernels.qkv_add, s, .{ .x = (q.n + k.n) / 128, .y = rows }, 128, .{ sc.buf.ptr, q.b, k.b, qa, kv, a.lora_scale });
 }
 
@@ -619,7 +642,7 @@ pub const Rope = struct { cos: u64, sin: u64, pos: u64, head_dim: u32, rd: u32 }
 pub fn addLoraWqBWithRope(a: *const Adapter, sc: Scratch, s: cuda.Stream, l: *const Layer, rows: u32, x: Input, q: u64, rope: Rope) !void {
     const n = l.get(.wq_b).n;
     if (rope.head_dim == 0 or n % rope.head_dim != 0 or rope.rd == 0 or rope.rd % 2 != 0 or rope.rd > @min(rope.head_dim, 2048)) return error.BadLoopRope;
-    if (!a.is_zero and rows <= 16 and rope.head_dim == 512 and rope.rd == 64) {
+    if (!a.is_zero and sc.decode(rows) and rope.head_dim == 512 and rope.rd == 64) {
         try sc.check(rows);
         if (x.dtype == .rotated_f16) return error.LoopNeedsUnrotatedInput;
         const w = l.get(.wq_b);
@@ -632,7 +655,7 @@ pub fn addLoraWqBWithRope(a: *const Adapter, sc: Scratch, s: cuda.Stream, l: *co
 pub const RotateOutput = struct { suh: u64, xb: u64 };
 pub fn addLoraWoA(a: *const Adapter, sc: Scratch, s: cuda.Stream, l: *const Layer, rows: u32, x: Input, u: u64, refresh: ?RotateOutput) !void {
     if (refresh) |r| {
-        if (!a.is_zero and rows <= 16) {
+        if (!a.is_zero and sc.decode(rows)) {
             try sc.check(rows);
             if (x.dtype == .rotated_f16) return error.LoopNeedsUnrotatedInput;
             const w = l.get(.wo_a);
@@ -648,7 +671,7 @@ pub fn addLoraWoA(a: *const Adapter, sc: Scratch, s: cuda.Stream, l: *const Laye
 fn pairedSharedGateUp(a: *const Adapter, sc: Scratch, s: cuda.Stream, l: *const Layer, rows: u32, x: u64, out: u64, finish: cuda.Function) !void {
     const w1 = l.get(.shexp_w1);
     const w3 = l.get(.shexp_w3);
-    const n = parts(rows, D);
+    const n = sc.parts(rows, D);
     try launch(a.kernels.shared_project, s, .{ .x = n, .y = (rows + 3) / 4, .z = 2 }, 128, .{ x, w1.a, w3.a, sc.buf.ptr, rows, n });
     try launch(finish, s, .{ .x = (w1.n + 255) / 256, .y = rows, .z = 2 }, 256, .{ sc.buf.ptr, w1.b, w3.b, out, w1.n, n, a.lora_scale });
 }
@@ -665,18 +688,19 @@ pub const DecodeWo = struct {
     layer: *const Layer,
     stream: cuda.Stream,
     rows: u32,
+    splits: u32,
     mid_a: u64,
     mid_b: u64,
 
     pub fn project(a: *const Adapter, sc: Scratch, s: cuda.Stream, l: *const Layer, rows: u32, o: u64, owner: ?RotateOutput) !DecodeWo {
         try sc.check(rows);
-        if (rows > 16 or a.is_zero) return error.BadLoopProjection;
+        if (!sc.decode(rows) or a.is_zero) return error.BadLoopProjection;
         const w = l.get(.wo_a);
-        const n = parts(rows, w.k);
+        const n = sc.parts(rows, w.k);
         if (owner) |rot| {
-            try launch(a.kernels.owner_project, s, .{ .x = n, .y = decodeTiles(rows), .z = w.groups }, 128, .{ o, w.a, sc.buf.ptr, rot.suh, rot.xb, rows });
+            try launch(a.kernels.owner_project, s, .{ .x = n, .y = sc.tiles(rows), .z = w.groups }, 128, .{ o, w.a, sc.buf.ptr, rot.suh, rot.xb, rows });
         } else _ = try projectLora(a, sc, s, w, rows, .{ .ptr = o });
-        return .{ .adapter = a, .layer = l, .stream = s, .rows = rows, .mid_a = sc.buf.ptr, .mid_b = sc.buf.ptr + w.groups * rows * n * LR * 4 };
+        return .{ .adapter = a, .layer = l, .stream = s, .rows = rows, .splits = sc.parts(rows, l.get(.wo_b).k), .mid_a = sc.buf.ptr, .mid_b = sc.buf.ptr + w.groups * rows * n * LR * 4 };
     }
 
     pub fn rotate(p: DecodeWo, u: u64, rot: RotateOutput) !void {
@@ -686,7 +710,7 @@ pub const DecodeWo = struct {
 
     pub fn add(p: DecodeWo, pa: u64) !void {
         const w = p.layer.get(.wo_b);
-        try launch(p.adapter.kernels.add, p.stream, .{ .x = w.n / 256, .y = p.rows }, 256, .{ p.mid_b, w.b, pa, w.n, w.n, w.n, @as(u32, 1), parts(p.rows, w.k), p.adapter.lora_scale });
+        try launch(p.adapter.kernels.add, p.stream, .{ .x = w.n / 256, .y = p.rows }, 256, .{ p.mid_b, w.b, pa, w.n, w.n, w.n, @as(u32, 1), p.splits, p.adapter.lora_scale });
     }
 };
 
@@ -699,7 +723,7 @@ pub fn addLoraSharedGateUp(a: *const Adapter, sc: Scratch, s: cuda.Stream, l: *c
     // before either write only when the input and destination are disjoint.
     const w1 = l.get(.shexp_w1);
     const packed_gate_up = gate.stride == 2 * w1.n and up.stride == gate.stride and up.ptr == gate.ptr + 2 * w1.n;
-    if (rows <= 16 and x.dtype == .bf16 and (x.stride == 0 or x.stride == D) and packed_gate_up and
+    if (sc.decode(rows) and x.dtype == .bf16 and (x.stride == 0 or x.stride == D) and packed_gate_up and
         (x.ptr + rows * D * 2 <= gate.ptr or gate.ptr + rows * gate.stride * 2 <= x.ptr))
     {
         return pairedSharedGateUp(a, sc, s, l, rows, x.ptr, gate.ptr, a.kernels.shared_add);

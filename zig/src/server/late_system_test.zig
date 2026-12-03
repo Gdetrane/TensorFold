@@ -29,11 +29,17 @@ const scoped_body =
 
 /// Drops a system message after the first, so the late-system probe comes back as user.
 pub const DropLate = struct {
+    probe: ?[]const u8 = null,
+    encodes: usize = 0,
     pub fn text(t: *@This()) model_text.Text {
         return .{ .ctx = t, .vtable = &.{ .encode = encode, .decode = decode, .token_id = tokenId, .token_string = tokenString, .vocab_size = vocabSize, .eos_ids = eosIds, .render = render, .template_source = templateSource } };
     }
 
-    fn encode(_: *anyopaque, a: std.mem.Allocator, input: []const u8, _: bool) model_text.Error![]u32 {
+    fn encode(ctx: *anyopaque, a: std.mem.Allocator, input: []const u8, special: bool) model_text.Error![]u32 {
+        const self: *DropLate = @ptrCast(@alignCast(ctx));
+        if (self.probe) |s| if (!special and std.mem.eql(u8, input, s)) {
+            self.encodes += 1;
+        };
         const ids = try a.alloc(u32, input.len);
         for (input, ids) |byte, *id| id.* = byte;
         return ids;
@@ -88,6 +94,8 @@ fn textOf(v: json.Value, key: []const u8) []const u8 {
 /// Copies the prompt the server submits, then finishes at once.
 pub const Capture = struct {
     prompt: []u32 = &.{},
+    predicted: [8]u32 = undefined,
+    prediction_len: usize = 0,
     cached: u32 = 0, // the tokens the backend says it restored from a kept state
     window: u32 = 0, // its context window
     keeps: bool = false, // it keeps prompt states (Info.prompt_cache)
@@ -103,6 +111,9 @@ pub const Capture = struct {
 
     fn submit(ctx: *anyopaque, id: api.Id, request: *const api.Request, sink: api.Sink) api.SubmitError!void {
         const e: *Capture = @ptrCast(@alignCast(ctx));
+        e.prediction_len = request.prediction.len;
+        const n = @min(e.predicted.len, request.prediction.len);
+        @memcpy(e.predicted[0..n], request.prediction[0..n]);
         std.testing.allocator.free(e.prompt);
         e.prompt = std.testing.allocator.dupe(u32, request.prompt) catch return error.Busy;
         sink.event(sink.ctx, id, &.{ .prefilled = e.cached });
@@ -139,7 +150,14 @@ fn send(srv: *server.Server, method: []const u8, path: []const u8, body: []const
     const head = try std.fmt.allocPrint(std.testing.allocator, "{s} {s} HTTP/1.1\r\nHost: t\r\nContent-Length: {d}\r\n\r\n", .{ method, path, body.len });
     defer std.testing.allocator.free(head);
     try writeAll(pair[0], head);
-    try writeAll(pair[0], body);
+    // Large prediction fixtures exceed a socket's write buffer.
+    const writer = if (body.len > 64 * 1024) try std.Thread.spawn(.{}, writeBody, .{ pair[0], body }) else null;
+    defer if (writer) |thread| {
+        // A refusal can leave part of the body unread.
+        _ = std.posix.system.shutdown(pair[1], std.posix.SHUT.RD);
+        thread.join();
+    };
+    if (writer == null) try writeAll(pair[0], body);
     var conn = try Conn.init(std.testing.allocator, pair[1], "test");
     defer conn.deinit();
     conn.timeouts = .{ .idle_ms = 2000, .read_ms = 2000, .write_ms = 2000 };
@@ -157,10 +175,14 @@ fn send(srv: *server.Server, method: []const u8, path: []const u8, body: []const
     return .{ .status = status, .body = payload };
 }
 
+fn writeBody(fd: std.c.fd_t, data: []const u8) void {
+    writeAll(fd, data) catch {};
+}
+
 fn writeAll(fd: std.c.fd_t, data: []const u8) !void {
     var sent: usize = 0;
     while (sent < data.len) {
-        const n = std.c.write(fd, data[sent..].ptr, data.len - sent);
+        const n = std.c.send(fd, data[sent..].ptr, data.len - sent, std.posix.MSG.NOSIGNAL);
         if (n <= 0) return error.Closed;
         sent += @intCast(n);
     }
@@ -266,4 +288,76 @@ test "context_management takes any clear_thinking edit and still refuses other e
     defer std.testing.allocator.free(bogus.body);
     try std.testing.expectEqual(@as(u16, 400), bogus.status);
     try std.testing.expect(std.mem.indexOf(u8, bogus.body, "context_management supports clear_thinking edits only") != null);
+}
+
+test "chat predictions reach the engine in either shape and invalid predictions keep HTTP 200" {
+    const a = std.testing.allocator;
+    var text: DropLate = .{};
+    var backend: Capture = .{};
+    defer a.free(backend.prompt);
+    var srv = try server.Server.init(a, std.testing.io, backend.engine(), text.text(), .{
+        .served_name = "m",
+        .model_ids = &.{"m"},
+        .enable_thinking = false,
+    }, null);
+    defer srv.deinit();
+    text.probe = "abc";
+    const prefix = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"prediction\":";
+    for ([_]struct { field: []const u8, want: []const u32 }{
+        .{ .field = "{\"type\":\"content\",\"content\":\"abc\"}", .want = &.{ 'a', 'b', 'c' } },
+        .{ .field = "{\"type\":\"content\",\"content\":[{\"type\":\"text\",\"text\":\"a\"},{\"type\":\"text\",\"text\":\"bc\"}]}", .want = &.{ 'a', 'b', 'c' } },
+        .{ .field = "null", .want = &.{} },
+        .{ .field = "\"abc\"", .want = &.{} },
+        .{ .field = "{}", .want = &.{} },
+        .{ .field = "{\"type\":3,\"content\":\"a\"}", .want = &.{} },
+        .{ .field = "{\"type\":\"text\",\"content\":\"a\"}", .want = &.{} },
+        .{ .field = "{\"type\":\"content\",\"content\":0}", .want = &.{} },
+        .{ .field = "{\"type\":\"content\",\"content\":\"\"}", .want = &.{} },
+        .{ .field = "{\"type\":\"content\",\"content\":[]}", .want = &.{} },
+        .{ .field = "{\"type\":\"content\",\"content\":[{\"type\":\"text\",\"text\":\"a\"},42]}", .want = &.{} },
+        .{ .field = "{\"type\":\"content\",\"content\":[{\"type\":\"image\",\"text\":\"a\"}]}", .want = &.{} },
+        .{ .field = "{\"type\":\"content\",\"content\":[{\"type\":\"text\",\"text\":4}]}", .want = &.{} },
+    }) |case| {
+        const body = try std.mem.concat(a, u8, &.{ prefix, case.field, "}" });
+        defer a.free(body);
+        for ([_]bool{ false, true }) |on| {
+            srv.config.copy_prediction = on;
+            const before = text.encodes;
+            const reply = try exchange(srv, "/v1/chat/completions", body);
+            defer a.free(reply.body);
+            try std.testing.expectEqual(200, reply.status);
+            try std.testing.expectEqual(before + @intFromBool(on and case.want.len != 0), text.encodes);
+            try std.testing.expectEqualSlices(u32, if (on) case.want else &.{}, backend.predicted[0..backend.prediction_len]);
+        }
+    }
+    const large = try a.alloc(u8, (4 << 20) + 1);
+    defer a.free(large);
+    @memset(large, 'x');
+    for ([_]usize{ 65537, large.len }) |size| {
+        text.probe = large[0..size];
+        const before = text.encodes;
+        const body = try std.mem.concat(a, u8, &.{ prefix, "{\"type\":\"content\",\"content\":\"", large[0..size], "\"}}" });
+        defer a.free(body);
+        const reply = try exchange(srv, "/v1/chat/completions", body);
+        defer a.free(reply.body);
+        try std.testing.expectEqual(200, reply.status);
+        try std.testing.expectEqual(if (size == 65537) @as(usize, 65536) else 0, backend.prediction_len);
+        try std.testing.expectEqual(before + @intFromBool(size == 65537), text.encodes);
+    }
+    text.probe = "abc";
+    const Picture = struct {
+        fn prepare(_: *anyopaque, _: std.mem.Allocator, bytes: []const u8, _: *[]const u8) api.Vision.PrepareError!api.Vision.Prepared {
+            return .{ .tokens = 1, .payload = bytes };
+        }
+    };
+    srv.info.vision = .{ .ctx = &text, .placeholder = "@", .token = '@', .prepare = Picture.prepare };
+    const image_body =
+        \\{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,aGVsbG8="}}]}],"prediction":{"type":"content","content":"abc"}}
+    ;
+    const before = text.encodes;
+    const image_reply = try exchange(srv, "/v1/chat/completions", image_body);
+    defer a.free(image_reply.body);
+    try std.testing.expectEqual(200, image_reply.status);
+    try std.testing.expectEqual(0, backend.prediction_len);
+    try std.testing.expectEqual(before, text.encodes);
 }

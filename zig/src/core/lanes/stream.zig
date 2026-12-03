@@ -53,36 +53,49 @@ fn cycleAt(head: []const u32, tail: []const u32, n: usize) ?u32 {
 
 /// The shortest exact period, or zero for a vocabulary collapse without an exact period.
 pub fn detectThinkCollapse(head: []const u32, tail: []const u32, n: usize) ?u32 {
-    const width = 256;
-    if (n < loop_warm_in + width) return null;
-    const start = n - width;
-    var joined: [width]u32 = undefined;
-    const window = blk: {
-        if (n <= head.len) break :blk head[start..n];
-        if (start >= head.len) break :blk tail[start - head.len .. n - head.len];
-        const left = head[start..];
-        @memcpy(joined[0..left.len], left);
-        @memcpy(joined[left.len..], tail[0 .. n - head.len]);
-        break :blk &joined;
+    const cycle_width = 256;
+    if (n < loop_warm_in + cycle_width) return null;
+    const cycle_start = n - cycle_width;
+    var cycle_joined: [cycle_width]u32 = undefined;
+    const cycle_win = blk: {
+        if (n <= head.len) break :blk head[cycle_start..n];
+        if (cycle_start >= head.len) break :blk tail[cycle_start - head.len .. n - head.len];
+        const left = head[cycle_start..];
+        @memcpy(cycle_joined[0..left.len], left);
+        @memcpy(cycle_joined[left.len..], tail[0 .. n - head.len]);
+        break :blk &cycle_joined;
     };
     for (1..17) |period| {
-        if (window[width - 1] != window[width - 1 - period]) continue;
+        if (cycle_win[cycle_width - 1] != cycle_win[cycle_width - 1 - period]) continue;
         const need = @max(64, 12 * period);
-        if (std.mem.eql(u32, window[width - need .. width - period], window[width - need + period ..])) return @intCast(period);
+        if (std.mem.eql(u32, cycle_win[cycle_width - need .. cycle_width - period], cycle_win[cycle_width - need + period ..])) return @intCast(period);
     }
 
+    // Rule B: quasi-periodic vocabulary collapse over a 512-token trailing window so
+    // short algebraic/binary truth-table enumerations (e.g. 256-tok casework) never trigger.
     // Stride by committed position so speculative batch boundaries cannot shift the cut.
-    if (n % 8 != 0) return null;
-    // Intern at most 30 tokens as IDs 1..30. Zero marks an empty hash slot.
-    const max_vocab = 30;
-    var keys: [64]u32 = undefined;
-    var ids: [64]u8 = @splat(0);
+    const vocab_width = 512;
+    if (n < loop_warm_in + vocab_width or n % 8 != 0) return null;
+    const vocab_start = n - vocab_width;
+    var vocab_joined: [vocab_width]u32 = undefined;
+    const window = blk: {
+        if (n <= head.len) break :blk head[vocab_start..n];
+        if (vocab_start >= head.len) break :blk tail[vocab_start - head.len .. n - head.len];
+        const left = head[vocab_start..];
+        @memcpy(vocab_joined[0..left.len], left);
+        @memcpy(vocab_joined[left.len..], tail[0 .. n - head.len]);
+        break :blk &vocab_joined;
+    };
+    // Intern at most 40 tokens as IDs 1..40 in a 128-slot open-addressed table. Zero marks empty.
+    const max_vocab = 40;
+    var keys: [128]u32 = undefined;
+    var ids: [128]u8 = @splat(0);
     var used: u8 = 0;
-    var bigrams: [max_vocab + 1][max_vocab + 1]u8 = @splat(@splat(0));
+    var bigrams: [max_vocab + 1][max_vocab + 1]u16 = @splat(@splat(0));
     var previous: u8 = 0;
-    var peak: u8 = 0;
+    var peak: u16 = 0;
     for (window, 0..) |token, i| {
-        var slot: u6 = @intCast((token *% 0x9e3779b9) >> 26);
+        var slot: u7 = @intCast((token *% 0x9e3779b9) >> 25);
         while (ids[slot] != 0 and keys[slot] != token) slot +%= 1;
         if (ids[slot] == 0) {
             if (used == max_vocab) return null;
@@ -93,12 +106,12 @@ pub fn detectThinkCollapse(head: []const u32, tail: []const u32, n: usize) ?u32 
         const id = ids[slot];
         if (i > 0) {
             const count = &bigrams[previous][id];
-            count.* += 1; // at most 255 adjacent pairs in the window
+            count.* += 1;
             peak = @max(peak, count.*);
         }
         previous = id;
     }
-    return if (peak >= 18) 0 else null;
+    return if (peak >= 48) 0 else null;
 }
 
 fn guardActive(s: *const Stream) bool {
@@ -629,17 +642,25 @@ test "think collapse requires the calibrated suffix for each exact period" {
     try std.testing.expectEqual(@as(?u32, 1), detectThinkCollapse(&tokens, &.{}, 320));
 }
 
-test "think collapse needs both 30 or fewer tokens and at least 18 identical bigrams" {
-    var tokens: [320]u32 = undefined;
-    for (&tokens, 0..) |*t, i| t.* = @intCast(i % 28);
-    // Two distinct token IDs hash to slot 63, so the second probe wraps to slot zero.
+test "think collapse needs both 40 or fewer tokens and at least 48 identical bigrams over 512 tokens" {
+    var tokens: [576]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(i % 38);
+    // Two distinct token IDs colliding in the 128-slot table to exercise linear-probe wrap.
     const pair = [_]u32{ 0x100058, 0x10008f };
-    for (tokens[64..99], 0..) |*t, i| t.* = pair[i % 2];
-    try std.testing.expectEqual(null, detectThinkCollapse(&tokens, &.{}, 320)); // 17 instances
-    tokens[99] = pair[1];
-    try std.testing.expectEqual(@as(?u32, 0), detectThinkCollapse(tokens[0..99], tokens[99..], 320));
-    tokens[319] = 100;
-    try std.testing.expectEqual(null, detectThinkCollapse(&tokens, &.{}, 320)); // 31 distinct
+    // Fill 47 alternating pairs (95 tokens: pair[0],pair[1] appears 47 times) in non-cyclic layout.
+    var pos: usize = 64;
+    for (0..47) |k| {
+        tokens[pos] = pair[0];
+        tokens[pos + 1] = pair[1];
+        tokens[pos + 2] = @intCast(k % 38);
+        pos += 3;
+    }
+    try std.testing.expectEqual(null, detectThinkCollapse(&tokens, &.{}, 576)); // 47 instances
+    tokens[pos] = pair[0];
+    tokens[pos + 1] = pair[1];
+    try std.testing.expectEqual(@as(?u32, 0), detectThinkCollapse(tokens[0..pos], tokens[pos..], 576));
+    tokens[575] = 100;
+    try std.testing.expectEqual(null, detectThinkCollapse(&tokens, &.{}, 576)); // 41 distinct
 }
 
 test "natural think close suppresses a collapse in the candidate batch" {
@@ -656,20 +677,21 @@ test "natural think close suppresses a collapse in the candidate batch" {
 
 test "loopCut and commit escape at the same stride inside a speculative batch" {
     const gpa = std.testing.allocator;
-    var tokens: [337]u32 = undefined;
-    // At 320 the trailing window still has 33 distinct IDs. At 328 it has 25.
-    for (tokens[0..76], 0..) |*t, i| t.* = @intCast(1000 + i);
-    for (tokens[76..], 0..) |*t, i| t.* = switch (i % 3) {
+    var tokens: [593]u32 = undefined;
+    // At 576 the trailing 512-token window [64..576] has 22 + 21 = 43 distinct IDs (>40).
+    // At 584 the trailing 512-token window [72..584] has 14 + 21 = 35 distinct IDs (<=40) with 166 (0,1) bigrams.
+    for (tokens[0..86], 0..) |*t, i| t.* = @intCast(1000 + i);
+    for (tokens[86..], 0..) |*t, i| t.* = switch (i % 3) {
         0 => 0,
         1 => 1,
         else => @intCast(2 + i / 3 % 19),
     };
-    for ([_]usize{ 0, 76, 318, 321, 327 }) |split| {
-        var s = try Stream.init(gpa, .{ .id = "split", .prompt = &.{1}, .max_new = 500, .loop_params = .{ .depth = 2 }, .think_collapse_guard = true, .think_close = &.{128822}, .think_end = 128822 });
+    for ([_]usize{ 0, 86, 574, 577, 583 }) |split| {
+        var s = try Stream.init(gpa, .{ .id = "split", .prompt = &.{1}, .max_new = 700, .loop_params = .{ .depth = 2 }, .think_collapse_guard = true, .think_close = &.{128822}, .think_end = 128822 });
         defer s.deinit(gpa);
         _ = try s.commit(gpa, tokens[0..split]);
         const cut = loopCut(&s, tokens[split..]).?;
-        try std.testing.expectEqual(327 - split, cut);
+        try std.testing.expectEqual(583 - split, cut);
         try std.testing.expectEqual(cut + 1, try s.commit(gpa, tokens[split..]));
         try std.testing.expectEqual(@as(?u32, 0), s.loop_period);
         try std.testing.expectEqualSlices(u32, &.{128822}, s.force.items);

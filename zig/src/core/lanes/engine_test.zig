@@ -176,7 +176,7 @@ test "looped quasi-periodic thinking escapes to content and EOS in plain, drafte
     var pattern: [27]u32 = undefined;
     for ([_]u32{ 11, 12, 13, 11, 12, 14, 11, 12, 15 }, 0..) |word, i|
         pattern[3 * i ..][0..3].* = .{ word, 16, 17 };
-    const guarded: GuardCase = .{ .prompt = &p2, .pattern = &pattern, .cycle_after = 64, .loop_guard = false, .think_collapse_guard = true, .loop_depth = 2 };
+    const guarded: GuardCase = .{ .prompt = &p2, .max_new = 700, .pattern = &pattern, .cycle_after = 64, .loop_guard = false, .think_collapse_guard = true, .loop_depth = 2 };
     var plain = guarded;
     plain.drafts = false;
     var stock = guarded;
@@ -187,7 +187,7 @@ test "looped quasi-periodic thinking escapes to content and EOS in plain, drafte
     defer freeGuard(serial);
     try std.testing.expectEqualSlices(u32, serial[0].emitted, shared[0].emitted);
     try std.testing.expectEqual(@as(?u32, 0), shared[0].period);
-    try std.testing.expectEqualSlices(u32, &.{ 90, 91, 92, 40, 41, 42, 96 }, shared[0].emitted[320..]);
+    try std.testing.expectEqualSlices(u32, &.{ 90, 91, 92, 40, 41, 42, 96 }, shared[0].emitted[576..]);
     try std.testing.expect(shared[0].finished and shared[0].reason == .stop);
     try std.testing.expect(shared[1].period == null and shared[1].reason == .length);
     stock.think_collapse_guard = false;

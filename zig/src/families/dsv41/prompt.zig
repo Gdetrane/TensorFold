@@ -1218,11 +1218,11 @@ pub fn attentionImpl(comptime adapted: bool, e: *const Engine, ch: *Chunk, cs: *
         const kk = sh.kk orelse return error.NoIndexerSelection;
         comp = .{ .fp4 = .{ .codes = cs.comp_codes[src], .scales = cs.comp_scales[src] } };
         n_idx = kk;
-        if (kk % 16 != 0 and (n > tri.decode_rows or one_split)) {
-            // sparse_attn: a prompt chunk's pick list padded with -1 to whole 16-column tiles (F.pad), read from there
-            const kp = (kk + 15) / 16 * 16;
+        if (paddedPickCount(kk, n, one_split, c.index_topk)) |kp| {
+            // sparse_attn: pad pick lists with -1 to whole 16-column tiles (prompt) or index_topk (split decode ring)
             try fill(e, ch.cidxp, 0xff, n * kp * 8);
             try e.ops.copyRows(e.s, ch.cidx, kk * 8, ch.cidxp, kp * 8, kk * 8, n);
+            n_idx = kp;
             padded = true;
         }
     }
@@ -2113,4 +2113,27 @@ test "the indexer's row blocks are whole 16-row multiples, so every block's view
     }
     // a chunk that fits in one block is one block, whatever its size
     try std.testing.expectEqual(@as(usize, 100), indexRowBlock(100, 10));
+}
+
+/// Padded pick count for _sparse_attn_part: prompt/one-split chunks pad non-16-aligned kk to 16-column tiles,
+/// while split decode-ring launches (RING=1, FINAL=0, SPLITS=8) only have AOT variants for NBLK=5 (<=32) and
+/// NBLK=20 (index_topk=512), so intermediate counts (33..511, e.g. promptLogitCd on short prompts) pad to index_topk.
+fn paddedPickCount(kk: usize, n: usize, one_split: bool, index_topk: usize) ?usize {
+    if (n > tri.decode_rows or one_split) {
+        return if (kk % 16 != 0) (kk + 15) / 16 * 16 else null;
+    }
+    if (kk > 32 and kk < index_topk) return index_topk;
+    return null;
+}
+
+test "paddedPickCount covers split decode-ring short promptLogitCd picks without breaking prompt tiling" {
+    try std.testing.expectEqual(@as(?usize, null), paddedPickCount(0, 1, false, 512));
+    try std.testing.expectEqual(@as(?usize, null), paddedPickCount(17, 1, false, 512));
+    try std.testing.expectEqual(@as(?usize, null), paddedPickCount(32, 1, false, 512));
+    try std.testing.expectEqual(@as(?usize, 512), paddedPickCount(34, 1, false, 512));
+    try std.testing.expectEqual(@as(?usize, 512), paddedPickCount(511, 1, false, 512));
+    try std.testing.expectEqual(@as(?usize, null), paddedPickCount(512, 1, false, 512));
+    try std.testing.expectEqual(@as(?usize, 48), paddedPickCount(34, 64, false, 512));
+    try std.testing.expectEqual(@as(?usize, 48), paddedPickCount(34, 1, true, 512));
+    try std.testing.expectEqual(@as(?usize, null), paddedPickCount(48, 64, false, 512));
 }

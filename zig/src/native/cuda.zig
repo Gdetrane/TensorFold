@@ -496,6 +496,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.O
                 if (loaded.tier != null) {
                     store.rules.grid = loaded.grid; // the native rule: 0 < at < len, on the chunk grid, before the replay
                     store.rules.window = loaded.replay;
+                    if (@hasField(@TypeOf(loaded), "loop_replay_window")) store.rules.loop_window = loaded.loop_replay_window;
                     h.spill = o.spill;
                 }
             }

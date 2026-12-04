@@ -122,6 +122,9 @@ pub fn layoutPart(l: *const spill_state.StateLayout, world: u32, buf: *[spill_st
 
 /// The switches that change state or protocol, canonical ("name=value;" in this order): every rank must hold the same.
 pub const Features = struct {
+    tfq3_digest: u64 = 0,
+    loop_replay_cut: bool = true,
+    loop_replay_window: usize = 0,
     loop_digest: ?u64 = null,
     spill: bool = false,
     spill_min_tokens: u32 = 0,
@@ -141,12 +144,14 @@ pub const Features = struct {
 /// what they always were.
 pub fn featureString(buf: []u8, f: Features) ![]const u8 {
     const head = try std.fmt.bufPrint(buf, "spill={d};spill_min={d};kv_shard={d};kv_carry={d};twins={d};engram_lanes={d};image_cache={d};streams={d};round_rows={d};pool={d};drafts={d};", .{
-        @intFromBool(f.spill), f.spill_min_tokens, @intFromBool(f.kv_shard), @intFromBool(f.kv_carry), @intFromBool(f.twins),
-        f.engram_lanes, @intFromBool(f.image_cache), f.streams, f.round_rows, f.pool, @intFromBool(f.drafts),
+        @intFromBool(f.spill),  f.spill_min_tokens,          @intFromBool(f.kv_shard), @intFromBool(f.kv_carry), @intFromBool(f.twins),
+        f.engram_lanes,         @intFromBool(f.image_cache), f.streams,                f.round_rows,             f.pool,
+        @intFromBool(f.drafts),
     });
     var end = head.len;
     if (f.kv_shard) end += (try std.fmt.bufPrint(buf[end..], "part={d};", .{f.part_rows})).len;
-    if (f.loop_digest) |digest| end += (try std.fmt.bufPrint(buf[end..], "loop={x};", .{digest})).len;
+    if (f.tfq3_digest != 0) end += (try std.fmt.bufPrint(buf[end..], "tfq3={x};", .{f.tfq3_digest})).len;
+    if (f.loop_digest) |digest| end += (try std.fmt.bufPrint(buf[end..], "loop={x};rc={d};rw={d};", .{ digest, @intFromBool(f.loop_replay_cut), f.loop_replay_window })).len;
     return buf[0..end];
 }
 
@@ -496,7 +501,7 @@ test "two ranks of one install agree on the common digest, and a kit change is n
     // a third start with another cubin: kit_cuda is the field named
     const x0 = fps[0].exchange();
     const x2 = fps[2].exchange();
-    try testing.expectEqual(@as(?u16, @intFromEnum(fingerprint.Field.kit_cuda)), x0.differs(&x2));
+    try testing.expectEqual(@as(?u16, @backingInt(fingerprint.Field.kit_cuda)), x0.differs(&x2));
     try testing.expectError(error.NoEngineId, Extra.env(noEnv));
     try testing.expectError(error.NoWeightsId, Extra.env(noWeightsEnv));
 
@@ -527,7 +532,7 @@ test "two ranks of one install agree on the common digest, and a kit change is n
     var g3 = try gather(gpa, io, o0, &m, x);
     defer g3.deinit();
     const f3 = try g3.build(gpa);
-    try testing.expectEqual(@as(?u16, @intFromEnum(fingerprint.Field.engram)), f2.exchange().differs(&f3.exchange()));
+    try testing.expectEqual(@as(?u16, @backingInt(fingerprint.Field.engram)), f2.exchange().differs(&f3.exchange()));
     // Engram without its revision, weights without any content identity: refused
     x.engram_revision = "";
     try testing.expectError(error.NoEngramId, gather(gpa, io, o0, &m, x));
@@ -603,6 +608,21 @@ test "the features: off as they always were; TF_DS_KV_SHARD adds its switches an
     try testing.expectEqualStrings("spill=1;spill_min=8192;kv_shard=0;kv_carry=0;twins=0;engram_lanes=1;image_cache=1;streams=8;round_rows=16;pool=1048576;drafts=1;", off);
     const on = try featureString(&b2, .{ .spill = true, .spill_min_tokens = 8192, .kv_shard = true, .kv_carry = true, .twins = false, .part_rows = 1050624, .streams = 8, .round_rows = 16, .pool = 2101248, .drafts = true });
     try testing.expectEqualStrings("spill=1;spill_min=8192;kv_shard=1;kv_carry=1;twins=0;engram_lanes=1;image_cache=1;streams=8;round_rows=16;pool=2101248;drafts=1;part=1050624;", on);
+}
+
+test "recurrent spill identities distinguish the cut, replay window and TFQ3 arithmetic" {
+    var base: Features = .{ .spill = true, .streams = 8, .round_rows = 16, .pool = 1 << 20, .drafts = false, .spill_min_tokens = 8192, .loop_digest = 123, .tfq3_digest = 456 };
+    var a: [512]u8 = undefined;
+    var b: [512]u8 = undefined;
+    const expected = try featureString(&a, base);
+    base.loop_replay_cut = false;
+    try testing.expect(!std.mem.eql(u8, expected, try featureString(&b, base)));
+    base.loop_replay_cut = true;
+    base.loop_replay_window = 512;
+    try testing.expect(!std.mem.eql(u8, expected, try featureString(&b, base)));
+    base.loop_replay_window = 0;
+    base.tfq3_digest += 1;
+    try testing.expect(!std.mem.eql(u8, expected, try featureString(&b, base)));
 }
 
 test "TF_DS_KV_SHARD alone: a missing recipe identity reads unset, never a refusal; with the spill tier it is refused" {

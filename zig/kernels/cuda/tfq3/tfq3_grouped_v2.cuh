@@ -310,20 +310,20 @@ __device__ void gu_impl_v2(const uint32_t* __restrict__ W, const __half* __restr
     }
 }
 
-template <uint32_t BITS, int MS, bool SMALL_LUT, bool M48 = false>
+template <uint32_t BITS, int MS, bool SMALL_LUT, bool M48 = false, bool ACC = false>
 __device__ void down_impl_v2(const uint32_t* __restrict__ W, const __half* __restrict__ scales, const Tfq3ExpertMeta& em,
                              const Tfq3Tables* __restrict__ T, const __half* __restrict__ act_rot,
                              const uint32_t* __restrict__ pair_src, const Tfq3Tile& tl, void* __restrict__ ey,
                              uint32_t dims, uint32_t inter, uint32_t top_k, uint32_t out_slot_stride,
-                             uint32_t out_f32, unsigned char* smem) {
+                             uint32_t out_f32, unsigned char* smem, const float* wts = nullptr) {
     if constexpr (MS == 4 && SMALL_LUT) {
         if (tl.nb <= 16u)
-            return down_impl_v2<BITS, 1, SMALL_LUT>(W, scales, em, T, act_rot, pair_src, tl, ey, dims, inter, top_k, out_slot_stride, out_f32, smem);
+            return down_impl_v2<BITS, 1, SMALL_LUT, false, ACC>(W, scales, em, T, act_rot, pair_src, tl, ey, dims, inter, top_k, out_slot_stride, out_f32, smem, wts);
     } else if constexpr (M48 && MS == 3) {
         if (tl.nb <= 16u)
-            return down_impl_v2<BITS, 1, SMALL_LUT, true>(W, scales, em, T, act_rot, pair_src, tl, ey, dims, inter, top_k, out_slot_stride, out_f32, smem);
+            return down_impl_v2<BITS, 1, SMALL_LUT, true, ACC>(W, scales, em, T, act_rot, pair_src, tl, ey, dims, inter, top_k, out_slot_stride, out_f32, smem, wts);
         if (tl.nb <= 32u)
-            return down_impl_v2<BITS, 2, SMALL_LUT, true>(W, scales, em, T, act_rot, pair_src, tl, ey, dims, inter, top_k, out_slot_stride, out_f32, smem);
+            return down_impl_v2<BITS, 2, SMALL_LUT, true, ACC>(W, scales, em, T, act_rot, pair_src, tl, ey, dims, inter, top_k, out_slot_stride, out_f32, smem, wts);
     }
     constexpr int arena = M48 ? narrow_arena_halfs<MS> : kArenaHalfs;
     __half* a_ring = reinterpret_cast<__half*>(smem);
@@ -362,11 +362,20 @@ __device__ void down_impl_v2(const uint32_t* __restrict__ W, const __half* __res
             float4 v = make_float4(ys[lane], ys[lane + 32u], ys[lane + 64u], ys[lane + 96u]);
             tfq3_fwht128_simd4(v, lane);
             uint32_t p = pair_src[tl.p0 + mm], row = p / top_k, s = p - row * top_k;
-            uint64_t base = (static_cast<uint64_t>(row) * out_slot_stride + s) * dims + r0;
-            tfq3_store(ey, base + lane + 0u,  v.x * tfq3_sgn(0x9E3779B9u, r0 + lane + 0u),  out_f32);
-            tfq3_store(ey, base + lane + 32u, v.y * tfq3_sgn(0x9E3779B9u, r0 + lane + 32u), out_f32);
-            tfq3_store(ey, base + lane + 64u, v.z * tfq3_sgn(0x9E3779B9u, r0 + lane + 64u), out_f32);
-            tfq3_store(ey, base + lane + 96u, v.w * tfq3_sgn(0x9E3779B9u, r0 + lane + 96u), out_f32);
+            if constexpr (ACC) {
+                const float weight = wts[static_cast<uint64_t>(row) * (top_k + 1u) + s];
+                float* dst = static_cast<float*>(ey) + static_cast<uint64_t>(row) * dims + r0 + lane;
+                atomicAdd(dst + 0, v.x * tfq3_sgn(0x9E3779B9u, r0 + lane + 0u) * weight);
+                atomicAdd(dst + 32, v.y * tfq3_sgn(0x9E3779B9u, r0 + lane + 32u) * weight);
+                atomicAdd(dst + 64, v.z * tfq3_sgn(0x9E3779B9u, r0 + lane + 64u) * weight);
+                atomicAdd(dst + 96, v.w * tfq3_sgn(0x9E3779B9u, r0 + lane + 96u) * weight);
+            } else {
+                uint64_t base = (static_cast<uint64_t>(row) * out_slot_stride + s) * dims + r0;
+                tfq3_store(ey, base + lane + 0u,  v.x * tfq3_sgn(0x9E3779B9u, r0 + lane + 0u),  out_f32);
+                tfq3_store(ey, base + lane + 32u, v.y * tfq3_sgn(0x9E3779B9u, r0 + lane + 32u), out_f32);
+                tfq3_store(ey, base + lane + 64u, v.z * tfq3_sgn(0x9E3779B9u, r0 + lane + 64u), out_f32);
+                tfq3_store(ey, base + lane + 96u, v.w * tfq3_sgn(0x9E3779B9u, r0 + lane + 96u), out_f32);
+            }
         }
         __syncthreads();
     }
@@ -505,6 +514,25 @@ __global__ void __launch_bounds__(256, 2) tf_dsv41_tfq3_gp_down_m48(
     else if (bits == 3u)
         tfq3_v2::down_impl_v2<3u, 3, true, true>(W, scales, em, T, act_rot, pair_src, tl, ey, dims, inter, top_k, out_slot_stride, out_f32, sm);
 }
+
+#if TFQ3_PF_ATOMICS
+__global__ void __launch_bounds__(256, 2) tf_dsv41_tfq3_gp_down_acc_m48(
+    const uint32_t* __restrict__ W, const __half* __restrict__ scales, const Tfq3ExpertMeta* __restrict__ metas,
+    const Tfq3Tables* __restrict__ T, const __half* __restrict__ act_rot, const uint32_t* __restrict__ pair_src,
+    const Tfq3Tile* __restrict__ tiles, const uint32_t* __restrict__ n_tiles, float* __restrict__ out,
+    uint32_t dims, uint32_t inter, uint32_t top_k, const float* __restrict__ wts
+) {
+    if (blockIdx.y >= n_tiles[0]) return;
+    extern __shared__ __align__(16) unsigned char sm[];
+    Tfq3Tile tl = tiles[blockIdx.y];
+    Tfq3ExpertMeta em = metas[tl.expert];
+    const uint32_t bits = tfq3_down_bits(em);
+    if (bits == 2u)
+        tfq3_v2::down_impl_v2<2u, 3, true, true, true>(W, scales, em, T, act_rot, pair_src, tl, out, dims, inter, top_k, 0, 1, sm, wts);
+    else if (bits == 3u)
+        tfq3_v2::down_impl_v2<3u, 3, true, true, true>(W, scales, em, T, act_rot, pair_src, tl, out, dims, inter, top_k, 0, 1, sm, wts);
+}
+#endif
 #endif
 
 // Opt 1a: 3-bit specialized BM=64 (MS=4) grouped gate/up (2 blocks/SM, 42,496 B smem).
@@ -537,6 +565,22 @@ __global__ void __launch_bounds__(256, 2) tf_dsv41_tfq3_gp_down_b3(
     tfq3_v2::down_impl_v2<3u, 4, true>(W, scales, em, T, act_rot, pair_src, tl, ey, dims, inter, top_k, out_slot_stride, out_f32, sm);
 }
 
+#if TFQ3_PF_ATOMICS
+__global__ void __launch_bounds__(256, 2) tf_dsv41_tfq3_gp_down_acc_b3(
+    const uint32_t* __restrict__ W, const __half* __restrict__ scales, const Tfq3ExpertMeta* __restrict__ metas,
+    const Tfq3Tables* __restrict__ T, const __half* __restrict__ act_rot, const uint32_t* __restrict__ pair_src,
+    const Tfq3Tile* __restrict__ tiles, const uint32_t* __restrict__ n_tiles, float* __restrict__ out,
+    uint32_t dims, uint32_t inter, uint32_t top_k, const float* __restrict__ wts
+) {
+    if (blockIdx.y >= n_tiles[0]) return;
+    extern __shared__ __align__(16) unsigned char sm[];
+    Tfq3Tile tl = tiles[blockIdx.y];
+    Tfq3ExpertMeta em = metas[tl.expert];
+    if (tfq3_down_bits(em) != 3u) return;
+    tfq3_v2::down_impl_v2<3u, 4, true, false, true>(W, scales, em, T, act_rot, pair_src, tl, out, dims, inter, top_k, 0, 1, sm, wts);
+}
+#endif
+
 // Opt 1c: 2-bit specialized BM=64 (MS=4) grouped gate/up (2 blocks/SM, 42,496 B smem) for 2b / 2.33b layers.
 __global__ void __launch_bounds__(256, 2) tf_dsv41_tfq3_gp_gu_b2(
     const uint32_t* __restrict__ W, const __half* __restrict__ scales, const Tfq3ExpertMeta* __restrict__ metas,
@@ -566,6 +610,22 @@ __global__ void __launch_bounds__(256, 2) tf_dsv41_tfq3_gp_down_b2(
     if (tfq3_down_bits(em) != 2u) return;
     tfq3_v2::down_impl_v2<2u, 4, true>(W, scales, em, T, act_rot, pair_src, tl, ey, dims, inter, top_k, out_slot_stride, out_f32, sm);
 }
+
+#if TFQ3_PF_ATOMICS
+__global__ void __launch_bounds__(256, 2) tf_dsv41_tfq3_gp_down_acc_b2(
+    const uint32_t* __restrict__ W, const __half* __restrict__ scales, const Tfq3ExpertMeta* __restrict__ metas,
+    const Tfq3Tables* __restrict__ T, const __half* __restrict__ act_rot, const uint32_t* __restrict__ pair_src,
+    const Tfq3Tile* __restrict__ tiles, const uint32_t* __restrict__ n_tiles, float* __restrict__ out,
+    uint32_t dims, uint32_t inter, uint32_t top_k, const float* __restrict__ wts
+) {
+    if (blockIdx.y >= n_tiles[0]) return;
+    extern __shared__ __align__(16) unsigned char sm[];
+    Tfq3Tile tl = tiles[blockIdx.y];
+    Tfq3ExpertMeta em = metas[tl.expert];
+    if (tfq3_down_bits(em) != 2u) return;
+    tfq3_v2::down_impl_v2<2u, 4, true, false, true>(W, scales, em, T, act_rot, pair_src, tl, out, dims, inter, top_k, 0, 1, sm, wts);
+}
+#endif
 
 // Opt 1e: Generic 2/3/4/5-bit BM=64 (MS=4) grouped gate/up (2 blocks/SM, 45,568 B smem) for mixed layers.
 __global__ void __launch_bounds__(256, 2) tf_dsv41_tfq3_gp_gu_v2(
@@ -601,6 +661,25 @@ __global__ void __launch_bounds__(256, 2) tf_dsv41_tfq3_gp_down_v2(
     else if (db == 4u) tfq3_v2::down_impl_v2<4u, 4, false>(W, scales, em, T, act_rot, pair_src, tl, ey, dims, inter, top_k, out_slot_stride, out_f32, sm);
     else tfq3_v2::down_impl_v2<5u, 4, false>(W, scales, em, T, act_rot, pair_src, tl, ey, dims, inter, top_k, out_slot_stride, out_f32, sm);
 }
+
+#if TFQ3_PF_ATOMICS
+__global__ void __launch_bounds__(256, 2) tf_dsv41_tfq3_gp_down_acc_v2(
+    const uint32_t* __restrict__ W, const __half* __restrict__ scales, const Tfq3ExpertMeta* __restrict__ metas,
+    const Tfq3Tables* __restrict__ T, const __half* __restrict__ act_rot, const uint32_t* __restrict__ pair_src,
+    const Tfq3Tile* __restrict__ tiles, const uint32_t* __restrict__ n_tiles, float* __restrict__ out,
+    uint32_t dims, uint32_t inter, uint32_t top_k, const float* __restrict__ wts
+) {
+    if (blockIdx.y >= n_tiles[0]) return;
+    extern __shared__ __align__(16) unsigned char sm[];
+    Tfq3Tile tl = tiles[blockIdx.y];
+    Tfq3ExpertMeta em = metas[tl.expert];
+    uint32_t db = tfq3_down_bits(em);
+    if (db == 2u) tfq3_v2::down_impl_v2<2u, 4, false, false, true>(W, scales, em, T, act_rot, pair_src, tl, out, dims, inter, top_k, 0, 1, sm, wts);
+    else if (db == 3u) tfq3_v2::down_impl_v2<3u, 4, false, false, true>(W, scales, em, T, act_rot, pair_src, tl, out, dims, inter, top_k, 0, 1, sm, wts);
+    else if (db == 4u) tfq3_v2::down_impl_v2<4u, 4, false, false, true>(W, scales, em, T, act_rot, pair_src, tl, out, dims, inter, top_k, 0, 1, sm, wts);
+    else tfq3_v2::down_impl_v2<5u, 4, false, false, true>(W, scales, em, T, act_rot, pair_src, tl, out, dims, inter, top_k, 0, 1, sm, wts);
+}
+#endif
 
 // Opt 2a: Dequantize expert `eid`'s gate|up (which_proj == 0 -> [2*I, D]) or down (which_proj == 1 -> [D, I]) into FP16 (64x prescaled).
 __global__ void __launch_bounds__(256) tf_tfq3_dequant_f16(

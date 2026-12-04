@@ -44,6 +44,7 @@ pub const Blas = struct {
         }
         var b: Blas = .{ .lib = lib, .api = api };
         try b.check(api.cublasCreate_v2(&b.handle));
+        errdefer _ = api.cublasDestroy_v2(b.handle);
         try b.check(api.cublasSetStream_v2(b.handle, stream.handle));
         try b.check(api.cublasSetWorkspace_v2(b.handle, workspace, workspace_bytes));
         try b.check(api.cublasSetMathMode(b.handle, default_math));

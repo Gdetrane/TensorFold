@@ -53,7 +53,36 @@ pub const max_streams_default = draft.default_streams;
 /// The RDMA ring's slot (the served 4.25 MiB: a 16-row round's logits half fits).
 pub const ring_bytes = 4456448;
 
+pub const LoopReplay = struct {
+    cut: bool = true,
+    window: usize = 0,
+
+    fn parse(cut: ?[]const u8, window: ?[]const u8) !LoopReplay {
+        var result: LoopReplay = .{};
+        if (cut) |v| {
+            if (std.mem.eql(u8, v, "0")) result.cut = false else if (!std.mem.eql(u8, v, "1")) return error.BadLoopReplayCut;
+        }
+        if (window) |v| {
+            if (v.len == 0) return error.BadLoopReplayWindow;
+            for (v) |c| if (!std.ascii.isDigit(c)) return error.BadLoopReplayWindow;
+            result.window = std.fmt.parseInt(usize, v, 10) catch return error.BadLoopReplayWindow;
+        }
+        return result;
+    }
+
+    pub fn tail(r: LoopReplay, window: usize, tagged: bool) usize {
+        return if (tagged and r.cut) @max(window, r.window) else window;
+    }
+
+    fn bounded(r: LoopReplay, depth: u8, replay: usize) bool {
+        // With no discarded rows the nonzero adapter uses the original full pass,
+        // including its original layer-20 launch sequence.
+        return r.cut and depth > 1 and replay != 0;
+    }
+};
+
 pub const Options = struct {
+    loop_replay: ?LoopReplay = null, // null reads both switches once in Model.open on every rank
     model_dir: []const u8, // config.json
     cache_dir: []const u8, // the lane's per-rank weight file (TF_DS_RANK_CACHE)
     kit_dir: []const u8, // a gate dir's layout: aot/, cubins/, rope-{plain,compressed}-{cos,sin}.f32, engram.json
@@ -92,6 +121,7 @@ pub const Options = struct {
 };
 
 pub const Model = struct {
+    loop_replay: LoopReplay = .{},
     copy_config: @import("lanes").copy_index.Config = .{},
     batch_rows: usize = round.default_rows,
     gpa: std.mem.Allocator,
@@ -192,6 +222,7 @@ pub const Model = struct {
     tq_bufs: ?[10]cuda.DeviceBuffer = null,
     tq_dw_bufs: ?[8]cuda.DeviceBuffer = null, // TF_DS_TFQ3_DW: the decode-window kernels' scratch
     tq_side: ?tfq3.Side = null, // TF_DS_TFQ3_DW_SIDE (round 20): the shared expert's stream in decode windows
+    tq_side_blas: ?cublas.Blas = null,
     tq_eng: tfq3.Engine = undefined,
     tq_trace: tfq3.Trace = .{},
     tq_digest: u64 = 0,
@@ -263,6 +294,7 @@ pub const Model = struct {
         m.tq_bufs = null;
         m.tq_dw_bufs = null;
         m.tq_side = null;
+        m.tq_side_blas = null;
         m.tq_digest = 0;
         m.loop_adapter = null;
         m.loop_digest = 0;
@@ -327,7 +359,8 @@ pub const Model = struct {
             const image_path = tc.image orelse try std.fs.path.join(a, &.{ tc.dir, tfq3.image_name });
             const image = try std.Io.Dir.cwd().readFileAllocOptions(io, image_path, a, .limited(1 << 28), .@"16", null);
             m.tq_k = try tfq3.Kernels.load(d, image);
-            m.tq_digest = tq_got.finish(sha);
+            m.tq_digest = std.hash.Wyhash.hash(tq_got.finish(sha), image);
+            m.tq_digest = std.hash.Wyhash.hash(m.tq_digest, &.{@intFromBool(tc.pf_acc)});
             if (tc.dw) {
                 // the decode-window kernels: both ranks must agree, so the switch is part of the digest agree compares
                 try m.tq_k.?.loadDw();
@@ -367,7 +400,9 @@ pub const Model = struct {
         m.copy_config = copying catch .{};
         m.batch_rows = o.round_rows;
         const copy_bits: u64 = if (copying) |cfg| (if (cfg.rows == 0) 0 else @as(u64, cfg.rows) | (@as(u64, cfg.match) << 8)) else |_| 0xffff;
-        const ag = try agree(m, o, want_mode, want_pool, want_window, loop_error, copy_bits);
+        const replay_config: anyerror!LoopReplay = if (o.loop_replay) |v| v else LoopReplay.parse(envOf("TF_DS_LOOP_REPLAY_CUT"), envOf("TF_DS_LOOP_REPLAY_WINDOW"));
+        m.loop_replay = replay_config catch .{};
+        const ag = try agree(m, o, want_mode, want_pool, want_window, loop_error, copy_bits, replay_config);
         const mode = ag.mode;
         const pool = ag.pool;
         const window = ag.window;
@@ -501,6 +536,7 @@ pub const Model = struct {
         errdefer if (m.tq_bufs) |*bs| for (bs) |*b| b.free();
         errdefer if (m.tq_dw_bufs) |*bs| for (bs) |*b| b.free();
         errdefer if (m.tq_side) |*x| x.deinit();
+        var prefill_side = false;
         if (tq_cfg) |tc| {
             // the TFQ3 layers' scratch: a prompt chunk's rows (a round's are fewer), its own device buffers
             const tl = for (m.w.layers) |lay| {
@@ -516,18 +552,19 @@ pub const Model = struct {
             const sc = try tfq3.allocScratchFor(d, chunk_rows, tl.dims, tl.inter, tl.experts, any_fused, &bufs);
             m.tq_bufs = bufs;
             m.tq_trace = .{ .want = tc.layers };
-            m.tq_eng = .{ .k = &m.tq_k.?, .tables = m.tq_tables.?.ptr, .slot_rows = tc.slot_rows, .sc = sc, .trace = &m.tq_trace };
+            m.tq_eng = .{ .pf_acc = tc.pf_acc, .k = &m.tq_k.?, .tables = m.tq_tables.?.ptr, .slot_rows = tc.slot_rows, .sc = sc, .trace = &m.tq_trace };
             if (tc.dw) {
                 // every decode window (EXL3's takes at most 128 rows) on the decode-window kernels: one arithmetic
                 // for every window size, so a row's result does not depend on the rows beside it
                 var dbufs: [8]cuda.DeviceBuffer = undefined;
                 m.tq_eng.dw = try tfq3.allocDwScratchFor(d, @min(tfq3.dw_rows, chunk_rows), tl.dims, tl.inter, tl.experts, any_fused, &dbufs);
                 m.tq_dw_bufs = dbufs;
-                if (tc.dw_side and !all_fused) {
-                    // round 20: the shared expert's EXL3 call forked onto a stream of its own, joined before down
-                    m.tq_side = try tfq3.Side.init(d);
-                    m.tq_eng.side = m.tq_side;
-                }
+            }
+            const decode_side = tc.dw and tc.dw_side and !all_fused;
+            prefill_side = tc.pf_acc and (o.side or decode_side) and any_fused;
+            if (decode_side or prefill_side) {
+                m.tq_side = try tfq3.Side.init(d);
+                if (decode_side) m.tq_eng.side = m.tq_side;
             }
             m.eng.tq = &m.tq_eng;
         }
@@ -553,6 +590,21 @@ pub const Model = struct {
         errdefer m.blas.close();
         m.eng.blas = &m.blas;
         if (m.eng.tq != null) m.tq_eng.blas = &m.blas;
+        errdefer if (m.tq_side_blas) |*blas| blas.close();
+        if (prefill_side) {
+            const side = m.tq_side.?;
+            // Ordered by the fork/join: the main stream only runs grouped CUDA
+            // kernels while the side handle owns the shared 32 MiB workspace.
+            m.tq_side_blas = try cublas.Blas.open(side.s, m.ch.blas_ws);
+            m.tq_eng.prefill_side = .{
+                .side = side,
+                .blas = &m.tq_side_blas.?,
+                .dense = m.ch.ga,
+                .dense_bytes = m.eng.world * chunk_rows * c.hidden * 4,
+                .act = m.ch.q,
+                .act_bytes = chunk_rows * m.eng.heads() * c.head_dim * 2,
+            };
+        }
         m.rings = try a.alloc(u64, c.layers);
         m.ring_view = try a.alloc(u64, c.layers);
         for (m.rings) |*r| {
@@ -664,8 +716,8 @@ pub const Model = struct {
     /// (KvShardMismatch, on both at once), a window given on both must match, and a rank without one takes rank 0's
     /// (the follower lane has no --context). Ranks on different prompt rows refuse too (PromptRowsMismatch): they would
     /// launch different kernels for one chunk and sum wrong partials.
-    fn agree(m: *Model, o: Options, want_mode: anyerror!shard.Mode, want_pool: anyerror!usize, want_window: anyerror!?usize, loop_error: ?anyerror, copy_bits: u64) !Agreed {
-        const n: usize = 9;
+    fn agree(m: *Model, o: Options, want_mode: anyerror!shard.Mode, want_pool: anyerror!usize, want_window: anyerror!?usize, loop_error: ?anyerror, copy_bits: u64, replay_config: anyerror!LoopReplay) !Agreed {
+        const n: usize = 11;
         const bad_setting: u64 = 0xff;
         const identity: LoopIdentity = .{
             .state = if (loop_error != null) .failed else if (m.loop_adapter != null) .loaded else .absent,
@@ -681,6 +733,8 @@ pub const Model = struct {
             @backingInt(identity.state),
             identity.digest,
             m.tq_digest, // arm T: the TFQ3 layers, their files' shared headers and the codebook (0: off)
+            if (replay_config) |r| @intFromBool(r.cut) else |_| 2,
+            m.loop_replay.window,
         };
         var dev = try cuda.DeviceBuffer.alloc(m.ctx.d, (1 + o.world) * n * 8);
         defer dev.free();
@@ -695,7 +749,9 @@ pub const Model = struct {
         const pool = try want_pool;
         const own_window = try want_window;
         if (loop_error) |err| return err;
+        _ = try replay_config;
         for (all[0..o.world]) |r| {
+            if (r[9] != mine[9] or r[10] != mine[10]) return error.LoopReplayMismatch;
             if (r[3] >> 32 == 0xffff) return error.BadCopyConfig;
             if (r[3] >> 32 != copy_bits) return error.CopyConfigMismatch;
             if (r[0] == bad_setting or r[1] == 0 or r[2] == bad_setting) return error.KvShardMismatch;
@@ -855,6 +911,7 @@ pub const Model = struct {
         if (m.epool) |p| p.deinit(m.gpa);
         if (m.tables) |*t| t.close();
         if (m.rdma_rings) |*r| r.close(m.gpa);
+        if (m.tq_side_blas) |*blas| blas.close();
         m.blas.close();
         if (m.kvs) |*x| x.k.unload();
         if (m.eng.recurrent != null) m.loop_state.scratch.deinit();
@@ -1487,18 +1544,24 @@ pub const Model = struct {
     }
 
     pub fn fillChunkLoop(m: *Model, seq: []const i32, start: usize, n: usize, requested_replay: usize, params: LoopRunParams) !bool {
-        const p = try m.checkLoop(params);
-        const active = m.eng.recurrent != null and (p.active() or m.eng.recurrent.?.adapter.control);
-        if (active) return m.fillChunkImpl(true, seq, start, n, requested_replay, p);
-        return m.fillChunkImpl(false, seq, start, n, requested_replay, .{});
+        return m.fillChunkAtFloors(seq, start, n, requested_replay, requested_replay, params);
     }
 
-    fn fillChunkImpl(m: *Model, comptime recurrent: bool, seq: []const i32, start: usize, n: usize, absorb_floor: usize, params: LoopRunParams) !bool {
+    pub fn fillChunkAtFloors(m: *Model, seq: []const i32, start: usize, n: usize, decoder_floor: usize, absorb_floor: usize, params: LoopRunParams) !bool {
+        const p = try m.checkLoop(params);
+        const active = m.eng.recurrent != null and (p.active() or m.eng.recurrent.?.adapter.control);
+        if (active) return m.fillChunkImpl(true, seq, start, n, decoder_floor, absorb_floor, p);
+        return m.fillChunkImpl(false, seq, start, n, decoder_floor, absorb_floor, .{});
+    }
+
+    fn fillChunkImpl(m: *Model, comptime recurrent: bool, seq: []const i32, start: usize, n: usize, decoder_floor: usize, absorb_floor: usize, params: LoopRunParams) !bool {
         if (n == 0 or n > chunk_rows or seq.len != start + n) return error.BadChunk;
         const e = &m.eng;
         if (e.tq) |t| if (t.trace) |tr| tr.begin(.prompt); // tfq3.Trace: a new pass
         const c = e.c;
         const ch = &m.ch;
+        const pool = ch.pool;
+        defer ch.pool = pool; // replayCut can select a suffix of the candidate mask
         // an image position's id is negative in the sequence (its n-grams dead for Engram): its embedding's id is the
         // image token's, which its span row then replaces
         const image_id: i64 = if (c.image_token) |t| t else 0;
@@ -1538,10 +1601,12 @@ pub const Model = struct {
                 ahead = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, c, seq, start, n, @as(usize, 0) }) catch null;
             }
         }
+        const bounded_loop = recurrent and m.loop_replay.bounded(params.depth, decoder_floor);
+        ch.strict_replay_floor = bounded_loop;
         const prelude_end = if (recurrent) m.loop_state.rings.first else c.layers;
         for (0..prelude_end) |li| {
-            if (li == c.layers / 2 and (!recurrent or m.loop_state.adapter.is_zero)) {
-                if (!try prompt.replayCut(e, ch, &m.view, &shared, li, absorb_floor, m.host_pos)) {
+            if (li == c.layers / 2 and (!recurrent or bounded_loop or m.loop_state.adapter.is_zero)) {
+                if (!try prompt.replayCut(e, ch, &m.view, &shared, li, decoder_floor, m.host_pos)) {
                     // encoder-only: no synchronize either (as at the chunk's end below), so the next chunk's host steps
                     // run while this one's last layers do; the profile alone waits
                     if (pt) |t| {
@@ -1550,7 +1615,7 @@ pub const Model = struct {
                     }
                     return false;
                 }
-                floor = absorb_floor;
+                floor = decoder_floor;
                 kv_done = li;
             }
             if (e.w.layers[li].engram_wkv != null) {
@@ -1632,8 +1697,10 @@ pub const Model = struct {
         if (m.dr) |*dr| {
             if (draftTapTail(ch.start, ch.n, absorb_floor, c.window)) |tail| {
                 const row_bytes = c.hidden * 2;
-                for (0..c.dspark_taps.slice().len) |j| {
-                    const src = prompt.tapRows(e, ch, j) + tail.off * row_bytes;
+                for (c.dspark_taps.slice(), 0..) |li, j| {
+                    // Taps taken before the cut still use the original chunk origin.
+                    const off = if (li < c.layers / 2) tail.lo - start else tail.off;
+                    const src = prompt.tapRows(e, ch, j) + off * row_bytes;
                     try e.ops.copyRows(e.s, src, row_bytes, dr.at + j * row_bytes, dr.taps_w * 2, row_bytes, tail.keep);
                 }
                 try dr.absorb(e, ch, &m.dpool.?, m.fill_slot, dr.at, tail.keep, tail.lo);
@@ -1663,7 +1730,7 @@ pub const Model = struct {
         row.start += last;
         row.n = 1;
         row.pending = false;
-        row.pool += last * row.pool_ms;
+        if (row.pool != 0) row.pool += last * row.pool_ms;
         row.head_g = m.rd.logits;
         // Keep the 16-byte alignment required by the one-row Triton specializations.
         row.pos = m.rd.inputs;
@@ -2018,6 +2085,31 @@ test "both TP ranks take rank zero's adaptive row decisions and fixed CD has no 
 }
 
 const DraftTapTail = struct { lo: usize, off: usize, keep: usize };
+
+test "loop replay controls preserve short prompts, legacy passes and the minimum decoder window" {
+    const def = try LoopReplay.parse(null, null);
+    try std.testing.expectEqual(LoopReplay{}, def);
+    const wide = try LoopReplay.parse("1", "512");
+    const legacy = try LoopReplay.parse("0", "512");
+    for ([_]usize{ 1, 16, 127, 128, 512 }) |n| try std.testing.expect(!wide.bounded(2, n -| wide.tail(128, true)));
+    try std.testing.expect(wide.bounded(2, 1));
+    try std.testing.expect(!wide.bounded(1, 1));
+    try std.testing.expect(!legacy.bounded(2, 8192));
+    try std.testing.expectEqual(@as(usize, 128), legacy.tail(128, true));
+    try std.testing.expectEqual(@as(usize, 128), wide.tail(128, false));
+    try std.testing.expectEqual(@as(usize, 128), (try LoopReplay.parse(null, "64")).tail(128, true));
+    for ([_][]const u8{ "", "2", "true", "-1" }) |bad| try std.testing.expectError(error.BadLoopReplayCut, LoopReplay.parse(bad, null));
+    for ([_][]const u8{ "", "-1", "0x100", "3.5", "18446744073709551616" }) |bad| try std.testing.expectError(error.BadLoopReplayWindow, LoopReplay.parse(null, bad));
+}
+
+test "wider recurrent replay absorbs at most the model window from compacted rows across chunks" {
+    const r: LoopReplay = .{ .window = 512 };
+    const floor = 4103 - r.tail(128, true);
+    const absorb = 4103 - 128;
+    const a = draftTapTail(floor, 4096 - floor, absorb, 128).?;
+    try std.testing.expectEqual(DraftTapTail{ .lo = 3975, .off = 3975 - floor, .keep = 121 }, a);
+    try std.testing.expectEqual(DraftTapTail{ .lo = 4096, .off = 0, .keep = 7 }, draftTapTail(4096, 7, absorb, 128).?);
+}
 
 // Recurrent prefill can retain the whole chunk for its target SWA rings. The drafter stages
 // at most one window of taps, starting at an absolute position at or past the requested replay.

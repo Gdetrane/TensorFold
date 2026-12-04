@@ -41,6 +41,7 @@ pub const env_slot_rows = "TF_DS_TFQ3_SLOT_ROWS"; // optional: per-slot kernels 
 pub const env_fatbin = "TF_DS_TFQ3_FATBIN"; // optional kernel image, defaults to <dir>/dsv41_tfq3.fatbin
 pub const env_image = "TF_DS_TFQ3_IMAGE"; // legacy image override
 pub const env_dw = "TF_DS_TFQ3_DW"; // optional: "1" runs decode windows through tf_tfq3d_* (default "0": off)
+pub const env_pf_acc = "TF_DS_TFQ3_PF_ACC";
 pub const env_dw_side = "TF_DS_TFQ3_DW_SIDE"; // optional, with DW: "0" runs the shared expert on the caller's stream (default "1": its own)
 pub const tables_name = "pw_v3_tables.bin";
 pub const image_name = "dsv41_tfq3.fatbin";
@@ -74,6 +75,7 @@ pub const Config = struct {
     slot_rows: usize = default_slot_rows,
     image: ?[]const u8 = null,
     dw: bool = false, // TF_DS_TFQ3_DW: decode windows through the decode-window kernels
+    pf_acc: bool = true, // release images overlap the ordered combine; experimental images also export atomic down
     dw_side: bool = true, // TF_DS_TFQ3_DW_SIDE: with dw, the shared expert on a stream of its own (Side)
 
     pub fn has(c: Config, i: usize) bool {
@@ -125,8 +127,15 @@ pub fn fromEnv(n_layers: usize) !?Config {
         break;
     }
     if (std.c.getenv(env_dw)) |v| c.dw = try parseDw(std.mem.span(v));
+    if (std.c.getenv(env_pf_acc)) |v| c.pf_acc = try parsePfAcc(std.mem.span(v));
     if (std.c.getenv(env_dw_side)) |v| c.dw_side = try parseDwSide(std.mem.span(v));
     return c;
+}
+
+fn parsePfAcc(v: []const u8) !bool {
+    if (std.mem.eql(u8, v, "0")) return false;
+    if (std.mem.eql(u8, v, "1")) return true;
+    return error.BadTfq3PrefillAcc;
 }
 
 /// TF_DS_TFQ3_DW_SIDE: "0" off, "1" or empty on (the default); anything else is refused.
@@ -321,6 +330,7 @@ pub fn loadLayer(gpa: std.mem.Allocator, d: *const cuda.Driver, w: *weights.Weig
 
 /// The kernels of dsv41_tfq3.cu (r22 baseline + r23 Opt 1/Opt 2 prefill + 2-bit decode).
 pub const Kernels = struct {
+    acc: ?Acc = null,
     module: cuda.Module,
     fwht_x: cuda.Function,
     gu: cuda.Function, // tf_tfq3_moe_gu_swiglu
@@ -342,6 +352,14 @@ pub const Kernels = struct {
     shared_glu_fwht: ?cuda.Function = null,
     shared_down_fwht: ?cuda.Function = null,
     dw: ?DwKernels = null, // TF_DS_TFQ3_DW: resolved by loadDw only, so the switch off loads an image without them
+
+    const Acc = struct {
+        b2: cuda.Function,
+        b3: cuda.Function,
+        v2: cuda.Function,
+        m48: ?cuda.Function,
+        add_shared: cuda.Function,
+    };
 
     pub const DwKernels = struct {
         prep: cuda.Function, // tf_tfq3d_prep_v2
@@ -368,6 +386,13 @@ pub const Kernels = struct {
         var m = try cuda.Module.load(d, image);
         errdefer m.unload();
         return .{
+            .acc = if (try optionalFunction(m, "tf_dsv41_tfq3_gp_down_acc_v2")) |v2| .{
+                .v2 = v2,
+                .b2 = try m.function("tf_dsv41_tfq3_gp_down_acc_b2"),
+                .b3 = try m.function("tf_dsv41_tfq3_gp_down_acc_b3"),
+                .m48 = try optionalFunction(m, "tf_dsv41_tfq3_gp_down_acc_m48"),
+                .add_shared = try m.function("tf_dsv41_tfq3_add_shared"),
+            } else null,
             .module = m,
             .fwht_x = try m.function("tf_tfq3_fwht_x"),
             .gu = try m.function("tf_tfq3_moe_gu_swiglu"),
@@ -554,9 +579,26 @@ pub const SharedLora = struct {
     }
 };
 
+/// The prompt's attention gather and Q are idle from the FFN mix through the MoE join.
+pub const PrefillSide = struct {
+    side: Side,
+    blas: *const cublas.Blas,
+    dense: u64,
+    dense_bytes: usize,
+    act: u64,
+    act_bytes: usize,
+
+    fn fits(p: PrefillSide, adapted: bool, rows: usize, dims: usize, inter: usize) bool {
+        return sharedFastScratchBytes(rows, dims, inter).total <= p.dense_bytes and
+            rows * inter * @as(usize, if (adapted) 8 else 2) <= p.act_bytes;
+    }
+};
+
 /// What a TFQ3 engine runs on: the kernels, the codebook, the dispatch rows and a scratch, plus the shared expert's
 /// one-slot views of the chunk's EXL3 scratches.
 pub const Engine = struct {
+    pf_acc: bool = true,
+    prefill_side: ?PrefillSide = null,
     k: *const Kernels,
     tables: u64,
     slot_rows: usize,
@@ -619,7 +661,7 @@ pub const Trace = struct {
     /// A new pass of `caller` starts: whatever the last one saw no longer counts (a stretch replayed from a CUDA graph
     /// calls no host moe(), so the layers one pass saw and the next pass's never add up to a complete one).
     pub fn begin(tr: *Trace, caller: Caller) void {
-        tr.pass[@intFromEnum(caller)] = .{ .open = true };
+        tr.pass[@backingInt(caller)] = .{ .open = true };
     }
 
     /// The bucket and the count of a pass that became complete with this call, if one did.
@@ -627,7 +669,7 @@ pub const Trace = struct {
         if (tr.want == 0 or layer >= 64) return null;
         const bit = @as(u64, 1) << @intCast(layer);
         if (tr.want & bit == 0) return null;
-        const c: usize = @intFromEnum(caller);
+        const c: usize = @backingInt(caller);
         const p = &tr.pass[c];
         if (!p.open) return null;
         if (layer == @ctz(tr.want) and p.mask == 0) {
@@ -860,15 +902,15 @@ fn selectGpGu(k: *const Kernels, lay: Layer) struct { f: cuda.Function, smem: u3
 }
 
 /// Selects the fastest available grouped down kernel + dynamic smem for `lay`'s routed experts.
-fn selectGpDown(k: *const Kernels, lay: Layer) struct { f: cuda.Function, smem: u32, block_m: usize } {
+fn selectGpDown(k: *const Kernels, lay: Layer) struct { f: cuda.Function, acc: ?cuda.Function = null, smem: u32, block_m: usize } {
     if (k.gp_down_v2) |v2| {
         if (lay.routed_down_bits_hist[3] == lay.experts and lay.experts > 0) {
-            if (k.gp_down_b3) |b3| return .{ .f = b3, .smem = down_smem_small, .block_m = bm_v2 };
+            if (k.gp_down_b3) |b3| return .{ .f = b3, .acc = if (k.acc) |x| x.b3 else null, .smem = down_smem_small, .block_m = bm_v2 };
         }
         if (lay.routed_down_bits_hist[2] == lay.experts and lay.experts > 0) {
-            if (k.gp_down_b2) |b2| return .{ .f = b2, .smem = down_smem_small, .block_m = bm_v2 };
+            if (k.gp_down_b2) |b2| return .{ .f = b2, .acc = if (k.acc) |x| x.b2 else null, .smem = down_smem_small, .block_m = bm_v2 };
         }
-        return .{ .f = v2, .smem = down_smem_v2, .block_m = bm_v2 };
+        return .{ .f = v2, .acc = if (k.acc) |x| x.v2 else null, .smem = down_smem_v2, .block_m = bm_v2 };
     }
     return .{ .f = k.gp_down, .smem = down_smem, .block_m = bm };
 }
@@ -881,8 +923,25 @@ fn useM48(lay: Layer, pairs: usize) bool {
         lay.routed_down_bits_hist[2] + lay.routed_down_bits_hist[3] == lay.experts;
 }
 
+const Direct = struct { kernel: cuda.Function, wts: u64, out: u64 };
+
+fn hasM48(t: *const Engine, lay: Layer, r: usize) bool {
+    return t.k.gp_gu_m48 != null and t.k.gp_down_m48 != null and useM48(lay, r * routed_slots);
+}
+
+fn directDown(t: *const Engine, lay: Layer, r: usize, wts: u64, out: u64) ?Direct {
+    const acc = t.k.acc orelse return null;
+    if (!t.pf_acc or r < shared_fast_min_rows or perSlot(t, r)) return null;
+    const kernel = if (hasM48(t, lay, r)) acc.m48 else if (t.k.gp_gu_v2 != null) selectGpDown(t.k, lay).acc else null;
+    return .{ .kernel = kernel orelse return null, .wts = wts, .out = out };
+}
+
 /// The routed slots 0..5 of `r` rows into t.sc.ey, assuming t.sc.xrot already holds FWHT(x).
 pub fn routedNoFwht(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, r: usize, limit: f32) !void {
+    return routedGrouped(t, s, lay, pick, r, limit, null);
+}
+
+fn routedGrouped(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, r: usize, limit: f32, direct: ?Direct) !void {
     const d: usize = lay.dims;
     const i: usize = lay.inter;
     const e: usize = lay.experts;
@@ -902,10 +961,11 @@ pub fn routedNoFwht(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, r: 
         try launch(t.k.down, s, .{ d / 128, r * routed_slots }, 256, 0, &a);
         return;
     }
+    if (direct) |to| try s.d.check(s.d.api.cuMemsetD8Async(to.out, 0, r * lay.dims * 4, s.handle), "zero grouped down output");
     if (e > 1024) return error.UnsupportedShape; // tf_tfq3g_group's one block
     const gu_sel = selectGpGu(t.k, lay);
     const dn_sel = selectGpDown(t.k, lay);
-    const m48 = t.k.gp_gu_m48 != null and t.k.gp_down_m48 != null and useM48(lay, r * routed_slots);
+    const m48 = hasM48(t, lay, r);
     const v2 = !m48 and gu_sel.block_m == bm_v2 and dn_sel.block_m == bm_v2;
     const use_bm: usize = if (v2) bm_v2 else bm;
     const gu_f = if (m48) t.k.gp_gu_m48.? else if (v2) gu_sel.f else t.k.gp_gu;
@@ -925,8 +985,15 @@ pub fn routedNoFwht(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, r: 
     a.add(@as(u32, act_mode));
     try launch(gu_f, s, .{ i / 128, mt }, 256, gu_sm, &a);
     a = .{};
-    for ([_]u64{ lay.words, lay.scales, lay.metas, t.tables, t.sc.act, t.sc.pair_src, t.sc.tiles, t.sc.n_tiles, t.sc.ey }) |v| a.add(v);
-    for ([_]usize{ d, i, routed_slots, routed_slots, 1 }) |v| a.add(u(v));
+    for ([_]u64{ lay.words, lay.scales, lay.metas, t.tables, t.sc.act, t.sc.pair_src, t.sc.tiles, t.sc.n_tiles }) |v| a.add(v);
+    a.add(if (direct) |to| to.out else t.sc.ey);
+    for ([_]usize{ d, i, routed_slots }) |v| a.add(u(v));
+    if (direct) |to| {
+        a.add(to.wts);
+        return launch(to.kernel, s, .{ d / 128, mt }, 256, dn_sm, &a);
+    }
+    a.add(u(routed_slots));
+    a.add(u(1));
     try launch(dn_f, s, .{ d / 128, mt }, 256, dn_sm, &a);
 }
 
@@ -1093,15 +1160,54 @@ pub fn sharedTfq3Fast(t: *const Engine, s: cuda.Stream, lay: Layer, r: usize, li
 /// Run shared expert 384 while ey still holds temporary dense weight and GEMM buffers.
 /// The six routed slots subsequently reuse ey, consuming the original rotated x.
 pub fn adaptedMoe(t: *const Engine, s: cuda.Stream, lay: Layer, l: SharedLora, x: u64, pick: u64, wts: u64, out: u64, r: usize, limit: f32) !void {
-    try fwhtX(t, s, lay.dims, x, lay.dims, r);
-    try sharedDense(true, t, s, lay, r, limit, l);
-    try routedNoFwht(t, s, lay, pick, r, limit);
-    try combine(t, s, lay.dims, lay.experts, pick, wts, out, r);
+    return prefillMoe(true, t, s, lay, l, x, lay.dims, pick, wts, out, r, limit);
+}
+
+fn prefillMoe(comptime adapted: bool, t: *const Engine, s: cuda.Stream, lay: Layer, l: SharedLora, x: u64, stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) !void {
+    try fwhtX(t, s, lay.dims, x, stride, r);
+    const direct = directDown(t, lay, r, wts, out);
+    if (t.pf_acc) if (t.prefill_side) |p| {
+        const sd = p.side;
+        // A direct down leaves all of ey free, including space for the shared
+        // activation after the GEMM result. Ordered down needs its own ey.
+        const dense_bytes = sharedFastScratchBytes(r, lay.dims, lay.inter).total;
+        const ey_bytes = t.sc.rows * routed_slots * lay.dims * 4;
+        const need_act = r * lay.inter * @as(usize, if (adapted) 8 else 2);
+        const borrow_ey = direct != null and dense_bytes + need_act <= ey_bytes;
+        if (r >= shared_fast_min_rows and (borrow_ey or p.fits(adapted, r, lay.dims, lay.inter))) {
+            try sd.fork.record(s);
+            try sd.s.wait(sd.fork);
+            errdefer sd.s.synchronize() catch {};
+            try sharedDenseBuffers(adapted, t, sd.s, lay, r, limit, l, p.blas, if (borrow_ey) t.sc.ey else p.dense, if (borrow_ey) t.sc.ey + dense_bytes else p.act);
+            try sd.join.record(sd.s);
+            try routedGrouped(t, s, lay, pick, r, limit, direct);
+            try s.wait(sd.join);
+            return finishPrefill(t, s, lay, pick, wts, out, r, direct != null);
+        }
+    };
+    try sharedDense(adapted, t, s, lay, r, limit, l);
+    try routedGrouped(t, s, lay, pick, r, limit, direct);
+    return finishPrefill(t, s, lay, pick, wts, out, r, direct != null);
+}
+
+fn finishPrefill(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, wts: u64, out: u64, r: usize, direct: bool) !void {
+    if (!direct) return combine(t, s, lay.dims, lay.experts, pick, wts, out, r);
+    var a: cuda.Args = .{};
+    for ([_]u64{ out, t.sc.shared, wts }) |v| a.add(v);
+    a.add(u(lay.dims));
+    a.add(u(routed_slots + 1));
+    return launch(t.k.acc.?.add_shared, s, .{ (lay.dims + 255) / 256, r }, 256, 0, &a);
 }
 
 fn sharedDense(comptime adapted: bool, t: *const Engine, s: cuda.Stream, lay: Layer, r: usize, limit: f32, l: SharedLora) !void {
-    if (!lay.has_fused_shared) return error.Tfq3NoFusedShared;
+    const need = sharedFastScratchBytes(r, lay.dims, lay.inter);
+    if (4 * t.sc.rows * routed_slots * lay.dims < need.total) return error.Tfq3SharedFastScratchTooSmall;
     const blas = t.blas orelse return error.Tfq3SharedFastUnavailable;
+    return sharedDenseBuffers(adapted, t, s, lay, r, limit, l, blas, t.sc.ey, t.sc.act);
+}
+
+fn sharedDenseBuffers(comptime adapted: bool, t: *const Engine, s: cuda.Stream, lay: Layer, r: usize, limit: f32, l: SharedLora, blas: *const cublas.Blas, w_f16: u64, rotated: u64) !void {
+    if (!lay.has_fused_shared) return error.Tfq3NoFusedShared;
     const dq = t.k.dequant_f16 orelse return error.Tfq3SharedFastUnavailable;
     const glu_k = t.k.shared_glu_fwht orelse return error.Tfq3SharedFastUnavailable;
     const dn_k = t.k.shared_down_fwht orelse return error.Tfq3SharedFastUnavailable;
@@ -1109,9 +1215,7 @@ fn sharedDense(comptime adapted: bool, t: *const Engine, s: cuda.Stream, lay: La
     const i: usize = lay.inter;
     if (r == 0 or r > t.sc.rows) return error.Tfq3RowsOverScratch;
     const sc_need = sharedFastScratchBytes(r, d, i);
-    if (4 * t.sc.rows * routed_slots * d < sc_need.total) return error.Tfq3SharedFastScratchTooSmall;
-    const w_f16 = t.sc.ey;
-    const c_buf = t.sc.ey + sc_need.c_off;
+    const c_buf = w_f16 + sc_need.c_off;
     const row_blks = (r + 7) / 8;
 
     // 1. Dequant gate|up [2*I, D] fp16 (64x prescaled)
@@ -1127,10 +1231,10 @@ fn sharedDense(comptime adapted: bool, t: *const Engine, s: cuda.Stream, lay: La
     // 2. cuBLAS C_gu[r, 2*I] = (1/64) * X_rot[r, D] @ W_gu[2*I, D]^T
     try blas.gemmF16ToF32(t.sc.xrot, w_f16, c_buf, r, d, 2 * i, shared_dequant_alpha);
 
-    // 3. Fused inv-FWHT + SwiGLU + fwd-FWHT -> t.sc.act [r, I] fp16
-    // act has at least six slot planes. The first is rotated FP16, the next
+    // 3. Fused inv-FWHT + SwiGLU + fwd-FWHT -> rotated [r, I] fp16
+    // The first plane is rotated FP16, the next
     // two hold gate/up and the fourth holds the unrotated BF16 activation.
-    const gu = t.sc.act + 2 * r * i;
+    const gu = rotated + 2 * r * i;
     const act = gu + 4 * r * i;
     if (adapted) {
         a = .{};
@@ -1142,14 +1246,14 @@ fn sharedDense(comptime adapted: bool, t: *const Engine, s: cuda.Stream, lay: La
         try l.ep.activate(s, gu, act, r, i, limit);
         a = .{};
         a.add(act);
-        a.add(t.sc.act);
+        a.add(rotated);
         a.add(u(i));
         a.add(u(i));
         try launch(t.k.fwht_x, s, .{ i / 128, r }, 32, 0, &a);
     } else {
         a = .{};
         a.add(c_buf);
-        a.add(t.sc.act);
+        a.add(rotated);
         a.add(u(r));
         a.add(u(i));
         a.add(limit);
@@ -1168,7 +1272,7 @@ fn sharedDense(comptime adapted: bool, t: *const Engine, s: cuda.Stream, lay: La
     try launch(dq, s, .{ d / 128, 3 }, 256, 0, &a);
 
     // 5. cuBLAS C_dn[r, D] = (1/64) * act_rot[r, I] @ W_dn[D, I]^T
-    try blas.gemmF16ToF32(t.sc.act, w_f16, c_buf, r, i, d, shared_dequant_alpha);
+    try blas.gemmF16ToF32(rotated, w_f16, c_buf, r, i, d, shared_dequant_alpha);
 
     // 6. inv-FWHT + row sign -> t.sc.shared [r, D] fp32
     a = .{};
@@ -1263,13 +1367,7 @@ pub fn moe(t: *const Engine, caller: Caller, ex: *const exl3_experts.Kernels, s:
         return;
     }
     if (lay.has_fused_shared and !window and canUseSharedFast(t, lay, r)) {
-        // r23 Opt 2: rotate x once, run dense shared via cublasGemmEx (safely borrowing t.sc.ey before routed writes it),
-        // then run Opt 1 BM=64 routed experts reusing t.sc.xrot, then combine. Zero extra VRAM!
-        try fwhtX(t, s, lay.dims, x, x_stride, r);
-        try sharedTfq3Fast(t, s, lay, r, limit);
-        try routedNoFwht(t, s, lay, pick, r, limit);
-        try combine(t, s, lay.dims, lay.experts, pick, wts, out, r);
-        return;
+        return prefillMoe(false, t, s, lay, undefined, x, x_stride, pick, wts, out, r, limit);
     }
     try routed(t, s, lay, x, x_stride, pick, r, limit);
     if (lay.has_fused_shared) {
@@ -1589,10 +1687,28 @@ test "fused shared dispatch invariants: dwFused errors cleanly when fused kernel
     try std.testing.expectError(error.Tfq3DwScratchNotFused, dwFused(&eng_unfused_sc, undefined, lay_fused, 0, 5120, 0, 0, 0, 1, 10.0));
 }
 
+test "ordered grouped prefill overlaps dense shared projections and shared LoRA with exact output" {
+    try @import("tfq3_adapted_test.zig").run(.prefill, sharedDense, dwFusedDown);
+}
+
 test "adapted decode window against dense adapted MoE with a single input band" {
     try @import("tfq3_adapted_test.zig").run(.single_band, sharedDense, dwFusedDown);
 }
 
 test "adapted decode window against dense adapted MoE with general inputs and block scales" {
     try @import("tfq3_adapted_test.zig").run(.random, sharedDense, dwFusedDown);
+}
+
+test "prefill accumulation controls and disjoint side scratch" {
+    const cfg: Config = .{ .dir = ".", .layers = 1 };
+    try std.testing.expect(cfg.pf_acc and try parsePfAcc("1") and !try parsePfAcc("0"));
+    for ([_][]const u8{ "", "2", "true", " 1" }) |bad| try std.testing.expectError(error.BadTfq3PrefillAcc, parsePfAcc(bad));
+    var p: PrefillSide = undefined;
+    p.dense_bytes = sharedFastScratchBytes(2048, 5120, 1152).total;
+    p.act_bytes = 8 * 2048 * 1152;
+    try std.testing.expect(p.fits(true, 2048, 5120, 1152));
+    p.act_bytes -= 1;
+    try std.testing.expect(!p.fits(true, 2048, 5120, 1152) and p.fits(false, 2048, 5120, 1152));
+    p.dense_bytes -= 1;
+    try std.testing.expect(!p.fits(false, 2048, 5120, 1152));
 }

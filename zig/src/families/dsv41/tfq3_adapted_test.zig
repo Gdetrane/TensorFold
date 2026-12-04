@@ -56,10 +56,10 @@ fn maxDiff(lhs: []const f32, rhs: []const f32) !f32 {
     return diff;
 }
 
-pub const Fixture = enum { single_band, random };
+pub const Fixture = enum { single_band, random, prefill };
 
 pub fn run(fixture: Fixture, comptime sharedDense: anytype, comptime fusedDown: anytype) !void {
-    const tf_image = std.c.getenv("TF_DS_TFQ3_TEST_FATBIN") orelse return error.SkipZigTest;
+    const tf_image = std.c.getenv(if (fixture == .prefill) "TF_DS_TFQ3_PREFILL_TEST_FATBIN" else "TF_DS_TFQ3_TEST_FATBIN") orelse return error.SkipZigTest;
     const table_path = std.c.getenv("TF_DS_TFQ3_TEST_TABLES") orelse return error.MissingTestTables;
     const loop_image = std.c.getenv("TF_DS_LOOP_TEST_FATBIN") orelse return error.MissingLoopImage;
     const adapter_dir = std.c.getenv("TF_DS_LOOP_DIR") orelse return error.MissingLoopAdapter;
@@ -115,7 +115,7 @@ pub fn run(fixture: Fixture, comptime sharedDense: anytype, comptime fusedDown: 
     defer alloc.free(scale);
     for (scale) |*v| v.* = switch (fixture) {
         .single_band => 1.0 / 128.0,
-        .random => @floatCast((1 + rand.float(f32)) / 128),
+        .random, .prefill => @floatCast((1 + rand.float(f32)) / 128),
     };
     // Exercise a different down scale in the shared expert. Its projection
     // is also checked with identical dense activations and zero routed weights.
@@ -153,6 +153,7 @@ pub fn run(fixture: Fixture, comptime sharedDense: anytype, comptime fusedDown: 
     var scratch = try cuda.DeviceBuffer.alloc(d, rows_max * 3 * I * 2);
     defer scratch.free();
     const l: tfq3.SharedLora = .{ .ad = &ad, .sc = lsc, .ep = try .init(k.module), .layer = &ad.layers[24], .x = x.ptr };
+    if (fixture == .prefill) return checkPrefillSide(t, s, lay, l, workspace.ptr);
     var passed = true;
     for ([_]usize{ 1, 2, 3, 4, 8, 16 }) |r| {
         try cuda.graph.beginCapture(s, .global);
@@ -192,7 +193,7 @@ pub fn run(fixture: Fixture, comptime sharedDense: anytype, comptime fusedDown: 
             var ids: [rows_max * slots]i32 = undefined;
             var weights: [rows_max * slots]f32 = undefined;
             switch (fixture) {
-                .random => for (hx[0 .. r * D]) |*v| {
+                .random, .prefill => for (hx[0 .. r * D]) |*v| {
                     v.* = bf16(rand.floatNorm(f32));
                 },
                 .single_band => {
@@ -297,4 +298,78 @@ pub fn run(fixture: Fixture, comptime sharedDense: anytype, comptime fusedDown: 
         passed = passed and max_abs < 5e-4 and max_ulp <= 1;
     }
     try std.testing.expect(passed);
+}
+
+/// Exercise both normal MoE entry points with missing picks and nonunit weights.
+fn checkPrefillSide(engine: tfq3.Engine, s: cuda.Stream, lay: tfq3.Layer, adapter: tfq3.SharedLora, workspace: u64) !void {
+    const rows = 256;
+    const d = s.d;
+    var sd = try tfq3.Side.init(d);
+    defer sd.deinit();
+    var blas = try Blas.open(sd.s, workspace);
+    defer blas.close();
+    const dense_bytes = tfq3.sharedFastScratchBytes(rows, D, I).total;
+    var dense = try cuda.DeviceBuffer.alloc(d, dense_bytes);
+    defer dense.free();
+    var act = try cuda.DeviceBuffer.alloc(d, rows * I * 8);
+    defer act.free();
+    var lsc = try loop.Scratch.init(d, rows);
+    defer lsc.deinit();
+    const x = try alloc.alloc(u16, rows * D);
+    defer alloc.free(x);
+    var rng = std.Random.DefaultPrng.init(982);
+    for (x) |*v| v.* = bf16(2 * rng.random().float(f32) - 1);
+    var input = try cuda.DeviceBuffer.fromHost(d, std.mem.sliceAsBytes(x));
+    defer input.free();
+    var ids: [rows][slots]i32 = undefined;
+    var w: [rows][slots]f32 = undefined;
+    for (&ids, &w, 0..) |*picks, *wts, row| {
+        for (0..experts) |slot| {
+            picks[slot] = if ((row + slot) % 4 == 0) -1 else @intCast((row + slot) % experts);
+            wts[slot] = rng.random().float(f32);
+        }
+        picks[experts] = experts;
+        wts[experts] = 0.75;
+    }
+    var picks = try cuda.DeviceBuffer.fromHost(d, std.mem.asBytes(&ids));
+    defer picks.free();
+    var wts = try cuda.DeviceBuffer.fromHost(d, std.mem.asBytes(&w));
+    defer wts.free();
+    var out = try cuda.DeviceBuffer.alloc(d, rows * D * 4);
+    defer out.free();
+    const ref = try alloc.alloc(f32, rows * D);
+    defer alloc.free(ref);
+    const got = try alloc.alloc(f32, rows * D);
+    defer alloc.free(got);
+    var l = adapter;
+    l.sc = lsc;
+    l.x = input.ptr;
+    var exact = true;
+    for ([_]bool{ false, true }) |adapted| {
+        var t = engine;
+        for ([_]bool{ false, true }) |overlap| {
+            t.pf_acc = overlap;
+            if (overlap) t.prefill_side = .{ .side = sd, .blas = &blas, .dense = dense.ptr, .dense_bytes = dense.len, .act = act.ptr, .act_bytes = act.len };
+            try out.fill8(0xff, s.handle);
+            if (adapted) {
+                try tfq3.adaptedMoe(&t, s, lay, l, input.ptr, picks.ptr, wts.ptr, out.ptr, rows, 10);
+            } else {
+                try tfq3.moe(&t, .prompt, undefined, s, lay, undefined, false, undefined, null, input.ptr, D, picks.ptr, wts.ptr, out.ptr, rows, 10);
+            }
+            try s.synchronize();
+            try out.download(0, std.mem.sliceAsBytes(if (overlap) got else ref));
+        }
+        const abs = try maxDiff(ref, got);
+        var ulp: u32 = 0;
+        var mismatches: usize = 0;
+        for (ref, got) |x0, x1| {
+            const diff = @abs(ordered(bf16(x0)) - ordered(bf16(x1)));
+            ulp = @max(ulp, diff);
+            mismatches += @intFromBool(diff != 0);
+        }
+        std.debug.print("prefill adapted={} rows={d} max_abs={e} max_bf16_ulp={d} bf16_diff={d} finite={d}\n", .{ adapted, rows, abs, ulp, mismatches, got.len });
+        try std.testing.expect(!std.mem.allEqual(f32, got, 0));
+        exact = exact and std.mem.eql(u8, std.mem.sliceAsBytes(ref), std.mem.sliceAsBytes(got));
+    }
+    try std.testing.expect(exact);
 }

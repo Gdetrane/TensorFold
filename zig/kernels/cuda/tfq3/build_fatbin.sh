@@ -8,7 +8,11 @@ if (( $# != 1 )); then
     exit 2
 fi
 src=$(dirname "$0")/../dsv41_tfq3.cu
-flags=()
+# The atomic epilogue is an A/B candidate. Its FP32 sums can cross BF16 rounding
+# boundaries. Release images retain the ordered combine.
+atomics=${TFQ3_PF_ATOMICS:-0}
+[[ $atomics == 0 || $atomics == 1 ]] || { echo "expected 0 or 1 for TFQ3_PF_ATOMICS" >&2; exit 2; }
+flags=("-DTFQ3_PF_ATOMICS=$atomics")
 for family in GROUPED SLOT DW SHARED; do
     name="TF_DS_TFQ3_V4_${family}"
     value=${!name:-${TF_DS_TFQ3_V4:-0}}

@@ -35,6 +35,10 @@
 //!   TF_DS_MHC_DEFER=1                           run decode coefficients separately when TF_DS_HC_SIDE is enabled
 //!   TF_DS_L2_PREFETCH=1                         the paced L2 prefetch of the next kernels' weights
 //!   TF_DS_ENGRAM_AIO=1                          a round's Engram reads by Linux AIO on O_DIRECT
+//!   TF_DS_LOOP_REPLAY_CUT=0                     run every decoder chunk with a nonzero loop adapter (default 1: bounded)
+//!   TF_DS_LOOP_REPLAY_WINDOW=N                  minimum recurrent decoder tail (0: the model window)
+//!   TF_DS_TFQ3_PF_ACC=0                         serial TFQ3 dense shared and ordered routed combine (default 1:
+//!                                               overlap with HC_SIDE; a TFQ3_PF_ATOMICS A/B image also does atomic down)
 //!   TF_DS_FIX_K=K                               a measurement: every drafted stream verifies K drafts a round
 //!   TF_DS_SOLO_OVERHEAD=1                       a lone drafted stream's head windows cost the fixed draft allowance
 //!   TF_DS_T25_DRAFT_CAL                         a weight in (0, 1]: each stream's draft survival is scaled by its realised over
@@ -135,6 +139,7 @@ pub const Loaded = struct {
     /// replay window, Lanes.usable's).
     grid: u32 = 0,
     replay: u32 = 0,
+    loop_replay_window: usize = 0,
     /// TF_DS_KV_SHARD: the parts' counters and rows for /health and /metrics (null: the switch off).
     kv_parts: ?lanes.kv_parts.Source = null,
     /// The broken-pair policy's hooks (TF_DS_PAIR_BROKEN, exit by default; null: degrade). `ctx` is `ctx`.
@@ -297,7 +302,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     const kv_parts: ?lanes.kv_parts.Source = if (st.m.kvs != null) .{ .ctx = &st.lanes, .read = L.kvPartsFn } else null;
     const pair: ?Pair = if (pair_mode == .exit) .{ .watch = pairWatch, .abort = pairAbort } else null;
     if (pair != null) std.log.info("dsv41: a broken rank pair ends this server with status {d} for a restart of both ranks (TF_DS_PAIR_BROKEN=degrade: requests fail one by one instead)", .{api.LaneHost.pair_exit_code});
-    return .{ .loop_max_depth = st.lanes.loop_max_depth, .backend = st.lanes.backend(), .facts = st.lanes.facts(), .rows = @intCast(st.m.batch_rows), .stream_bytes = 0, .ctx = st, .deinit = deinitFn, .snaps = snaps, .vision = if (st.vision) |v| v.hook() else null, .window = window, .tier = tier, .grid = model.chunk_rows, .replay = @intCast(st.m.cfg.window), .kv_parts = kv_parts, .pair = pair, .quiet = quietFn };
+    return .{ .loop_max_depth = st.lanes.loop_max_depth, .backend = st.lanes.backend(), .facts = st.lanes.facts(), .rows = @intCast(st.m.batch_rows), .stream_bytes = 0, .ctx = st, .deinit = deinitFn, .snaps = snaps, .vision = if (st.vision) |v| v.hook() else null, .window = window, .tier = tier, .grid = model.chunk_rows, .replay = @intCast(st.m.cfg.window), .loop_replay_window = st.m.loop_replay.tail(st.m.cfg.window, true), .kv_parts = kv_parts, .pair = pair, .quiet = quietFn };
 }
 
 // -- the broken-pair policy (robustness, docs/port/robustness.md) ------------------------------------------------
@@ -483,12 +488,12 @@ pub fn getenvFn(name: [:0]const u8) ?[]const u8 {
 /// TF_DS_KV_SHARD alone) nothing persists, so a missing recipe identity reads "unset" (Extra.envFor).
 pub fn rankExchange(gpa: std.mem.Allocator, io: std.Io, mo: model.Options, m: *model.Model, s: ?spill_tier.Settings, layout: *const model.Model.spill.StateLayout) !@import("fingerprint.zig").Exchange {
     const envp = try rank_identity.Extra.envFor(getenvFn, s != null);
-    var fbuf: [256]u8 = undefined;
+    var fbuf: [384]u8 = undefined;
     const image_cache = spill_tier.Settings.imageCache(getenv("TF_DS_IMAGE_CACHE"));
     // TF_DS_KV_SHARD's switches every rank's planner takes (carry, twins) and its part size: agreed in `features`
     const kvs: kv_lanes.Settings = if (m.kvs != null) try kv_lanes.Settings.fromEnv(getenvFn) else .{ .carry = false, .twins = false };
     const part_rows: u64 = if (m.caches.shard) |x| x.part else 0;
-    const features = try rank_identity.featureString(&fbuf, .{ .loop_digest = if (m.loop_adapter) |*ad| ad.digest else null, .spill = s != null, .spill_min_tokens = if (s) |x| x.min_tokens else 0, .kv_shard = m.kvs != null, .kv_carry = kvs.carry, .twins = kvs.twins, .part_rows = part_rows, .image_cache = image_cache, .streams = @intCast(m.streams), .round_rows = @intCast(m.eng.round_rows), .pool = m.pool_cap, .drafts = m.drafting() });
+    const features = try rank_identity.featureString(&fbuf, .{ .tfq3_digest = m.tq_digest, .loop_replay_cut = m.loop_replay.cut, .loop_replay_window = m.loop_replay.window, .loop_digest = if (m.loop_adapter) |*ad| ad.digest else null, .spill = s != null, .spill_min_tokens = if (s) |x| x.min_tokens else 0, .kv_shard = m.kvs != null, .kv_carry = kvs.carry, .twins = kvs.twins, .part_rows = part_rows, .image_cache = image_cache, .streams = @intCast(m.streams), .round_rows = @intCast(m.eng.round_rows), .pool = m.pool_cap, .drafts = m.drafting() });
     var pbuf: [model.Model.spill.StateLayout.max_encoded]u8 = undefined;
     const lp = try rank_identity.layoutPart(layout, m.world, &pbuf);
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -659,6 +664,10 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.NoFreeSlot => "this engine serves TF_DS_STREAMS streams at once (default 4): --parallel at most that",
         error.BadPromptWindowRows => rows_mod.window_hint,
         error.BadPromptGemmRows => rows_mod.gemm_hint,
+        error.BadTfq3PrefillAcc => "TF_DS_TFQ3_PF_ACC accepts 0 or 1",
+        error.BadLoopReplayCut => "TF_DS_LOOP_REPLAY_CUT accepts 0 or 1",
+        error.BadLoopReplayWindow => "TF_DS_LOOP_REPLAY_WINDOW requires a nonnegative integer",
+        error.LoopReplayMismatch => "set TF_DS_LOOP_REPLAY_CUT and TF_DS_LOOP_REPLAY_WINDOW alike on every rank",
         error.PromptRowsMismatch => "TF_DS_PROMPT_WINDOW_ROWS / TF_DS_PROMPT_GEMM_ROWS: the ranks run different prompt paths; set them alike on every rank (tf-dsv41-lanes reads them too)",
         error.BadR23Curve => "TF_DS_R23_CURVE accepts 0 or 1",
         error.BadRoundMs => "TF_DS_ROUND_MS and TF_DS_LOOP_ROUND_MS require positive finite milliseconds per verify width",

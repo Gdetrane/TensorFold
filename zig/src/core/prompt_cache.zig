@@ -406,6 +406,14 @@ pub const Rules = struct {
     grid: u32 = 0,
     /// The rows a resumed pass replays at its end (dsv41: the window): a state is usable only this far from the end.
     window: u32 = 0,
+    /// Nonzero prefix tags identify looped dsv41 passes. Their decoder tail may be wider.
+    loop_window: usize = 0,
+
+    pub fn forTag(r: Rules, prefix_tag: u64) Rules {
+        var rules = r;
+        if (prefix_tag != 0) rules.window = @intCast(@min(std.math.maxInt(u32), @max(r.window, r.loop_window)));
+        return rules;
+    }
 
     /// The native rule (Lanes.usable): 0 < at < len, on the grid, at most len - window, its lookahead inside the prompt.
     pub fn eligible(r: Rules, at: u32, len: usize) bool {
@@ -570,7 +578,7 @@ pub const Store = struct {
     fn live(s: *const Store, e: *const Entry, len: usize) bool {
         if (s.family.vtable.usable) |f| if (!f(s.family.ptr, e.saved, @intCast(@min(len, std.math.maxInt(u32))), e.prefix_tag)) return false;
         if (s.rules.grid == 0 and s.rules.window == 0) return true;
-        return s.rules.eligible(e.at, len);
+        return s.rules.forTag(e.prefix_tag).eligible(e.at, len);
     }
 
     /// The longest kept state `prompt` resumes exactly: its tokens a prefix of the prompt, at least one row and `tail` left.
@@ -607,7 +615,7 @@ pub const Store = struct {
         const t = s.tier orelse return .{ .memory = m };
         const have: u32 = if (m) |e| e.at else 0;
         s.stats.disk_lookups += 1;
-        const max_at = s.rules.maxAt(key.len) orelse return .{ .memory = m };
+        const max_at = s.rules.forTag(prefix_tag).maxAt(key.len) orelse return .{ .memory = m };
         if (max_at <= have) return .{ .memory = m };
         const want: Want = .{ .prefix_tag = prefix_tag, .key = key, .beyond = have, .max_at = max_at, .grid = s.rules.grid, .lookahead = s.rules.lookahead, .images = images, .media = media };
         const p = t.vtable.lookup(t.ptr, &want) orelse return .{ .memory = m };
@@ -619,7 +627,7 @@ pub const Store = struct {
     /// A durable answer checked again: past the memory hit, eligible here, its ids inside the key, inside the budget.
     fn pointFits(s: *const Store, p: Point, key: []const u32, starts: []const u32, have: u32) bool {
         if (p.at <= have or @as(u64, p.at) + s.rules.lookahead != p.tokens or p.tokens > key.len) return false;
-        if (!s.rules.eligible(p.at, key.len) or !s.usable(p.at, starts)) return false;
+        if (!s.rules.forTag(p.prefix_tag).eligible(p.at, key.len) or !s.usable(p.at, starts)) return false;
         return s.pointBytes(p) <= s.budget;
     }
 
@@ -1307,4 +1315,16 @@ test "identical keyed tokens and cuts retain independent prompt states" {
         store.forgetTagged(&tokens, 4, tag);
     }
     try std.testing.expectEqual(0, store.entries.items.len);
+}
+
+test "tagged spill lookup bounds use the new prompt's replay window on the native grid" {
+    const r: Rules = .{ .grid = 2048, .window = 128, .loop_window = 512 };
+    for ([_]u64{ 2, 3, 0x30002 }) |tag| {
+        const loop = r.forTag(tag);
+        try std.testing.expectEqual(@as(?u32, null), loop.maxAt(512));
+        try std.testing.expectEqual(@as(?u32, 4096), loop.maxAt(4608));
+        try std.testing.expectEqual(@as(?u32, 2048), loop.maxAt(4607));
+        try std.testing.expect(!loop.eligible(4096, 4607));
+    }
+    try std.testing.expectEqual(@as(?u32, 4096), r.forTag(0).maxAt(4224));
 }

@@ -72,7 +72,7 @@ __global__ void tf_dsv41_loop_shared_glu(const __nv_bfloat16* gu, __nv_bfloat16*
         __bfloat162float(gu[base]), __bfloat162float(gu[base + inter]), limit, 0));
 }
 
-__global__ void tf_dsv41_loop_add_shared(float* routed, const float* shared,
+__device__ __forceinline__ void add_shared(float* routed, const float* shared,
                                          const float* weights, uint32_t dims, uint32_t slots) {
     const uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
     if (col >= dims) return;
@@ -80,5 +80,17 @@ __global__ void tf_dsv41_loop_add_shared(float* routed, const float* shared,
     const uint64_t i = row * dims + col;
     routed[i] = __fmaf_rn(weights[(row + 1) * slots - 1], shared[i], routed[i]);
 }
+
+__global__ void tf_dsv41_loop_add_shared(float* routed, const float* shared,
+                                         const float* weights, uint32_t dims, uint32_t slots) {
+    add_shared(routed, shared, weights, dims, slots);
+}
+
+#if TFQ3_PF_ATOMICS
+__global__ void tf_dsv41_tfq3_add_shared(float* routed, const float* shared,
+                                         const float* weights, uint32_t dims, uint32_t slots) {
+    add_shared(routed, shared, weights, dims, slots);
+}
+#endif
 
 }  // extern "C"

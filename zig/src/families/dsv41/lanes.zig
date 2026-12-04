@@ -65,9 +65,11 @@ pub fn loopMaxDepth(m: *const Model) u8 {
 }
 
 fn fillChunk(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize, p: LoopRunParams) !bool {
-    if (@hasDecl(Model, "fillChunkLoop")) return m.fillChunkLoop(seq, start, n, replay, p);
+    const chunk = seq[0 .. start + n];
+    if (@hasDecl(Model, "fillChunkAtFloors")) return m.fillChunkAtFloors(chunk, start, n, replay, seq.len -| m.cfg.window, p);
+    if (@hasDecl(Model, "fillChunkLoop")) return m.fillChunkLoop(chunk, start, n, replay, p);
     if (p.active()) return error.LoopEngineUnavailable;
-    return m.fillChunk(seq, start, n, replay);
+    return m.fillChunk(chunk, start, n, replay);
 }
 
 fn verify(m: *Model, rows: round.Rows, absorb: []const bool, p: LoopRunParams) !void {
@@ -1052,7 +1054,7 @@ pub const Lanes = struct {
                 // TF_DS_KV_SHARD: the stream's twins pinned while its chunk runs (parts.zig setPartial), not between
                 if (f.part) |id| self.kv.?.planner.setPartial(id, true);
                 defer if (f.part) |id| self.kv.?.planner.setPartial(id, false);
-                break :blk try fillChunk(m, seq[0 .. start + n], start, n, f.replay, f.loop_params);
+                break :blk try fillChunk(m, seq, start, n, f.replay, f.loop_params);
             };
             f.start += n;
             if (s.reuse.hook) |k| if (f.shouldKeep(s.reuse.marks)) k.at(k.ptr, s, @intCast(f.start));
@@ -1246,7 +1248,7 @@ pub const Lanes = struct {
             }
             try m.setImages(spans.items, rows.items);
         }
-        const replay = len -| m.cfg.window;
+        const replay = len -| m.loop_replay.tail(m.cfg.window, params.active());
         var start: usize = 0;
         if (kept) |sn| {
             if (try self.begin(.snap_restore)) {
@@ -1512,7 +1514,7 @@ pub const Lanes = struct {
         if (std.mem.indexOfScalar(*Snap, self.snaps.items, @constCast(sn)) == null) return false;
         if (sn.prefix_tag != prefix_tag) return false;
         if (self.kv) |k| if (k.planner.keptIndex(sn.id) == null) return false; // (TF_DS_KV_SHARD: its rows the planner holds)
-        return !sn.stale and !sn.loading and sn.at > 0 and sn.at < len and sn.at % model.chunk_rows == 0 and sn.at <= len -| self.m.cfg.window;
+        return !sn.stale and !sn.loading and sn.at > 0 and sn.at < len and sn.at % model.chunk_rows == 0 and sn.at <= len -| self.m.loop_replay.tail(self.m.cfg.window, prefix_tag != 0);
     }
 
     /// The first extent that fits around the live streams and the kept states. Kept states give their room oldest
@@ -2250,7 +2252,7 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
                 if (m.fill_seq.len == 0) m.fill_seq = seqs[slot].items; // a piece after a round: the read-ahead again
                 if (spill) |sd| sd.bump(fill_base + start, fill_base + start + n);
                 // an error that parts the ranks (an Engram read this rank could not make) ends the follower; rank 0 ends the pair
-                if (fillChunk(m, seqs[slot].items[0 .. start + n], start, n, replay, params)) |_| {} else |err| try roundRefused(err);
+                if (fillChunk(m, seqs[slot].items, start, n, replay, params)) |_| {} else |err| try roundRefused(err);
             },
             .verify, .copy_verify => {
                 const nw = try r.int(u32);
@@ -3394,7 +3396,8 @@ test "a looped fill resumes another slot with every pass ring and both raw plane
     driver.api.cuMemFree_v2 = Driver.free;
     driver.api.cuMemcpyDtoDAsync_v2 = Driver.copy;
     const ctx: cuda.Context = .{ .d = &driver, .device = 0, .handle = null };
-    const ids: [3 * c + window]u32 = @splat(17);
+    const replay_window = 256;
+    const ids: [3 * c + replay_window]u32 = @splat(17);
     const rings = try gpa.alloc([2][rb]u8, 40 + 3 * 12);
     defer gpa.free(rings);
     var ptrs: [76]u64 = undefined;
@@ -3411,6 +3414,7 @@ test "a looped fill resumes another slot with every pass ring and both raw plane
         m.stream = .{ .d = &driver, .handle = null };
         m.cfg.layers = layers.len;
         m.cfg.window = window;
+        m.loop_replay = .{ .window = replay_window };
         m.cfg.head_dim = hd;
         m.cfg.index_head_dim = hd;
         m.w.layers = &layers;
@@ -3463,11 +3467,13 @@ test "a looped fill resumes another slot with every pass ring and both raw plane
             @memset(&raw[1][0], plane_bias + 77);
             checkpoint.* = @ptrCast(@alignCast(try Lanes.snapSaveFn(&ln, &cold, @intCast(cut))));
         }
+        ln.fill.?.start = ln.fill.?.replay + 1;
+        try std.testing.expect(!ln.fill.?.shouldKeep(&.{@intCast(ln.fill.?.start)}));
         ln.fill.?.start = ids.len;
         try std.testing.expect(!ln.fill.?.shouldKeep(&.{}));
         for (checkpoints, 0..) |sn, k| {
-            try std.testing.expect(ln.usable(sn, sn.at + window, 2));
-            try std.testing.expect(!ln.usable(sn, sn.at + window - 1, 2));
+            try std.testing.expect(ln.usable(sn, sn.at + replay_window, 2));
+            try std.testing.expect(!ln.usable(sn, sn.at + replay_window - 1, 2));
             const snapshot_bytes: [*]const u8 = @ptrFromInt(sn.buf.ptr);
             try std.testing.expectEqual(bias + @as(u8, @intCast(k)), snapshot_bytes[0]);
         }

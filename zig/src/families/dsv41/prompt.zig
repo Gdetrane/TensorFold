@@ -336,6 +336,7 @@ fn overlap(sp: Span, start: usize, n: usize) ?[2]usize {
 }
 
 pub const Chunk = struct {
+    strict_replay_floor: bool = false, // bounded recurrent prefill can restore encoder-only snapshots
     cap: usize,
     spans: []const Span = &.{}, // the prompt's image spans (absolute positions)
     img_rows: u64 = 0, // bf16 [span tokens, D]: their rows
@@ -471,6 +472,9 @@ pub const Chunk = struct {
         };
         const sl = e.slots();
         var ch: Chunk = undefined;
+        ch.strict_replay_floor = false;
+        ch.pool = 0;
+        ch.pool_ms = 0;
         ch.spans = &.{};
         ch.img_rows = 0;
         ch.sf_codes = 0;
@@ -1149,6 +1153,23 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     return attentionImpl(false, e, ch, cs, sh, li, ring, floor, kv_done);
 }
 
+fn useWindowRing(n: usize, start: usize, window: usize, floor: usize, enforce_floor: bool) bool {
+    return n <= ring_extra and !(enforce_floor and floor > start -| (window - 1));
+}
+
+test "a sliced loop pass and a one-row reference coda can only read replayed ring positions" {
+    const floor = 2041;
+    for (1..ring_extra + 1) |n| {
+        for (0..128) |offset| {
+            const start = floor + offset;
+            const can_read_ring = useWindowRing(n, start, 128, floor, true);
+            try std.testing.expectEqual(offset >= 127, can_read_ring);
+            try std.testing.expect(useWindowRing(n, start, 128, 0, true));
+        }
+    }
+    try std.testing.expect(!useWindowRing(128, floor + 128, 128, floor, true));
+}
+
 pub fn attentionImpl(comptime adapted: bool, e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize, ring: u64, floor: usize, kv_done: bool) !void {
     const lay = e.w.layers[li];
     const c = e.c;
@@ -1163,8 +1184,7 @@ pub fn attentionImpl(comptime adapted: bool, e: *const Engine, ch: *Chunk, cs: *
     // ring mode (a chunk of RING_EXTRA rows or fewer): the rows' keys into the ring first, the attention reads the ring.
     // With replay_floor, not when the window reaches below `floor` (the replay's cut: below it the ring holds the slot's
     // previous request's keys): such a chunk reads by the gather path from the floor, as one large chunk's rows would
-    const below = floor > start -| (c.window - 1);
-    const ring_mode = n <= ring_extra and !(replay_floor and below);
+    const ring_mode = useWindowRing(n, start, c.window, floor, replay_floor or ch.strict_replay_floor);
     const one_split = !ring_mode and n <= tri.decode_rows;
     // attn_in: wq_a and wkv of x, one prompt GEMM each, or one group up to Engine.gemm_rows rows
     if (prompt_rows.denseOnGemm(n, e.gemm_rows)) {
@@ -2007,29 +2027,95 @@ pub fn replayCut(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
     try attnMixes(e, ch, li);
     if (e.w.layers[li].comp_wkv == null) return error.NoKvSource;
     try kvSourceUpdate(e, ch, cs, sh, li);
+    _ = host_pos;
+    return keepReplayRows(e, ch, sh, e.w.layers[li].idx_wq_b == null, replay);
+}
+
+fn keepReplayRows(e: *const Engine, ch: *Chunk, sh: *const Shared, inherited_picks: bool, replay: usize) !bool {
     const first = @max(ch.start, replay) - ch.start;
     if (first >= ch.n) return false;
     if (first == 0) return true;
     const c = e.c;
     const n = ch.n - first;
     const row_h = c.hc * c.hidden * 2;
-    try e.ops.copyRows(e.s, ch.h + first * row_h, row_h, ch.h_alt, row_h, row_h, n);
+    try copy(e, ch.h + first * row_h, ch.h_alt, n * row_h);
     std.mem.swap(u64, &ch.h, &ch.h_alt);
     const row_p = c.hc * 4;
-    try e.ops.copyRows(e.s, ch.pre + first * row_p, row_p, ch.pre_f, row_p, row_p, n);
+    try copy(e, ch.pre + first * row_p, ch.pre_f, n * row_p);
     std.mem.swap(u64, &ch.pre, &ch.pre_f);
+    // A candidate source before the cut produced one mask per original row.
+    // The usual source at li builds its mask on the compacted chunk instead.
+    if (sh.pool) ch.pool += first * ch.pool_ms;
+    if (inherited_picks) {
+        const width = (sh.kk orelse 0) * 8;
+        if (width > 0) {
+            try copy(e, ch.cidx + first * width, ch.cidxp, n * width);
+            try copy(e, ch.cidxp, ch.cidx, n * width);
+        }
+    }
     ch.start += first;
     ch.n = n;
     // pos[first:]: a view, first * 8 bytes in (its alignment is the one the served kernels were specialized for). An odd
     // `first` leaves it off a 16-byte boundary, and the kit has no variant for some launches with such a view (a short
     // chunk's split attention: _sparse_attn_part with SPLITS > 1 and no row bases); the same positions copied, in the
     // stream's order, to a 16-byte boundary then: the kernels read the same values from an address they were captured for.
-    _ = host_pos;
     if ((first * 8) % 16 != 0) {
-        try e.d.check(e.d.api.cuMemcpyDtoDAsync_v2(ch.pos1, ch.pos + first * 8, n * 8, e.s.handle), "cuMemcpyDtoDAsync");
+        try copy(e, ch.pos + first * 8, ch.pos1, n * 8);
         ch.pos = ch.pos1;
     } else ch.pos += first * 8;
     return true;
+}
+
+test "replay compacts both streams, inherited picks and aligned positions before recurrent passes" {
+    const Host = struct {
+        fn memcpyDevice(dst: u64, src: u64, bytes: usize, _: cuda.abi.Stream) callconv(.c) c_int {
+            @memcpy(@as([*]u8, @ptrFromInt(dst))[0..bytes], @as([*]const u8, @ptrFromInt(src))[0..bytes]);
+            return 0;
+        }
+    };
+    var drv: cuda.Driver = undefined;
+    drv.api.cuMemcpyDtoDAsync_v2 = Host.memcpyDevice;
+    var c: Config = undefined;
+    c.hc = 2;
+    c.hidden = 2;
+    var e: Engine = undefined;
+    e.d = &drv;
+    e.s = .{ .d = &drv, .handle = null };
+    e.c = &c;
+    const h = [4]u64{ 11, 12, 13, 14 };
+    const pre = [4]u64{ 21, 22, 23, 24 };
+    const pos: [4]i64 align(16) = .{ 100, 101, 102, 103 };
+    const expected = [4][2]i64{ .{ 1, 2 }, .{ 3, 4 }, .{ 5, 6 }, .{ 7, 8 } };
+    for (0..6) |first| {
+        var h_alt: [4]u64 = @splat(0);
+        var pre_f: [4]u64 = @splat(0);
+        var pos1: [4]i64 align(16) = @splat(0);
+        var picks = expected;
+        var tmp: [4][2]i64 = undefined;
+        var ch: Chunk = undefined;
+        ch.start = 100;
+        ch.n = h.len;
+        ch.h = @intFromPtr(&h);
+        ch.h_alt = @intFromPtr(&h_alt);
+        ch.pre = @intFromPtr(&pre);
+        ch.pre_f = @intFromPtr(&pre_f);
+        ch.pos = @intFromPtr(&pos);
+        ch.pos1 = @intFromPtr(&pos1);
+        ch.cidx = @intFromPtr(&picks);
+        ch.cidxp = @intFromPtr(&tmp);
+        ch.pool = 1024;
+        ch.pool_ms = 8;
+        try std.testing.expectEqual(first < h.len, try keepReplayRows(&e, &ch, &.{ .pool = true, .kk = 2 }, true, 100 + first));
+        if (first >= h.len) continue;
+        try std.testing.expectEqual(100 + first, ch.start);
+        try std.testing.expectEqual(h.len - first, ch.n);
+        try std.testing.expectEqual(1024 + 8 * first, ch.pool);
+        try std.testing.expectEqual(0, ch.pos % 16);
+        try std.testing.expectEqualSlices(u64, h[first..], @as([*]const u64, @ptrFromInt(ch.h))[0..ch.n]);
+        try std.testing.expectEqualSlices(u64, pre[first..], @as([*]const u64, @ptrFromInt(ch.pre))[0..ch.n]);
+        try std.testing.expectEqualSlices(i64, pos[first..], @as([*]const i64, @ptrFromInt(ch.pos))[0..ch.n]);
+        try std.testing.expectEqualSlices([2]i64, expected[first..], picks[0..ch.n]);
+    }
 }
 
 /// DSpark tap j (_forward_k at a tap layer): a pending MoE gather posted into the streams first (hc_post, not fused),

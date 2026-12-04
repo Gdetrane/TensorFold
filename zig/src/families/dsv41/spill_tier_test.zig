@@ -1998,6 +1998,12 @@ test "same ids at the same cut recover independent stock and looped states after
     try testing.expect(t.vtable.lookup(t.ptr, &query) == null);
     for (tags, 0..) |tag, i| {
         query.prefix_tag = tag;
+        const rules: pc.Rules = .{ .grid = bt, .window = bt, .loop_window = 2 * bt };
+        const tagged = rules.forTag(tag);
+        const prompt_len = ids.len + tagged.window;
+        query.max_at = tagged.maxAt(prompt_len - 1).?;
+        try testing.expect(t.vtable.lookup(t.ptr, &query) == null);
+        query.max_at = tagged.maxAt(prompt_len).?;
         const hit = t.vtable.lookup(t.ptr, &query) orelse return error.NotFound;
         try testing.expectEqual(tag, hit.prefix_tag);
         var wrong = hit;

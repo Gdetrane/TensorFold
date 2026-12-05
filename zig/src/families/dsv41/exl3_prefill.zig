@@ -18,6 +18,8 @@ const Tile = enum {
     legacy,
     narrow,
     wide,
+    v3_m64,
+    v3_m128,
 
     fn select(k: u32, n: u32, m: usize) Tile {
         if (m < 256) return .legacy;
@@ -30,13 +32,21 @@ const Tile = enum {
         };
     }
 
+    fn selectV3(l: weights.Linear, m: usize) Tile {
+        if (!l.lanes or l.k2 != 10 or select(l.k, l.n, m) == .legacy) return .legacy;
+        // The KV projection has only 64 r24 CTAs at M=2048 on 48 SMs.
+        return if (l.n == 512) .v3_m64 else .v3_m128;
+    }
+
     fn rows(t: Tile) usize {
-        return if (t == .narrow) 64 else 128;
+        return if (t == .narrow or t == .v3_m64) 64 else 128;
     }
 
     fn shared(t: Tile, k2: u32) u32 {
         return switch (t) {
             .legacy => sharedBytes(k2),
+            .v3_m64 => 16384,
+            .v3_m128 => 32768,
             .narrow => 2 * (64 * 64 * 2 + 512 * k2),
             .wide => @max(128 * 128 * 2, 3 * (128 * 32 * 2 + 256 * k2)),
         };
@@ -78,6 +88,7 @@ pub const Kernels = struct {
     prefill_topk: ?cuda.Function = null,
     fused: ?FusedFuncs = null,
     fused_lanes: ?FusedFuncs = null,
+    v3: ?struct { m64: cuda.Function, m128: cuda.Function } = null,
     direct: ?struct { narrow: FusedFuncs, wide: FusedFuncs } = null,
     unpack: [17][3]?cuda.Function = @splat(@splat(null)),
 
@@ -118,12 +129,17 @@ pub const Kernels = struct {
         errdefer module.unload();
         const strips = try loadFuncs(module, "dsv41_pfdense_k", .legacy);
         const legacy_lanes = if (lanes) try loadFuncs(module, "dsv41_pfdense_lanes_k", .legacy) else null;
-        // The TopK image explicitly pairs its selector with the r24 projections.
-        // Other images keep their existing symbol-based v2 tile selection.
+        // The combined V3 image supplies both optional paths. V2 keeps its
+        // existing symbol probe when the r24+TopK pairing is inactive.
         const topk = std.mem.eql(u8, std.mem.span(std.c.getenv("TF_DS_PREFILL_TOPK") orelse "0"), "1");
-        if (topk) {
-            k.prefill_topk = try module.function("dsv41_prefill_topk512");
-        } else if (lanes) {
+        const selector = if (topk) try module.function("dsv41_prefill_topk512") else null;
+        const v3 = std.mem.eql(u8, std.mem.span(std.c.getenv("TF_DS_PFDENSE_V3") orelse "0"), "1");
+        if (v3 and lanes) {
+            k.v3 = .{
+                .m64 = try module.function("dsv41_pfdense_v3_m64_k10"),
+                .m128 = try module.function("dsv41_pfdense_v3_m128_k10"),
+            };
+        } else if (!topk and lanes) {
             var probe: cuda.abi.Function = null;
             const result = module.d.api.cuModuleGetFunction(&probe, module.handle, "dsv41_pfdense_narrow_k6");
             if (result != cuda.abi.error_not_found) {
@@ -134,6 +150,7 @@ pub const Kernels = struct {
                 };
             }
         }
+        k.prefill_topk = selector;
         k.fused_lanes = legacy_lanes;
         k.fused = strips;
         k.fused_module = module;
@@ -221,9 +238,16 @@ pub fn matmul(k: *const Kernels, t: tri.Tri, ws: Workspace, l: weights.Linear, x
                 .n = @intCast(l.n),
                 .out_type = if (out_type == .bf16) 1 else 2,
             });
-            const tile: Tile = if (l.lanes and k.direct != null) Tile.select(l.k, l.n, m) else .legacy;
+            const tile: Tile = if (k.v3 != null)
+                Tile.selectV3(l, m)
+            else if (l.lanes and k.direct != null)
+                Tile.select(l.k, l.n, m)
+            else
+                .legacy;
             const func = switch (tile) {
                 .legacy => funcs[j],
+                .v3_m64 => k.v3.?.m64,
+                .v3_m128 => k.v3.?.m128,
                 .narrow => k.direct.?.narrow[j],
                 .wide => k.direct.?.wide[j],
             };
@@ -288,4 +312,23 @@ test "direct lanes grid and dynamic shared memory follow the selected CUDA tile"
     try std.testing.expectEqual(@as(u32, 22528), Tile.narrow.shared(6));
     try std.testing.expectEqual(@as(u32, 32768), Tile.wide.shared(6));
     try std.testing.expectEqual(@as(u32, 36864), Tile.select(1280, 16384, 2048).shared(16));
+}
+
+test "v3 handles only the five 5-bit lanes projections on large prefill chunks" {
+    var l: weights.Linear = .{ .words = 16, .suh = 2, .svh = 4, .k = 5120, .n = 512, .k2 = 10, .lanes = true };
+    for ([_][2]u32{ .{ 5120, 512 }, .{ 5120, 1280 }, .{ 1280, 16384 }, .{ 4096, 1024 }, .{ 4096, 5120 } }) |d| {
+        l.k, l.n = d;
+        const tile = Tile.selectV3(l, 2048);
+        try std.testing.expectEqual(if (d[1] == 512) Tile.v3_m64 else Tile.v3_m128, tile);
+        try std.testing.expectEqual(tile.rows() * 256, tile.shared(10));
+        try std.testing.expectEqual(Tile.legacy, Tile.selectV3(l, 255));
+    }
+    l.n = 128;
+    try std.testing.expectEqual(Tile.legacy, Tile.selectV3(l, 2048));
+    l.n = 5120;
+    l.k2 = 8;
+    try std.testing.expectEqual(Tile.legacy, Tile.selectV3(l, 2048));
+    l.k2 = 10;
+    l.lanes = false;
+    try std.testing.expectEqual(Tile.legacy, Tile.selectV3(l, 2048));
 }

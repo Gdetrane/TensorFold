@@ -113,7 +113,7 @@ pub const Layer = struct {
     engram_qk: u64 = 0, // q_weight * k_weight [hc, d] f32
 };
 
-pub const DSpark = struct { blocks: []Layer, main_proj: Linear, main_norm: u64, norm: u64, markov_embed: u64, markov_head: u64, conf: u64 };
+pub const DSpark = struct { blocks: []Layer, main_proj: Linear, main_norm: u64, norm: u64, markov_embed: u64, markov_head: u64, conf: u64, adapter: ?@import("mtp_adapter.zig").Adapter = null };
 
 /// A device tensor by the Python engine's dotted name.
 pub const Named = struct { name: []u8, ptr: u64, len: usize };
@@ -136,7 +136,10 @@ pub const Weights = struct {
         for (w.named.items) |n| w.gpa.free(n.name);
         w.buffers.deinit(w.gpa);
         w.named.deinit(w.gpa);
-        if (w.dspark) |d| w.gpa.free(d.blocks);
+        if (w.dspark) |*d| {
+            if (d.adapter) |*adapter| adapter.deinit();
+            w.gpa.free(d.blocks);
+        }
         w.gpa.free(w.layers);
         w.* = undefined;
     }
@@ -788,6 +791,7 @@ pub fn loadDense(gpa: std.mem.Allocator, d: *const cuda.Driver, src: Source, c: 
         var lb: [64]u8 = undefined;
         const last = try std.fmt.bufPrint(&lb, "mtp.{d}", .{c.draft_layers - 1});
         var tb: [128]u8 = undefined;
+        var threaded: std.Io.Threaded = .init_single_threaded;
         w.dspark = .{
             .blocks = blocks,
             .main_proj = try L.linear("mtp.0.main_proj", null, null),
@@ -796,7 +800,9 @@ pub fn loadDense(gpa: std.mem.Allocator, d: *const cuda.Driver, src: Source, c: 
             .markov_embed = try L.plain(try std.fmt.bufPrint(&tb, "{s}.markov_head.embed.weight", .{last}), null),
             .markov_head = try L.markovHead(try std.fmt.bufPrint(&tb, "{s}.markov_head.head.weight", .{last}), c),
             .conf = try L.plain(try std.fmt.bufPrint(&tb, "{s}.confidence_head.proj.weight", .{last}), null),
+            .adapter = try @import("mtp_adapter.zig").Adapter.loadOptional(gpa, if (src == .cache) src.cache.io else threaded.io(), d, c.hidden),
         };
+        if (w.dspark.?.adapter) |adapter| w.bytes += adapter.weights.len;
     }
     if (L.plain_count > 0) std.log.info("mixed pack: {d} float linears", .{L.plain_count});
     if (L.span_bytes > 0) std.log.info("rank cache: {d:.1} GiB of expert entries read whole in {d:.1} s", .{ @as(f64, @floatFromInt(L.span_bytes)) / (1 << 30), @as(f64, @floatFromInt(L.span_ns)) / 1e9 });

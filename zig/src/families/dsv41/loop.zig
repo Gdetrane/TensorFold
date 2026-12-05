@@ -19,6 +19,10 @@
 //! BF16 sites use the trainer rounding in plugin.py (cast the FP32 delta to
 //! BF16, then add to the stored BF16 base). FP32 partials add the FP32 delta.
 //! For a zero adapter omit all projection hooks and use the anchor for re-entry.
+//! At load, TF_DS_LOOP_FUSE selects single-row shared-down and batched query
+//! epilogues. TF_DS_LOOP_ENTRY_TILE shares entry B weights across HC rows.
+//! TF_DS_LOOP_ROW_NORM selects the x1 RMS reduction for batched decode entry
+//! and hidden CD. All three default to 0 and apply to recurrent adapters.
 const std = @import("std");
 const cuda = @import("cuda");
 const st = @import("core").safetensors;
@@ -104,7 +108,13 @@ pub const Layer = struct {
     }
 };
 pub const Entry = struct { gs: u64, gm: u64, a: u64, b: u64, is_zero: bool };
-pub const Flags = struct { zero: bool = false, anchor_only: bool = false };
+pub const Flags = struct {
+    zero: bool = false,
+    anchor_only: bool = false,
+    fuse: bool = false,
+    tile_entry: bool = false,
+    row_norm: bool = false,
+};
 const Kernels = struct {
     norm: cuda.Function,
     entry_project: cuda.Function,
@@ -121,15 +131,17 @@ const Kernels = struct {
     decode_project: cuda.Function,
     owner_project: cuda.Function,
     q_add_rope: cuda.Function,
+    q_rows: ?cuda.Function,
+    shared_down: ?cuda.Function,
     wo_add_rotate: cuda.Function,
     rotate: cuda.Function,
     rope: cuda.Function,
-    fn init(m: cuda.Module) !Kernels {
+    fn init(m: cuda.Module, fuse: bool, tile_entry: bool) !Kernels {
         return .{
             .norm = try m.function("tf_dsv41_loop_norm"),
             .entry_project = try m.function("tf_dsv41_entry_project"),
             .entry_tiled = try m.function("tf_dsv41_entry_project_tiled"),
-            .entry = try m.function("tf_dsv41_loop_entry_bf16"),
+            .entry = try m.function(if (tile_entry) "tf_dsv41_entry_rows" else "tf_dsv41_loop_entry_bf16"),
             .cd = try m.function("tf_dsv41_loop_cd_bf16"),
             .project = try m.function("tf_dsv41_lora_project"),
             .add = try m.function("tf_dsv41_lora_add"),
@@ -141,6 +153,8 @@ const Kernels = struct {
             .decode_project = try m.function("tf_dsv41_decode_project"),
             .owner_project = try m.function("tf_dsv41_owner_project"),
             .q_add_rope = try m.function("tf_dsv41_q_add_rope"),
+            .q_rows = if (fuse) try m.function("tf_dsv41_q_rows") else null,
+            .shared_down = if (fuse) try m.function("tf_dsv41_shared_down") else null,
             .wo_add_rotate = try m.function("tf_dsv41_wo_add_rotate"),
             .rotate = try m.function("tf_dsv41_loop_rotate"),
             .rope = try m.function("tf_dsv41_loop_rope"),
@@ -149,6 +163,8 @@ const Kernels = struct {
 };
 
 pub const Adapter = struct {
+    tile_entry: bool = false,
+    row_norm: bool = false,
     core_start: usize,
     core_end: usize,
     passes: u8,
@@ -359,6 +375,9 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, rank: usi
     const flags: Flags = .{
         .zero = envFlag("TF_DS_LOOP_ZERO"),
         .anchor_only = envFlag("TF_DS_LOOP_ANCHOR_ONLY"),
+        .fuse = envFlag("TF_DS_LOOP_FUSE"),
+        .tile_entry = envFlag("TF_DS_LOOP_ENTRY_TILE"),
+        .row_norm = envFlag("TF_DS_LOOP_ROW_NORM"),
     };
     const image: []const u8 = if (cuda.kernels.available) &Embedded.image else &.{};
     return try loadDir(gpa, io, d, std.mem.span(dir), rank, world, flags, image);
@@ -400,7 +419,9 @@ pub fn loadDir(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: [
         .layers = undefined,
         .weights = buf,
         .module = mod,
-        .kernels = try Kernels.init(mod),
+        .kernels = try Kernels.init(mod, flags.fuse and !m.control, flags.tile_entry and !m.control),
+        .tile_entry = flags.tile_entry and !m.control,
+        .row_norm = flags.row_norm and !m.control,
     };
     var p = Packer{ .buf = buf, .hash = std.hash.Wyhash.init(0), .gpa = gpa };
     p.hash.update(json);
@@ -543,9 +564,12 @@ test "wide copy keeps serial projection splits and fits the recurrent entry work
 }
 
 fn launch(f: cuda.Function, s: cuda.Stream, grid: cuda.Dim3, threads: u32, values: anytype) !void {
+    return launchBlock(f, s, grid, .{ .x = threads }, values);
+}
+fn launchBlock(f: cuda.Function, s: cuda.Stream, grid: cuda.Dim3, block: cuda.Dim3, values: anytype) !void {
     var args: cuda.Args = .{};
     inline for (values) |v| args.add(v);
-    try cuda.launch.launch(f, .{ .grid = grid, .block = .{ .x = threads } }, s, &args);
+    try cuda.launch.launch(f, .{ .grid = grid, .block = block }, s, &args);
 }
 fn copy(s: cuda.Stream, dest: u64, src: u64, n: usize) !void {
     if (dest != src) try s.d.check(s.d.api.cuMemcpyDtoDAsync_v2(dest, src, n, s.handle), "copy loop identity");
@@ -561,23 +585,32 @@ pub fn applyEntry(a: *const Adapter, sc: Scratch, s: cuda.Stream, pass: usize, r
     if (e.is_zero) return copy(s, out, anchor, streams * D * 2);
     const n = sc.parts(rows, 2 * D);
     if (@as(usize, streams) * n * ER * 4 > sc.stats - sc.buf.ptr) return error.BadLoopRows;
-    const norm_streams = if (sc.copy_exact) HC else streams;
+    // At M=1 torch uses 128 lanes; at M=4 it uses 32. Keeping the serial
+    // tree per row avoids a batch-dependent rounding point before A.
+    const norm_streams = if (sc.copy_exact or (a.row_norm and rows <= 16)) HC else streams;
     try launch(a.kernels.norm, s, .{ .x = streams }, @intCast(rmsLanes(D, norm_streams)), .{ anchor, state, sc.stats, meanFactor(norm_streams) });
     if (!sc.decode(rows)) {
         try launch(a.kernels.entry_tiled, s, .{ .x = ER / 32, .y = (streams + 15) / 16 }, 128, .{ state, anchor, sc.stats, e.a, sc.buf.ptr, streams });
     } else {
         try launch(a.kernels.entry_project, s, .{ .x = n, .y = ER / 32, .z = rows }, 256, .{ state, anchor, sc.stats, e.a, sc.buf.ptr });
     }
+    const args = .{ anchor, state, e.gs, e.gm, e.b, sc.stats, sc.buf.ptr, out, n };
+    if (a.tile_entry) {
+        const tile: u32 = if (n == 1 and streams % 16 == 0) 16 else HC;
+        const columns: u32 = if (n == 1) 256 else 512;
+        return launchBlock(a.kernels.entry, s, .{ .x = D / columns, .y = streams / tile }, .{ .x = columns / tile, .y = tile }, args);
+    }
     // At one token, separate HC rows expose more blocks for B. Larger decode
     // windows reuse a float4 panel across their four HC streams.
     const tile_hc = !sc.copy_exact and rows > 1 and rows <= 16;
     const threads: u32 = if (tile_hc) 128 else 256;
-    try launch(a.kernels.entry, s, .{ .x = D / threads, .y = if (tile_hc) rows else streams }, threads, .{ anchor, state, e.gs, e.gm, e.b, sc.stats, sc.buf.ptr, out, n });
+    try launch(a.kernels.entry, s, .{ .x = D / threads, .y = if (tile_hc) rows else streams }, threads, args);
 }
 pub fn applyLoopCd(a: *const Adapter, s: cuda.Stream, p: LoopRunParams, rows: u32, final: u64, ref: u64, out: u64) !void {
     if (rows == 0 or rows > 2048) return error.BadLoopRows;
     if (!p.cdActive() or a.is_zero) return copy(s, out, final, rows * HC * D * 2);
-    try launch(a.kernels.cd, s, .{ .x = rows * HC }, @intCast(rmsLanes(D, rows * HC)), .{ final, ref, out, p.cd_omega, meanFactor(rows * HC) });
+    const norm_streams = if (a.row_norm and rows <= 16) HC else rows * HC;
+    try launch(a.kernels.cd, s, .{ .x = rows * HC }, @intCast(rmsLanes(D, norm_streams)), .{ final, ref, out, p.cd_omega, meanFactor(norm_streams) });
 }
 
 pub const Input = struct {
@@ -642,11 +675,13 @@ pub const Rope = struct { cos: u64, sin: u64, pos: u64, head_dim: u32, rd: u32 }
 pub fn addLoraWqBWithRope(a: *const Adapter, sc: Scratch, s: cuda.Stream, l: *const Layer, rows: u32, x: Input, q: u64, rope: Rope) !void {
     const n = l.get(.wq_b).n;
     if (rope.head_dim == 0 or n % rope.head_dim != 0 or rope.rd == 0 or rope.rd % 2 != 0 or rope.rd > @min(rope.head_dim, 2048)) return error.BadLoopRope;
-    if (!a.is_zero and sc.decode(rows) and rope.head_dim == 512 and rope.rd == 64) {
+    const tile_q = a.kernels.q_rows != null and rows >= 3;
+    if (!a.is_zero and (sc.decode(rows) or tile_q) and rope.head_dim == 512 and rope.rd == 64) {
         try sc.check(rows);
         if (x.dtype == .rotated_f16) return error.LoopNeedsUnrotatedInput;
         const w = l.get(.wq_b);
-        _ = try projectLora(a, sc, s, w, rows, x);
+        const parts = try projectLora(a, sc, s, w, rows, x);
+        if (tile_q) return launch(a.kernels.q_rows.?, s, .{ .x = n / 128, .y = (rows + 3) / 4 }, 128, .{ sc.buf.ptr, w.b, q, rope.cos, rope.sin, rope.pos, a.lora_scale, rows, parts });
         return launch(a.kernels.q_add_rope, s, .{ .x = n / 128, .y = rows }, 128, .{ sc.buf.ptr, w.b, q, rope.cos, rope.sin, rope.pos, a.lora_scale });
     }
     try addLoraBf16(a, sc, s, l, .wq_b, rows, x, .{ .ptr = q });
@@ -732,6 +767,17 @@ pub fn addLoraSharedGateUp(a: *const Adapter, sc: Scratch, s: cuda.Stream, l: *c
     try addLoraBf16(a, sc, s, l, .shexp_w3, rows, x, up);
 }
 pub fn addLoraSharedDown(a: *const Adapter, sc: Scratch, s: cuda.Stream, l: *const Layer, rows: u32, act: Input, partial: Output) !void {
+    // At M=1 the ten output tiles reuse the 72 KiB A from cache. Larger
+    // batches amortize the existing two launches and project A once per tile of rows.
+    if (rows == 1 and !a.is_zero and act.dtype == .bf16 and act.stride == 0 and partial.stride == 0) {
+        if (a.kernels.shared_down) |f| {
+            try sc.check(rows);
+            const w = l.get(.shexp_w2);
+            // Separate CTAs independently read all of act while writing their output tile.
+            if (act.ptr + w.k * 2 <= partial.ptr or partial.ptr + w.n * 4 <= act.ptr)
+                return launch(f, s, .{ .x = D / 512 }, 640, .{ act.ptr, w.a, w.b, partial.ptr, a.lora_scale });
+        }
+    }
     try addLoraF32(a, sc, s, l, .shexp_w2, rows, act, partial);
 }
 
@@ -854,7 +900,58 @@ fn checkDecodeAttention(adapter: *const Adapter, d: *const cuda.Driver) !void {
     }
 }
 
-test "real adapter shards preserve fused attention outputs and release allocations" {
+// Exercise the real call sites. Compare FP32 RMS stats as well as BF16
+// outputs so that BF16 rounding cannot hide a change to the reduction tree.
+fn checkBatchNorm(adapter: *const Adapter, d: *const cuda.Driver) !void {
+    const rows = 4;
+    const row_bytes = HC * D * 2;
+    const state_bytes = rows * row_bytes;
+    const gpa = std.testing.allocator;
+    var sc = try Scratch.init(d, rows);
+    defer sc.deinit();
+    var buf = try cuda.DeviceBuffer.alloc(d, 3 * state_bytes);
+    defer buf.free();
+    const inputs = try gpa.alloc(u16, 2 * rows * HC * D);
+    defer gpa.free(inputs);
+    var prng = std.Random.DefaultPrng.init(220);
+    for (inputs) |*v| v.* = 0x3e00 | (prng.random().int(u16) & 0x81ff);
+    try buf.upload(0, std.mem.sliceAsBytes(inputs));
+    const anchor = buf.ptr;
+    const state = anchor + state_bytes;
+    const out = state + state_bytes;
+    const s: cuda.Stream = .{ .d = d, .handle = null };
+    const params: LoopRunParams = .{ .depth = 2, .cd_omega = 0.3 };
+    const batch = try gpa.alloc(u8, state_bytes);
+    defer gpa.free(batch);
+    const one = try gpa.alloc(u8, row_bytes);
+    defer gpa.free(one);
+    var stats: [rows][HC * 3]f32 = undefined;
+    var serial_stats: [HC * 3]f32 = undefined;
+    for ([_]usize{ 1, 2, 0 }) |pass| {
+        if (pass != 0 and (try adapter.entryFor(pass)).is_zero) continue;
+        if (pass == 0) {
+            try applyLoopCd(adapter, s, params, rows, state, anchor, out);
+        } else {
+            try applyEntry(adapter, sc, s, pass, rows, anchor, state, out);
+            try sc.buf.download(sc.stats - sc.buf.ptr, std.mem.asBytes(&stats));
+        }
+        try buf.download(2 * state_bytes, batch);
+        for (0..rows) |r| {
+            const off = r * row_bytes;
+            if (pass == 0) {
+                try applyLoopCd(adapter, s, params, 1, state + off, anchor + off, out);
+            } else {
+                try applyEntry(adapter, sc, s, pass, 1, anchor + off, state + off, out);
+                try sc.buf.download(sc.stats - sc.buf.ptr, std.mem.asBytes(&serial_stats));
+                try std.testing.expectEqualSlices(f32, &stats[r], &serial_stats);
+            }
+            try buf.download(2 * state_bytes, one);
+            try std.testing.expectEqualSlices(u8, batch[off..][0..row_bytes], one);
+        }
+    }
+}
+
+test "real adapter shards preserve fused attention and serial decode normalization" {
     const dir = std.c.getenv("TF_DS_LOOP_DIR") orelse return error.SkipZigTest;
     const fatbin = std.c.getenv("TF_DS_LOOP_TEST_FATBIN") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -879,7 +976,8 @@ test "real adapter shards preserve fused attention outputs and release allocatio
     };
     var layers: [layer_count]Layout = @splat(layout);
     for (0..2) |rank| {
-        var adapter = try loadDir(a, io, &d, std.mem.span(dir), rank, 2, .{}, image);
+        const opt = rank == 1;
+        var adapter = try loadDir(a, io, &d, std.mem.span(dir), rank, 2, .{ .fuse = opt, .tile_entry = opt, .row_norm = opt }, image);
         defer adapter.deinit();
         // Fail after allocating rotation staging and processing one full layer, then retry.
         layers[adapter.core_start + 1].groups = 0;
@@ -887,5 +985,6 @@ test "real adapter shards preserve fused attention outputs and release allocatio
         layers[adapter.core_start + 1] = layout;
         try prepareRotations(&adapter, a, &layers);
         try checkDecodeAttention(&adapter, &d);
+        if (opt and !adapter.control and !adapter.is_zero) try checkBatchNorm(&adapter, &d);
     }
 }

@@ -75,6 +75,7 @@ pub const Kernels = struct {
     module: cuda.Module,
     rot_in: cuda.Function,
     fused_module: ?cuda.Module = null,
+    prefill_topk: ?cuda.Function = null,
     fused: ?FusedFuncs = null,
     fused_lanes: ?FusedFuncs = null,
     direct: ?struct { narrow: FusedFuncs, wide: FusedFuncs } = null,
@@ -117,9 +118,12 @@ pub const Kernels = struct {
         errdefer module.unload();
         const strips = try loadFuncs(module, "dsv41_pfdense_k", .legacy);
         const legacy_lanes = if (lanes) try loadFuncs(module, "dsv41_pfdense_lanes_k", .legacy) else null;
-        // The v2 fatbin carries its own extra symbols. Old kits and renamed
-        // images use the same path-based override without a filename contract.
-        if (lanes) {
+        // The TopK image explicitly pairs its selector with the r24 projections.
+        // Other images keep their existing symbol-based v2 tile selection.
+        const topk = std.mem.eql(u8, std.mem.span(std.c.getenv("TF_DS_PREFILL_TOPK") orelse "0"), "1");
+        if (topk) {
+            k.prefill_topk = try module.function("dsv41_prefill_topk512");
+        } else if (lanes) {
             var probe: cuda.abi.Function = null;
             const result = module.d.api.cuModuleGetFunction(&probe, module.handle, "dsv41_pfdense_narrow_k6");
             if (result != cuda.abi.error_not_found) {

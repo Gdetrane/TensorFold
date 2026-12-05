@@ -13,7 +13,7 @@ if (( $# > 1 )); then names=("${@:2}"); fi
 for name in "${names[@]}"; do
     flags=()
     case "$name" in
-        pfdense|pfdense_v2|x3pf|prompt_moe) unit=$name ;;
+        pfdense|pfdense_v2|pfdense_topk|x3pf|prompt_moe) unit=$name ;;
         x3pf_v2) unit=x3pf; flags=(-DDSV41_X3PF_V2) ;;
         x3ld) unit=x3ld_epi ;;
         router_gemv) unit=../dsv41_router/router_gemv ;;

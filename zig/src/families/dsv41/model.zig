@@ -12,6 +12,7 @@ const Config = @import("config.zig").Config;
 const rank_cache = @import("rank_cache.zig");
 const weights = @import("weights.zig");
 const prompt = @import("prompt.zig");
+const IndexScore = @import("tri_index.zig").NativeScore;
 const SparseMla = @import("tri_attn.zig").Prefill;
 const loop = prompt.loop;
 const LoopIdentity = @import("rank_wire.zig").LoopIdentity;
@@ -150,6 +151,7 @@ pub const Model = struct {
     set: cuda.aot.Set,
     pf: exl3_prefill.Kernels,
     sparse_mla: ?SparseMla,
+    index_score: ?IndexScore,
     pf_lanes: exl3_prefill.Kernels, // borrows pf and dense module handles
     lg: exl3_linear.Kernels,
     dense: ?dense3.Kernels,
@@ -409,7 +411,14 @@ pub const Model = struct {
         m.sparse_mla = mla catch null;
         errdefer if (m.sparse_mla) |*k| k.module.unload();
         const prompt_word: anyerror!u64 = if (mla) |k| (if (k) |loaded| loaded.agreement else o.gemm_rows) else |err| err;
-        const ag = try agree(m, o, want_mode, want_pool, want_window, loop_error, copy_bits, replay_config, prompt_word);
+        const idx = loadIndexScore(a, io, d, o);
+        m.index_score = idx catch null;
+        errdefer if (m.index_score) |*k| k.module.unload();
+        const combined = IndexScore.promptAgreement(prompt_word, idx);
+        const ag = agree(m, o, want_mode, want_pool, want_window, loop_error, copy_bits, replay_config, combined) catch |err| {
+            _ = try idx;
+            return err;
+        };
         const mode = ag.mode;
         const pool = ag.pool;
         const window = ag.window;
@@ -525,6 +534,7 @@ pub const Model = struct {
         m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream }, .blas = undefined, .comm = &m.comm, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .router = if (m.router) |*r| r else null, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (m.two) |*t| t else null };
         m.eng.mhc_defer = std.mem.eql(u8, envOf("TF_DS_MHC_DEFER") orelse "0", "1");
         m.eng.mhc_dec = if (m.mhc_dec) |*k| k else null;
+        if (m.index_score) |k| m.eng.index_score = k.function;
         if (m.sparse_mla) |k| m.eng.sparse_mla_pf = k.function;
         m.eng.mhc_pf = if (m.mhc_pf) |*k| k else null;
         if (dense_mode.lanes) {
@@ -769,6 +779,7 @@ pub const Model = struct {
         _ = try prompt_word;
         for (all[0..o.world]) |r| {
             if (r[5] == std.math.maxInt(u64)) return error.SparseMlaLoadFailed;
+            try IndexScore.checkAgreement(mine[5], r[5]);
             if (r[5] != mine[5] and (r[5] | mine[5]) >> 63 != 0) return error.SparseMlaConfigMismatch;
             if (r[9] != mine[9] or r[10] != mine[10]) return error.LoopReplayMismatch;
             if (r[3] >> 32 == 0xffff) return error.BadCopyConfig;
@@ -953,6 +964,7 @@ pub const Model = struct {
         if (m.dense) |*dk| dk.module.unload();
         if (m.mhc_dec) |*k| k.module.unload();
         if (m.mhc_pf) |*k| k.module.unload();
+        if (m.index_score) |*k| k.module.unload();
         if (m.sparse_mla) |*k| k.module.unload();
         m.pf.unload();
         m.set.deinit();
@@ -998,6 +1010,12 @@ pub const Model = struct {
     fn optionalImage(a: std.mem.Allocator, io: std.Io, kit: []const u8, env: [:0]const u8, name: []const u8) ![]const u8 {
         if (envOf(env)) |p| return std.Io.Dir.cwd().readFileAllocOptions(io, p, a, .limited(1 << 26), .@"16", null);
         return readKit(a, io, kit, name);
+    }
+
+    fn loadIndexScore(a: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, o: Options) !?IndexScore {
+        if (!try dense3.flag(envOf("TF_DS_INDEX_SCORE_CUDA"))) return null;
+        const image = try optionalImage(a, io, o.kit_dir, "TF_DS_INDEX_SCORE_FATBIN", "dsv41_index_score.fatbin");
+        return try IndexScore.load(d, image);
     }
 
     fn loadSparseMla(a: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, o: Options) !?SparseMla {

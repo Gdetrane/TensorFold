@@ -47,6 +47,7 @@ pub const env_pf_down_reuse = "TF_DS_TFQ3_PF_DOWN_REUSE";
 pub const env_pf_lane_lut = "TF_DS_TFQ3_PF_LANE_LUT";
 pub const env_pf_r2 = "TF_DS_TFQ3_PF_R2";
 pub const env_pf_timing = "TF_DS_TFQ3_PF_TIMING";
+pub const env_enqueue_opt = "TF_DS_DECODE_ENQUEUE_OPT";
 pub const env_dw_side = "TF_DS_TFQ3_DW_SIDE"; // optional, with DW: "0" runs the shared expert on the caller's stream (default "1": its own)
 pub const tables_name = "pw_v3_tables.bin";
 pub const image_name = "dsv41_tfq3.fatbin";
@@ -266,7 +267,7 @@ pub const Loaded = struct {
         var hh = l.hasher;
         hh.update(&tables_sha);
         hh.update(std.mem.asBytes(&l.layers));
-        inline for (.{ env_pf_lane_lut, env_pf_r2 }) |flag| {
+        inline for (.{ env_pf_lane_lut, env_pf_r2, env_enqueue_opt }) |flag| {
             if (std.c.getenv(flag)) |v| {
                 if (std.mem.eql(u8, std.mem.span(v), "1")) hh.update(flag);
             }

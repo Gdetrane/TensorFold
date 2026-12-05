@@ -48,6 +48,9 @@ pub const env_pf_lane_lut = "TF_DS_TFQ3_PF_LANE_LUT";
 pub const env_pf_r2 = "TF_DS_TFQ3_PF_R2";
 pub const env_pf_timing = "TF_DS_TFQ3_PF_TIMING";
 pub const env_dw_v8 = "TF_DS_TFQ3_DW_V8";
+// Identify the qualified sm_121 V8 build in Loaded.digest. Model.agree also
+// covers the complete image actually loaded, including other enabled tracks.
+const dw_v8_sm121_sha256 = "74968b42206eb900477f8c7cc2749175470d2ed92c8e15b50cce0af03a0813ef";
 pub const env_enqueue_opt = "TF_DS_DECODE_ENQUEUE_OPT";
 pub const env_dw_side = "TF_DS_TFQ3_DW_SIDE"; // optional, with DW: "0" runs the shared expert on the caller's stream (default "1": its own)
 pub const tables_name = "pw_v3_tables.bin";
@@ -270,7 +273,10 @@ pub const Loaded = struct {
         hh.update(std.mem.asBytes(&l.layers));
         inline for (.{ env_pf_lane_lut, env_pf_r2, env_dw_v8, env_enqueue_opt }) |flag| {
             if (std.c.getenv(flag)) |v| {
-                if (std.mem.eql(u8, std.mem.span(v), "1")) hh.update(flag);
+                if (std.mem.eql(u8, std.mem.span(v), "1")) {
+                    hh.update(flag);
+                    if (comptime std.mem.eql(u8, flag, env_dw_v8)) hh.update(dw_v8_sm121_sha256);
+                }
             }
         }
         const v = hh.final();

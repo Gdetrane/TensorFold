@@ -35,9 +35,10 @@ constexpr int narrow_arena_halfs = MS == 3 ? 2 * 48 * 64 : 4096;
 template <int MS>
 constexpr int kAChunksPerThread = (MS * 16 * 8 + 255) / 256;
 
-template <int MS>
+template <int MS, bool Paired = false>
 __device__ __forceinline__ void issue_a_half(const uint32_t (&src_off)[kAChunksPerThread<MS>],
                                              const __half* base, uint32_t hk, uint32_t tid, __half* buf, uint32_t nb) {
+    if constexpr (Paired) { if (tid >= 256u) return; }
     constexpr uint32_t total = static_cast<uint32_t>(MS * 16 * 8);
 #pragma unroll
     for (int u = 0; u < kAChunksPerThread<MS>; ++u) {
@@ -138,7 +139,7 @@ __device__ __forceinline__ void prefetch_w_l2(const uint32_t* __restrict__ w_s, 
 }
 
 // Double-buffer 64 columns of activations. The CTA barrier protects both the next read and reuse of the other buffer.
-template <uint32_t BITS, int MS>
+template <uint32_t BITS, int MS, bool Paired = false>
 __device__ __forceinline__ void kloop_v2(const uint32_t* __restrict__ w_s, const __half* __restrict__ sc0,
                                          uint32_t n_bc, const uint32_t* lut, const uint2* c64,
                                          const uint32_t (&src_off)[kAChunksPerThread<MS>], const __half* base,
@@ -154,7 +155,7 @@ __device__ __forceinline__ void kloop_v2(const uint32_t* __restrict__ w_s, const
         for (int i = 0; i < 8; ++i) acc[ms][i] = 0.0f;
     }
     // Start the first activation copy and prefetch the next packed weights.
-    issue_a_half<MS>(src_off, base, 0u, tid, a_ring, nb);
+    issue_a_half<MS, Paired>(src_off, base, 0u, tid, a_ring, nb);
     tf_common::cp_commit();
 #pragma unroll
     for (uint32_t pf = 1u; pf <= 4u; ++pf) {
@@ -187,7 +188,7 @@ __device__ __forceinline__ void kloop_v2(const uint32_t* __restrict__ w_s, const
             tf_common::cp_wait<0>();
             __syncthreads();
             if (hk + 1u < n_hk)
-                issue_a_half<MS>(src_off, base, hk + 1u, tid, a_ring + (1u - h) * stage_elems, nb);
+                issue_a_half<MS, Paired>(src_off, base, hk + 1u, tid, a_ring + (1u - h) * stage_elems, nb);
             tf_common::cp_commit();
             bc_half_w<BITS, MS>(words, lut, c64, st, g, t, a_ring + h * stage_elems, nb, b0);
         }
@@ -756,3 +757,5 @@ __global__ void __launch_bounds__(256) tf_tfq3_shared_down_fwht(
 }
 
 }  // extern "C"
+
+#include "tfq3_input_reuse.cuh"

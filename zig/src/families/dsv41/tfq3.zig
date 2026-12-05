@@ -42,6 +42,8 @@ pub const env_fatbin = "TF_DS_TFQ3_FATBIN"; // optional kernel image, defaults t
 pub const env_image = "TF_DS_TFQ3_IMAGE"; // legacy image override
 pub const env_dw = "TF_DS_TFQ3_DW"; // optional: "1" runs decode windows through tf_tfq3d_* (default "0": off)
 pub const env_pf_acc = "TF_DS_TFQ3_PF_ACC";
+pub const env_pf_gu_reuse = "TF_DS_TFQ3_PF_GU_REUSE";
+pub const env_pf_down_reuse = "TF_DS_TFQ3_PF_DOWN_REUSE";
 pub const env_dw_side = "TF_DS_TFQ3_DW_SIDE"; // optional, with DW: "0" runs the shared expert on the caller's stream (default "1": its own)
 pub const tables_name = "pw_v3_tables.bin";
 pub const image_name = "dsv41_tfq3.fatbin";
@@ -347,6 +349,8 @@ pub const Kernels = struct {
     gp_gu_v2: ?cuda.Function = null,
     gp_down_v2: ?cuda.Function = null,
     gp_gu_m48: ?cuda.Function = null,
+    gp_gu_reuse: ?cuda.Function = null,
+    gp_down_reuse: ?cuda.Function = null,
     gp_down_m48: ?cuda.Function = null,
     dequant_f16: ?cuda.Function = null,
     shared_glu_fwht: ?cuda.Function = null,
@@ -382,6 +386,13 @@ pub const Kernels = struct {
         return .{ .d = m.d, .handle = handle };
     }
 
+    fn reuseFunction(m: cuda.Module, flag: [:0]const u8, symbol: [:0]const u8) !?cuda.Function {
+        const value = std.mem.span(std.c.getenv(flag) orelse return null);
+        if (value.len == 0 or std.mem.eql(u8, value, "0")) return null;
+        if (!std.mem.eql(u8, value, "1")) return error.BadTfq3PrefillReuse;
+        return try m.function(symbol);
+    }
+
     pub fn load(d: *const cuda.Driver, image: []const u8) !Kernels {
         var m = try cuda.Module.load(d, image);
         errdefer m.unload();
@@ -407,6 +418,8 @@ pub const Kernels = struct {
             .gp_down_b2 = m.function("tf_dsv41_tfq3_gp_down_b2") catch null,
             .gp_gu_v2 = m.function("tf_dsv41_tfq3_gp_gu_v2") catch null,
             .gp_down_v2 = m.function("tf_dsv41_tfq3_gp_down_v2") catch null,
+            .gp_gu_reuse = try reuseFunction(m, env_pf_gu_reuse, "tf_dsv41_tfq3_gp_gu_reuse"),
+            .gp_down_reuse = try reuseFunction(m, env_pf_down_reuse, "tf_dsv41_tfq3_gp_down_reuse"),
             .gp_gu_m48 = try optionalFunction(m, "tf_dsv41_tfq3_gp_gu_m48"),
             .gp_down_m48 = try optionalFunction(m, "tf_dsv41_tfq3_gp_down_m48"),
             .dequant_f16 = m.function("tf_tfq3_dequant_f16") catch null,
@@ -968,11 +981,16 @@ fn routedGrouped(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, r: usi
     const m48 = hasM48(t, lay, r);
     const v2 = !m48 and gu_sel.block_m == bm_v2 and dn_sel.block_m == bm_v2;
     const use_bm: usize = if (v2) bm_v2 else bm;
-    const gu_f = if (m48) t.k.gp_gu_m48.? else if (v2) gu_sel.f else t.k.gp_gu;
+    // BM48 and BM64 share the same expert-major tile ABI. Each tile carries its live row count.
+    const reuse_tiles = (m48 or v2) and r >= shared_fast_min_rows;
+    const gu_reuse = if (reuse_tiles and lay.routed_bits_hist[2] + lay.routed_bits_hist[3] == e) t.k.gp_gu_reuse else null;
+    const dn_reuse = if (reuse_tiles and direct == null and d % 256 == 0 and lay.routed_down_bits_hist[2] + lay.routed_down_bits_hist[3] == e) t.k.gp_down_reuse else null;
+    const gu_f = gu_reuse orelse (if (m48) t.k.gp_gu_m48.? else if (v2) gu_sel.f else t.k.gp_gu);
     const dn_f = if (m48) t.k.gp_down_m48.? else if (v2) dn_sel.f else t.k.gp_down;
     // Two 48 x 64 fp16 stages plus 1536 B of tables, and 48 x 128 bf16 for gate.
     const dn_sm = if (m48) 13824 else if (v2) dn_sel.smem else down_smem;
-    const gu_sm = if (m48) 26112 else if (v2) gu_sel.smem else gu_smem;
+    const paired_smem = 2 * 16 * 128 * @sizeOf(f32) + 1536; // two epilogue slabs plus the 2/3-bit tables
+    const gu_sm = if (gu_reuse != null) paired_smem else if (m48) 26112 else if (v2) gu_sel.smem else gu_smem;
     const mt = maxTilesFor(r * routed_slots, e, use_bm);
     a.add(pick);
     for ([_]usize{ r, routed_slots, sl, e, use_bm }) |v| a.add(u(v));
@@ -983,7 +1001,7 @@ fn routedGrouped(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, r: usi
     for ([_]usize{ d, i, routed_slots }) |v| a.add(u(v));
     a.add(limit);
     a.add(@as(u32, act_mode));
-    try launch(gu_f, s, .{ i / 128, mt }, 256, gu_sm, &a);
+    try launch(gu_f, s, .{ i / 128, mt }, if (gu_reuse != null) 512 else 256, gu_sm, &a);
     a = .{};
     for ([_]u64{ lay.words, lay.scales, lay.metas, t.tables, t.sc.act, t.sc.pair_src, t.sc.tiles, t.sc.n_tiles }) |v| a.add(v);
     a.add(if (direct) |to| to.out else t.sc.ey);
@@ -992,6 +1010,7 @@ fn routedGrouped(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, r: usi
         a.add(to.wts);
         return launch(to.kernel, s, .{ d / 128, mt }, 256, dn_sm, &a);
     }
+    if (dn_reuse) |f| return launch(f, s, .{ d / 256, mt }, 512, paired_smem, &a);
     a.add(u(routed_slots));
     a.add(u(1));
     try launch(dn_f, s, .{ d / 128, mt }, 256, dn_sm, &a);

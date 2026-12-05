@@ -3,6 +3,8 @@
 // nvcc -O3 -std=c++17 -arch=sm_75 bench_ab.cu -lcuda -lcublas -o bench_ab
 // ./bench_ab baseline.fatbin candidate.fatbin pw_v3_tables.bin 5120 1152 2 3 48 grouped 64,128,256,512 64
 // Timed CSV columns: D,I,GU bits,down bits,routed experts,path,rows,compared bytes,samples,baseline ms,candidate ms.
+// pf-ordered-banked tests the full routed grid with a 96-bank device weight pool and a real shared expert.
+// The two TF_DS_TFQ3_PF_*_REUSE flags select the candidate projections independently.
 // Use exports with zero samples for the other kernels: D,I,GU bits,down bits,rows,symbol,compared bytes.
 #include "tfq3_common.cuh"
 #include <algorithm>
@@ -109,10 +111,11 @@ static size_t word_count(unsigned d, unsigned inter, unsigned bits) { return siz
 
 struct Layer {
     unsigned d, inter, gu, dn, experts, resident;
+    bool banked;
     std::vector<Tfq3ExpertMeta> meta;
     Buffer tables, metas, words, scales;
-    Layer(const char *table_path, unsigned d, unsigned inter, unsigned gu, unsigned dn, unsigned experts, unsigned max_active, bool mixed, bool host_weights)
-        : d(d), inter(inter), gu(gu), dn(dn), experts(experts), resident(std::min(experts, max_active)),
+    Layer(const char *table_path, unsigned d, unsigned inter, unsigned gu, unsigned dn, unsigned experts, unsigned max_active, bool mixed, bool host_weights, bool banked = false)
+        : d(d), inter(inter), gu(gu), dn(dn), experts(experts), resident(std::min(experts, banked ? std::min(max_active, 96u) : max_active)), banked(banked),
           meta(resident + 1), tables(16384),
           metas((experts + 1) * sizeof(Tfq3ExpertMeta)),
           words(4 * (resident * word_count(d, inter, 2 * gu + dn) + word_count(d, inter, 12)), host_weights),
@@ -164,19 +167,19 @@ struct Layer {
         if (resident == experts) metas.upload(meta.data());
     }
 
-    // Only the picked IDs need distinct packed weights. Preserve the full logical
-    // expert grid and real collision rate on devices with less than 2 GiB free.
+    // The usual fixture gives each picked expert distinct weights. The banked fixture
+    // preserves all logical expert IDs and aliases weights to fit the timing device.
     void bind_picks(const std::vector<int>& picks) {
         if (resident == experts) return;
         std::vector<Tfq3ExpertMeta> logical(experts + 1);
         unsigned next = 0;
         for (int id : picks) {
             if (id < 0 || logical[id].b_bits) continue;
-            if (next >= resident) {
+            if (!banked && next >= resident) {
                 fprintf(stderr, "too many active experts for weight pool\n");
                 exit(1);
             }
-            logical[id] = meta[next++];
+            logical[id] = meta[next++ % resident];
         }
         logical[experts] = meta[resident];
         metas.upload(logical.data());
@@ -212,8 +215,14 @@ struct DenseShared {
 
 static bool run_case(Image (&images)[2], Layer &l, Buffer &flush, const std::string &path, unsigned rows, int samples,
                      std::ofstream &pairs_csv, std::vector<unsigned char> &previous_decode) {
+    auto enabled = [](const char* name) {
+        const char* value = std::getenv(name);
+        return value && std::strcmp(value, "1") == 0;
+    };
+    const bool gu_reuse = enabled("TF_DS_TFQ3_PF_GU_REUSE"), down_reuse = enabled("TF_DS_TFQ3_PF_DOWN_REUSE");
+    const bool reuse_ab = gu_reuse || down_reuse;
     const bool atomic = path == "pf-acc" || path == "pf-acc-side";
-    const bool overlap = path == "pf-acc-side" || path == "pf-ordered-side";
+    const bool overlap = path == "pf-acc-side" || path == "pf-ordered-side" || path == "pf-ordered-banked";
     const bool fused = path == "fused", dw = fused || path == "decode", generic = path == "generic" || path == "mixed";
     const bool slot = path == "slot", shared_path = path == "shared" || path == "shared4";
     const bool grouped = !dw && !slot && !shared_path;
@@ -261,7 +270,7 @@ static bool run_case(Image (&images)[2], Layer &l, Buffer &flush, const std::str
     }
     Buffer shared_act(overlap ? size_t(rows) * inter * 2 : 0);
     if (shared_path || overlap) dense = std::make_unique<DenseShared>(rows, d, inter);
-    const bool stage_times = path == "bm-ab" && samples > 0;
+    const bool stage_times = (path == "bm-ab" || (reuse_ab && grouped && !atomic)) && samples > 0;
     bool record_stages = false;
     cudaEvent_t stage[3]{};
     if (stage_times) for (auto &event : stage) check(cudaEventCreate(&event));
@@ -300,7 +309,7 @@ static bool run_case(Image (&images)[2], Layer &l, Buffer &flush, const std::str
         } else {
             img.launch("tf_tfq3_fwht_x", dim3(d / 128, rows), 32, 0, x.ptr, xr.ptr, d, d);
             const bool acc = atomic && &img == &images[1];
-            const bool side_launch = overlap && &img == &images[1];
+            const bool side_launch = overlap && (path == "pf-ordered-banked" || reuse_ab || &img == &images[1]);
             if (overlap) {
                 if (side_launch) {
                     check(cudaEventRecord(fork));
@@ -333,8 +342,11 @@ static bool run_case(Image (&images)[2], Layer &l, Buffer &flush, const std::str
                 img.launch("tf_tfq3g_group", 1, 1024, 0, picks.ptr, rows, k, stride, l.experts, bm, pairs.ptr, offsets.ptr,
                            tile.ptr, nt.ptr);
                 if (record_stages) check(cudaEventRecord(stage[0]));
-                img.launch("tf_dsv41_tfq3_gp_gu_" + gu, dim3(inter / 128, tiles), 256,
-                           m48 ? 26112 : ((generic || l.gu > 3) ? 45568 : 42496), l.words.ptr, l.scales.ptr, l.metas.ptr, l.tables.ptr, xr.ptr, pairs.ptr,
+                constexpr unsigned paired_smem = 2 * 16 * 128 * sizeof(float) + 1536;
+                const bool reuse = gu_reuse && &img == &images[1] && l.gu <= 3;
+                const unsigned gu_smem = reuse ? paired_smem : (m48 ? 26112 : ((generic || l.gu > 3) ? 45568 : 42496));
+                img.launch("tf_dsv41_tfq3_gp_gu_" + (reuse ? "reuse" : gu), dim3(inter / 128, tiles), reuse ? 512 : 256,
+                           gu_smem, l.words.ptr, l.scales.ptr, l.metas.ptr, l.tables.ptr, xr.ptr, pairs.ptr,
                            tile.ptr, nt.ptr, act.ptr, d, inter, k, 10.f, 0u);
                 if (record_stages) check(cudaEventRecord(stage[1]));
                 if (acc) {
@@ -347,9 +359,16 @@ static bool run_case(Image (&images)[2], Layer &l, Buffer &flush, const std::str
                                out.ptr, shared.ptr, weights.ptr, d, stride);
                     return;
                 }
-                img.launch("tf_dsv41_tfq3_gp_down_" + dn, dim3(d / 128, tiles), 256,
-                           m48 ? 13824 : ((generic || l.dn > 3) ? 29184 : 26112), l.words.ptr, l.scales.ptr, l.metas.ptr, l.tables.ptr, act.ptr,
-                           pairs.ptr, tile.ptr, nt.ptr, ey.ptr, d, inter, k, k, 1u);
+                if (down_reuse && &img == &images[1] && l.dn <= 3 && d % 256 == 0) {
+                    img.launch("tf_dsv41_tfq3_gp_down_reuse", dim3(d / 256, tiles), 512, paired_smem,
+                               l.words.ptr, l.scales.ptr, l.metas.ptr, l.tables.ptr, act.ptr, pairs.ptr,
+                               tile.ptr, nt.ptr, ey.ptr, d, inter, k);
+                } else {
+                    img.launch("tf_dsv41_tfq3_gp_down_" + dn, dim3(d / 128, tiles), 256,
+                               m48 ? 13824 : ((generic || l.dn > 3) ? 29184 : 26112),
+                               l.words.ptr, l.scales.ptr, l.metas.ptr, l.tables.ptr, act.ptr,
+                               pairs.ptr, tile.ptr, nt.ptr, ey.ptr, d, inter, k, k, 1u);
+                }
                 if (record_stages) check(cudaEventRecord(stage[2]));
             }
             if (side_launch) check(cudaStreamWaitEvent(nullptr, join));
@@ -625,7 +644,7 @@ int main(int argc, char **argv) {
     if (argc != 12 && argc != 13) {
         fprintf(stderr,
                 "usage: %s baseline.fatbin candidate.fatbin tables.bin D I GU_BITS DOWN_BITS EXPERTS "
-                "fused|decode|slot|grouped|grouped-host|mixed|generic|shared|shared4|exports|pf-acc|pf-acc-side|pf-ordered-side|bm-ab ROWS_CSV PAIRED_SAMPLES [APPEND_SAMPLES.csv]\n",
+                "fused|decode|slot|grouped|grouped-host|mixed|generic|shared|shared4|exports|pf-acc|pf-acc-side|pf-ordered-side|pf-ordered-banked|bm-ab ROWS_CSV PAIRED_SAMPLES [APPEND_SAMPLES.csv]\n",
                 argv[0]);
         return 1;
     }
@@ -634,7 +653,7 @@ int main(int argc, char **argv) {
     std::string path = argv[9];
     if (!d || !inter || d % 128 || inter % 128 || gu < 2 || gu > 5 || dn < 2 || dn > 5 || experts < 6 ||
         experts > 1023 ||
-        (path != "fused" && path != "decode" && path != "grouped" && path != "grouped-host" && path != "generic" && path != "mixed" && path != "slot" && path != "shared" && path != "shared4" && path != "exports" && path != "pf-acc" && path != "pf-acc-side" && path != "pf-ordered-side" && path != "bm-ab") ||
+        (path != "fused" && path != "decode" && path != "grouped" && path != "grouped-host" && path != "generic" && path != "mixed" && path != "slot" && path != "shared" && path != "shared4" && path != "exports" && path != "pf-acc" && path != "pf-acc-side" && path != "pf-ordered-side" && path != "pf-ordered-banked" && path != "bm-ab") ||
         ((path == "grouped" || path == "grouped-host") && (gu > 3 || dn > 3)) || (path == "mixed" && (gu != 3 || dn != 3)) || !argv[10][0])
         return 1;
     const int samples = number(argv[11]);
@@ -652,7 +671,7 @@ int main(int argc, char **argv) {
     check(cudaSetDevice(0));
     check(cudaFree(nullptr));
     Image images[2] = {Image(argv[1]), Image(argv[2])};
-    Layer layer(argv[3], d, inter, gu, dn, experts, max_active, path == "mixed", path == "grouped-host");
+    Layer layer(argv[3], d, inter, gu, dn, experts, max_active, path == "mixed", path == "grouped-host", path == "pf-ordered-banked");
     Buffer flush(16u << 20);
     std::ofstream pairs_csv;
     if (argc == 13) {

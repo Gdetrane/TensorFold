@@ -5,6 +5,8 @@
 // Timed CSV columns: D,I,GU bits,down bits,routed experts,path,rows,compared bytes,samples,baseline ms,candidate ms.
 // pf-ordered-banked tests the full routed grid with a 96-bank device weight pool and a real shared expert.
 // The two TF_DS_TFQ3_PF_*_REUSE flags select the candidate projections independently.
+// For V8 use TF_DS_TFQ3_DW_V8=1 and D=5120 I=1152. TFQ3_BENCH_GRAPH=1 captures
+// both timed paths and compares their replays with the eager baseline.
 // Use exports with zero samples for the other kernels: D,I,GU bits,down bits,rows,symbol,compared bytes.
 #include "tfq3_common.cuh"
 #include <algorithm>
@@ -222,6 +224,22 @@ struct DenseShared {
     }
 };
 
+static std::vector<int> make_routes(unsigned rows, unsigned experts, std::vector<float>& wt) {
+    constexpr unsigned stride = 7;
+    std::mt19937 route_rng(271830);
+    std::vector<int> pk(rows * stride, -1), order(experts);
+    for (unsigned e = 0; e < experts; ++e)
+        order[e] = e;
+    for (unsigned row = 0; row < rows; ++row) {
+        std::shuffle(order.begin(), order.end(), route_rng);
+        for (unsigned q = 0; q < 6; ++q)
+            pk[row * stride + q] = order[q];
+        for (unsigned q = 0; q < stride; ++q)
+            wt[row * stride + q] = (1 + route_rng() % 127) / 512.f;
+    }
+    return pk;
+}
+
 static bool run_case(Image (&images)[2], Layer &l, Buffer &flush, const std::string &path, unsigned rows, int samples,
                      std::ofstream &pairs_csv, std::vector<unsigned char> &previous_decode) {
     const bool gu_reuse = enabled("TF_DS_TFQ3_PF_GU_REUSE"), down_reuse = enabled("TF_DS_TFQ3_PF_DOWN_REUSE");
@@ -229,7 +247,7 @@ static bool run_case(Image (&images)[2], Layer &l, Buffer &flush, const std::str
     const bool reuse_ab = gu_reuse || down_reuse || lane_ab;
     const bool atomic = path == "pf-acc" || path == "pf-acc-side";
     const bool overlap = path == "pf-acc-side" || path == "pf-ordered-side" || path == "pf-ordered-banked";
-    const bool fused = path == "fused", dw = fused || path == "decode", generic = path == "generic" || path == "mixed";
+    const bool adapted = path == "adapted", fused = adapted || path == "fused", dw = fused || path == "decode", generic = path == "generic" || path == "mixed";
     const bool slot = path == "slot", shared_path = path == "shared" || path == "shared4";
     const bool grouped = !dw && !slot && !shared_path;
     const unsigned d = l.d, inter = l.inter, k = 6, stride = 7, slots = shared_path ? 1 : (fused ? stride : k);
@@ -243,7 +261,7 @@ static bool run_case(Image (&images)[2], Layer &l, Buffer &flush, const std::str
     Buffer pairs(rows * k * 4), offsets((l.experts + 1) * 4), tile(max_tiles * 16), nt(4);
 
     // Keep earlier rows identical as the batch grows, including routes and weights.
-    std::mt19937 input_rng(271828), shared_rng(271829), route_rng(271830);
+    std::mt19937 input_rng(271828), shared_rng(271829);
     std::vector<__nv_bfloat16> input(rows * d);
     for (auto &v : input)
         v = __float2bfloat16((int(input_rng() % 2001) - 1000) / 1024.f);
@@ -252,16 +270,7 @@ static bool run_case(Image (&images)[2], Layer &l, Buffer &flush, const std::str
     for (auto &v : shared_input)
         v = (int(shared_rng() % 2001) - 1000) / 1024.f;
     shared.upload(shared_input.data());
-    std::vector<int> pk(rows * stride, -1), order(l.experts);
-    for (unsigned e = 0; e < l.experts; ++e)
-        order[e] = e;
-    for (unsigned row = 0; row < rows; ++row) {
-        std::shuffle(order.begin(), order.end(), route_rng);
-        for (unsigned q = 0; q < k; ++q)
-            pk[row * stride + q] = order[q];
-        for (unsigned q = 0; q < stride; ++q)
-            wt[row * stride + q] = (1 + route_rng() % 127) / 512.f;
-    }
+    auto pk = make_routes(rows, l.experts, wt);
     l.bind_picks(pk);
     picks.upload(pk.data());
     weights.upload(wt.data());
@@ -281,22 +290,43 @@ static bool run_case(Image (&images)[2], Layer &l, Buffer &flush, const std::str
     enum Stage { group_begin, group_end, gu_end, down_end, combine_begin, shared_begin, shared_end, stage_count };
     cudaEvent_t stage[stage_count]{};
     if (stage_times) for (auto &event : stage) check(cudaEventCreate(&event));
-    auto launch = [&](Image &img) {
+    const bool compare_v8 = dw && enabled("TF_DS_TFQ3_DW_V8");
+    Buffer delta(adapted ? size_t(rows) * 2 * inter * 2 : 0), adapted_act(adapted ? delta.bytes / 2 : 0);
+    if (adapted) {
+        std::vector<__nv_bfloat16> values(delta.bytes / 2);
+        std::mt19937 delta_rng(271831);
+        for (auto &v : values) v = __float2bfloat16((int(delta_rng() % 2001) - 1000) / 16384.f);
+        delta.upload(values.data());
+    }
+    auto issue = [&](Image &img) {
         if (dw) {
             const dim3 prep(1 + (rows * (d / 128) + 7) / 8), gu(places, inter / 128 * 8);
             const dim3 dn(std::max(places, rows), d / 128);
+            const bool v8 = compare_v8 && &img == &images[1];
+            if (v8 && (d != 5120 || inter != 1152)) {
+                fprintf(stderr, "v8 benchmark requires D=5120 I=1152\n");
+                exit(1);
+            }
             if (fused) {
                 img.launch("tf_tfq3d_prep_v3", prep, 256, 0, x.ptr, d, xr.ptr, d, picks.ptr, rows, k, stride, l.experts,
                            1u, member_stride, pe.ptr, pc.ptr, pm.ptr, np.ptr, needs.ptr, rg.ptr, ngu, rd.ptr, ndn);
-                img.launch("tf_tfq3d_gu_fused", gu, 256, 0, l.words.ptr, l.scales.ptr, l.metas.ptr, l.tables.ptr,
-                           xr.ptr, pe.ptr, pc.ptr, pm.ptr, np.ptr, member_stride, slots, raw.ptr, act.ptr, rg.ptr, d,
-                           inter, 10.f, 0u);
-                img.launch("tf_tfq3d_down_k1_fused", dn, 256, 0, l.words.ptr, l.scales.ptr, l.metas.ptr, l.tables.ptr,
-                           act.ptr, pe.ptr, pc.ptr, pm.ptr, np.ptr, member_stride, k, slots, 1u, ey.ptr, d, inter,
-                           picks.ptr, weights.ptr, stride, l.experts, shared.ptr, out.ptr, rd.ptr, rows, needs.ptr, 1u);
             } else {
                 img.launch("tf_tfq3d_prep_v2", prep, 256, 0, x.ptr, d, xr.ptr, d, picks.ptr, rows, k, stride, l.experts,
                            member_stride, pe.ptr, pc.ptr, pm.ptr, np.ptr, needs.ptr, rg.ptr, ngu, rd.ptr, ndn);
+            }
+            if (fused || v8) {
+                if (adapted)
+                    img.launch(v8 ? "tf_tfq3d_gu_adapted_v8" : "tf_tfq3d_gu_fused_adapted", gu, 256, 0,
+                               l.words.ptr, l.scales.ptr, l.metas.ptr, l.tables.ptr, xr.ptr, pe.ptr, pc.ptr, pm.ptr,
+                               np.ptr, member_stride, slots, raw.ptr, act.ptr, rg.ptr, d, inter, 10.f, 0u,
+                               l.experts, delta.ptr, adapted_act.ptr);
+                else img.launch(v8 ? "tf_tfq3d_gu_v8" : "tf_tfq3d_gu_fused", gu, 256, 0, l.words.ptr, l.scales.ptr, l.metas.ptr, l.tables.ptr,
+                           xr.ptr, pe.ptr, pc.ptr, pm.ptr, np.ptr, member_stride, slots, raw.ptr, act.ptr, rg.ptr, d,
+                           inter, 10.f, 0u);
+                img.launch(v8 ? "tf_tfq3d_down_k1_v8" : "tf_tfq3d_down_k1_fused", dn, 256, 0, l.words.ptr, l.scales.ptr, l.metas.ptr, l.tables.ptr,
+                           act.ptr, pe.ptr, pc.ptr, pm.ptr, np.ptr, member_stride, k, slots, unsigned(fused), ey.ptr, d, inter,
+                           picks.ptr, weights.ptr, stride, l.experts, shared.ptr, out.ptr, rd.ptr, rows, needs.ptr, 1u);
+            } else {
                 img.launch("tf_tfq3d_gu_b" + gb, gu, 256, 0, l.words.ptr, l.scales.ptr, l.metas.ptr, l.tables.ptr,
                            xr.ptr, pe.ptr, pc.ptr, pm.ptr, np.ptr, member_stride, k, raw.ptr, act.ptr, rg.ptr, d, inter,
                            10.f, 0u);
@@ -392,6 +422,29 @@ static bool run_case(Image (&images)[2], Layer &l, Buffer &flush, const std::str
         }
     };
 
+    // Capture once with stable scratch addresses. Poisoning, comparison and
+    // L2 eviction stay outside capture, and use the same stream as replay.
+    cudaGraphExec_t execs[2]{};
+    if (dw && enabled("TFQ3_BENCH_GRAPH")) {
+        cudaStream_t capture;
+        check(cudaStreamCreateWithFlags(&capture, cudaStreamNonBlocking));
+        for (int i = 0; i < 2; ++i) {
+            images[i].stream = capture;
+            check(cudaStreamBeginCapture(capture, cudaStreamCaptureModeThreadLocal));
+            issue(images[i]);
+            cudaGraph_t graph;
+            check(cudaStreamEndCapture(capture, &graph));
+            check(cudaGraphInstantiate(&execs[i], graph, 0));
+            check(cudaGraphDestroy(graph));
+            images[i].stream = nullptr;
+        }
+        check(cudaStreamDestroy(capture));
+    }
+    auto launch = [&](Image &img) {
+        if (auto exec = execs[&img - images]) check(cudaGraphLaunch(exec, nullptr));
+        else issue(img);
+    };
+
     // Poison every intermediate independently of its peer image to detect unwritten output.
     std::vector<const Buffer *> outputs = {&xr, &act, &out};
     if (!shared_path && !atomic) outputs.push_back(&ey);
@@ -400,6 +453,7 @@ static bool run_case(Image (&images)[2], Layer &l, Buffer &flush, const std::str
         outputs.push_back(&dense->w);
         outputs.push_back(&dense->c);
     }
+    if (adapted) outputs.push_back(&adapted_act);
     if (dw)
         outputs.push_back(&raw);
     if (fused)
@@ -417,7 +471,8 @@ static bool run_case(Image (&images)[2], Layer &l, Buffer &flush, const std::str
         }
         for (auto buf : outputs)
             buf->fill(0x70 + trial);
-        launch(images[i]);
+        if (trial == 0) issue(images[0]); // eager reference even when both timed paths replay graphs
+        else launch(images[i]);
         for (size_t b = 0; b < outputs.size(); ++b) {
             auto data = outputs[b]->read();
             if (grouped && outputs[b] == &act) {
@@ -562,6 +617,7 @@ static bool run_case(Image (&images)[2], Layer &l, Buffer &flush, const std::str
         check(cudaEventDestroy(fork));
         check(cudaStreamDestroy(side));
     }
+    for (auto exec : execs) if (exec) check(cudaGraphExecDestroy(exec));
     fflush(stdout);
     return max_abs <= 1e-4f && max_ulp == 0 && nonfinite == 0;
 }
@@ -668,7 +724,7 @@ int main(int argc, char **argv) {
     if (argc != 12 && argc != 13) {
         fprintf(stderr,
                 "usage: %s baseline.fatbin candidate.fatbin tables.bin D I GU_BITS DOWN_BITS EXPERTS "
-                "fused|decode|slot|grouped|grouped-host|mixed|generic|shared|shared4|exports|pf-acc|pf-acc-side|pf-ordered-side|pf-ordered-banked|bm-ab ROWS_CSV PAIRED_SAMPLES [APPEND_SAMPLES.csv]\n",
+                "adapted|fused|decode|slot|grouped|grouped-host|mixed|generic|shared|shared4|exports|pf-acc|pf-acc-side|pf-ordered-side|pf-ordered-banked|bm-ab ROWS_CSV PAIRED_SAMPLES [APPEND_SAMPLES.csv]\n",
                 argv[0]);
         return 1;
     }
@@ -677,7 +733,7 @@ int main(int argc, char **argv) {
     std::string path = argv[9];
     if (!d || !inter || d % 128 || inter % 128 || gu < 2 || gu > 5 || dn < 2 || dn > 5 || experts < 6 ||
         experts > 1023 ||
-        (path != "fused" && path != "decode" && path != "grouped" && path != "grouped-host" && path != "generic" && path != "mixed" && path != "slot" && path != "shared" && path != "shared4" && path != "exports" && path != "pf-acc" && path != "pf-acc-side" && path != "pf-ordered-side" && path != "pf-ordered-banked" && path != "bm-ab") ||
+        (path != "adapted" && path != "fused" && path != "decode" && path != "grouped" && path != "grouped-host" && path != "generic" && path != "mixed" && path != "slot" && path != "shared" && path != "shared4" && path != "exports" && path != "pf-acc" && path != "pf-acc-side" && path != "pf-ordered-side" && path != "pf-ordered-banked" && path != "bm-ab") ||
         (path == "grouped" && (gu > 3 || dn > 3)) || (path == "mixed" && (gu < 3 || dn < 3)) || !argv[10][0])
         return 1;
     const int samples = number(argv[11]);
@@ -691,7 +747,15 @@ int main(int argc, char **argv) {
         row_counts.push_back(rows);
     }
     if (row_counts.empty()) return 1;
-    const unsigned max_active = path == "exports" ? experts : 6 * *std::max_element(row_counts.begin(), row_counts.end());
+    const unsigned max_rows = *std::max_element(row_counts.begin(), row_counts.end());
+    unsigned max_active = path == "exports" ? experts : 6 * max_rows;
+    if (path == "decode" || path == "fused" || path == "adapted") {
+        std::vector<float> wt(max_rows * 7);
+        const auto pk = make_routes(max_rows, experts, wt);
+        std::vector<bool> used(experts);
+        for (int id : pk) if (id >= 0) used[id] = true;
+        max_active = std::count(used.begin(), used.end(), true);
+    }
     check(cudaSetDevice(0));
     check(cudaFree(nullptr));
     const bool r2 = enabled("TF_DS_TFQ3_PF_R2");

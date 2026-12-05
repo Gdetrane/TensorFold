@@ -78,7 +78,8 @@ def main():
         print(f"{len(before)} baseline exports have identical machine code", file=sys.stderr)
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(["kernel", "arch", "regs", "static_smem", "stack", "spill_store", "spill_load",
-                     "LDL", "STL", "FP64", "HMMA", "LDG", "MEMBAR", "WARPSYNC", "instructions"])
+                     "LDL", "STL", "FP64", "HMMA", "LDG", "MEMBAR", "WARPSYNC", "instructions",
+                     "LDG_128", "LDG_64", "LDS", "SHFL", "BAR"])
     failed = []
     for name, arch in sorted(entries):
         counts = ops[name]
@@ -94,7 +95,9 @@ def main():
             failed.append(name)
         writer.writerow([name, arch, regs, int(smem[1]) if smem else 0, stack, stores, loads,
                          local_load, local_store, fp64, families["HMMA"], families["LDG"],
-                         families["MEMBAR"], families["WARPSYNC"], counts.total()])
+                         families["MEMBAR"], families["WARPSYNC"], counts.total(),
+                         *(sum(n for op, n in counts.items() if op.startswith("LDG.") and width in op.split("."))
+                           for width in ("128", "64")), families["LDS"], families["SHFL"], families["BAR"]])
     if failed:
         sys.exit("failed audit: " + ", ".join(failed))
 

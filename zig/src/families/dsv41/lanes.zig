@@ -645,6 +645,7 @@ pub const Lanes = struct {
     loop_max_depth: u8 = 1,
     step: u64 = 0,
     wire: Wire = .{},
+    capture: ?*draft.Capture = null,
     streams: std.AutoHashMapUnmanaged(*const lanes.Stream, Lane) = .empty,
     wc: [window_rows]lanes.config.Cost = undefined, // the window costs (init)
     sc: [max_rows]lanes.config.Cost = undefined, // the shared forwards' costs (init)
@@ -680,6 +681,7 @@ pub const Lanes = struct {
 
     pub fn initDepth(gpa: std.mem.Allocator, m: *Model, default_depth: u8) Lanes {
         var ln: Lanes = .{ .gpa = gpa, .m = m, .loop_max_depth = loopMaxDepth(m), .peer = if (m.world > 1) m.peer() else null };
+        ln.capture = m.capture;
         ln.solo_copy = m.copy_config;
         ln.suffix_fill = SuffixFill.parse(getenv("TF_DS_FILL_LANES"), getenv("TF_DS_FILL_MATCH")) catch blk: {
             std.log.warn("invalid TF_DS_FILL_LANES (0..{d}) or TF_DS_FILL_MATCH (1..{d}); suffix extension disabled", .{ SuffixFill.max_width, SuffixFill.max_match });
@@ -1225,6 +1227,7 @@ pub const Lanes = struct {
             try self.flush();
         }
         try m.fillBegin(slot, base);
+        if (self.capture) |c| c.begin(slot, params.depth, self.step - 1, seq.items);
         // (its twins' view, bound as the follower binds it at fill_begin; it stays the fill on both ranks past the last
         // chunk, until the next fill or its release: the first decode round's untwin unbinds on both)
         if (parted) |pp| try kv.?.fillBegin(pp.id, base);
@@ -1294,6 +1297,7 @@ pub const Lanes = struct {
     /// row drawn at its keyed position.
     fn verifyFn(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
         const self = of(ptr);
+        if (self.capture) |c| try c.confirm(self.m);
         if (windows.len == 0 or windows.len != out.len) return error.BadRound;
         if (windows.len > max_streams) return error.WindowTooWide;
         var ids: [max_streams][max_rows]i32 = undefined;
@@ -1365,6 +1369,14 @@ pub const Lanes = struct {
                     std.debug.print("{{\"decode_logits\":\"{s}\",\"position\":{d},\"rows\":{d},\"copy\":{},\"sha256\":\"{s}\"}}\n", .{ w.stream.id, w.positions[r], w.rows(), w.indexed_copy, std.fmt.bytesToHex(digest, .lower) });
                     if (r < o.drafts.len and o.drafts[r] != o.sampled[r]) break;
                 }
+            }
+            if (self.capture) |c| {
+                const win = wins[k];
+                try c.record(m, params, self.step - 1, win.slot, win.start, row0, win.ids, .{
+                    .stream = w.stream,
+                    .picks = o.sampled,
+                    .greedy = w.stream.sampling == null or w.stream.sampling.?.temperature <= 0,
+                });
             }
             l.nheld = 0;
             l.suffix_count = 0;
@@ -1450,6 +1462,7 @@ pub const Lanes = struct {
         }
         const t0 = m.now();
         try m.pass(tokens[0..n], q0[0..n], slots[0..n], steps);
+        if (self.capture) |c| try c.stage(m, self.step - 1, slots[0..n], q0[0..n], tokens[0..n]);
         if (self.prof) |*p| {
             p.pass += m.now() - t0;
             p.passes += 1;
@@ -1760,6 +1773,9 @@ pub const Lanes = struct {
 
     fn releaseFn(ptr: *anyopaque, s: *lanes.Stream) void {
         const self = of(ptr);
+        if (self.capture) |c| if (c.owner == s) {
+            c.confirm(self.m) catch |err| std.log.err("rank 0 capture write failed at stream release: {s}", .{@errorName(err)});
+        };
         if (self.fill) |f| if (f.s == s) {
             self.m.joinAhead();
             self.m.fill_seq = &.{};
@@ -2229,6 +2245,7 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
                 if (m.fillBegin(slot, @intCast(base))) {
                     if (kvf) |k| try k.fillBegin(slot, @intCast(base)); // (its twins' view, as rank 0 binds it)
                 } else |err| refused(err);
+                if (m.capture) |c| c.begin(slot, slot_params[slot].depth, step - 1, seqs[slot].items);
                 m.fill_seq = seqs[slot].items;
             },
             .fill_resume => {
@@ -2273,6 +2290,9 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
                     try roundRefused(err);
                     continue;
                 };
+                if (m.capture) |c| for (wins[0..nw], built.wins[0..nw]) |win, span| {
+                    try c.record(m, params, step - 1, win.slot, win.start, span.row, win.ids, null);
+                };
                 if (m.prof) {
                     if (m.graphs) |g| {
                         graph_rounds += 1;
@@ -2300,7 +2320,11 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
                     q0[i] = try r.int(i64);
                     slots[i] = try r.int(i64);
                 }
-                m.pass(tokens[0..n], q0[0..n], slots[0..n], steps) catch |err| try roundRefused(err);
+                m.pass(tokens[0..n], q0[0..n], slots[0..n], steps) catch |err| {
+                    try roundRefused(err);
+                    continue;
+                };
+                if (m.capture) |c| try c.stage(m, step - 1, slots[0..n], q0[0..n], tokens[0..n]);
             },
             .fill_images => {
                 const count = try r.int(u32);
@@ -3067,6 +3091,7 @@ test "spill + shard: an owner-sharded reserve lands only on the follower planner
 
 test "a calibrated DSpark pass is charged once per drafted window" {
     var m: Model = undefined;
+    m.capture = null;
     if (@hasField(Model, "loop_adapter")) m.loop_adapter = null;
     m.world = 1;
     m.streams = 1;

@@ -51,8 +51,38 @@ pub fn memberStride(r: usize) usize {
     return @max(tile, (r + tile - 1) / tile * tile);
 }
 
+const PromptMoe = struct {
+    module: cuda.Module,
+    rot7: ?cuda.Function,
+    gu_act: ?cuda.Function,
+
+    fn enabled(comptime name: [:0]const u8) bool {
+        return std.mem.eql(u8, std.mem.span(std.c.getenv(name) orelse return false), "1");
+    }
+
+    // Load once per context, independently of the optional x3pf GEMM image.
+    fn load(d: *const cuda.Driver) !?PromptMoe {
+        const rot = enabled("TF_DS_PREFILL_MOE_ROT7");
+        const gu = enabled("TF_DS_PREFILL_MOE_GU_ACT");
+        if (!rot and !gu) return null;
+        const path = std.c.getenv("TF_DS_PREFILL_MOE_FATBIN") orelse return error.MissingPromptMoeImage;
+        var io: std.Io.Threaded = .init_single_threaded;
+        const alloc = std.heap.page_allocator;
+        const image = try std.Io.Dir.cwd().readFileAllocOptions(io.io(), std.mem.span(path), alloc, .limited(1 << 26), .@"16", null);
+        defer alloc.free(image);
+        var module = try cuda.Module.load(d, image);
+        errdefer module.unload();
+        return .{
+            .module = module,
+            .rot7 = if (rot) try module.function("dsv41_prompt_rot7") else null,
+            .gu_act = if (gu) try module.function("dsv41_prompt_gu_act") else null,
+        };
+    }
+};
+
 pub const Kernels = struct {
     base: cuda.Module,
+    prompt_moe: ?PromptMoe = null,
     pf: ?struct { module: cuda.Module, gu: cuda.Function, down: cuda.Function } = null,
     loads: ?struct { module: cuda.Module, funcs: [2]cuda.Function, blocks: [2]u32 } = null,
     cb: cuda.Module,
@@ -117,6 +147,7 @@ pub const Kernels = struct {
                 k.cp[range(@intCast(t[4]), @intCast(t[5]))][@intCast(t[6] - 1)] = try fnByName(cb, name);
             }
         }
+        if (codebook == @import("exl3_linear.zig").codebook_mul1) k.prompt_moe = try PromptMoe.load(d);
         return k;
     }
 
@@ -140,6 +171,7 @@ pub const Kernels = struct {
     }
 
     pub fn unload(k: *Kernels) void {
+        if (k.prompt_moe) |*opt| opt.module.unload();
         if (k.pf) |*pf| pf.module.unload();
         if (k.loads) |*loads| loads.module.unload();
         k.base.unload();
@@ -228,9 +260,14 @@ pub fn prompt(k: *const Kernels, s: cuda.Stream, ex: weights.Experts, sc: Scratc
     if ((d / 16) % (cgu[1] * cgu[2]) != 0 or chain_gu % 4 != 0) return error.UnsupportedShape;
     // Only the Flash target EXL3 group (including its shared slot). TFQ3's
     // shared-only group and the drafter keep their original implementations.
-    const use_pf = k.pf != null and e == 385 and slots == 7 and d == 5120 and
+    const flash = e == 385 and slots == 7 and d == 5120 and
         (i == 1152 or i == 2304) and ex.down_k == i and ex.down_n == d and ex.k2_gu[0] >= 2 and ex.k2_gu[1] <= 12 and
         ex.k2_d[0] >= 2 and ex.k2_d[1] <= 12;
+    const use_pf = k.pf != null and flash;
+    const opt = if (flash and r >= 512 and r <= 65535) k.prompt_moe else null;
+    const rotated = sc.xg | sc.xu;
+    const rot7 = if (opt != null and (x | ex.suh_g | ex.suh_u | rotated) % 8 == 0 and x_stride % 4 == 0) opt.?.rot7 else null;
+    const gu_act = if (opt != null and rotated % 16 == 0) opt.?.gu_act else null;
     const chain_d = (i / 16) / (cd[1] * cd[2]);
     if (!use_pf and (i / 16) % (cd[1] * cd[2]) == 0 and chain_d % 4 == 0) return error.UnsupportedShape; // down would take mma
     if (cd[2] != 1) return error.UnsupportedShape;
@@ -269,23 +306,41 @@ pub fn prompt(k: *const Kernels, s: cuda.Stream, ex: weights.Experts, sc: Scratc
     a.add(x);
     i32a(&a, x_stride);
     for ([_]u64{ pick, ex.suh_g, ex.suh_u, sc.xg, sc.xu }) |v| a.add(v);
-    for ([_]usize{ d, slots, e }) |v| i32a(&a, v);
-    try launch(k.rot_in, s, .{ p, d / 128, 2 }, 32, &a);
+    i32a(&a, d);
+    if (rot7) |rot| {
+        try launch(rot, s, .{ d / 1024, r, 1 }, 256, &a);
+    } else {
+        i32a(&a, slots);
+        i32a(&a, e);
+        try launch(k.rot_in, s, .{ p, d / 128, 2 }, 32, &a);
+    }
 
     // gate and up: grid (1, N / 64, pairs x 2 matrices), the K splits summed in the program (FOLD)
     a = .{};
-    for ([_]u64{ sc.xg, sc.xu, ex.gate_ptr, ex.up_ptr, ex.gate_k2, ex.up_k2, sc.ids, sc.count, sc.members, sc.z }) |v| a.add(v);
-    for ([_]usize{ d, i, p, cgu[2], cgu[1], maxm, slots, n_gu }) |v| i32a(&a, v);
-    a.add(sc.work_gu);
-    // x3pf splits the list's 64 members into two 32-row CTAs.
-    if (n_gu > 0) try launch(mma, s, .{ if (use_pf) 2 else 1, i / mma_cols, n_gu * 2 }, if (use_pf) 128 else 256, &a);
+    for ([_]u64{ sc.xg, sc.xu, ex.gate_ptr, ex.up_ptr, ex.gate_k2, ex.up_k2, sc.ids, sc.count, sc.members }) |v| a.add(v);
+    if (gu_act) |fused| {
+        // The 32-member list is already populated for down. One CTA owns both
+        // halves of the activation for each 128-column Hadamard block.
+        a.add(sc.work_d);
+        i32a(&a, maxm);
+        i32a(&a, i);
+        for ([_]u64{ ex.svh_g, ex.svh_u, ex.suh_d, sc.xd }) |v| a.add(v);
+        a.add(limit);
+        try launch(fused, s, .{ i / 128, n_d, 1 }, 256, &a);
+    } else {
+        a.add(sc.z);
+        for ([_]usize{ d, i, p, cgu[2], cgu[1], maxm, slots, n_gu }) |v| i32a(&a, v);
+        a.add(sc.work_gu);
+        // x3pf splits the list's 64 members into two 32-row CTAs.
+        if (n_gu > 0) try launch(mma, s, .{ if (use_pf) 2 else 1, i / mma_cols, n_gu * 2 }, if (use_pf) 128 else 256, &a);
 
-    a = .{};
-    for ([_]u64{ sc.z, pick, ex.svh_g, ex.svh_u, ex.suh_d, sc.xd }) |v| a.add(v);
-    for ([_]usize{ p, i, 1, e }) |v| i32a(&a, v);
-    a.add(limit);
-    a.add(@as(c_int, act_f32));
-    try launch(k.gateup_epilogue, s, .{ p, i / 128, 1 }, 32, &a);
+        a = .{};
+        for ([_]u64{ sc.z, pick, ex.svh_g, ex.svh_u, ex.suh_d, sc.xd }) |v| a.add(v);
+        for ([_]usize{ p, i, 1, e }) |v| i32a(&a, v);
+        a.add(limit);
+        a.add(@as(c_int, act_f32));
+        try launch(k.gateup_epilogue, s, .{ p, i / 128, 1 }, 32, &a);
+    }
 
     // down: grid (1, D / 128, pairs), 4 warps, two 16-row member tiles a program, one split
     a = .{};

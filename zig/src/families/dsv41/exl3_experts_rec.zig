@@ -190,3 +190,101 @@ test "decode passes each buffer where experts.cu does" {
     try std.testing.expectEqual(xe.DecodeEpi{ .pick = pick, .E = 385, .svh_g = ex.svh_g, .svh_u = ex.svh_u, .suh_d = ex.suh_d, .xd = sc.xd, .limit = limit, .act_mode = 1, .cnt = sc.cnt_gu, .ready = sc.ready, .ready_cnt = sc.ready_cnt, .epoch = sc.epoch, .discard = 1 }, epi.of(&ls[1].args));
     try std.testing.expectEqual(xe.DecodeEpi{ .pick = pick, .E = 385, .svh_d = ex.svh_d, .y = sc.y, .wts = wts, .out = out, .cnt = sc.cnt_d, .ready = sc.ready, .ready_cnt = sc.ready_cnt, .epoch = sc.epoch, .discard = 1 }, epi.of(&ls[2].args));
 }
+
+test "large prompt selects independent MoE kernels and preserves fallback dispatch" {
+    const Trace = struct {
+        const Id = enum(usize) { count = 1, place, work, rot, mma, epi, down, combine, rot7, gu_act };
+        const Params = ?[*]?*anyopaque;
+        const Call = struct { id: Id, grid: [3]u32, threads: u32 };
+        var calls: [8]Call = undefined;
+        var len: usize = 0;
+        var rotation: [8]u64 = undefined;
+        var fusion: [17]u64 = undefined;
+
+        fn kernel(d: *const cuda.Driver, id: Id) cuda.Function {
+            return .{ .d = d, .handle = @ptrFromInt(@backingInt(id)) };
+        }
+
+        fn arg(params: Params, index: usize, comptime T: type) T {
+            const p: *const T = @ptrCast(@alignCast(params.?[index].?));
+            return p.*;
+        }
+
+        fn record(f: cuda.abi.Function, gx: u32, gy: u32, gz: u32, bx: u32, _: u32, _: u32, _: u32, _: cuda.abi.Stream, params: Params, _: Params) callconv(.c) c_int {
+            const id: Id = @fromBackingInt(@intCast(@intFromPtr(f)));
+            calls[len] = .{ .id = id, .grid = .{ gx, gy, gz }, .threads = bx };
+            len += 1;
+            if (id == .rot7) {
+                for (0..rotation.len) |j| rotation[j] = if (j == 1 or j == 7) arg(params, j, u32) else arg(params, j, u64);
+            }
+            if (id == .gu_act) {
+                for (0..fusion.len) |j| fusion[j] = if (j == 10 or j == 11 or j == 16) arg(params, j, u32) else arg(params, j, u64);
+            }
+            return 0;
+        }
+    };
+    var driver: cuda.Driver = undefined;
+    driver.api.cuLaunchKernel = Trace.record;
+    const stream: cuda.Stream = .{ .d = &driver, .handle = null };
+    var k: xe.Kernels = .{
+        .base = undefined,
+        .cb = undefined,
+        .decode_prep = undefined,
+        .group_count = Trace.kernel(&driver, .count),
+        .group_place = Trace.kernel(&driver, .place),
+        .work_list = Trace.kernel(&driver, .work),
+        .rot_in = Trace.kernel(&driver, .rot),
+        .gateup_epilogue = Trace.kernel(&driver, .epi),
+        .down_combine = Trace.kernel(&driver, .combine),
+    };
+    k.mma[1] = Trace.kernel(&driver, .mma);
+    k.rows[1] = Trace.kernel(&driver, .down);
+    var sc: xe.Scratch = .{
+        .rows = 2048,
+        .slots = 7,
+        .xg = fake(1),
+        .xu = fake(2),
+        .xd = fake(3),
+        .z = fake(4),
+        .no_y = fake(5),
+        .ids = fake(6),
+        .count = fake(7),
+        .counts = fake(8),
+        .members = fake(9),
+        .work_gu = fake(10),
+        .work_d = fake(11),
+    };
+    const ex = experts(cases[0]);
+    const Shape = struct { r: usize = 2048, slots: usize = 7, stride: usize = 5120, input: u64 = x, xg: u64 = fake(1) };
+    for ([_]Shape{ .{}, .{ .r = 512 }, .{ .r = 511 }, .{ .slots = 6 }, .{ .stride = 5121 }, .{ .input = x + 2 }, .{ .xg = fake(1) + 8 }, .{ .xg = fake(1) + 2 } }) |shape| {
+        sc.slots = shape.slots;
+        sc.xg = shape.xg;
+        for (0..4) |flags| {
+            const valid = shape.r >= 512 and shape.slots == 7;
+            const rot = valid and flags & 1 != 0 and shape.stride % 4 == 0 and shape.input % 8 == 0 and shape.xg % 8 == 0;
+            const gu = valid and flags & 2 != 0 and shape.xg % 16 == 0;
+            k.prompt_moe = if (flags == 0) null else .{
+                .module = undefined,
+                .rot7 = if (flags & 1 != 0) Trace.kernel(&driver, .rot7) else null,
+                .gu_act = if (flags & 2 != 0) Trace.kernel(&driver, .gu_act) else null,
+            };
+            Trace.len = 0;
+            try xe.prompt(&k, stream, ex, sc, shape.input, shape.stride, pick, wts, out, shape.r, limit);
+            const old: []const Trace.Id = &.{ .count, .place, .work, if (rot) .rot7 else .rot, .mma, .epi, .down, .combine };
+            const fused: []const Trace.Id = &.{ .count, .place, .work, if (rot) .rot7 else .rot, .gu_act, .down, .combine };
+            const want = if (gu) fused else old;
+            try std.testing.expectEqual(want.len, Trace.len);
+            for (Trace.calls[0..Trace.len], want) |call, id| try std.testing.expectEqual(id, call.id);
+            if (rot) {
+                try std.testing.expectEqual([3]u32{ 5, @intCast(shape.r), 1 }, Trace.calls[3].grid);
+                try std.testing.expectEqual(256, Trace.calls[3].threads);
+                try std.testing.expectEqual([8]u64{ shape.input, shape.stride, pick, ex.suh_g, ex.suh_u, sc.xg, sc.xu, 5120 }, Trace.rotation);
+            }
+            if (gu) {
+                try std.testing.expectEqual([3]u32{ 9, @intCast(xe.listLen(shape.r * 7, 385, 32)), 1 }, Trace.calls[4].grid);
+                try std.testing.expectEqual(256, Trace.calls[4].threads);
+                try std.testing.expectEqual([17]u64{ sc.xg, sc.xu, ex.gate_ptr, ex.up_ptr, ex.gate_k2, ex.up_k2, sc.ids, sc.count, sc.members, sc.work_d, xe.memberStride(shape.r), 1152, ex.svh_g, ex.svh_u, ex.suh_d, sc.xd, @as(u32, @bitCast(limit)) }, Trace.fusion);
+            }
+        }
+    }
+}

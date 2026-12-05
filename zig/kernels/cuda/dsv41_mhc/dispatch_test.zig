@@ -1,24 +1,30 @@
 //! Exercise the model's real loader and launch geometry on a local GPU.
-//! Supply the two sm_75 images as modules and run with V2=1 and V3=0 or 1.
+//! Select one of the three sm_75 images through its version switch.
 const std = @import("std");
 const cuda = @import("cuda");
 const mhc = @import("mhc");
 
+fn enabled(comptime flag: [:0]const u8) bool {
+    return std.mem.eql(u8, std.mem.span(std.c.getenv(flag) orelse return false), "1");
+}
+
 test "mHC image selection and full-row prefill through Kernels.run" {
-    const rows = 2048;
+    const rows = 2049;
     const width = 5120;
-    const v3 = std.mem.eql(u8, std.mem.span(std.c.getenv("TF_DS_MHC_PF_V3") orelse return error.MissingVersion), "1");
+    const v3b = enabled("TF_DS_MHC_PF_V3B");
+    const v3 = enabled("TF_DS_MHC_PF_V3");
     const v2_image align(16) = @embedFile("pf_v2").*;
     const v3_image align(16) = @embedFile("pf_v3").*;
+    const v3b_image align(16) = @embedFile("pf_v3b").*;
     var d = try cuda.Driver.open();
     defer d.close();
     var ctx = try cuda.Context.init(&d, 0);
     defer ctx.deinit();
     var stream = try cuda.Stream.init(&d, true);
     defer stream.deinit();
-    var k = try mhc.Kernels.load(&d, if (v3) &v3_image else &v2_image, .prefill);
+    var k = try mhc.Kernels.load(&d, if (v3b) &v3b_image else if (v3) &v3_image else &v2_image, .prefill);
     defer k.module.unload();
-    try std.testing.expectEqual(v3, k.full_site != null);
+    try std.testing.expectEqual(v3b or v3, k.full_site != null);
     try std.testing.expectEqual(0, mhc.counterBytes(.prefill, rows));
 
     // The branch and projection weights are zero, the four streams and norm
@@ -60,7 +66,7 @@ test "mHC image selection and full-row prefill through Kernels.run" {
     const result = try std.testing.allocator.alloc(u16, rows * width);
     defer std.testing.allocator.free(result);
     const gathered = a.g;
-    for ([_]i32{ 257, 2047, rows, rows }, [_]bool{ true, true, true, false }) |n, posted| {
+    for ([_]i32{ 257, 512, 1024, 2047, 2048, rows, rows }, [_]bool{ true, true, true, true, true, true, false }) |n, posted| {
         a.rows = n;
         a.g = if (posted) gathered else 0;
         const count: usize = @intCast(n);
@@ -69,7 +75,7 @@ test "mHC image selection and full-row prefill through Kernels.run" {
         const before = cuda.launch.count;
         try k.run(stream, a);
         try stream.synchronize();
-        try std.testing.expectEqual(@as(u64, if (v3 and posted and n == rows) 1 else 2), cuda.launch.count - before);
+        try std.testing.expectEqual(@as(u64, if ((v3b or v3) and posted and n >= 2048) 1 else 2), cuda.launch.count - before);
         const got = result[0 .. count * width];
         try d.check(d.api.cuMemcpyDtoH_v2(got.ptr, a.out, got.len * 2), "result");
         for (got) |value| try std.testing.expectEqual(@as(u16, 0x3f80), value);

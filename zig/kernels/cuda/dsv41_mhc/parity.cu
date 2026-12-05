@@ -3,6 +3,7 @@
 #include <cuda.h>
 #include "mhc_tail.cuh"
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -152,13 +153,17 @@ struct Streams {
     }
 };
 
-enum class Site { native, triton, v2, v3 };
+enum class Site { native, triton, v2, v3, v3b };
 
 static void boundary(Images &images, Streams &s, Args a, Site site, bool side_stream, bool force_pf) {
     const int r = a.rows, stride = r * D;
     const bool pf = force_pf || r > 16;
     auto &k = images.kernels;
     if (site != Site::triton) {
+        if (site == Site::v3b) {
+            k.at("prefill_site_v3b").run(s.main, (r + 1) / 2, a);
+            return;
+        }
         if (site == Site::v3) {
             k.at("prefill_site_v3").run(s.main, (r + 3) / 4, a);
             return;
@@ -280,10 +285,13 @@ static unsigned cell(Images &images, Streams &streams, int r, bool post, bool ta
     a.nw = b.make<bf16>(D, 5);
     a.scale = b.make<float>(3, 6);
     a.base = b.make<float>(24, 7);
-    Args ref = a;
+    Args ref = a, prior_version = a;
+    const bool compare_three = bench && site == Site::v3b && ref_site == Site::v2;
     const int tap_count = r * a.ts + 2 * D;
     const int counters = 3 * (r >= 256 ? (r + 7) / 8 : r);
-    for (auto *p : {&a, &ref}) {
+    for (auto *p : {&a, &ref, &prior_version}) {
+        if (p == &prior_version && !compare_three)
+            continue;
         p->xout = b.make<bf16>(r * 4 * D);
         p->out = b.make<bf16>(r * D);
         p->opre = b.make<float>(r * 4);
@@ -295,10 +303,11 @@ static unsigned cell(Images &images, Streams &streams, int r, bool post, bool ta
     }
     auto *errors = reinterpret_cast<Errors *>(b.make<unsigned>(2)); // zeroed scratch for bitwise comparisons
     check(cudaDeviceSynchronize());
-    const bool force_pf = site == Site::v3 || site == Site::v2;
+    const bool full_site = site == Site::v3 || site == Site::v3b;
+    const bool force_pf = full_site || site == Site::v2;
     // The full-row kernel keeps the partials within the CTA. A null pointer
     // also makes an accidental spill into the old global scratch detectable.
-    if (site == Site::v3)
+    if (full_site)
         a.part = nullptr;
     Graph candidate(images, streams, a, site, force_pf), baseline(images, streams, ref, ref_site, force_pf);
     printf("R=%d post=%d tap=%d defer=%d", r, post, tapped, defer);
@@ -317,13 +326,32 @@ static unsigned cell(Images &images, Streams &streams, int r, bool post, bool ta
         CMP(comb, r * 16);
         CMP(cnt, counters);
 #undef CMP
-        if (site != Site::v3)
+        if (!full_site)
             diff += mismatches("part", a.part, ref.part, r * NB * 32, errors, true);
         if (tapped)
             diff += mismatches("tap+guards", a.tap - D, ref.tap - D, tap_count, errors);
     }
     printf(" bit_mismatches=%u", diff);
-    if (bench && !diff) {
+    if (compare_three && !diff) {
+        prior_version.part = nullptr;
+        Graph v3(images, streams, prior_version, Site::v3, true);
+        std::array<Graph *, 3> paths = {&baseline, &v3, &candidate};
+        std::array<std::vector<float>, 3> samples;
+        // Give each path the same starting coefficients and three replay history.
+        for (int i = 0; i < 3; ++i)
+            check(cudaGraphLaunch(v3.exec, streams.main));
+        for (auto *path : paths)
+            path->timed(streams.main, 3);
+        for (int round = 0; round < 15; ++round) {
+            for (int slot = 0; slot < 3; ++slot) {
+                const int i = (round + slot) % 3;
+                samples[i].push_back(paths[i]->timed(streams.main, 3));
+            }
+        }
+        for (auto &sample : samples)
+            std::sort(sample.begin(), sample.end());
+        printf(" v2_us=%.3f v3_us=%.3f v3b_us=%.3f", samples[0][7], samples[1][7], samples[2][7]);
+    } else if (bench && !diff) {
         Graph side_baseline(images, streams, ref, ref_site, force_pf, true);
         if ((r == 1 || r == 128) && !tapped && !defer) {
             // Bring the workstation GPU out of idle before collecting the first timings.
@@ -361,9 +389,10 @@ int main(int argc, char **argv) {
     bool check_only = argc == 4 && std::strcmp(argv[3], "--check-only") == 0;
     bool v2 = argc == 4 && std::strcmp(argv[3], "--v2") == 0;
     const bool v3 = argc >= 4 && std::strcmp(argv[3], "--v3") == 0;
-    const bool paired = v3 && argc == 5 && std::strcmp(argv[4], "--compare-v2") == 0;
-    if (argc != 3 && !check_only && !v2 && !(v3 && (argc == 4 || paired))) {
-        fprintf(stderr, "usage: parity IMAGE_DIR REFERENCE_DIR [--check-only|--v2|--v3 [--compare-v2]]\n");
+    const bool v3b = argc >= 4 && std::strcmp(argv[3], "--v3b") == 0;
+    const bool paired = (v3 || v3b) && argc == 5 && std::strcmp(argv[4], "--compare-v2") == 0;
+    if (argc != 3 && !check_only && !v2 && !((v3 || v3b) && (argc == 4 || paired))) {
+        fprintf(stderr, "usage: parity IMAGE_DIR REFERENCE_DIR [--check-only|--v2|--v3|--v3b [--compare-v2]]\n");
         return 2;
     }
     check(cudaFree(nullptr));
@@ -379,20 +408,22 @@ int main(int argc, char **argv) {
     im.load("boundary_kernel", bin + "/dsv41_mhc.fatbin", "boundary_kernel", NT, 0);
     im.load("coef_kernel", bin + "/dsv41_mhc.fatbin", "coef_kernel", 32, 0);
     im.load("prefill_kernel", bin + "/dsv41_mhc_pf.fatbin", "prefill_kernel", NT, 0);
-    if (v2 || v3) {
+    if (v2 || v3 || v3b) {
         for (auto name : {"prefill_tile_v2", "prefill_finish_v2"})
             im.load(name, bin + "/dsv41_mhc_pf_v2.fatbin", name, NT, 0);
     }
-    if (v3)
+    if (v3 || (v3b && paired))
         im.load("prefill_site_v3", bin + "/dsv41_mhc_pf_v3.fatbin", "prefill_site_v3", 512, 4 * D * sizeof(bf16), true);
+    if (v3b)
+        im.load("prefill_site_v3b", bin + "/dsv41_mhc_pf_v3b.fatbin", "prefill_site_v3b", 256, 0);
     Streams streams;
     unsigned failed = 0, cells = 0;
-    if (v3) {
+    if (v3 || v3b) {
         for (int r : {1, 16, 128, 256, 257, 512, 1024, 1536, 2048})
             for (bool post : {false, true})
                 for (bool tap : {false, true}) {
                     const bool time = paired && r != 257 && (post || r == 2048);
-                    failed += cell(im, streams, r, post, tap, false, time, Site::v3, paired ? Site::v2 : Site::triton) != 0;
+                    failed += cell(im, streams, r, post, tap, false, time, v3b ? Site::v3b : Site::v3, paired ? Site::v2 : Site::triton) != 0;
                     ++cells;
                 }
     } else {

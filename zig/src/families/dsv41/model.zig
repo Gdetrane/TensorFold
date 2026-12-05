@@ -12,6 +12,7 @@ const Config = @import("config.zig").Config;
 const rank_cache = @import("rank_cache.zig");
 const weights = @import("weights.zig");
 const prompt = @import("prompt.zig");
+const SparseMla = @import("tri_attn.zig").Prefill;
 const loop = prompt.loop;
 const LoopIdentity = @import("rank_wire.zig").LoopIdentity;
 pub const LoopRunParams = loop.LoopRunParams;
@@ -148,6 +149,7 @@ pub const Model = struct {
     ring: ?*rdma.Ring = null,
     set: cuda.aot.Set,
     pf: exl3_prefill.Kernels,
+    sparse_mla: ?SparseMla,
     pf_lanes: exl3_prefill.Kernels, // borrows pf and dense module handles
     lg: exl3_linear.Kernels,
     dense: ?dense3.Kernels,
@@ -403,7 +405,11 @@ pub const Model = struct {
         const copy_bits: u64 = if (copying) |cfg| (if (cfg.rows == 0) 0 else @as(u64, cfg.rows) | (@as(u64, cfg.match) << 8)) else |_| 0xffff;
         const replay_config: anyerror!LoopReplay = if (o.loop_replay) |v| v else LoopReplay.parse(envOf("TF_DS_LOOP_REPLAY_CUT"), envOf("TF_DS_LOOP_REPLAY_WINDOW"));
         m.loop_replay = replay_config catch .{};
-        const ag = try agree(m, o, want_mode, want_pool, want_window, loop_error, copy_bits, replay_config);
+        const mla = loadSparseMla(a, io, d, o);
+        m.sparse_mla = mla catch null;
+        errdefer if (m.sparse_mla) |*k| k.module.unload();
+        const prompt_word: anyerror!u64 = if (mla) |k| (if (k) |loaded| loaded.agreement else o.gemm_rows) else |err| err;
+        const ag = try agree(m, o, want_mode, want_pool, want_window, loop_error, copy_bits, replay_config, prompt_word);
         const mode = ag.mode;
         const pool = ag.pool;
         const window = ag.window;
@@ -519,6 +525,7 @@ pub const Model = struct {
         m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream }, .blas = undefined, .comm = &m.comm, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .router = if (m.router) |*r| r else null, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (m.two) |*t| t else null };
         m.eng.mhc_defer = std.mem.eql(u8, envOf("TF_DS_MHC_DEFER") orelse "0", "1");
         m.eng.mhc_dec = if (m.mhc_dec) |*k| k else null;
+        if (m.sparse_mla) |k| m.eng.sparse_mla_pf = k.function;
         m.eng.mhc_pf = if (m.mhc_pf) |*k| k else null;
         if (dense_mode.lanes) {
             m.pf_lanes = m.pf;
@@ -725,7 +732,7 @@ pub const Model = struct {
     /// (KvShardMismatch, on both at once), a window given on both must match, and a rank without one takes rank 0's
     /// (the follower lane has no --context). Ranks on different prompt rows refuse too (PromptRowsMismatch): they would
     /// launch different kernels for one chunk and sum wrong partials.
-    fn agree(m: *Model, o: Options, want_mode: anyerror!shard.Mode, want_pool: anyerror!usize, want_window: anyerror!?usize, loop_error: ?anyerror, copy_bits: u64, replay_config: anyerror!LoopReplay) !Agreed {
+    fn agree(m: *Model, o: Options, want_mode: anyerror!shard.Mode, want_pool: anyerror!usize, want_window: anyerror!?usize, loop_error: ?anyerror, copy_bits: u64, replay_config: anyerror!LoopReplay, prompt_word: anyerror!u64) !Agreed {
         const n: usize = 11;
         const bad_setting: u64 = 0xff;
         const identity: LoopIdentity = .{
@@ -738,7 +745,7 @@ pub const Model = struct {
             if (want_window) |x| x orelse 0 else |_| bad_setting,
             o.round_rows | (copy_bits << 32),
             o.window_rows,
-            o.gemm_rows,
+            prompt_word catch std.math.maxInt(u64),
             @backingInt(identity.state),
             identity.digest,
             m.tq_digest, // arm T: the TFQ3 layers, their files' shared headers and the codebook (0: off)
@@ -759,7 +766,10 @@ pub const Model = struct {
         const own_window = try want_window;
         if (loop_error) |err| return err;
         _ = try replay_config;
+        _ = try prompt_word;
         for (all[0..o.world]) |r| {
+            if (r[5] == std.math.maxInt(u64)) return error.SparseMlaLoadFailed;
+            if (r[5] != mine[5] and (r[5] | mine[5]) >> 63 != 0) return error.SparseMlaConfigMismatch;
             if (r[9] != mine[9] or r[10] != mine[10]) return error.LoopReplayMismatch;
             if (r[3] >> 32 == 0xffff) return error.BadCopyConfig;
             if (r[3] >> 32 != copy_bits) return error.CopyConfigMismatch;
@@ -943,6 +953,7 @@ pub const Model = struct {
         if (m.dense) |*dk| dk.module.unload();
         if (m.mhc_dec) |*k| k.module.unload();
         if (m.mhc_pf) |*k| k.module.unload();
+        if (m.sparse_mla) |*k| k.module.unload();
         m.pf.unload();
         m.set.deinit();
         if (m.ring) |r| {
@@ -987,6 +998,12 @@ pub const Model = struct {
     fn optionalImage(a: std.mem.Allocator, io: std.Io, kit: []const u8, env: [:0]const u8, name: []const u8) ![]const u8 {
         if (envOf(env)) |p| return std.Io.Dir.cwd().readFileAllocOptions(io, p, a, .limited(1 << 26), .@"16", null);
         return readKit(a, io, kit, name);
+    }
+
+    fn loadSparseMla(a: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, o: Options) !?SparseMla {
+        if (!try dense3.flag(envOf("TF_DS_SPARSE_MLA_PF_CUDA"))) return null;
+        const image = try optionalImage(a, io, o.kit_dir, "TF_DS_SPARSE_MLA_FATBIN", "dsv41_sparse_mla_pf.fatbin");
+        return try SparseMla.load(d, image, o.gemm_rows);
     }
 
     fn loadMhc(a: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, kit: []const u8, kind: mhc.Kind, env: [:0]const u8, name: []const u8) !mhc.Kernels {

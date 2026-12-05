@@ -29,6 +29,25 @@ fn isPow2(n: usize) bool {
 /// sparse_attn's compressed keys: none, bf16 rows [N, HD], or a packed FP4 pair (codes u8 [N, HD/2], scales u8 [N, HD/16]).
 pub const Comp = union(enum) { none, bf16: u64, fp4: struct { codes: u64, scales: u64 } };
 
+/// Optional final-pass module. The agreement word is the existing prompt GEMM row count
+/// when disabled. An enabled rank hashes that count and the actual image, including a tag
+/// outside the valid row-count range. Both configurations use the existing wire size.
+pub const Prefill = struct {
+    module: cuda.Module,
+    function: cuda.Function,
+    agreement: u64,
+
+    pub fn load(d: *const cuda.Driver, image: []const u8, gemm_rows: usize) !Prefill {
+        var module = try cuda.Module.load(d, image);
+        errdefer module.unload();
+        return .{
+            .module = module,
+            .function = try module.function("dsv41_sparse_mla_pf"),
+            .agreement = (std.hash.Wyhash.hash(gemm_rows, image) | (@as(u64, 1) << 63)) & ~@as(u64, 1),
+        };
+    }
+};
+
 /// sparse_attn's rot = (cos, sin, rope dim, wo_a's suh concatenated, its rotated rows' buffer, heads a slice).
 pub const Rot = struct { cos: u64, sin: u64, rd: usize, suh: u64, xh: u64, gh: usize };
 
@@ -69,6 +88,7 @@ pub const Attn = struct {
     parts: Parts = .{ .pm = 0, .pl = 0, .po = 0 },
     /// a small prompt chunk run as a large one (one split, out directly: the prompt chunks' variant)
     one_split: bool = false,
+    native_prefill: ?cuda.Function = null,
 };
 
 /// sparse_attn: q -> out (o [R, H, HD]); window keys from wsrc, compressed keys comp[idx[r, j]].
@@ -102,6 +122,14 @@ pub fn sparseAttn(t: Tri, a: Attn) !void {
     if (based and !a.ring) return error.BasesNeedRing;
     const rbase = a.wbase orelse a.pos;
     const cbase = if (based) a.cbase orelse a.wbase.? else a.pos;
+    if (a.native_prefill) |f| {
+        if (nativeShape(a, final)) {
+            var args: cuda.Args = .{};
+            for ([_]u64{ a.q, a.wsrc, a.wlo, codes, csc, a.idx, a.pos, a.sink, a.out }) |ptr| args.add(ptr);
+            args.add(@as(i32, if (a.ring) @intCast(ring_size) else 0));
+            return cuda.launch.launch(f, .{ .grid = .{ .x = u(a.rows), .y = 2 }, .block = .{ .x = 256 }, .pdl = t.pdl }, t.stream, &args);
+        }
+    }
     // switch "attn_pf" (on in the served build): a split's window keys into L2 before its PDL wait
     const wpf = a.ring and !final;
     try t.run("_sparse_attn_part", .{ u(a.rows), u(groups), u(sp) }, &.{
@@ -129,6 +157,12 @@ pub fn sparseAttn(t: Tri, a: Attn) !void {
     } else {
         try t.run("_sparse_attn_merge", .{ u(a.rows), u(groups), 1 }, &merged, &.{ ci("H", a.h), ci("HD", a.hd), ci("HB", hb), ci("SPLITS", sp), t.pdlConst() });
     }
+}
+
+fn nativeShape(a: Attn, final: bool) bool {
+    return final and a.rows >= 256 and a.h == 32 and a.hd == 512 and a.window == 128 and
+        a.comp == .fp4 and a.n_idx == 512 and a.wbase == null and a.cbase == null and
+        a.rot == null and @as(u32, @bitCast(a.scale)) == 0x3d3504f3;
 }
 
 /// fp4_store: model.store_rows(cache, rows, x, block, e4m3) of a packed cache (codes, scales); x [n, d] bf16, row stride xs.

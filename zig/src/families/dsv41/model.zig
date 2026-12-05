@@ -152,6 +152,7 @@ pub const Model = struct {
     pf: exl3_prefill.Kernels,
     sparse_mla: ?SparseMla,
     index_score: ?IndexScore,
+    engram_local: ?engram.LocalGate,
     pf_lanes: exl3_prefill.Kernels, // borrows pf and dense module handles
     lg: exl3_linear.Kernels,
     dense: ?dense3.Kernels,
@@ -414,8 +415,12 @@ pub const Model = struct {
         const idx = loadIndexScore(a, io, d, o);
         m.index_score = idx catch null;
         errdefer if (m.index_score) |*k| k.module.unload();
+        const local_gate = loadEngramGate(a, io, d, o);
+        m.engram_local = local_gate catch null;
+        errdefer if (m.engram_local) |*k| k.module.unload();
         const combined = IndexScore.promptAgreement(prompt_word, idx);
-        const ag = agree(m, o, want_mode, want_pool, want_window, loop_error, copy_bits, replay_config, combined) catch |err| {
+        const ag = agree(m, o, want_mode, want_pool, want_window, loop_error, copy_bits, replay_config, combined, local_gate) catch |err| {
+            _ = try local_gate;
             _ = try idx;
             return err;
         };
@@ -672,6 +677,7 @@ pub const Model = struct {
             m.epool = try engram_io.Pool.init(gpa, io, 64);
             m.eh = try prompt.EngramHost.init(a, c, engram.Hasher.init(c.*, map, mult), &m.tables.?, m.epool.?, sp.rank, sp.world, chunk_rows);
             m.eh.?.pf_opt = ag.engram_pf_opt;
+            if (m.engram_local) |k| m.eh.?.local_gate = k.function;
             if (o.engram_aio) {
                 // a round's reads, 2 x 12 x its rows at most: 1,024 slots for each 16 rows of the round-row setting
                 m.aio = try engram_aio.Aio.init(gpa, io, 1024 * ((capacity + 15) / 16));
@@ -743,7 +749,7 @@ pub const Model = struct {
     /// (KvShardMismatch, on both at once), a window given on both must match, and a rank without one takes rank 0's
     /// (the follower lane has no --context). Ranks on different prompt rows refuse too (PromptRowsMismatch): they would
     /// launch different kernels for one chunk and sum wrong partials.
-    fn agree(m: *Model, o: Options, want_mode: anyerror!shard.Mode, want_pool: anyerror!usize, want_window: anyerror!?usize, loop_error: ?anyerror, copy_bits: u64, replay_config: anyerror!LoopReplay, prompt_word: anyerror!u64) !Agreed {
+    fn agree(m: *Model, o: Options, want_mode: anyerror!shard.Mode, want_pool: anyerror!usize, want_window: anyerror!?usize, loop_error: ?anyerror, copy_bits: u64, replay_config: anyerror!LoopReplay, prompt_word: anyerror!u64, local_gate: anyerror!?engram.LocalGate) !Agreed {
         const n: usize = 11;
         const bad_setting: u64 = 0xff;
         const identity: LoopIdentity = .{
@@ -756,7 +762,7 @@ pub const Model = struct {
             if (want_pool) |x| x else |_| 0,
             if (want_window) |x| x orelse 0 else |_| bad_setting,
             o.round_rows | (copy_bits << 32),
-            engram.PrefillHalf.agreement(o.window_rows, engram_pf_opt),
+            engram.LocalGate.agreement(engram.PrefillHalf.agreement(o.window_rows, engram_pf_opt), local_gate),
             prompt_word catch std.math.maxInt(u64),
             @backingInt(identity.state),
             identity.digest,
@@ -788,6 +794,7 @@ pub const Model = struct {
             if (r[3] >> 32 != copy_bits) return error.CopyConfigMismatch;
             if (r[0] == bad_setting or r[1] == 0 or r[2] == bad_setting) return error.KvShardMismatch;
             if (r[0] != all[0][0] or r[1] != all[0][1] or r[3] != all[0][3]) return error.KvShardMismatch;
+            try engram.LocalGate.checkAgreement(mine[4], r[4]);
             try engram.PrefillHalf.checkAgreement(mine[4], r[4]);
             if (r[4] != all[0][4] or r[5] != all[0][5]) return error.PromptRowsMismatch;
             try identity.agree(.{ .state = @fromBackingInt(r[6]), .digest = r[7] });
@@ -967,6 +974,7 @@ pub const Model = struct {
         if (m.dense) |*dk| dk.module.unload();
         if (m.mhc_dec) |*k| k.module.unload();
         if (m.mhc_pf) |*k| k.module.unload();
+        if (m.engram_local) |*k| k.module.unload();
         if (m.index_score) |*k| k.module.unload();
         if (m.sparse_mla) |*k| k.module.unload();
         m.pf.unload();
@@ -1013,6 +1021,12 @@ pub const Model = struct {
     fn optionalImage(a: std.mem.Allocator, io: std.Io, kit: []const u8, env: [:0]const u8, name: []const u8) ![]const u8 {
         if (envOf(env)) |p| return std.Io.Dir.cwd().readFileAllocOptions(io, p, a, .limited(1 << 26), .@"16", null);
         return readKit(a, io, kit, name);
+    }
+
+    fn loadEngramGate(a: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, o: Options) !?engram.LocalGate {
+        if (o.world != 2 or !engram_lead.enabled(envOf("TF_DS_ENGRAM_LOCAL_OPT"))) return null;
+        const image = try optionalImage(a, io, o.kit_dir, "TF_DS_ENGRAM_FATBIN", "dsv41_engram_pf.fatbin");
+        return try engram.LocalGate.load(d, image);
     }
 
     fn loadIndexScore(a: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, o: Options) !?IndexScore {

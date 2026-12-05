@@ -50,6 +50,64 @@ pub const PrefillHalf = struct {
     }
 };
 
+/// A rank-local replacement for the ordered TP2 sum and the four-stream gate.
+pub const LocalGate = struct {
+    const cuda = @import("cuda");
+    module: cuda.Module,
+    function: cuda.Function,
+    digest: u64,
+
+    pub fn load(d: *const cuda.Driver, image: []const u8) !LocalGate {
+        var module = try cuda.Module.load(d, image);
+        errdefer module.unload();
+        return .{
+            .module = module,
+            .function = try module.function("dsv41_engram_pf"),
+            .digest = std.hash.Wyhash.hash(0, image),
+        };
+    }
+
+    const enabled_bit = @as(u64, 1) << 63;
+    const failed = std.math.maxInt(u64);
+
+    /// Off is the original word, even if the old half-row experiment is active.
+    /// On binds the same window and experiment setting to the loaded image bytes.
+    pub fn agreement(base: u64, result: anyerror!?LocalGate) u64 {
+        const image = (result catch return failed) orelse return base;
+        return enabled_bit | (std.hash.Wyhash.hash(image.digest, std.mem.asBytes(&base)) & (enabled_bit - 2));
+    }
+
+    pub fn checkAgreement(mine: u64, peer: u64) !void {
+        if (mine == failed or peer == failed) return error.EngramLocalLoadFailed;
+        if (mine != peer and (mine | peer) & enabled_bit != 0) return error.EngramLocalMismatch;
+    }
+
+    pub fn run(f: ?cuda.Function, s: cuda.Stream, g0: u64, g1: u64, h: u64, qk: u64, out: u64, eps: f32, rows: usize, hidden: usize, hc: usize) !bool {
+        const function = f orelse return false;
+        if (hidden != 5120 or hc != 4 or rows < 128 or rows > 2048 or (g0 | g1 | h | qk | out) & 15 != 0) return false;
+        var args: cuda.Args = .{};
+        inline for (.{ g0, g1, h, qk, out, eps }) |arg| args.add(arg);
+        try cuda.launch.launch(function, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 512 } }, s, &args);
+        return true;
+    }
+};
+
+test "local gate agrees on the image and the existing prompt settings before serving" {
+    const a: LocalGate = .{ .module = undefined, .function = undefined, .digest = 23 };
+    const b: LocalGate = .{ .module = undefined, .function = undefined, .digest = 24 };
+    const base = PrefillHalf.agreement(2048, false);
+    const on = LocalGate.agreement(base, a);
+    try std.testing.expectEqual(base, LocalGate.agreement(base, null));
+    try LocalGate.checkAgreement(on, on);
+    for ([_]u64{ base, LocalGate.agreement(base, b), LocalGate.agreement(base / 2, a), LocalGate.agreement(PrefillHalf.agreement(2048, true), a) }) |other| {
+        try std.testing.expectError(error.EngramLocalMismatch, LocalGate.checkAgreement(on, other));
+        try std.testing.expectError(error.EngramLocalMismatch, LocalGate.checkAgreement(other, on));
+    }
+    const bad = LocalGate.agreement(base, error.FileNotFound);
+    try std.testing.expectError(error.EngramLocalLoadFailed, LocalGate.checkAgreement(on, bad));
+    try std.testing.expectError(error.EngramLocalLoadFailed, LocalGate.checkAgreement(bad, bad));
+}
+
 /// Miller-Rabin with the bases ops._is_prime uses (deterministic far past the bucket sizes).
 pub fn isPrime(n: u64) bool {
     if (n < 2) return false;

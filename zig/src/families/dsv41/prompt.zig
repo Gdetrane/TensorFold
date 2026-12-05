@@ -1901,6 +1901,7 @@ fn routeSpans(e: *const Engine, ch: *Chunk, lay: weights.Layer, shared_id: usize
 /// each Engram layer's, its tables and readers, and host buffers for a chunk's rows (model.py's Engram).
 pub const EngramHost = struct {
     unique_reads: bool = false,
+    local_gate: ?cuda.Function = null,
     pf_opt: bool = false, // enabled only after Model.agree on both TP2 ranks
     hasher: engram.Hasher,
     tables: *const engram_io.Tables,
@@ -2160,6 +2161,7 @@ pub fn engramApply(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, seq
         engram.PrefillHalf.plan(n, e.comm.rank, en, c.hc * c.hidden, ch.ek, ch.ekg)
     else
         null;
+    var gated = false;
     if (half) |p| {
         try e.comm.exchange(p.send, p.partial_count, ch.ekg, p.partial_count, .f32, p.peer, e.s);
         if (prof) eh.p_x += lap(e, eh, &tq);
@@ -2171,10 +2173,13 @@ pub fn engramApply(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, seq
         if (e.two) |two| try two.quarters(e, ch.ek, ch.ekg, n, two.ew, 4) else try e.comm.allGather(ch.ek, ch.ekg, n * ew.n, .f32, e.s);
         if (prof) eh.p_x += lap(e, eh, &tq);
         if (e.world != 2) return notPorted(@src()); // Comm.sum of more ranks: acc += g[r]
-        try e.ops.add2Bf16(e.s, ch.ekg, ch.ekg + n * en * 4, ch.kv, n * en);
+        const g1 = ch.ekg + n * en * 4;
+        if (e.two == null and !eh.pf_opt and en == 5 * c.hidden)
+            gated = try engram.LocalGate.run(eh.local_gate, e.s, ch.ekg, g1, ch.h, lay.engram_qk, ch.h_alt, c.eps, n, c.hidden, c.hc);
+        if (!gated) try e.ops.add2Bf16(e.s, ch.ekg, g1, ch.kv, n * en);
     }
     const offset = if (half) |p| p.stream_offset else 0;
-    try tri_basic.engramGate(e.t, ch.h + offset, ch.kv, lay.engram_qk, ch.h_alt + offset, c.eps, if (half) |p| p.rows else n, c.hidden);
+    if (!gated) try tri_basic.engramGate(e.t, ch.h + offset, ch.kv, lay.engram_qk, ch.h_alt + offset, c.eps, if (half) |p| p.rows else n, c.hidden);
     if (half) |p| {
         if (prof) eh.p_gate += lap(e, eh, &tq);
         try e.comm.allGatherInPlace(ch.h_alt, p.stream_bytes, e.s);

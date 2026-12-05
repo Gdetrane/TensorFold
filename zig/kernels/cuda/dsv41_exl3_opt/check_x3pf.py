@@ -1,6 +1,7 @@
 """Build the standalone RTX comparison with the served EXL3 CUDA sources.
 
 uv run --no-project -p 3.12 check_x3pf.py FORK/src/tensorfold/cuda/exl3 OUT_DIR [V1.fatbin V2.fatbin]
+Append --prompt-moe IMAGE [X3PF_IMAGE] for the independent rotation and gate/up ablations.
 """
 import subprocess
 import sys
@@ -8,7 +9,10 @@ from pathlib import Path
 
 
 def main(reference, output, *images):
-    if len(images) not in (0, 2):
+    if images[:1] == ("--prompt-moe",):
+        if len(images) not in (2, 3):
+            raise ValueError("--prompt-moe requires IMAGE and optionally a reference X3PF_IMAGE")
+    elif len(images) not in (0, 2):
         raise ValueError("pass both v1 and v2 fatbins for paired timing")
     here = Path(__file__).resolve().parent
     output = Path(output).resolve()

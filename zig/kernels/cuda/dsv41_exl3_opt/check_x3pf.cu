@@ -45,14 +45,20 @@ template <typename T> void compare(const Buffer<T> &b, const std::vector<T> &ref
 
 struct Image {
     const void *gu = (const void *)dsv41_x3pf_gu, *down = (const void *)dsv41_x3pf_down;
+    const void *rot7 = nullptr, *gu_act = nullptr;
 };
 
-template <typename... Ts> static void launch(const void *kernel, dim3 grid, Ts... args) {
+template <typename... Ts> static void launchBlock(const void *kernel, dim3 grid, int threads, Ts... args) {
     void *params[] = {&args...};
-    CUDA(cudaLaunchKernel(kernel, grid, 128, params, 0, nullptr));
+    CUDA(cudaLaunchKernel(kernel, grid, threads, params, 0, nullptr));
 }
 
-static void check(const std::vector<Image> &images, int rows, int width, bool mixed, bool all_bits = false) {
+template <typename... Ts> static void launch(const void *kernel, dim3 grid, Ts... args) {
+    launchBlock(kernel, grid, 128, args...);
+}
+
+static void check(const std::vector<Image> &images, int rows, int width, bool mixed, bool all_bits = false,
+                  bool encoder = false) {
     constexpr int d = 5120, e = 385, slots = 7;
     const int p = rows * slots, maxu = std::min(p, e), maxm = (rows + 31) / 32 * 32;
     const int ng = (p + maxu * 63) / 64, nd = (p + maxu * 31) / 32;
@@ -60,8 +66,14 @@ static void check(const std::vector<Image> &images, int rows, int width, bool mi
     Buffer<int> picks(p), ids(maxu), count(1), counts(e), members(maxu * maxm), work_g(2 * ng), work_d(2 * nd);
     std::vector<int> pk(p);
     for (int r = 0; r < rows; ++r) {
-        for (int s = 0; s < 6; ++s)
-            pk[r * slots + s] = (r * 13 + s * 37) % (e - 1);
+        auto first = pk.begin() + r * slots;
+        for (int s = 0; s < 6; ++s) {
+            int id = (r * 13 + s * 37) % (e - 1);
+            if (encoder) {
+                do { id = rng() % (e - 1); } while (std::find(first, first + s, id) != first + s);
+            }
+            first[s] = id;
+        }
         pk[r * slots + 6] = e - 1;
     }
     picks.set(pk);
@@ -84,11 +96,22 @@ static void check(const std::vector<Image> &images, int rows, int width, bool mi
     }
     Buffer<half> xg(size_t(p) * d), xu(xg.n), xd(size_t(p) * width);
     // Representative trellises are shared among expert IDs to fit the workstation GPU.
-    // Each projection has independent data and width tables; the shared slot is always K2=8.
-    const std::vector<int> widths = all_bits ? std::vector<int>{2, 3, 8, 4, 5, 6, 7, 9, 10, 11, 12}
-                                             : std::vector<int>{4, 6, 8, 10, 12};
-    const size_t stride = size_t(d) * width * 12 / 64;
-    Buffer<uint32_t> words(3 * widths.size() * stride);
+    // The encoder fixture uses 64 distinct routed trellises at the checkpoint's
+    // K2=6 and a separate K2=10 shared trellis. All three projections are independent.
+    std::vector<int> widths = all_bits ? std::vector<int>{2, 3, 8, 4, 5, 6, 7, 9, 10, 11, 12}
+                                       : std::vector<int>{4, 6, 8, 10, 12};
+    int shared_table = 2;
+    if (encoder) {
+        shared_table = 64;
+        widths.assign(shared_table, 6);
+        widths.push_back(10);
+    }
+    std::vector<size_t> offsets(1, 0);
+    for (int k2 : widths) {
+        const int stride_bits = encoder ? k2 : 12;
+        offsets.push_back(offsets.back() + size_t(d) * width * stride_bits / 64);
+    }
+    Buffer<uint32_t> words(3 * offsets.back());
     std::vector<uint32_t> hw(words.n);
     for (auto &v : hw)
         v = rng();
@@ -99,40 +122,61 @@ static void check(const std::vector<Image> &images, int rows, int width, bool mi
     std::vector<int> hb(3 * e);
     for (int m = 0; m < 3; ++m)
         for (int id = 0; id < e; ++id) {
-            int table = id == e - 1 ? 2 : mixed ? (id + m) % widths.size() : 0;
-            ht[m * e + id] = reinterpret_cast<int64_t>(words.ptr + (m * widths.size() + table) * stride);
+            int table = encoder ? id % shared_table : mixed ? (id + m) % widths.size() : 0;
+            if (id == e - 1) table = shared_table;
+            ht[m * e + id] = reinterpret_cast<int64_t>(words.ptr + m * offsets.back() + offsets[table]);
             hb[m * e + id] = widths[table];
         }
     tables.set(ht);
     bits.set(hb);
-    const int hi = mixed ? 16 : 10; // exl3_experts.range
+    const int hi = mixed && !encoder ? 16 : 10; // exl3_experts.range
     std::vector<float> gate_ref, down_ref, output_ref;
-    std::vector<half> rotated_ref;
+    std::vector<half> rotated_ref, xg_ref, xu_ref;
     auto forward = [&](const Image *candidate, bool inspect) {
         group_count_kernel<<<e, 256>>>(picks.ptr, counts.ptr, p);
         group_place_kernel<<<e, 256>>>(picks.ptr, counts.ptr, ids.ptr, count.ptr, members.ptr, p, slots, e, maxm);
         work_list_kernel<<<1, 1024>>>(counts.ptr, ids.ptr, count.ptr, maxu, work_g.ptr, 64, ng, work_d.ptr, 32, nd,
                                       -1);
-        rot_in_kernel<<<dim3(p, d / 128, 2), 32>>>(x.ptr, d, picks.ptr, suh_g.ptr, suh_u.ptr, xg.ptr, xu.ptr, d,
-                                                   slots, e);
+        if (candidate && candidate->rot7) {
+            launchBlock(candidate->rot7, dim3(d / 1024, rows), 256, x.ptr, d, picks.ptr, suh_g.ptr, suh_u.ptr,
+                        xg.ptr, xu.ptr, d);
+        } else {
+            rot_in_kernel<<<dim3(p, d / 128, 2), 32>>>(x.ptr, d, picks.ptr, suh_g.ptr, suh_u.ptr, xg.ptr, xu.ptr,
+                                                       d, slots, e);
+        }
+        if (inspect && rows == 65) {
+            if (!candidate) {
+                xg_ref = read(xg, xg.n);
+                xu_ref = read(xu, xu.n);
+            } else {
+                compare(xg, xg_ref, "rotated gate input");
+                compare(xu, xu_ref, "rotated up input");
+            }
+        }
 #define GU_ARGS                                                                                                   \
     xg.ptr, xu.ptr, tables.ptr, tables.ptr + e, bits.ptr, bits.ptr + e, ids.ptr, count.ptr, members.ptr, z.ptr,   \
         d, width, p, 4, 4, maxm, slots, ng, work_g.ptr
-        if (candidate)
+        const bool fused = candidate && candidate->gu_act;
+        if (fused) {
+            launchBlock(candidate->gu_act, dim3(width / 128, nd), 256, xg.ptr, xu.ptr, tables.ptr, tables.ptr + e,
+                        bits.ptr, bits.ptr + e, ids.ptr, count.ptr, members.ptr, work_d.ptr, maxm, width,
+                        svh_g.ptr, svh_u.ptr, suh_d.ptr, xd.ptr, 10.f);
+        } else if (candidate && candidate->gu)
             launch(candidate->gu, dim3(2, width / 64, ng * 2), GU_ARGS);
         else if (hi == 10)
             served::grouped_mma_kernel<2, 2, 10, true, 4><<<dim3(1, width / 64, ng * 2), 256>>>(GU_ARGS);
         else
             served::grouped_mma_kernel<2, 2, 16, true, 4><<<dim3(1, width / 64, ng * 2), 256>>>(GU_ARGS);
 #undef GU_ARGS
-        if (inspect) {
+        if (!fused && inspect) {
             if (candidate)
                 compare(z, gate_ref, "gate/up");
             else
                 gate_ref = read(z, size_t(2) * p * width);
         }
-        gateup_epilogue_kernel<<<dim3(p, width / 128), 32>>>(z.ptr, picks.ptr, svh_g.ptr, svh_u.ptr, suh_d.ptr,
-                                                             xd.ptr, p, width, 1, e, 10.f, 1);
+        if (!fused)
+            gateup_epilogue_kernel<<<dim3(p, width / 128), 32>>>(z.ptr, picks.ptr, svh_g.ptr, svh_u.ptr, suh_d.ptr,
+                                                                 xd.ptr, p, width, 1, e, 10.f, 1);
         if (inspect) {
             if (candidate)
                 compare(xd, rotated_ref, "xd");
@@ -142,7 +186,7 @@ static void check(const std::vector<Image> &images, int rows, int width, bool mi
 #define DOWN_ARGS                                                                                                 \
     xd.ptr, xd.ptr, tables.ptr + 2 * e, tables.ptr + 2 * e, bits.ptr + 2 * e, bits.ptr + 2 * e, ids.ptr,          \
         count.ptr, members.ptr, z.ptr, width, d, p, 1, maxm, slots, nd, work_d.ptr
-        if (candidate)
+        if (candidate && candidate->down)
             launch(candidate->down, dim3(1, d / 64, nd), DOWN_ARGS);
         else if (width == 2304) {
             // The unsharded down has 36 K tiles per chain. The served Python path
@@ -180,6 +224,10 @@ static void check(const std::vector<Image> &images, int rows, int width, bool mi
         }
     }
     for (const Image &image : images) {
+        if (image.rot7) {
+            CUDA(cudaMemset(xg.ptr, 0xff, xg.n * sizeof(half)));
+            CUDA(cudaMemset(xu.ptr, 0xff, xu.n * sizeof(half)));
+        }
         CUDA(cudaMemset(z.ptr, 0xff, z.n * sizeof(float)));
         CUDA(cudaMemset(xd.ptr, 0xff, xd.n * sizeof(half)));
         CUDA(cudaMemset(out.ptr, 0xff, out.n * sizeof(float)));
@@ -190,23 +238,34 @@ static void check(const std::vector<Image> &images, int rows, int width, bool mi
     CUDA(cudaEventCreate(&start));
     CUDA(cudaEventCreate(&stop));
     const int variants = 1 + images.size();
+    const bool ablation = images.size() == 3 && images[0].rot7;
+    const Image unchanged{images[0].gu, images[0].down};
     std::vector<std::vector<float>> ts(variants);
     for (int pair = 0; pair < 5; ++pair)
         for (int j = 0; j < variants; ++j) {
             int v = (pair + j) % variants;
             CUDA(cudaEventRecord(start));
-            forward(v ? &images[v - 1] : nullptr, false);
+            forward(v ? &images[v - 1] : ablation ? &unchanged : nullptr, false);
             CUDA(cudaEventRecord(stop));
             CUDA(cudaEventSynchronize(stop));
             float ms;
             CUDA(cudaEventElapsedTime(&ms, start, stop));
             ts[v].push_back(ms);
         }
+    if (ablation) {
+        for (int v = 0; v < variants; ++v) {
+            printf("R=%d I=%d variant=%d paired_ms=", rows, width, v);
+            for (float sample : ts[v]) printf(" %.3f", sample);
+            puts("");
+        }
+    }
     for (auto &t : ts)
         std::sort(t.begin(), t.end());
-    printf("R=%d I=%d %s outputs=%zu bit_mismatches=0 max_abs=0 cosine=1 feature_argmax=%d/%d baseline_ms=%.3f "
-           "x3pf_ms=%.3f",
-           rows, width, all_bits ? "K2=2..12" : mixed ? "K2=4/6/8/10/12" : "K2=4/8", out.n, rows, rows, ts[0][2], ts[1][2]);
+    printf("R=%d I=%d %s outputs=%zu bit_mismatches=0 max_abs=0 cosine=1 feature_argmax=%d/%d baseline_ms=%.3f",
+           rows, width, encoder ? "K2=6/shared10" : all_bits ? "K2=2..12" : mixed ? "K2=4/6/8/10/12" : "K2=4/8",
+           out.n, rows, rows, ts[0][2]);
+    if (images.size() == 3) printf(" rot7_ms=%.3f gu_act_ms=%.3f both_ms=%.3f", ts[1][2], ts[2][2], ts[3][2]);
+    else printf(" x3pf_ms=%.3f", ts[1][2]);
     if (images.size() == 2) printf(" v2_ms=%.3f speedup=%.3f", ts[2][2], ts[1][2] / ts[2][2]);
     puts("");
     fflush(stdout);
@@ -215,9 +274,36 @@ static void check(const std::vector<Image> &images, int rows, int width, bool mi
 }
 
 int main(int argc, char **argv) {
-    if (argc != 1 && argc != 3) { fprintf(stderr, "usage: check_x3pf [V1.fatbin V2.fatbin]\n"); return 2; }
+    if (argc != 1 && argc != 3 && !(argc == 4 && !strcmp(argv[1], "--prompt-moe"))) {
+        fprintf(stderr, "usage: check_x3pf [V1.fatbin V2.fatbin | --prompt-moe IMAGE [X3PF_IMAGE]]\n");
+        return 2;
+    }
     std::vector<Image> images;
     std::vector<cudaLibrary_t> libs;
+    if (argc >= 3 && !strcmp(argv[1], "--prompt-moe")) {
+        cudaLibrary_t lib;
+        cudaKernel_t rot7, gu_act;
+        CUDA(cudaLibraryLoadFromFile(&lib, argv[2], nullptr, nullptr, 0, nullptr, nullptr, 0));
+        CUDA(cudaLibraryGetKernel(&rot7, lib, "dsv41_prompt_rot7"));
+        CUDA(cudaLibraryGetKernel(&gu_act, lib, "dsv41_prompt_gu_act"));
+        cudaLibrary_t base{};
+        cudaKernel_t gu{}, down{};
+        if (argc == 4) {
+            CUDA(cudaLibraryLoadFromFile(&base, argv[3], nullptr, nullptr, 0, nullptr, nullptr, 0));
+            CUDA(cudaLibraryGetKernel(&gu, base, "dsv41_x3pf_gu"));
+            CUDA(cudaLibraryGetKernel(&down, base, "dsv41_x3pf_down"));
+        }
+        images = {{gu, down, rot7, nullptr}, {gu, down, nullptr, gu_act}, {gu, down, rot7, gu_act}};
+        check(images, 65, 1152, true, true);
+        check(images, 512, 1152, false);
+        check(images, 512, 1152, true);
+        check(images, 2048, 1152, true, true);
+        check(images, 2048, 1152, true, false, true);
+        check(images, 2048, 2304, true);
+        if (base) CUDA(cudaLibraryUnload(base));
+        CUDA(cudaLibraryUnload(lib));
+        return 0;
+    }
     for (int i = 1; i < argc; ++i) {
         cudaLibrary_t lib;
         cudaKernel_t gu, down;

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# check_sm75.sh /path/to/served/src/tensorfold/cuda/exl3 [output-directory]
+# check_sm75.sh /path/to/served/src/tensorfold/cuda/exl3 [output-directory] [v4]
 set -eu
 src=$(realpath "$(dirname "$0")")
 ref=${1:?pass the directory containing the served linear_grouped.cu}
@@ -33,6 +33,14 @@ for k in (2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16):
 (out / 'ref.cu').write_text(code)
 PY
 nvcc -O3 -std=c++17 -arch=sm_75 --fatbin "$out/ref/ref.cu" -o "$out/ref.fatbin"
-nvcc -O3 -std=c++17 -arch=sm_75 --fatbin "$src/dense3.cu" -o "$out/sm75.fatbin"
+case ${3:-v3} in
+    v3) unit=dense3 ;;
+    v4) unit=dense3_v4 ;;
+    *) echo "expected v3 or v4" >&2; exit 2 ;;
+esac
+nvcc -O3 -std=c++17 -arch=sm_75 --fatbin "$src/$unit.cu" -o "$out/sm75.fatbin"
 nvcc -O2 -std=c++17 "$src/bench.cpp" -lcuda -o "$out/bench"
 "$out/bench" "$out/ref.fatbin" "$out/sm75.fatbin" > "$out/sm75.csv"
+if [[ ${3:-v3} == v4 ]]; then
+    "$out/bench" "$out/ref.fatbin" "$out/sm75.fatbin" v4 > "$out/paired.csv"
+fi

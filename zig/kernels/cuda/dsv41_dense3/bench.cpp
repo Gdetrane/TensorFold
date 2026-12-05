@@ -3,6 +3,7 @@
 #include <cuda.h>
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -23,14 +24,14 @@ static void check(CUresult rc, const char* call) {
 struct Buffer {
     CUdeviceptr ptr;
     size_t size;
-    explicit Buffer(size_t n) : size(n) { CU(cuMemAlloc(&ptr, n)); }
-    ~Buffer() { cuMemFree(ptr); }
+    explicit Buffer(size_t n) : ptr(0), size(n) { if (n) CU(cuMemAlloc(&ptr, n)); }
+    ~Buffer() { if (ptr) cuMemFree(ptr); }
     Buffer(const Buffer&) = delete;
     template<class T> T* as() const { return reinterpret_cast<T*>(ptr); }
     void put(const void* src) const { CU(cuMemcpyHtoD(ptr, src, size)); }
     std::vector<uint8_t> read(size_t n) const {
         std::vector<uint8_t> result(n);
-        CU(cuMemcpyDtoH(result.data(), ptr, n));
+        if (n) CU(cuMemcpyDtoH(result.data(), ptr, n));
         return result;
     }
     void fill(uint8_t v) const { CU(cuMemsetD8(ptr, v, size)); }
@@ -55,14 +56,120 @@ static const Shape shapes[] = {
     {"wo_a",4096,1024,8,4,1}, {"wo_b",4096,5120,8,4,2}, {"head",5120,64640,1,8,2},
 };
 
-static void run(CUmodule ref, CUmodule candidate, Shape s, int k2, std::mt19937& rng, bool edges = false) {
+// Two graph replays per window, with poisoned destinations and persistent split counters.
+// Timings alternate the kernels over the same ring of distinct packed weight addresses.
+static void window(CUmodule candidate, CUfunction oracle, const Shape& s, int k2, GArgs& a,
+                   const Buffer& strips, const Buffer& packed, const Buffer& ring, const Buffer& y, const Buffer& rx,
+                   const Buffer& z, const Buffer& counters, std::vector<uint8_t>& first_row,
+                   std::vector<uint8_t>& first_rot, bool time) {
+    auto& l = a.l[0];
+    const int m = a.M, bands = (m + 7) / 8;
+    const auto suffix = std::to_string(k2) + "_" + std::to_string(s.wk);
+    const CUfunction old = symbol(candidate,(m > 16 ? "lanes2_" : "lanes_") + suffix);
+    const CUfunction next = symbol(candidate,"small" + std::to_string(bands) + "_" + suffix);
+    CUstream stream;
+    CU(cuStreamCreate(&stream,CU_STREAM_DEFAULT));
+    void* args[] = {&a};
+    unsigned blocks = 0;
+    for (int i = 0; i < a.n; ++i) blocks += a.l[i].N / 128 * a.l[i].SK;
+    auto launch = [&](CUfunction f) {
+        const bool folded = f == next && s.wk == 8 && bands == 3;
+        const int wk = folded ? 4 : s.wk;
+        const int smem = (wk * std::min(m,8) + (folded ? m : 0)) * 512;
+        CU(cuLaunchKernel(f,blocks,1,1,wk*32,1,1,smem,stream,args,nullptr));
+    };
+    auto poison = [&]() { y.fill(0xff); rx.fill(0xff); z.fill(0xff); };
+    const size_t row_bytes = l.ldy * (s.dtype == 2 ? 4 : 2);
+    const size_t rot_bytes = l.rsuh ? l.ldr * 2 : 0;
+    poison();
+    auto set_words = [&](CUdeviceptr words) {
+        auto p = reinterpret_cast<const uint32_t*>(words);
+        for (int i = 0; i < a.n; ++i) {
+            a.l[i].T = p;
+            p += size_t(a.l[i].K) * a.l[i].N * k2 / 64;
+        }
+    };
+    set_words(strips.ptr);
+    launch(oracle);
+    CU(cuStreamSynchronize(stream));
+    auto gold = y.read(m * row_bytes);
+    auto gold_rot = rx.read(rot_bytes * m);
+    if (std::all_of(gold.begin(),gold.end(),[](uint8_t v){return v == 0xff;})) std::abort();
+    set_words(packed.ptr);
+    CUgraph graph;
+    CUgraphExec exec;
+    CU(cuStreamBeginCapture(stream,CU_STREAM_CAPTURE_MODE_GLOBAL));
+    launch(next);
+    CU(cuStreamEndCapture(stream,&graph));
+    CU(cuGraphInstantiate(&exec,graph,0));
+    for (int rep = 0; rep < 2; ++rep) {
+        poison();
+        CU(cuGraphLaunch(exec,stream));
+        CU(cuStreamSynchronize(stream));
+        const auto out = y.read(m * row_bytes);
+        compare(gold,out,"V4 graph projection");
+        compare(gold_rot,rx.read(m * rot_bytes),"V4 graph folded rotation");
+        compare(std::vector<uint8_t>(counters.size,0),counters.read(counters.size),"V4 counters");
+        if (m == 6) {
+            first_row.assign(out.begin(),out.begin() + row_bytes);
+            first_rot = rx.read(rot_bytes);
+        } else if (m == 24) {
+            compare(first_row,y.read(row_bytes),"V4 R6 vs R24 first row");
+            compare(first_rot,rx.read(rot_bytes),"V4 R6 vs R24 folded first row");
+        }
+    }
+    CU(cuGraphExecDestroy(exec)); CU(cuGraphDestroy(graph));
+    if (time) {
+        static bool warmed = false;
+        if (!warmed) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(350);
+            do {
+                for (int j = 0; j < 20; ++j) launch(old);
+                CU(cuStreamSynchronize(stream));
+            } while (std::chrono::steady_clock::now() < deadline);
+            warmed = true;
+        }
+        CUevent begin, end;
+        CU(cuEventCreate(&begin,0)); CU(cuEventCreate(&end,0));
+        std::array<std::array<float,9>,2> samples;
+        const int copies = int(ring.size / packed.size);
+        for (int rep = -2; rep < 9; ++rep) for (int i = 0; i < 2; ++i) {
+            const unsigned arm = unsigned(rep + i) & 1;
+            CU(cuEventRecord(begin,stream));
+            for (int j = 0; j < copies; ++j) {
+                set_words(ring.ptr + size_t(j) * packed.size);
+                launch(arm ? next : old);
+            }
+            CU(cuEventRecord(end,stream)); CU(cuEventSynchronize(end));
+            if (rep >= 0) {
+                float ms;
+                CU(cuEventElapsedTime(&ms,begin,end));
+                samples[arm][rep] = ms / copies;
+            }
+        }
+        for (auto& arm : samples) std::sort(arm.begin(),arm.end());
+        const float base = samples[0][4], v4 = samples[1][4];
+        std::printf("%s,%d,%d,%d,%d,%.6f,%.6f,%.3f,%.3f\n",s.name,s.k,s.n,k2,m,base,v4,
+                    packed.size/(1e6*base),packed.size/(1e6*v4));
+        std::fflush(stdout);
+        CU(cuEventDestroy(begin)); CU(cuEventDestroy(end));
+    }
+    CU(cuStreamDestroy(stream));
+}
+
+static void run(CUmodule ref, CUmodule candidate, Shape s, int k2, std::mt19937& rng, bool edges = false, bool v4 = false, bool timing = true) {
     constexpr int max_m = 128;
     const bool lanes_ok = k2 == 4 || k2 == 6 || k2 == 8 || k2 == 10 || k2 == 12 || k2 == 16;
-    const bool rope = !std::strcmp(s.name, "wq_b"), rot = !std::strcmp(s.name, "wo_a");
-    const int ld = s.n + 8, ldr = s.n + 256, element = s.dtype == 2 ? 4 : 2, nb = s.n / 128;
+    const bool qkv = !std::strcmp(s.name,"q_a_kv");
+    const int groups = qkv ? 2 : !std::strcmp(s.name,"wo_a_x4") ? 4 : 1;
+    const int columns = qkv ? s.n + 512 : groups * s.n;
+    const int reserved = v4 ? 24 : max_m;
+    if (v4 && !std::strcmp(s.name,"wq_a")) s.dtype = 1;
+    const bool rope = !std::strcmp(s.name, "wq_b"), rot = !std::strcmp(s.name, "wo_a") || groups == 4;
+    const int ld = columns + 8, ldr = columns + 256, element = s.dtype == 2 ? 4 : 2, nb = s.n / 128;
     const std::string suffix = std::to_string(k2) + "_" + std::to_string(s.wk);
-    Buffer strips(size_t(s.n)*s.k*k2/16), lanes(strips.size), x(max_m*s.k*2), sv(s.n*2);
-    Buffer y(max_m*ld*element), rx(max_m*ldr*2), rs(ldr*2), z(size_t(s.sk)*max_m*s.n*4), counters(8*nb*4);
+    Buffer strips(size_t(columns)*s.k*k2/16), lanes(strips.size), x(groups*reserved*s.k*2), sv(groups*s.n*2);
+    Buffer y(reserved*ld*element), rx(reserved*ldr*2), rs(ldr*2), z(size_t(groups)*s.sk*reserved*s.n*4), counters(groups*8*nb*4);
     Buffer pos(max_m*8), cs(max_m*32*4), sn(cs.size);
     {
         std::vector<uint32_t> words(strips.size/4);
@@ -108,12 +215,23 @@ static void run(CUmodule ref, CUmodule candidate, Shape s, int k2, std::mt19937&
         }
     }
 
+    // Visit more than the GB10 24 MiB L2 in *each arm* before revisiting an
+    // address. Equal copies make the timed loads independent of weight content.
+    const size_t copies = v4 && timing ? std::max<size_t>(5, (32u << 20) / lanes.size + 2) : 0;
+    Buffer ring(copies * lanes.size);
+    for (size_t i = 0; i < copies; ++i) CU(cuMemcpyDtoD(ring.ptr + i * lanes.size, lanes.ptr, lanes.size));
     const std::array<CUfunction,4> funcs = {symbol(ref,"ref_"+suffix), lanes_ok ? symbol(candidate,"lanes_"+suffix) : nullptr,
                                             lanes_ok ? symbol(candidate,"lanes2_"+suffix) : nullptr, symbol(candidate,"strips2_"+suffix)};
     CUevent start, stop;
     CU(cuEventCreate(&start,0)); CU(cuEventCreate(&stop,0));
     const std::vector<int> rows = edges ? std::vector<int>{17,32,33,128} : std::vector<int>{1,4,6,16,20,24};
-    for (int m : rows) {
+    std::vector<uint8_t> first_row, first_rot;
+    std::vector<int> windows = {1,2,4,6,8,12,16,24};
+    if (v4 && !timing) {
+        windows.clear();
+        for (int m = 1; m <= 24; ++m) windows.push_back(m);
+    }
+    for (int m : v4 ? windows : rows) {
         const bool two = m > 16 && m <= 32;
         if (!lanes_ok && !two) continue;
         GArgs a{};
@@ -128,6 +246,23 @@ static void run(CUmodule ref, CUmodule candidate, Shape s, int k2, std::mt19937&
         }
         if (rot) {
             l.rsuh = rs.as<half>(); l.rxh = rx.as<half>(); l.ldr = ldr; l.roff = 128;
+        }
+        if (v4) {
+            a.n = groups;
+            for (int g = 1; g < groups; ++g) {
+                auto& view = a.l[g];
+                view = l;
+                view.first = g * nb * s.sk;
+                if (qkv) view.N = 512;
+                view.xh += g * reserved * s.k;
+                view.svh += g * s.n;
+                view.y = y.as<uint8_t>() + g * s.n * element;
+                view.roff += g * s.n;
+                view.Z += size_t(g) * s.sk * m * s.n;
+                view.counters += g * 8 * nb;
+            }
+            window(candidate,funcs[0],s,k2,a,strips,lanes,ring,y,rx,z,counters,first_row,first_rot,timing);
+            continue;
         }
         void* args[] = {&a};
         auto launch = [&](int arm) {
@@ -183,17 +318,31 @@ static void run(CUmodule ref, CUmodule candidate, Shape s, int k2, std::mt19937&
 }
 
 int main(int argc, char** argv) {
-    if (argc != 3) return 2;
+    if (argc < 3 || argc > 4) return 2;
+    const std::string mode = argc == 4 ? argv[3] : "legacy";
+    if (mode != "legacy" && mode != "v4" && mode != "verify") return 2;
     CU(cuInit(0));
     CUdevice dev; CUcontext ctx;
     CU(cuDeviceGet(&dev,0)); CU(cuDevicePrimaryCtxRetain(&ctx,dev)); CU(cuCtxSetCurrent(ctx));
     CUmodule ref, candidate;
     CU(cuModuleLoad(&ref,argv[1])); CU(cuModuleLoad(&candidate,argv[2]));
     std::mt19937 rng(31241);
-    std::puts("shape,K,N,K2,M,values,ref_ms,lanes_ms,lanes2_ms,strips2_ms");
-    for (auto s : shapes) for (int k2 : {4,6,8,10,12,16}) run(ref,candidate,s,k2,rng);
-    for (int wk : {4,8}) for (int k2 : {2,3,4,5,6,7,8,10,12,14,16})
-        run(ref,candidate,{"edge",1024,256,2,wk,2},k2,rng,true);
-    std::fprintf(stderr,"216 benchmark cells passed; boundary cases passed at 17/32/33/128 rows and both warp counts.\n");
+    if (mode != "legacy") {
+        std::puts("shape,K,N,K2,M,r24_ms,v4_ms,r24_weight_GBs,v4_weight_GBs");
+        for (auto s : shapes) if (std::strcmp(s.name,"head"))
+            for (int k2 : {10,12,16}) run(ref,candidate,s,k2,rng,false,true,mode == "v4");
+        for (int k2 : {10,12,16})
+            run(ref,candidate,{"wo_a_x4",4096,1024,8,4,1},k2,rng,false,true,mode == "v4");
+        for (int k2 : {10,12,16})
+            run(ref,candidate,{"q_a_kv",5120,1280,8,4,1},k2,rng,false,true,mode == "v4");
+        const int windows = 7 * 3 * (mode == "v4" ? 8 : 24);
+        std::fprintf(stderr,"%d windows, %d graph replays, 21 R6/R24 row comparisons passed.\n",windows,2*windows);
+    } else {
+        std::puts("shape,K,N,K2,M,values,ref_ms,lanes_ms,lanes2_ms,strips2_ms");
+        for (auto s : shapes) for (int k2 : {4,6,8,10,12,16}) run(ref,candidate,s,k2,rng);
+        for (int wk : {4,8}) for (int k2 : {2,3,4,5,6,7,8,10,12,14,16})
+            run(ref,candidate,{"edge",1024,256,2,wk,2},k2,rng,true);
+        std::fprintf(stderr,"216 benchmark cells passed; boundary cases passed at 17/32/33/128 rows and both warp counts.\n");
+    }
     CU(cuModuleUnload(ref)); CU(cuModuleUnload(candidate)); CU(cuDevicePrimaryCtxRelease(dev));
 }

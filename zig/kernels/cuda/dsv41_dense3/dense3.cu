@@ -28,14 +28,14 @@ __device__ __forceinline__ void pack(uint32_t* words) {
 }
 
 // Keep the served split-K indexing, rounding, both folded outputs and discard behavior.
-template<int WK, bool Cluster>
-__device__ __forceinline__ void reduce(const GArgs& args, const GLayer& L, const float (&acc)[8][2][4],
+template<int WK, bool Cluster, int Bands = 0, bool Single = false, bool Fold = false, class Acc>
+__device__ __forceinline__ void reduce(const GArgs& args, const GLayer& L, const Acc& acc,
                                        int pass, int nb, int split, float* part) {
     extern __shared__ __align__(16) float red[];
     __shared__ int last;
     const int M = args.M, RH = min(M, 8), m0 = 16 * pass, R = min(16, M-m0);
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, t = lane & 3, g = lane >> 2;
-    const int N = L.N, NB = N / 128, col0 = 128 * nb, SK = L.SK, y_dtype = L.y_dtype;
+    const int N = L.N, NB = N / 128, col0 = 128 * nb, SK = Single ? 1 : L.SK, y_dtype = L.y_dtype;
     const long long ldy = L.ldy;
     const half *svh = L.svh, *bias = L.bias;
     void* y = L.y;
@@ -45,7 +45,20 @@ __device__ __forceinline__ void reduce(const GArgs& args, const GLayer& L, const
     for (int rlo = 0; rlo < R; rlo += 8) {
         const int rn = min(R - rlo, 8);
         __syncthreads();                         // red is reused by every half and pass
-        if (g < RH) {
+        if constexpr (Bands != 0) {
+            // MMA rows are output columns; each lane holds two token rows in each n8 half.
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+#pragma unroll
+                for (int v = 0; v < 4; ++v) {
+                    const int row = 2 * t + (v & 1);
+                    if (row < rn) {
+                        float value = acc[0][j][v];
+                        if constexpr (Bands >= 2) if (rlo) value = acc[1][j][v];
+                        red[(warp * RH + row) * 128 + 16 * j + (v / 2) * 8 + g] = value;
+                    }
+                }
+        } else if (g < RH) {
 #pragma unroll
             for (int i = 0; i < 8; ++i)
 #pragma unroll
@@ -62,10 +75,18 @@ __device__ __forceinline__ void reduce(const GArgs& args, const GLayer& L, const
                 float v[4];
                 const float4 u = *reinterpret_cast<const float4*>(red + r * 128 + 4 * lane);
                 v[0] = u.x; v[1] = u.y; v[2] = u.z; v[3] = u.w;
+                if constexpr (Fold) if (split) {
+                    const float4 q = *reinterpret_cast<const float4*>(part + (m0 + rlo + r) * 128 + 4 * lane);
+                    v[0] = q.x + v[0]; v[1] = q.y + v[1]; v[2] = q.z + v[2]; v[3] = q.w + v[3];
+                }
 #pragma unroll
                 for (int w = 1; w < WK; ++w) {
                     const float4 q = *reinterpret_cast<const float4*>(red + (w * RH + r) * 128 + 4 * lane);
                     v[0] += q.x; v[1] += q.y; v[2] += q.z; v[3] += q.w;
+                }
+                if constexpr (Fold) if (!split) {
+                    *reinterpret_cast<float4*>(part + (m0 + rlo + r) * 128 + 4 * lane) = make_float4(v[0], v[1], v[2], v[3]);
+                    continue;
                 }
                 finish(v, lane, svh, bias, col0 + 4 * lane);
                 if (L.rcos) rope_out(L, v, y_dtype, lane, (size_t)(m0 + rlo + r), col0);

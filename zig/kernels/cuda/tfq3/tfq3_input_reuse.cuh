@@ -30,7 +30,7 @@ struct PairedArgs {
     uint32_t mode;
 };
 
-template <uint32_t Bits, int MS, bool Down>
+template <uint32_t Bits, int MS, bool Down, bool LaneTables>
 __device__ __forceinline__ void project_pair(const PairedArgs& a, const Tfq3ExpertMeta& em,
                                             Tfq3Tile tile, unsigned char* smem) {
     constexpr uint32_t slab = 16 * 128;
@@ -39,23 +39,48 @@ __device__ __forceinline__ void project_pair(const PairedArgs& a, const Tfq3Expe
     auto* a_ring = reinterpret_cast<__half*>(smem);
     auto* folded = reinterpret_cast<float*>(smem);
     auto* lut = reinterpret_cast<uint32_t*>(folded + 2 * slab);
-    auto* c64 = reinterpret_cast<uint2*>(lut + 256);
+    auto* c64 = reinterpret_cast<uint2*>(lut + (LaneTables ? tfq3_lane_lut::centroid_words : 256));
     const uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const uint32_t matrix = warp / 8;
     const uint32_t band = Down ? 2 * blockIdx.x + matrix : blockIdx.x;
     const uint32_t strip = 8 * band + warp % 8;
     const uint32_t n_bc = a.k / 128;
-    tfq3t_load<Bits>(a.tables, lut, c64, tid);
+    if constexpr (LaneTables) {
+        // With 256 centroids each lane owns a bank. The 1024-entry table shares
+        // each replica between four lanes to keep the same shared-memory footprint.
+        // The first K-stage barrier publishes both tables before any lookup.
+        constexpr uint32_t copies = tfq3_lane_lut::centroid_copies<Bits>;
+        const auto* code = Bits == 2 ? a.tables->lut2_u32 : Bits == 3 ? a.tables->lut3_u32 :
+                           Bits == 4 ? a.tables->lut4_u32 : a.tables->lut5_u32;
+        const auto* affine = Bits == 2 ? a.tables->c64_2 : Bits == 3 ? a.tables->c64_3 :
+                             Bits == 4 ? a.tables->c64_4 : a.tables->c64_5;
+        for (uint32_t i = tid; i < tfq3_lane_lut::centroid_words; i += 512) lut[i] = code[i / copies];
+        for (uint32_t i = tid; i < tfq3_lane_lut::affine_pairs; i += 512) c64[i] = affine[i / tfq3_lane_lut::affine_copies];
+        lut += lane % copies;
+        c64 += lane % tfq3_lane_lut::affine_copies;
+    } else {
+        tfq3t_load<Bits>(a.tables, lut, c64, tid);
+    }
 
-    uint32_t offsets[kAChunksPerThread<MS>];
+    constexpr int n_offsets = LaneTables ? MS : kAChunksPerThread<MS>;
+    uint32_t offsets[n_offsets];
 #pragma unroll
-    for (uint32_t u = 0; u < kAChunksPerThread<MS>; ++u) {
-        const uint32_t idx = tid + 256 * u, row = idx >> 3;
-        offsets[u] = 0xffffffffu;
-        if (tid < 256 && row < tile.nb) {
+    for (uint32_t u = 0; u < n_offsets; ++u) {
+        if constexpr (LaneTables) {
+            // Padded MMA rows have no epilogue. Duplicate a valid row so
+            // every lane can issue an aligned copy without zero filling.
+            const uint32_t row = min(fragment_row(tid) + u * 16, tile.nb - 1);
             const uint32_t member = tile.p0 + row;
             const uint32_t input_row = Down ? member : a.pairs[member] / a.slots;
-            offsets[u] = input_row * a.k + (idx % 8) * 8;
+            offsets[u] = input_row * a.k + fragment_word(tid) * 2;
+        } else {
+            const uint32_t idx = tid + 256 * u, row = idx >> 3;
+            offsets[u] = 0xffffffffu;
+            if (tid < 256 && row < tile.nb) {
+                const uint32_t member = tile.p0 + row;
+                const uint32_t input_row = Down ? member : a.pairs[member] / a.slots;
+                offsets[u] = input_row * a.k + (idx % 8) * 8;
+            }
         }
     }
     const uint64_t word_off = Down ? em.down_word_off : (matrix ? em.up_word_off : em.gate_word_off);
@@ -63,7 +88,7 @@ __device__ __forceinline__ void project_pair(const PairedArgs& a, const Tfq3Expe
     const uint32_t* w = a.words + word_off + uint64_t(strip) * n_bc * (Bits * 2 * 32);
     const __half* sc = a.scales + sc_off + band * n_bc;
     float acc[MS][8];
-    kloop_v2<Bits, MS, true>(w, sc, n_bc, lut, c64, offsets, a.x, tid, lane, a_ring, MS * 16, acc);
+    kloop_v2<Bits, MS, true, LaneTables>(w, sc, n_bc, lut, c64, offsets, a.x, tid, lane, a_ring, MS * 16, acc);
 
 #pragma unroll 1
     for (uint32_t ms = 0; ms < MS; ++ms) {
@@ -99,15 +124,15 @@ __device__ __forceinline__ void project_pair(const PairedArgs& a, const Tfq3Expe
     }
 }
 
-template <uint32_t Bits, bool Down>
+template <uint32_t Bits, bool Down, bool LaneTables>
 __device__ __forceinline__ void pair_rows(const PairedArgs& a, const Tfq3ExpertMeta& em, Tfq3Tile tile, unsigned char* smem) {
-    if (tile.nb <= 16) project_pair<Bits, 1, Down>(a, em, tile, smem);
-    else if (tile.nb <= 32) project_pair<Bits, 2, Down>(a, em, tile, smem);
-    else if (tile.nb <= 48) project_pair<Bits, 3, Down>(a, em, tile, smem);
-    else project_pair<Bits, 4, Down>(a, em, tile, smem);
+    if (tile.nb <= 16) project_pair<Bits, 1, Down, LaneTables>(a, em, tile, smem);
+    else if (tile.nb <= 32) project_pair<Bits, 2, Down, LaneTables>(a, em, tile, smem);
+    else if (tile.nb <= 48) project_pair<Bits, 3, Down, LaneTables>(a, em, tile, smem);
+    else project_pair<Bits, 4, Down, LaneTables>(a, em, tile, smem);
 }
 
-template <bool Down>
+template <bool Down, bool LaneTables = false>
 __device__ __forceinline__ void dispatch_pair(const PairedArgs& a, const Tfq3ExpertMeta* metas, const Tfq3Tile* tiles,
                                               const uint32_t* n_tiles) {
     if (blockIdx.y >= *n_tiles) return;
@@ -115,8 +140,12 @@ __device__ __forceinline__ void dispatch_pair(const PairedArgs& a, const Tfq3Exp
     const Tfq3Tile tile = tiles[blockIdx.y];
     const Tfq3ExpertMeta em = metas[tile.expert];
     const uint32_t bits = Down ? tfq3_down_bits(em) : em.b_bits;
-    if (bits == 2) pair_rows<2, Down>(a, em, tile, smem);
-    else if (bits == 3) pair_rows<3, Down>(a, em, tile, smem);
+    if (bits == 2) pair_rows<2, Down, LaneTables>(a, em, tile, smem);
+    else if (bits == 3) pair_rows<3, Down, LaneTables>(a, em, tile, smem);
+    else if constexpr (LaneTables) {
+        if (bits == 4) pair_rows<4, Down, true>(a, em, tile, smem);
+        else if (bits == 5) pair_rows<5, Down, true>(a, em, tile, smem);
+    }
 }
 } // namespace tfq3_v2
 
@@ -132,4 +161,18 @@ extern "C" __global__ __launch_bounds__(512) void tf_dsv41_tfq3_gp_down_reuse(
     const __half* act, const uint32_t* pairs, const Tfq3Tile* tiles, const uint32_t* n_tiles, float* ey,
     uint32_t dims, uint32_t inter, uint32_t slots) {
     tfq3_v2::dispatch_pair<true>({words, scales, tables, act, pairs, ey, inter, dims, slots, 0.f, 0}, metas, tiles, n_tiles);
+}
+
+extern "C" __global__ __launch_bounds__(512) void tf_dsv41_tfq3_gp_gu_lane_lut(
+    const uint32_t* words, const __half* scales, const Tfq3ExpertMeta* metas, const Tfq3Tables* tables,
+    const __half* x, const uint32_t* pairs, const Tfq3Tile* tiles, const uint32_t* n_tiles, __half* act,
+    uint32_t dims, uint32_t inter, uint32_t slots, float limit, uint32_t mode) {
+    tfq3_v2::dispatch_pair<false, true>({words, scales, tables, x, pairs, act, dims, inter, slots, limit, mode}, metas, tiles, n_tiles);
+}
+
+extern "C" __global__ __launch_bounds__(512) void tf_dsv41_tfq3_gp_down_lane_lut(
+    const uint32_t* words, const __half* scales, const Tfq3ExpertMeta* metas, const Tfq3Tables* tables,
+    const __half* act, const uint32_t* pairs, const Tfq3Tile* tiles, const uint32_t* n_tiles, float* ey,
+    uint32_t dims, uint32_t inter, uint32_t slots) {
+    tfq3_v2::dispatch_pair<true, true>({words, scales, tables, act, pairs, ey, inter, dims, slots, 0.f, 0}, metas, tiles, n_tiles);
 }

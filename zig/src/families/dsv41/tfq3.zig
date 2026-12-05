@@ -44,6 +44,7 @@ pub const env_dw = "TF_DS_TFQ3_DW"; // optional: "1" runs decode windows through
 pub const env_pf_acc = "TF_DS_TFQ3_PF_ACC";
 pub const env_pf_gu_reuse = "TF_DS_TFQ3_PF_GU_REUSE";
 pub const env_pf_down_reuse = "TF_DS_TFQ3_PF_DOWN_REUSE";
+pub const env_pf_lane_lut = "TF_DS_TFQ3_PF_LANE_LUT";
 pub const env_dw_side = "TF_DS_TFQ3_DW_SIDE"; // optional, with DW: "0" runs the shared expert on the caller's stream (default "1": its own)
 pub const tables_name = "pw_v3_tables.bin";
 pub const image_name = "dsv41_tfq3.fatbin";
@@ -57,6 +58,7 @@ pub const gu_smem_small = 42496; // tfq3_v2::smem_bytes_v2<4, true>(true): 2b or
 pub const down_smem_small = 26112; // tfq3_v2::smem_bytes_v2<4, true>(false): 2b or 3b specialized
 pub const gu_smem_v2 = 45568; // tfq3_v2::smem_bytes_v2<4, false>(true): generic 2/3/4/5b (1024-entry LUT)
 pub const down_smem_v2 = 29184; // tfq3_v2::smem_bytes_v2<4, false>(false): generic 2/3/4/5b
+const lane_lut_smem = 16 * 1024 + 8192 * @sizeOf(u32) + 1024 * 8; // MMA/epilogue arena, centroid replicas, affine replicas
 pub const shared_fast_min_rows = 256; // r23 Opt 2 dense shared dequant + cublasGemmEx threshold (GB10 crossover between 128 and 512)
 pub const shared_dequant_alpha: f32 = 1.0 / 64.0; // undoes exact 64x denormal-free prescale in tf_tfq3_dequant_f16
 pub const routed_slots = 6; // top_k; slot 6 holds the shared expert
@@ -262,6 +264,9 @@ pub const Loaded = struct {
         var hh = l.hasher;
         hh.update(&tables_sha);
         hh.update(std.mem.asBytes(&l.layers));
+        if (std.c.getenv(env_pf_lane_lut)) |v| {
+            if (std.mem.eql(u8, std.mem.span(v), "1")) hh.update(env_pf_lane_lut);
+        }
         const v = hh.final();
         l.digest = if (v == 0) 1 else v; // 0 means "off"
         return l.digest;
@@ -351,6 +356,7 @@ pub const Kernels = struct {
     gp_gu_m48: ?cuda.Function = null,
     gp_gu_reuse: ?cuda.Function = null,
     gp_down_reuse: ?cuda.Function = null,
+    lane_lut: ?LaneLut = null,
     gp_down_m48: ?cuda.Function = null,
     dequant_f16: ?cuda.Function = null,
     shared_glu_fwht: ?cuda.Function = null,
@@ -393,6 +399,16 @@ pub const Kernels = struct {
         return try m.function(symbol);
     }
 
+    const LaneLut = struct { gu: cuda.Function, down: cuda.Function };
+
+    fn loadLaneLut(m: cuda.Module) !?LaneLut {
+        const gu = try reuseFunction(m, env_pf_lane_lut, "tf_dsv41_tfq3_gp_gu_lane_lut") orelse return null;
+        const down = try m.function("tf_dsv41_tfq3_gp_down_lane_lut");
+        try gu.allowDynamicShared(lane_lut_smem);
+        try down.allowDynamicShared(lane_lut_smem);
+        return .{ .gu = gu, .down = down };
+    }
+
     pub fn load(d: *const cuda.Driver, image: []const u8) !Kernels {
         var m = try cuda.Module.load(d, image);
         errdefer m.unload();
@@ -418,6 +434,7 @@ pub const Kernels = struct {
             .gp_down_b2 = m.function("tf_dsv41_tfq3_gp_down_b2") catch null,
             .gp_gu_v2 = m.function("tf_dsv41_tfq3_gp_gu_v2") catch null,
             .gp_down_v2 = m.function("tf_dsv41_tfq3_gp_down_v2") catch null,
+            .lane_lut = try loadLaneLut(m),
             .gp_gu_reuse = try reuseFunction(m, env_pf_gu_reuse, "tf_dsv41_tfq3_gp_gu_reuse"),
             .gp_down_reuse = try reuseFunction(m, env_pf_down_reuse, "tf_dsv41_tfq3_gp_down_reuse"),
             .gp_gu_m48 = try optionalFunction(m, "tf_dsv41_tfq3_gp_gu_m48"),
@@ -983,13 +1000,17 @@ fn routedGrouped(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, r: usi
     const use_bm: usize = if (v2) bm_v2 else bm;
     // BM48 and BM64 share the same expert-major tile ABI. Each tile carries its live row count.
     const reuse_tiles = (m48 or v2) and r >= shared_fast_min_rows;
-    const gu_reuse = if (reuse_tiles and lay.routed_bits_hist[2] + lay.routed_bits_hist[3] == e) t.k.gp_gu_reuse else null;
-    const dn_reuse = if (reuse_tiles and direct == null and d % 256 == 0 and lay.routed_down_bits_hist[2] + lay.routed_down_bits_hist[3] == e) t.k.gp_down_reuse else null;
+    const lane_lut = if (reuse_tiles) t.k.lane_lut else null;
+    const small_gu = lay.routed_bits_hist[2] + lay.routed_bits_hist[3] == e;
+    const small_down = lay.routed_down_bits_hist[2] + lay.routed_down_bits_hist[3] == e;
+    const gu_reuse = if (lane_lut) |lut| lut.gu else if (reuse_tiles and small_gu) t.k.gp_gu_reuse else null;
+    const can_pair_down = reuse_tiles and direct == null and d % 256 == 0;
+    const dn_reuse = if (!can_pair_down) null else if (lane_lut) |lut| lut.down else if (small_down) t.k.gp_down_reuse else null;
     const gu_f = gu_reuse orelse (if (m48) t.k.gp_gu_m48.? else if (v2) gu_sel.f else t.k.gp_gu);
     const dn_f = if (m48) t.k.gp_down_m48.? else if (v2) dn_sel.f else t.k.gp_down;
     // Two 48 x 64 fp16 stages plus 1536 B of tables, and 48 x 128 bf16 for gate.
     const dn_sm = if (m48) 13824 else if (v2) dn_sel.smem else down_smem;
-    const paired_smem = 2 * 16 * 128 * @sizeOf(f32) + 1536; // two epilogue slabs plus the 2/3-bit tables
+    const paired_smem: u32 = if (lane_lut != null) lane_lut_smem else 2 * 16 * 128 * @sizeOf(f32) + 1536; // two epilogue slabs plus the 2/3-bit tables
     const gu_sm = if (gu_reuse != null) paired_smem else if (m48) 26112 else if (v2) gu_sel.smem else gu_smem;
     const mt = maxTilesFor(r * routed_slots, e, use_bm);
     a.add(pick);

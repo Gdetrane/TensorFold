@@ -1,6 +1,6 @@
-//! Optional TP2 mHC images. With TF_DS_MHC_PF=1, set TF_DS_MHC_PF_V2=1
-//! or TF_DS_MHC_PF_V3=1 and select the corresponding TF_DS_MHC_PF_FATBIN.
-//! The v3 image also contains v2 for short chunks and unposted sites.
+//! Optional TP2 mHC images. With TF_DS_MHC_PF=1, select the image using
+//! TF_DS_MHC_PF_FATBIN and its version switch (V3B, V3, then V2 in priority
+//! order). Both full-site images contain V2 for short chunks and unposted sites.
 const std = @import("std");
 const cuda = @import("cuda");
 const Config = @import("config.zig").Config;
@@ -64,9 +64,26 @@ pub const Kind = enum { decode, prefill };
 const max_decode_rows = 16;
 const prefill_tile_rows = 8;
 
-const v3_rows_per_cta = 4;
-const v3_threads = 512;
-const v3_shared = v3_rows_per_cta * 5120 * 2;
+const PrefillVersion = enum {
+    original,
+    v2,
+    v3,
+    v3b,
+
+    fn selected() PrefillVersion {
+        if (enabled("TF_DS_MHC_PF_V3B")) return .v3b;
+        if (enabled("TF_DS_MHC_PF_V3")) return .v3;
+        if (enabled("TF_DS_MHC_PF_V2")) return .v2;
+        return .original;
+    }
+};
+
+const FullSite = struct {
+    kernel: cuda.Function,
+    rows_per_cta: u32,
+    threads: u32,
+    shared: u32,
+};
 
 fn enabled(comptime flag: [:0]const u8) bool {
     const v = std.c.getenv(flag) orelse return false;
@@ -74,7 +91,7 @@ fn enabled(comptime flag: [:0]const u8) bool {
 }
 
 pub fn counterBytes(kind: Kind, capacity: usize) usize {
-    return counterStorage(kind, capacity, kind == .prefill and (enabled("TF_DS_MHC_PF_V3") or enabled("TF_DS_MHC_PF_V2")));
+    return counterStorage(kind, capacity, kind == .prefill and PrefillVersion.selected() != .original);
 }
 
 /// Only r24's last-arrival kernels use tickets.
@@ -109,15 +126,24 @@ pub const Kernels = struct {
     site: cuda.Function,
     coef: ?cuda.Function,
     finish: ?cuda.Function = null,
-    full_site: ?cuda.Function = null,
+    full_site: ?FullSite = null,
 
     pub fn load(d: *const cuda.Driver, image: []const u8, kind: Kind) !Kernels {
         var m = try cuda.Module.load(d, image);
         errdefer m.unload();
-        const v3 = kind == .prefill and enabled("TF_DS_MHC_PF_V3");
-        if (kind == .prefill and (v3 or enabled("TF_DS_MHC_PF_V2"))) {
-            const full_site = if (v3) try m.function("prefill_site_v3") else null;
-            if (full_site) |f| try f.allowDynamicShared(v3_shared);
+        const version = if (kind == .prefill) PrefillVersion.selected() else .original;
+        if (version != .original) {
+            const full_site: ?FullSite = switch (version) {
+                .v3b => .{ .kernel = try m.function("prefill_site_v3b"), .rows_per_cta = 2, .threads = 256, .shared = 0 },
+                .v3 => blk: {
+                    const f = try m.function("prefill_site_v3");
+                    const shared = 4 * 5120 * @sizeOf(u16);
+                    try f.allowDynamicShared(shared);
+                    break :blk .{ .kernel = f, .rows_per_cta = 4, .threads = 512, .shared = shared };
+                },
+                .v2 => null,
+                .original => unreachable,
+            };
             return .{
                 .module = m,
                 .site = try m.function("prefill_tile_v2"),
@@ -141,8 +167,8 @@ pub const Kernels = struct {
             if (k.full_site) |f| {
                 // Keep short chunks and the lighter unposted operation on v2.
                 if (rows >= 2048 and args.g != 0) {
-                    const blocks = std.math.divCeil(u32, rows, v3_rows_per_cta) catch unreachable;
-                    return cuda.launch.launch(f, .{ .grid = .{ .x = blocks }, .block = .{ .x = v3_threads }, .shared = v3_shared }, s, &a);
+                    const blocks = std.math.divCeil(u32, rows, f.rows_per_cta) catch unreachable;
+                    return cuda.launch.launch(f.kernel, .{ .grid = .{ .x = blocks }, .block = .{ .x = f.threads }, .shared = f.shared }, s, &a);
                 }
             }
             const tiles = std.math.divCeil(u32, rows, prefill_tile_rows) catch unreachable;

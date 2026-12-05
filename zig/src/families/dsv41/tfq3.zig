@@ -45,6 +45,8 @@ pub const env_pf_acc = "TF_DS_TFQ3_PF_ACC";
 pub const env_pf_gu_reuse = "TF_DS_TFQ3_PF_GU_REUSE";
 pub const env_pf_down_reuse = "TF_DS_TFQ3_PF_DOWN_REUSE";
 pub const env_pf_lane_lut = "TF_DS_TFQ3_PF_LANE_LUT";
+pub const env_pf_r2 = "TF_DS_TFQ3_PF_R2";
+pub const env_pf_timing = "TF_DS_TFQ3_PF_TIMING";
 pub const env_dw_side = "TF_DS_TFQ3_DW_SIDE"; // optional, with DW: "0" runs the shared expert on the caller's stream (default "1": its own)
 pub const tables_name = "pw_v3_tables.bin";
 pub const image_name = "dsv41_tfq3.fatbin";
@@ -264,8 +266,10 @@ pub const Loaded = struct {
         var hh = l.hasher;
         hh.update(&tables_sha);
         hh.update(std.mem.asBytes(&l.layers));
-        if (std.c.getenv(env_pf_lane_lut)) |v| {
-            if (std.mem.eql(u8, std.mem.span(v), "1")) hh.update(env_pf_lane_lut);
+        inline for (.{ env_pf_lane_lut, env_pf_r2 }) |flag| {
+            if (std.c.getenv(flag)) |v| {
+                if (std.mem.eql(u8, std.mem.span(v), "1")) hh.update(flag);
+            }
         }
         const v = hh.final();
         l.digest = if (v == 0) 1 else v; // 0 means "off"
@@ -357,6 +361,8 @@ pub const Kernels = struct {
     gp_gu_reuse: ?cuda.Function = null,
     gp_down_reuse: ?cuda.Function = null,
     lane_lut: ?LaneLut = null,
+    r2: ?LaneLut = null,
+    pf_timing: bool = false,
     gp_down_m48: ?cuda.Function = null,
     dequant_f16: ?cuda.Function = null,
     shared_glu_fwht: ?cuda.Function = null,
@@ -401,9 +407,9 @@ pub const Kernels = struct {
 
     const LaneLut = struct { gu: cuda.Function, down: cuda.Function };
 
-    fn loadLaneLut(m: cuda.Module) !?LaneLut {
-        const gu = try reuseFunction(m, env_pf_lane_lut, "tf_dsv41_tfq3_gp_gu_lane_lut") orelse return null;
-        const down = try m.function("tf_dsv41_tfq3_gp_down_lane_lut");
+    fn loadLaneLut(m: cuda.Module, comptime flag: [:0]const u8, comptime suffix: []const u8) !?LaneLut {
+        const gu = try reuseFunction(m, flag, "tf_dsv41_tfq3_gp_gu_" ++ suffix) orelse return null;
+        const down = try m.function("tf_dsv41_tfq3_gp_down_" ++ suffix);
         try gu.allowDynamicShared(lane_lut_smem);
         try down.allowDynamicShared(lane_lut_smem);
         return .{ .gu = gu, .down = down };
@@ -434,7 +440,9 @@ pub const Kernels = struct {
             .gp_down_b2 = m.function("tf_dsv41_tfq3_gp_down_b2") catch null,
             .gp_gu_v2 = m.function("tf_dsv41_tfq3_gp_gu_v2") catch null,
             .gp_down_v2 = m.function("tf_dsv41_tfq3_gp_down_v2") catch null,
-            .lane_lut = try loadLaneLut(m),
+            .lane_lut = try loadLaneLut(m, env_pf_lane_lut, "lane_lut"),
+            .r2 = try loadLaneLut(m, env_pf_r2, "r2"),
+            .pf_timing = if (std.c.getenv(env_pf_timing)) |v| try parsePfAcc(std.mem.span(v)) else false,
             .gp_gu_reuse = try reuseFunction(m, env_pf_gu_reuse, "tf_dsv41_tfq3_gp_gu_reuse"),
             .gp_down_reuse = try reuseFunction(m, env_pf_down_reuse, "tf_dsv41_tfq3_gp_down_reuse"),
             .gp_gu_m48 = try optionalFunction(m, "tf_dsv41_tfq3_gp_gu_m48"),
@@ -968,10 +976,10 @@ fn directDown(t: *const Engine, lay: Layer, r: usize, wts: u64, out: u64) ?Direc
 
 /// The routed slots 0..5 of `r` rows into t.sc.ey, assuming t.sc.xrot already holds FWHT(x).
 pub fn routedNoFwht(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, r: usize, limit: f32) !void {
-    return routedGrouped(t, s, lay, pick, r, limit, null);
+    return routedGrouped(t, s, lay, pick, r, limit, null, null);
 }
 
-fn routedGrouped(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, r: usize, limit: f32, direct: ?Direct) !void {
+fn routedGrouped(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, r: usize, limit: f32, direct: ?Direct, timing: ?*PrefillTiming) !void {
     const d: usize = lay.dims;
     const i: usize = lay.inter;
     const e: usize = lay.experts;
@@ -1000,7 +1008,7 @@ fn routedGrouped(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, r: usi
     const use_bm: usize = if (v2) bm_v2 else bm;
     // BM48 and BM64 share the same expert-major tile ABI. Each tile carries its live row count.
     const reuse_tiles = (m48 or v2) and r >= shared_fast_min_rows;
-    const lane_lut = if (reuse_tiles) t.k.lane_lut else null;
+    const lane_lut = if (reuse_tiles) t.k.r2 orelse t.k.lane_lut else null;
     const small_gu = lay.routed_bits_hist[2] + lay.routed_bits_hist[3] == e;
     const small_down = lay.routed_down_bits_hist[2] + lay.routed_down_bits_hist[3] == e;
     const gu_reuse = if (lane_lut) |lut| lut.gu else if (reuse_tiles and small_gu) t.k.gp_gu_reuse else null;
@@ -1016,13 +1024,16 @@ fn routedGrouped(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, r: usi
     a.add(pick);
     for ([_]usize{ r, routed_slots, sl, e, use_bm }) |v| a.add(u(v));
     for ([_]u64{ t.sc.pair_src, t.sc.expert_off, t.sc.tiles, t.sc.n_tiles }) |v| a.add(v);
+    if (timing) |pt| try pt.mark(.route_start, s);
     try launch(t.k.group, s, .{ 1, 1 }, 1024, 0, &a);
+    if (timing) |pt| try pt.mark(.route_end, s);
     a = .{};
     for ([_]u64{ lay.words, lay.scales, lay.metas, t.tables, t.sc.xrot, t.sc.pair_src, t.sc.tiles, t.sc.n_tiles, t.sc.act }) |v| a.add(v);
     for ([_]usize{ d, i, routed_slots }) |v| a.add(u(v));
     a.add(limit);
     a.add(@as(u32, act_mode));
     try launch(gu_f, s, .{ i / 128, mt }, if (gu_reuse != null) 512 else 256, gu_sm, &a);
+    if (timing) |pt| try pt.mark(.gu_end, s);
     a = .{};
     for ([_]u64{ lay.words, lay.scales, lay.metas, t.tables, t.sc.act, t.sc.pair_src, t.sc.tiles, t.sc.n_tiles }) |v| a.add(v);
     a.add(if (direct) |to| to.out else t.sc.ey);
@@ -1203,31 +1214,99 @@ pub fn adaptedMoe(t: *const Engine, s: cuda.Stream, lay: Layer, l: SharedLora, x
     return prefillMoe(true, t, s, lay, l, x, lay.dims, pick, wts, out, r, limit);
 }
 
-fn prefillMoe(comptime adapted: bool, t: *const Engine, s: cuda.Stream, lay: Layer, l: SharedLora, x: u64, stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) !void {
-    try fwhtX(t, s, lay.dims, x, stride, r);
-    const direct = directDown(t, lay, r, wts, out);
-    if (t.pf_acc) if (t.prefill_side) |p| {
-        const sd = p.side;
-        // A direct down leaves all of ey free, including space for the shared
-        // activation after the GEMM result. Ordered down needs its own ey.
-        const dense_bytes = sharedFastScratchBytes(r, lay.dims, lay.inter).total;
-        const ey_bytes = t.sc.rows * routed_slots * lay.dims * 4;
-        const need_act = r * lay.inter * @as(usize, if (adapted) 8 else 2);
-        const borrow_ey = direct != null and dense_bytes + need_act <= ey_bytes;
-        if (r >= shared_fast_min_rows and (borrow_ey or p.fits(adapted, r, lay.dims, lay.inter))) {
-            try sd.fork.record(s);
-            try sd.s.wait(sd.fork);
-            errdefer sd.s.synchronize() catch {};
-            try sharedDenseBuffers(adapted, t, sd.s, lay, r, limit, l, p.blas, if (borrow_ey) t.sc.ey else p.dense, if (borrow_ey) t.sc.ey + dense_bytes else p.act);
-            try sd.join.record(sd.s);
-            try routedGrouped(t, s, lay, pick, r, limit, direct);
-            try s.wait(sd.join);
-            return finishPrefill(t, s, lay, pick, wts, out, r, direct != null);
+// Eager, opt-in GPU timestamps. Both streams enqueue their work before the
+// final event is synchronized. Side-stream time overlaps the routed stages.
+const PrefillTiming = struct {
+    const Cut = enum { start, rotated, shared_start, shared_end, route_start, route_end, gu_end, down_end, joined, end };
+    events: [@typeInfo(Cut).@"enum".field_names.len]cuda.Event,
+
+    fn init(d: *const cuda.Driver) !PrefillTiming {
+        var pt: PrefillTiming = undefined;
+        var count: usize = 0;
+        errdefer for (pt.events[0..count]) |*ev| ev.deinit();
+        for (&pt.events) |*ev| {
+            ev.* = try cuda.Event.init(d, true);
+            count += 1;
         }
+        return pt;
+    }
+
+    fn deinit(pt: *PrefillTiming) void {
+        for (&pt.events) |*ev| ev.deinit();
+    }
+
+    fn mark(pt: *PrefillTiming, cut: Cut, s: cuda.Stream) !void {
+        try pt.events[@backingInt(cut)].record(s);
+    }
+
+    fn ms(pt: *PrefillTiming, from: Cut, to: Cut) !f32 {
+        return cuda.Event.elapsedMs(pt.events[@backingInt(from)], pt.events[@backingInt(to)]);
+    }
+
+    fn report(pt: *PrefillTiming, layer: usize, rows: usize, side: bool) !void {
+        try pt.events[@backingInt(Cut.end)].synchronize();
+        std.log.info("tfq3 prefill layer={d} rows={d} side={} ms fwht={d:.3} m_rt={d:.3} m_gu={d:.3} m_x={d:.3} shared={d:.3} join={d:.3} combine={d:.3} total={d:.3}", .{
+            layer,
+            rows,
+            side,
+            try pt.ms(.start, .rotated),
+            try pt.ms(.route_start, .route_end),
+            try pt.ms(.route_end, .gu_end),
+            try pt.ms(.gu_end, .down_end),
+            try pt.ms(.shared_start, .shared_end),
+            try pt.ms(.down_end, .joined),
+            try pt.ms(.joined, .end),
+            try pt.ms(.start, .end),
+        });
+    }
+};
+
+fn prefillMoe(comptime adapted: bool, t: *const Engine, s: cuda.Stream, lay: Layer, l: SharedLora, x: u64, stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) !void {
+    var profile: ?PrefillTiming = if (t.k.pf_timing and !perSlot(t, r) and try cuda.graph.captureStatus(s) == .none)
+        try PrefillTiming.init(s.d)
+    else
+        null;
+    const timing = if (profile) |*pt| pt else null;
+    defer if (timing) |pt| pt.deinit();
+    if (timing) |pt| try pt.mark(.start, s);
+    try fwhtX(t, s, lay.dims, x, stride, r);
+    if (timing) |pt| try pt.mark(.rotated, s);
+    const direct = directDown(t, lay, r, wts, out);
+    const on_side = side: {
+        if (t.pf_acc) if (t.prefill_side) |p| {
+            const sd = p.side;
+            // A direct down leaves all of ey free, including space for the shared
+            // activation after the GEMM result. Ordered down needs its own ey.
+            const dense_bytes = sharedFastScratchBytes(r, lay.dims, lay.inter).total;
+            const ey_bytes = t.sc.rows * routed_slots * lay.dims * 4;
+            const need_act = r * lay.inter * @as(usize, if (adapted) 8 else 2);
+            const borrow_ey = direct != null and dense_bytes + need_act <= ey_bytes;
+            if (r >= shared_fast_min_rows and (borrow_ey or p.fits(adapted, r, lay.dims, lay.inter))) {
+                try sd.fork.record(s);
+                try sd.s.wait(sd.fork);
+                errdefer sd.s.synchronize() catch {};
+                if (timing) |pt| try pt.mark(.shared_start, sd.s);
+                try sharedDenseBuffers(adapted, t, sd.s, lay, r, limit, l, p.blas, if (borrow_ey) t.sc.ey else p.dense, if (borrow_ey) t.sc.ey + dense_bytes else p.act);
+                if (timing) |pt| try pt.mark(.shared_end, sd.s);
+                try sd.join.record(sd.s);
+                break :side true;
+            }
+        };
+        if (timing) |pt| try pt.mark(.shared_start, s);
+        try sharedDense(adapted, t, s, lay, r, limit, l);
+        if (timing) |pt| try pt.mark(.shared_end, s);
+        break :side false;
     };
-    try sharedDense(adapted, t, s, lay, r, limit, l);
-    try routedGrouped(t, s, lay, pick, r, limit, direct);
-    return finishPrefill(t, s, lay, pick, wts, out, r, direct != null);
+    errdefer if (on_side) t.prefill_side.?.side.s.synchronize() catch {};
+    try routedGrouped(t, s, lay, pick, r, limit, direct, timing);
+    if (timing) |pt| try pt.mark(.down_end, s);
+    if (on_side) try s.wait(t.prefill_side.?.side.join);
+    if (timing) |pt| try pt.mark(.joined, s);
+    try finishPrefill(t, s, lay, pick, wts, out, r, direct != null);
+    if (timing) |pt| {
+        try pt.mark(.end, s);
+        try pt.report(lay.index, r, on_side);
+    }
 }
 
 fn finishPrefill(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, wts: u64, out: u64, r: usize, direct: bool) !void {

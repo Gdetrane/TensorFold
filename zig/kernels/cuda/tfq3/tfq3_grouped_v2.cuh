@@ -166,8 +166,26 @@ __device__ __forceinline__ void prefetch_w_l2(const uint32_t* __restrict__ w_s, 
 #endif
 }
 
+// R2 reads each packed K128 exactly once. Volatile PTX keeps the following
+// block's independent requests ahead of the current block's decode and MMA.
+template <uint32_t Bits>
+__device__ __forceinline__ void load_packed_k128(const uint32_t* p, uint32_t lane, uint32_t (&w)[2 * Bits]) {
+    if constexpr (Bits == 2 || Bits == 4) {
+#pragma unroll
+        for (int i = 0; i < Bits / 2; ++i) {
+            const uint4* src = reinterpret_cast<const uint4*>(p) + i * 32 + lane;
+            asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];"
+                         : "=r"(w[4 * i]), "=r"(w[4 * i + 1]), "=r"(w[4 * i + 2]), "=r"(w[4 * i + 3]) : "l"(src));
+        }
+    } else {
+#pragma unroll
+        for (int i = 0; i < 2 * Bits; ++i)
+            asm volatile("ld.global.nc.u32 %0, [%1];" : "=r"(w[i]) : "l"(p + i * 32 + lane));
+    }
+}
+
 // Double-buffer 64 columns of activations. The CTA barrier protects both the next read and reuse of the other buffer.
-template <uint32_t BITS, int MS, bool Paired = false, bool LaneTables = false>
+template <uint32_t BITS, int MS, bool Paired = false, bool LaneTables = false, bool Lookahead = false>
 __device__ __forceinline__ void kloop_v2(const uint32_t* __restrict__ w_s, const __half* __restrict__ sc0,
                                          uint32_t n_bc, const uint32_t* lut, const uint2* c64,
                                          const uint32_t (&src_off)[LaneTables ? MS : kAChunksPerThread<MS>], const __half* base,
@@ -189,13 +207,24 @@ __device__ __forceinline__ void kloop_v2(const uint32_t* __restrict__ w_s, const
     if constexpr (full_stage)
         issue_a_half<MS, Paired, LaneTables>(src_off, base, 1, tid, a_ring + stage_elems, nb);
     tf_common::cp_commit();
+    uint32_t ahead[2 * BITS];
+    if constexpr (Lookahead) {
+        load_packed_k128<BITS>(w_s, packed, ahead);
+    } else {
 #pragma unroll
-    for (uint32_t pf = 1u; pf <= 4u; ++pf) {
-        if (pf < n_hk) prefetch_w_l2<BITS>(w_s, pf, lane);
+        for (uint32_t pf = 1u; pf <= 4u; ++pf) {
+            if (pf < n_hk) prefetch_w_l2<BITS>(w_s, pf, lane);
+        }
     }
-
     float b0[MS][8];
     for (uint32_t bc = 0u; bc < n_bc; ++bc) {
+        uint32_t current_w[2 * BITS];
+        if constexpr (Lookahead) {
+#pragma unroll
+            for (int i = 0; i < 2 * BITS; ++i) current_w[i] = ahead[i];
+            if (bc + 1 < n_bc)
+                load_packed_k128<BITS>(w_s + uint64_t(bc + 1) * (2 * BITS * 32), packed, ahead);
+        }
 #pragma unroll
         for (int ms = 0; ms < MS; ++ms) {
 #pragma unroll
@@ -214,7 +243,7 @@ __device__ __forceinline__ void kloop_v2(const uint32_t* __restrict__ w_s, const
             tf_common::cp_commit();
         }
         uint4 block2;
-        if constexpr (BITS == 2u) {
+        if constexpr (BITS == 2u && !Lookahead) {
             if (bc + 2u < n_bc) prefetch_w_l2<2u>(w_s, (bc + 2u) * 2u, lane);
             block2 = __ldg(reinterpret_cast<const uint4*>(w_s) + static_cast<uint64_t>(bc) * 32u + packed);
         }
@@ -222,7 +251,10 @@ __device__ __forceinline__ void kloop_v2(const uint32_t* __restrict__ w_s, const
         for (uint32_t h = 0; h < 2; ++h) {
             const uint32_t hk = bc * 2u + h;
             uint32_t words[BITS];
-            if constexpr (BITS == 2u) {
+            if constexpr (Lookahead) {
+#pragma unroll
+                for (int i = 0; i < BITS; ++i) words[i] = current_w[h * BITS + i];
+            } else if constexpr (BITS == 2u) {
                 words[0] = h ? block2.z : block2.x;
                 words[1] = h ? block2.w : block2.y;
             } else {

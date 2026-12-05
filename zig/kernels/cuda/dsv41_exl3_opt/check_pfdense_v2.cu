@@ -1,41 +1,8 @@
 // nvcc -O3 -std=c++17 -arch=sm_75 check_pfdense_v2.cu -o check_pfdense_v2
 // check_pfdense_v2 V1.fatbin V2.fatbin
-#include "pfdense_args.h"
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
-#include <algorithm>
-#include <cstdio>
-#include <cstdlib>
-#include <string>
+#include "check_pfdense_common.cuh"
 
-using namespace dsv41_pfd;
-
-static void check(cudaError_t result) {
-    if (result != cudaSuccess) {
-        fprintf(stderr, "%s\n", cudaGetErrorString(result));
-        exit(1);
-    }
-}
-
-template <typename T> struct Buffer {
-    T *p;
-    explicit Buffer(size_t n) { check(cudaMalloc(&p, n * sizeof(T))); }
-    ~Buffer() { check(cudaFree(p)); }
-};
-
-// All bit strings are valid lane-packed trellises. check_lanes.py also checks
-// checkpoint packing against dense3::unpack. Here each activation row differs.
-__global__ void init_words(uint32_t *p, int n) {
-    int i = blockDim.x * blockIdx.x + threadIdx.x;
-    if (i < n) {
-        unsigned v = (i ^ 0x7db7639bu) * 0x21f0aaadu;
-        p[i] = (v ^ (v >> 15)) * 0x735a2d97u;
-    }
-}
-__global__ void init_half(half *p, int n) {
-    int i = blockDim.x * blockIdx.x + threadIdx.x;
-    if (i < n) p[i] = float(int((unsigned(i) * 2654435761u) >> 24) - 128) / 128.f;
-}
+using namespace pfdense_check;
 
 template <typename T>
 __global__ void compare(const T *v1, const T *v2, int rows, int n, int stride, unsigned *errors) {

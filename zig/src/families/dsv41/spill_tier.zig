@@ -39,6 +39,41 @@ pub const pump_blocks = 4;
 /// The smallest staging cap a rank takes (TF_DS_SPILL_STAGING_MIB / --spill-staging-mib), on every rank alike.
 pub const min_staging_mib: u32 = 16;
 
+fn envValue(name: [:0]const u8) ?[]const u8 {
+    return std.mem.span(std.c.getenv(name) orelse return null);
+}
+
+pub const SpillGate = struct {
+    min_tokens: u32 = 4096,
+    min_reuse_hits: u32 = 2,
+
+    fn enabled(value: ?[]const u8) bool {
+        return std.mem.eql(u8, value orelse return false, "1");
+    }
+
+    /// Only the leader evaluates this policy. On a follower TF_DS_SPILL_MIN_TOKENS retains its existing
+    /// role as the CLI floor's fallback for the startup fingerprint. Tune the gate on the leader.
+    pub fn fromEnv(env: *const fn ([:0]const u8) ?[]const u8) !?SpillGate {
+        if (!enabled(env("TF_DS_SPILL_PROFITABILITY_GATE"))) return null;
+        const defaults: SpillGate = .{};
+        return .{
+            .min_tokens = try Settings.num(u32, env("TF_DS_SPILL_MIN_TOKENS"), defaults.min_tokens),
+            .min_reuse_hits = try Settings.num(u32, env("TF_DS_SPILL_GATE_MIN_REUSE_HITS"), defaults.min_reuse_hits),
+        };
+    }
+
+    /// Cold estimate: 4096 single-pass tokens/s and 1 GiB/s sequential I/O, one write plus one restore.
+    /// Thus one unit of recompute amortizes 128 KiB of payload. Charge the full owner's KV and small state
+    /// before dedup. Neither rank-local staging pressure nor the current pool occupancy affects admission.
+    pub fn shouldSpillEntry(g: SpillGate, at: u32, prefix_tag: u64, payload_bytes: u64, reuse_hits: u32) bool {
+        if (reuse_hits >= g.min_reuse_hits) return true;
+        // lanes.stream.loopPrefixTag encodes depth in the low byte, with zero for the stock pass.
+        const depth = @max(1, @as(u8, @truncate(prefix_tag)));
+        const work = @as(u64, at) * depth;
+        return work >= g.min_tokens and work * (128 << 10) >= payload_bytes;
+    }
+};
+
 /// The tier's switches on one rank (rank 0: the server's --spill-* and TF_SPILL_*; a follower: its own, see
 /// Settings.follower). Off unless `dir` and `gib > 0`.
 pub const Settings = struct {
@@ -393,7 +428,7 @@ pub fn Side(comptime Dev: type) type {
                 .floor_bytes = s.floorBytes(),
                 .quota = s.quota,
                 .turns = s.turns,
-                .min_tokens = s.min_tokens,
+                .min_tokens = 0, // Leader.keepFn checks the write policy once, before either rank receives a keep.
                 .staging = .{ .write = &self.lists[0], .read = &self.lists[1], .small = &self.lists[2], .restore = &self.lists[3] },
                 .readers = s.readers,
                 .max_reads = s.restores,
@@ -933,6 +968,13 @@ pub fn Leader(comptime Dev: type) type {
         const Job = struct { rx: *Rx, txn: u64, point: pc.Point, saved: *anyopaque, sent: u32 = 0, ready_at: u64 = 0, asked_at: u64 = 0, copied: u32 = 0 };
         const PointRef = struct { prefix_tag: u64, key: Digest, at: u32, room: u32 = 0, part: ?u32 = null }; // room: the last lookup's prompt length; part: its salt
         const Noted = struct { key: Digest };
+        const Deferred = struct {
+            hits: u32 = 0,
+            key: Digest,
+            parent: ?u64,
+            fork: u32,
+            pics: Pictures, // owned identities only; the RAM entry already holds the keyed ids and lineage
+        };
 
         gpa: Allocator,
         side: *S,
@@ -941,6 +983,9 @@ pub fn Leader(comptime Dev: type) type {
         lead: ?*rank_wire.Leader,
         own_lead: bool = true, // false: the pair's one Leader (Lanes.rw), shared with the KV parts and freed by them
         min_tokens: u32,
+        gate: ?SpillGate,
+        gate_skips: u64 = 0,
+        deferred: std.AutoHashMapUnmanaged(u64, Deferred) = .empty, // by resident Snap.id, removed at dropSnap
         image_cache: bool, // Settings.image_cache: pictures' points kept and found
         pictures_kept: u64 = 0, // points written with pictures before their cut
         pictures_refused: u64 = 0, // keeps and lookups with pictures turned away (their ids and media disagree, or image cache off)
@@ -988,10 +1033,11 @@ pub fn Leader(comptime Dev: type) type {
         /// `side` is moved in. `wire` and `lead` (heap, its agreement made: rank_wire.Leader.agree; every has carries
         /// its `compat()`, the agreed pair) are null with one rank. `boot` salts this process's lineage names.
         pub fn create(gpa: Allocator, side: *S, fam: Family, wire: ?Wire, lead: ?*rank_wire.Leader, s: Settings, boot: [16]u8) !*Self {
+            const gate = try SpillGate.fromEnv(envValue);
             const self = try gpa.create(Self);
             errdefer gpa.destroy(self);
             const wf: []rank_wire.Fork = if (wire != null) try gpa.alloc(rank_wire.Fork, rank_wire.max_keep_forks) else &.{};
-            self.* = .{ .gpa = gpa, .side = side, .fam = fam, .wire = wire, .lead = lead, .min_tokens = s.min_tokens, .image_cache = s.image_cache, .max_restores = @intCast(@max(1, @min(s.restores, rank_wire.max_restores))), .flush_ms = s.flush_ms, .boot = boot, .wire_forks = wf };
+            self.* = .{ .gpa = gpa, .side = side, .fam = fam, .wire = wire, .lead = lead, .min_tokens = s.min_tokens, .gate = gate, .image_cache = s.image_cache, .max_restores = @intCast(@max(1, @min(s.restores, rank_wire.max_restores))), .flush_ms = s.flush_ms, .boot = boot, .wire_forks = wf };
             return self;
         }
 
@@ -1003,6 +1049,9 @@ pub fn Leader(comptime Dev: type) type {
             self.side.destroy();
             self.points.deinit(self.gpa);
             self.noted.deinit(self.gpa);
+            var pending = self.deferred.valueIterator();
+            while (pending.next()) |d| self.gpa.free(d.pics.media);
+            self.deferred.deinit(self.gpa);
             self.fwd.deinit(self.gpa);
             self.rev.deinit(self.gpa);
             self.lin.deinit(self.gpa);
@@ -1012,7 +1061,7 @@ pub fn Leader(comptime Dev: type) type {
         }
 
         pub fn tier(self: *Self) pc.Tier {
-            return .{ .ptr = self, .vtable = &vt };
+            return .{ .ptr = self, .vtable = &vt, .reused = if (self.gate != null) reusedFn else null };
         }
 
         fn of(ptr: *anyopaque) *Self {
@@ -1168,6 +1217,7 @@ pub fn Leader(comptime Dev: type) type {
         /// Kept state `snap` is about to be freed (snapDropFn, the store's release): guarded from 0, its small-state
         /// capture waited for; the followers do the same at their snap_drop.
         pub fn dropSnap(self: *Self, snap: u64) void {
+            self.forgetDeferred(snap);
             self.guardSnap(snap, 0);
             self.side.dropSnap(snap);
             _ = self.noted.remove(snap);
@@ -1216,7 +1266,8 @@ pub fn Leader(comptime Dev: type) type {
             if (self.broken != null) return null;
             const bt = self.side.bt;
             const at = kept.at;
-            if (at == 0 or at % bt != 0 or at < self.min_tokens or kept.key.len < at) return null;
+            if (at == 0 or at % bt != 0 or kept.key.len < at) return null;
+            if (self.gate == null and at < self.min_tokens) return null;
             // pictures: recorded with their spans and full digests (those before the cut), the keyed ids checked to
             // derive from them and the prompt's model ids kept beside them; any disagreement keeps nothing on disk
             var pics: Pictures = .{};
@@ -1232,6 +1283,64 @@ pub fn Leader(comptime Dev: type) type {
             }
             const info = self.fam.info(self.fam.ptr, kept.saved);
             if (info.prefix_tag != kept.prefix_tag or info.at != at) return null;
+            const key = format.pointKeyTagged(kept.key[0..at], bt, pics.media, info.prefix_tag);
+            if (self.gate) |gate| {
+                const bytes = self.side.layout.pointBytes(at) catch return null;
+                // A dedup keep also repairs a peer that lost its copy. Gate new points only.
+                if (!gate.shouldSpillEntry(at, info.prefix_tag, bytes, 0) and
+                    !self.side.store.presence(key) and !self.side.writing(key))
+                {
+                    self.gate_skips += 1;
+                    if (!self.deferred.contains(info.id)) {
+                        const media = self.gpa.dupe(format.Media, pics.media) catch return null;
+                        self.deferred.put(self.gpa, info.id, .{
+                            .key = key,
+                            .parent = kept.parent,
+                            .fork = kept.fork,
+                            .pics = .{ .media = media, .placeholder = pics.placeholder },
+                        }) catch self.gpa.free(media);
+                    }
+                    return null;
+                }
+            }
+            return self.enqueue(kept, info, pics, key, info.slot);
+        }
+
+        fn forgetDeferred(self: *Self, snap: u64) void {
+            if (self.deferred.fetchRemove(snap)) |kv| self.gpa.free(kv.value.pics.media);
+        }
+
+        fn reusedFn(ptr: *anyopaque, e: *const pc.Entry) ?u64 {
+            const self = of(ptr);
+            if (self.broken != null) return null;
+            const info = self.fam.info(self.fam.ptr, e.saved);
+            const d = self.deferred.getPtr(info.id) orelse return null;
+            d.hits +|= 1;
+            const bytes = self.side.layout.pointBytes(e.at) catch return null;
+            if (!self.gate.?.shouldSpillEntry(e.at, e.prefix_tag, bytes, d.hits)) return null;
+            // Recreate validated raw ids only for a picture promotion. A plain RAM hit allocates nothing here.
+            const raw: []u32 = if (d.pics.media.len != 0) self.gpa.dupe(u32, e.tokens[0..e.at]) catch return null else &.{};
+            defer self.gpa.free(raw);
+            for (d.pics.media) |m| @memset(raw[m.start..@min(@as(u64, m.start) + m.len, e.at)], d.pics.placeholder);
+            const id = self.enqueue(&.{
+                .key = e.tokens,
+                .prefix_tag = e.prefix_tag,
+                .at = e.at,
+                .saved = e.saved,
+                .bytes = e.bytes,
+                .group = e.group,
+                .shared = e.shared,
+                .lineage = e.lineage,
+                .parent = d.parent,
+                .fork = d.fork,
+                .raw = raw,
+            }, info, d.pics, d.key, resumed_slot) orelse return null;
+            self.forgetDeferred(info.id);
+            return id;
+        }
+
+        fn enqueue(self: *Self, kept: *const pc.Kept, info: SnapInfo, pics: Pictures, key: Digest, slot: u32) ?u64 {
+            const at = kept.at;
             var forks: std.ArrayList(format.Fork) = .empty;
             defer forks.deinit(self.gpa);
             var lin = self.toLineage(kept.lineage, &forks) catch return null;
@@ -1242,7 +1351,6 @@ pub fn Leader(comptime Dev: type) type {
             if (self.side.layout.owner_layout == .owner_sharded) lin = lin.inPart(info.part orelse return null);
             const origin: ?format.Origin = if (kept.parent) |p| (if (self.points.get(p)) |r| .{ .key = r.key, .at = kept.fork } else null) else null;
             const keyed = kept.key[0..at];
-            const key = format.pointKeyTagged(keyed, bt, pics.media, info.prefix_tag);
             const raw: ?[]const u32 = if (pics.media.len > 0) kept.raw[0..at] else null;
             const r = self.side.keepPoint(.{ .prefix_tag = info.prefix_tag, .keyed = keyed, .key = key, .at = at, .base = info.base, .snap = info.id, .buf = info.buf, .lineage = lin, .origin = origin, .shared = kept.shared, .group = kept.group, .raw = raw, .media = pics.media });
             if (r == .refused) return null;
@@ -1259,7 +1367,7 @@ pub fn Leader(comptime Dev: type) type {
             // now (its store.keep dedups when it holds it), so a point rank 0 holds is repaired on the pair
             if (self.wire != null) {
                 self.noted.put(self.gpa, info.id, .{ .key = key }) catch {};
-                const m = keepMsg(info.slot, info.id, info.base, at, key, kept.group, kept.shared, lin, origin, self.wire_forks, pics) catch return id;
+                const m = keepMsg(slot, info.id, info.base, at, key, kept.group, kept.shared, lin, origin, self.wire_forks, pics) catch return id;
                 _ = self.post(0, .{ .keep = m }) catch {};
             }
             return id;
@@ -1335,6 +1443,7 @@ pub fn Leader(comptime Dev: type) type {
             var c = self.side.cached;
             c.presence_refused = self.presence_refused;
             c.compatible_misses = self.misses;
+            c.gate_skips = self.gate_skips;
             c.pictures_kept = self.pictures_kept;
             c.pictures_refused = self.pictures_refused;
             out[0] = c;
@@ -1571,6 +1680,10 @@ pub fn Leader(comptime Dev: type) type {
 /// A follower's family side (lanes.follow over its kept states).
 pub const TaggedBuffer = struct { ptr: u64, prefix_tag: u64 };
 
+// A resume can use another stream's slot. The follower has that prompt from fill_begin, and the original
+// snapshot by id. Match the point digest against its slots before writing any bytes of the saved extent.
+const resumed_slot = std.math.maxInt(u32);
+
 pub const FollowerFamily = struct {
     ptr: *anyopaque,
     /// A device buffer for kept state `id` (a restore's destination; not visible to snap_restore until installed).
@@ -1704,19 +1817,26 @@ pub fn Follower(comptime Dev: type) type {
         pub fn keep(self: *Self, _: Head, m: rank_wire.Keep) !void {
             const s = try self.ready();
             if (!self.fam_live) return self.skip();
-            const ids = self.fam.ids(self.fam.ptr, m.slot);
             const buf = self.fam.buf(self.fam.ptr, m.kept) orelse return self.skip();
-            if (ids.len < m.at) return self.skip();
+            if (m.slot != resumed_slot and self.fam.ids(self.fam.ptr, m.slot).len < m.at) return self.skip();
             const media = keepMedia(m.media);
             if (media.len > 0 and !self.image_cache) return self.skipPictures(); // (the fingerprints agreed: not on a pair)
             const placeholder = m.placeholder orelse 0;
             if (placeholder >= format.picture_ids) return self.skipPictures(); // (rank_wire does not know the model's ids)
-            self.keyed.resize(self.gpa, m.at) catch return self.skip();
-            self.raw.resize(self.gpa, if (media.len > 0) m.at else 0) catch return self.skip();
             // this rank's sequence (pictures' positions negative) with the kept pictures' keyed ids and placeholder
-            if (!followerIds(ids, m.at, media, placeholder, self.keyed.items, if (media.len > 0) self.raw.items else null)) return if (media.len > 0) self.skipPictures() else self.skip();
-            // the point is rank 0's: this rank's ids must name the same one, or a restore could never agree on it
-            if (!std.mem.eql(u8, &format.pointKeyTagged(self.keyed.items, s.bt, media, buf.prefix_tag), &m.point)) return self.skip();
+            const first = if (m.slot == resumed_slot) 0 else m.slot;
+            const end: usize = if (m.slot == resumed_slot) s.dev.slots() else @as(usize, m.slot) + 1;
+            for (first..end) |slot| {
+                const ids = self.fam.ids(self.fam.ptr, @intCast(slot));
+                if (ids.len < m.at) continue;
+                self.keyed.resize(self.gpa, m.at) catch return self.skip();
+                self.raw.resize(self.gpa, if (media.len > 0) m.at else 0) catch return self.skip();
+                if (!followerIds(ids, m.at, media, placeholder, self.keyed.items, if (media.len > 0) self.raw.items else null)) {
+                    if (m.slot == resumed_slot) continue;
+                    return if (media.len > 0) self.skipPictures() else self.skip();
+                }
+                if (std.mem.eql(u8, &format.pointKeyTagged(self.keyed.items, s.bt, media, buf.prefix_tag), &m.point)) break;
+            } else return self.skip();
             const lin = keepLineage(m, self.forks) catch return self.skip();
             const r = s.keepPoint(.{ .prefix_tag = buf.prefix_tag, .keyed = self.keyed.items, .key = m.point, .at = m.at, .base = @intCast(m.base), .snap = m.kept, .buf = buf.ptr, .lineage = lin, .origin = keepOrigin(m), .shared = m.shared, .group = m.group, .raw = if (media.len > 0) self.raw.items else null, .media = media });
             if (r != .refused and media.len > 0) self.pictures_kept += 1; // (as rank 0 counts its own: Leader.keepFn)

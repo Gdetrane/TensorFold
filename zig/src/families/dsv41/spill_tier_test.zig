@@ -643,6 +643,19 @@ test "follower settings: flags over the environment, off without a directory or 
             if (std.mem.eql(u8, n, "TF_DS_SPILL_GIB")) return "lots";
             return null;
         }
+        fn off(n: [:0]const u8) ?[]const u8 {
+            if (std.mem.eql(u8, n, "TF_DS_SPILL_PROFITABILITY_GATE")) return "0";
+            return env(n);
+        }
+        fn on(n: [:0]const u8) ?[]const u8 {
+            if (std.mem.eql(u8, n, "TF_DS_SPILL_PROFITABILITY_GATE")) return "1";
+            return null;
+        }
+        fn tuned(n: [:0]const u8) ?[]const u8 {
+            if (std.mem.eql(u8, n, "TF_DS_SPILL_MIN_TOKENS")) return "2048";
+            if (std.mem.eql(u8, n, "TF_DS_SPILL_GATE_MIN_REUSE_HITS")) return "3";
+            return on(n) orelse env(n);
+        }
     };
     const s = (try tier.Settings.follower(Env.flagSome, Env.env)).?;
     try testing.expectEqualStrings("/nvme/spill", s.dir);
@@ -650,6 +663,23 @@ test "follower settings: flags over the environment, off without a directory or 
     try testing.expectEqual(@as(u32, 4096), s.min_tokens);
     try testing.expect(try tier.Settings.follower(Env.flagNone, Env.none) == null);
     try testing.expectError(error.BadSpillSetting, tier.Settings.follower(Env.flagNone, Env.bad));
+    try testing.expect(try tier.SpillGate.fromEnv(Env.env) == null);
+    try testing.expect(try tier.SpillGate.fromEnv(Env.off) == null);
+    try testing.expectEqual(tier.SpillGate{}, (try tier.SpillGate.fromEnv(Env.on)).?);
+    try testing.expectEqual(tier.SpillGate{ .min_tokens = 2048, .min_reuse_hits = 3 }, (try tier.SpillGate.fromEnv(Env.tuned)).?);
+    try testing.expectEqual(@as(u32, 2048), (try tier.Settings.follower(Env.flagNone, Env.tuned)).?.min_tokens);
+}
+
+test "spill gate work and write plus restore break-even boundaries" {
+    const g: tier.SpillGate = .{};
+    const budget = @as(u64, 4096) * (128 << 10);
+    try testing.expect(!g.shouldSpillEntry(4095, 0, 0, 1));
+    try testing.expect(g.shouldSpillEntry(4096, 0, budget, 0));
+    try testing.expect(!g.shouldSpillEntry(4096, 0, budget + 1, 0));
+    try testing.expect(!g.shouldSpillEntry(2047, 0x3e99999a0002, 0, 0));
+    try testing.expect(g.shouldSpillEntry(2048, 0x3e99999a0002, budget, 0));
+    try testing.expect(g.shouldSpillEntry(1, 0, std.math.maxInt(u64), 2));
+    try testing.expect(!g.shouldSpillEntry(std.math.maxInt(u32), 255, std.math.maxInt(u64), 0));
 }
 
 // -- two ranks over a loopback link ---------------------------------------------------------------------------------
@@ -948,7 +978,7 @@ const Pair = struct {
     a: fingerprint.Agreement = undefined,
 
     /// How the follower's store scans at the agreement (tests of rank 0's awaitFollowers), and rank 0's hello bound.
-    const Scan = struct { strays: usize = 0, scan_ns: u64 = 0, stall_ns: u64 = 0, hello_ns: ?u64 = null };
+    const Scan = struct { strays: usize = 0, scan_ns: u64 = 0, stall_ns: u64 = 0, hello_ns: ?u64 = null, min_tokens: u32 = bt };
 
     fn start(tag: []const u8, staging_bytes: u64, epoch: u64) !*Pair {
         return startWith(tag, staging_bytes, epoch, try testLayout());
@@ -977,6 +1007,8 @@ const Pair = struct {
             return e;
         };
         const port = testPort();
+        p.r0.settings.min_tokens = scan.min_tokens;
+        p.r1.settings.min_tokens = scan.min_tokens;
         p.peer.* = .{ .port = port, .rank = p.r1 };
         errdefer p.deinit();
         if (scan.strays > 0) try p.r1.strays(1, scan.strays);
@@ -1265,10 +1297,12 @@ test "two ranks: rank 0's guard stages the follower's copy before the rows chang
     // dedups there, and its note makes the follower write the point again, so the pair can restore it
     try w.send(T.forget, &.{&key});
     try w.waitPresent(key, false);
+    ld.gate = .{ .min_tokens = 16 * bt }; // a cold write would be skipped; a peer repair still runs
     const sn2 = try keepBoth(w, t, r0.sim, 2, 0, &ids, &ids);
     defer gpa.destroy(sn2);
     try w.waitPresent(key, true);
     try testing.expectEqual(@as(u64, 1), ld.side.store.counts().committed); // rank 0 wrote nothing new
+    try testing.expectEqual(@as(u64, 0), ld.gate_skips);
     ld.destroy();
     ld_alive = false;
     try pr.finish();
@@ -1760,6 +1794,109 @@ fn keepBothPics(w: *Rank0Wire, t: pc.Tier, sim: *Sim, id: u64, base: usize, at: 
     return sn;
 }
 
+test "spill gate: two successful RAM resumes promote a short point across TP slots, byte exact on both ranks" {
+    const pr = try Pair.startScan("gate-reuse", 0, 97, try testLayout(), .{ .min_tokens = 4 * bt });
+    defer pr.deinit();
+    const sim = pr.r0.sim;
+    var fam: Fam0 = .{ .sim = sim };
+    defer fam.deinit();
+    const ld = try pr.leader(&fam, 4);
+    defer ld.destroy();
+    ld.gate = .{ .min_tokens = 4 * bt, .min_reuse_hits = 2 };
+    const at = 2 * bt;
+    const p = try PicPrompt.init(at + bt, 17, &.{.{ .start = bt, .len = 2, .payload = "image" }});
+    defer p.deinit();
+    const sn = try keptSnap(sim, 31, 0, at);
+    defer gpa.destroy(sn);
+    try pr.w.send(T.snap, &.{ &le(u64, sn.id), &le(u32, 0), &le(u64, 0), &le(u32, at) });
+    // Slot 0 has already been reused. The resume's prompt lives in slot 2.
+    var other = try gpa.dupe(i32, p.seq);
+    defer gpa.free(other);
+    other[0] += 1;
+    try pr.w.send(T.ids, &.{ &le(u32, 0), std.mem.sliceAsBytes(other) });
+    try pr.w.send(T.ids, &.{ &le(u32, 2), std.mem.sliceAsBytes(p.seq) });
+
+    const Host = struct {
+        leader: *L,
+        stale: ?pc.Saved = null,
+
+        fn bytes(_: *anyopaque, _: u32) u64 {
+            return 1;
+        }
+        fn save(_: *anyopaque, owner: ?*anyopaque, _: u32) !pc.Saved {
+            return owner.?;
+        }
+        fn restore(_: *anyopaque, _: ?*anyopaque, _: pc.Saved) !void {
+            return error.BackendRestores;
+        }
+        fn drop(ptr: *anyopaque, saved: pc.Saved) void {
+            const host: *@This() = @ptrCast(@alignCast(ptr));
+            const snap: *Snap = @ptrCast(@alignCast(saved));
+            host.leader.dropSnap(snap.id);
+        }
+        fn usable(ptr: *anyopaque, saved: pc.Saved, _: u32, _: u64) bool {
+            const host: *@This() = @ptrCast(@alignCast(ptr));
+            return host.stale != saved;
+        }
+    };
+    var host: Host = .{ .leader = ld };
+    var cache = pc.Store.init(gpa, .{ .ptr = &host, .vtable = &.{ .bytes = Host.bytes, .save = Host.save, .restore = Host.restore, .drop = Host.drop, .usable = Host.usable } }, .{ .grid = bt }, 100);
+    defer cache.deinit();
+    cache.setTier(ld.tier(), 0);
+    const info: pc.KeepInfo = .{ .images = true, .raw = p.raw, .media = p.media, .group = 17, .lineage = &.{.{ .name = 33, .at = 0 }} };
+    try testing.expect(cache.keepWith(p.keyed, at, sn, &.{}, info));
+    const entry = cache.find(p.keyed, &.{}).?;
+    // A duplicate keep or a lookup is not a successful reuse.
+    try testing.expect(cache.keepWith(p.keyed, at, sn, &.{}, info));
+    // A snapshot that went stale after serving the request is no longer a safe write source.
+    host.stale = sn;
+    cache.resumed(entry, p.keyed, true);
+    host.stale = null;
+    cache.resumed(entry, p.keyed, true);
+    cache.pump(std.time.ns_per_ms);
+    try testing.expect(entry.point == null);
+    try testing.expectEqual(@as(u64, 0), cache.stats.writes_enqueued);
+    const before = cache.tierCounts().?;
+    try testing.expectEqual(@as(u64, 1), before.ranks[0].gate_skips);
+    try testing.expectEqual(@as(u32, 2), before.n);
+    for (before.slice()) |c| {
+        try testing.expectEqual(@as(u64, 0), c.writes_queued);
+        try testing.expectEqual(@as(u64, 0), c.written_bytes);
+    }
+
+    cache.resumed(entry, p.keyed, true);
+    try testing.expect(entry.point != null);
+    cache.resumed(entry, p.keyed, true);
+    try testing.expectEqual(@as(u64, 1), cache.stats.writes_enqueued);
+    try pumpUntil(ld, 1);
+    try pr.w.waitPresent(p.key(at), true);
+    cache.forget(p.keyed, at);
+    const hit = cache.probeMedia(p.keyed, &.{}, true, p.media).durable orelse return error.NotFound;
+    try testing.expectEqual(@as(u64, 17), hit.group);
+    const job = try cache.restoreBegin(hit, p.keyed);
+    const deadline = monotonic() + 5 * std.time.ns_per_s;
+    while (true) {
+        const result = cache.restorePoll(job, std.time.ns_per_ms);
+        if (result != .pending) {
+            try testing.expectEqual(pc.Restored.adopted, result);
+            break;
+        }
+        if (monotonic() > deadline) return error.TestTimedOut;
+        std.Io.sleep(io, .fromMicroseconds(200), .awake) catch {};
+    }
+    const restored = cache.find(p.keyed, &.{}).?;
+    const got: *Snap = @ptrCast(@alignCast(restored.saved));
+    try testing.expectEqualSlices(u8, &ld.name16(33), &ld.name16(restored.lineage[0].name));
+    try testing.expect(sim.sameRows(0, got.base, at));
+    try testing.expectEqualSlices(u8, sim.bytes(sn.buf, sim.layout.small_bytes), sim.bytes(got.buf, sim.layout.small_bytes));
+    try testing.expect(try pr.w.yes(T.verify, &.{ &le(u64, 0), &le(u64, got.base), &le(u32, at), &le(u64, sn.id), &le(u64, got.id) }));
+    ld.stats_at = 0;
+    cache.pump(std.time.ns_per_ms);
+    const after = cache.tierCounts().?;
+    for (after.slice()) |c| try testing.expectEqual(@as(u64, 1), c.writes_committed);
+    try testing.expectEqual(@as(u64, 1), after.ranks[0].gate_skips);
+}
+
 test "two ranks: a picture point written on both (the follower's ids from its sequence and the note), restored on both" {
     const pr = try Pair.start("ppics", 0, 87);
     defer pr.deinit();
@@ -1966,6 +2103,49 @@ fn monotonic() u64 {
     var ts: std.c.timespec = undefined;
     _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
     return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
+test "spill gate: disabled uses the legacy floor, enabled admits a long stock or shorter loop point" {
+    const r = try Rank.init(0, "gate-depth", 0);
+    defer r.deinit();
+    r.settings.min_tokens = 3 * bt;
+    var fam: Fam0 = .{ .sim = r.sim };
+    defer fam.deinit();
+    const ld = try L.create(gpa, try r.side(0, agreement()), fam.family(), null, null, r.settings, @splat(1));
+    defer ld.destroy();
+    var ids: [4 * bt]u32 = undefined;
+    testIds(&ids, 17);
+    const cuts = [_]u32{ 2 * bt, 3 * bt, 2 * bt, 2 * bt, 4 * bt };
+    const tags = [_]u64{ 0, 0, 0, 0x3e99999a0002, 0 };
+    const allowed = [_]bool{ false, true, false, true, true };
+    var n: u64 = 0;
+    for (cuts, tags, allowed, 0..) |at, tag, admit, i| {
+        ld.gate = if (i < 2) null else .{ .min_tokens = 4 * bt };
+        const t = ld.tier();
+        const sn = try keptSnap(r.sim, i + 1, 0, at);
+        defer gpa.destroy(sn);
+        defer r.sim.freeSnap(sn.buf);
+        sn.prefix_tag = tag;
+        const id = keep(t, sn, &ids, &.{.{ .name = i + 1, .at = 0 }});
+        try testing.expectEqual(admit, id != null);
+        if (admit) {
+            n += 1;
+            try pumpUntil(ld, n);
+            var query = want(ids[0..at]);
+            query.prefix_tag = tag;
+            const hit = t.vtable.lookup(t.ptr, &query) orelse return error.NotFound;
+            const ready = pollUntilDone(t, try t.vtable.begin(t.ptr, &hit));
+            try testing.expect(ready == .ready);
+            const got: *Snap = @ptrCast(@alignCast(ready.ready.saved));
+            defer r.sim.freeSnap(got.buf);
+            try testing.expectEqual(tag, got.prefix_tag);
+            try testing.expect(r.sim.sameRows(0, got.base, at));
+            try testing.expectEqualSlices(u8, r.sim.bytes(sn.buf, r.sim.layout.small_bytes), r.sim.bytes(got.buf, r.sim.layout.small_bytes));
+        }
+        try testing.expectEqual(@intFromBool(i >= 2), ld.gate_skips);
+        ld.dropSnap(sn.id);
+        try testing.expectEqual(@as(usize, 0), ld.deferred.count());
+    }
 }
 
 test "same ids at the same cut recover independent stock and looped states after restart" {

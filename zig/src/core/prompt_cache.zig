@@ -224,6 +224,7 @@ pub const TierCounts = struct {
     // (appended: the stats wire carries fields in order, and an older peer's reply zero-fills those it lacks)
     pictures_kept: u64 = 0, // points written with pictures before their cut (rank 0)
     pictures_refused: u64 = 0, // keeps and lookups with pictures turned away: ids and media disagree, or image cache off (rank 0)
+    gate_skips: u64 = 0, // write offers deferred by the leader's profitability gate (counted once per offer)
 
     pub const gauges = [_][]const u8{ "points", "blocks", "stored_bytes", "cap_bytes", "disk_free_bytes", "staging_bytes", "staging_peak", "writes_pending" };
 
@@ -265,6 +266,7 @@ pub const TierCounts = struct {
         .dropped_temporaries = "Incomplete records removed at start.",
         .pictures_kept = "Points written to disk with pictures before their cut.",
         .pictures_refused = "Disk keeps and lookups with pictures turned away (ids and media disagree, or image cache off).",
+        .gate_skips = "Checkpoint writes skipped by the profitability gate, counted on rank 0.",
     };
 };
 
@@ -296,6 +298,8 @@ pub const RankCounts = struct {
 pub const Tier = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
+    /// A successful RAM resume may promote a deferred write. Called only for a still-usable, memory-only entry.
+    reused: ?*const fn (ptr: *anyopaque, entry: *const Entry) ?u64 = null,
 
     pub const VTable = struct {
         /// The longest durable point `want` allows, from the tier's own index (no disk I/O, no CUDA); null: none.
@@ -946,7 +950,16 @@ pub const Store = struct {
         s.clock += 1;
         e.used = s.clock;
         s.counts.hits += 1;
-        if (e.point) |p| if (s.tier) |t| if (t.vtable.touch) |f| f(t.ptr, p);
+        if (s.tier) |t| {
+            if (e.point) |p| {
+                if (t.vtable.touch) |f| f(t.ptr, p);
+            } else if (t.reused) |reuse| {
+                if (s.live(e, prompt.len)) {
+                    e.point = reuse(t.ptr, e);
+                    if (e.point != null) s.stats.writes_enqueued += 1;
+                }
+            }
+        }
         const last = s.gpa.dupe(u32, prompt) catch return;
         s.gpa.free(e.last);
         e.last = last;

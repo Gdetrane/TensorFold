@@ -216,6 +216,33 @@ test "TF_DS_ENGRAM_LEAD: each layer's rows of the next chunk are read while this
     try eh.readDecode(null, tabs[0], &repeat, &w, &s, &decoded);
     try std.testing.expectEqualSlices(u16, &want, &decoded);
 
+    // Both halves of the production-size prompt, through the ordinary next-chunk
+    // read-ahead. Duplicate n-grams and an image at the boundary exercise expansion
+    // and history. The independent pool oracle reads every occurrence in token order.
+    const full = 2048;
+    var tokens: [2 * full]i32 = undefined;
+    for (&tokens, 0..) |*x, i| x.* = @intCast((i * 3 + i / 31) % 17);
+    tokens[full - 1] = -1;
+    for (0..2) |rank| {
+        var host = try EngramHost.init(a, &c, hasher, &tables, pool, rank, 2, full);
+        host.unique_reads = true;
+        host.paio = rings[0];
+        for ([_]usize{ 0, full }) |start| {
+            host.ahead_start = start;
+            host.ahead_n = full;
+            const seq = tokens[0 .. start + full];
+            const reads = rings[0].head;
+            prompt.engramReadAheadAll(&host, &c, seq, start, full);
+            if (host.ahead_err) |err| return err;
+            try std.testing.expect(rings[0].head - reads < 2 * 2 * full * (host.hi - host.lo));
+            for (tabs, 0..) |tab, j| {
+                const rows = try prompt.engramRows(&host, j, tab, seq, start, full);
+                try std.testing.expect(rows.ptr == host.ahead_rows[j].ptr);
+                try std.testing.expectEqualSlices(u16, try leadWant(a, &host, tab, j, seq, start, full), rows);
+            }
+        }
+    }
+
     try eh.useLead(a, cap, rings);
     const Pass = struct {
         /// fillChunk's Engram steps over chunks [from, to), a round before chunk `round`; returns the reader hits.

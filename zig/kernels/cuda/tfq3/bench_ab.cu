@@ -81,7 +81,8 @@ struct Image {
     std::map<std::string, CUfunction> kernels;
     CUstream stream = nullptr;
     bool m48;
-    explicit Image(const char *path, bool lane_lut = false) {
+    std::string paired_variant;
+    explicit Image(const char *path, std::string variant) : paired_variant(variant) {
         check(cuModuleLoad(&module, path));
         unsigned count;
         check(cuModuleGetFunctionCount(&count, module));
@@ -91,8 +92,8 @@ struct Image {
             const char *name;
             check(cuFuncGetName(&name, f));
             kernels.emplace(name, f);
-            if (lane_lut && (std::strcmp(name, "tf_dsv41_tfq3_gp_gu_lane_lut") == 0 ||
-                             std::strcmp(name, "tf_dsv41_tfq3_gp_down_lane_lut") == 0))
+            if (!paired_variant.empty() && (name == "tf_dsv41_tfq3_gp_gu_" + paired_variant ||
+                                            name == "tf_dsv41_tfq3_gp_down_" + paired_variant))
                 check(cuFuncSetAttribute(f, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, tfq3_lane_lut::shared_bytes));
         }
         m48 = kernels.count("tf_dsv41_tfq3_gp_gu_m48") && kernels.count("tf_dsv41_tfq3_gp_down_m48");
@@ -224,7 +225,7 @@ struct DenseShared {
 static bool run_case(Image (&images)[2], Layer &l, Buffer &flush, const std::string &path, unsigned rows, int samples,
                      std::ofstream &pairs_csv, std::vector<unsigned char> &previous_decode) {
     const bool gu_reuse = enabled("TF_DS_TFQ3_PF_GU_REUSE"), down_reuse = enabled("TF_DS_TFQ3_PF_DOWN_REUSE");
-    const bool lane_ab = enabled("TF_DS_TFQ3_PF_LANE_LUT");
+    const bool lane_ab = !images[1].paired_variant.empty();
     const bool reuse_ab = gu_reuse || down_reuse || lane_ab;
     const bool atomic = path == "pf-acc" || path == "pf-acc-side";
     const bool overlap = path == "pf-acc-side" || path == "pf-ordered-side" || path == "pf-ordered-banked";
@@ -277,7 +278,8 @@ static bool run_case(Image (&images)[2], Layer &l, Buffer &flush, const std::str
     if (shared_path || overlap) dense = std::make_unique<DenseShared>(rows, d, inter);
     const bool stage_times = (path == "bm-ab" || (reuse_ab && grouped && !atomic)) && samples > 0;
     bool record_stages = false;
-    cudaEvent_t stage[3]{};
+    enum Stage { group_begin, group_end, gu_end, down_end, combine_begin, shared_begin, shared_end, stage_count };
+    cudaEvent_t stage[stage_count]{};
     if (stage_times) for (auto &event : stage) check(cudaEventCreate(&event));
     auto launch = [&](Image &img) {
         if (dw) {
@@ -323,12 +325,14 @@ static bool run_case(Image (&images)[2], Layer &l, Buffer &flush, const std::str
                 }
                 check(cublasSetStream(dense->blas, img.stream));
                 check(cublasSetWorkspace(dense->blas, dense->workspace.ptr, dense->workspace.bytes));
+                if (record_stages) check(cudaEventRecord(stage[shared_begin], img.stream));
                 dense->project(img, l, l.experts, 0, rows, xr);
                 img.launch("tf_tfq3_shared_glu_fwht", dim3(inter / 128, (rows + 7) / 8), 256, 0,
                            dense->c.ptr, shared_act.ptr, rows, inter, 10.f, 0u);
                 dense->project(img, l, l.experts, 1, rows, shared_act);
                 img.launch("tf_tfq3_shared_down_fwht", dim3(d / 128, (rows + 7) / 8), 256, 0,
                            dense->c.ptr, shared.ptr, rows, d);
+                if (record_stages) check(cudaEventRecord(stage[shared_end], img.stream));
                 if (side_launch) check(cudaEventRecord(join, side));
                 img.stream = nullptr;
             }
@@ -344,19 +348,20 @@ static bool run_case(Image (&images)[2], Layer &l, Buffer &flush, const std::str
                 const unsigned tiles = std::min(rows * k, l.experts) + (rows * k + bm - 1) / bm;
                 const std::string gu = m48 ? "m48" : ((generic || l.gu > 3) ? "v2" : "b" + gb);
                 const std::string dn = m48 ? "m48" : ((generic || l.dn > 3) ? "v2" : "b" + db);
+                if (record_stages) check(cudaEventRecord(stage[group_begin]));
                 img.launch("tf_tfq3g_group", 1, 1024, 0, picks.ptr, rows, k, stride, l.experts, bm, pairs.ptr, offsets.ptr,
                            tile.ptr, nt.ptr);
-                if (record_stages) check(cudaEventRecord(stage[0]));
+                if (record_stages) check(cudaEventRecord(stage[group_end]));
                 constexpr unsigned paired_smem = 2 * 16 * 128 * sizeof(float) + 1536;
-                // Lane-LUT A/B holds the baseline reuse switches fixed on image 0.
-                const bool use_lane = lane_ab && &img == &images[1];
+                // In the R2 comparison both arms already use the lane-replicated tables.
+                const bool use_lane = !img.paired_variant.empty();
                 const bool reuse_arm = lane_ab || &img == &images[1];
                 const bool reuse = use_lane || (gu_reuse && reuse_arm && l.gu <= 3);
                 const unsigned gu_smem = use_lane ? tfq3_lane_lut::shared_bytes : reuse ? paired_smem : (m48 ? 26112 : ((generic || l.gu > 3) ? 45568 : 42496));
-                img.launch("tf_dsv41_tfq3_gp_gu_" + (use_lane ? "lane_lut" : reuse ? "reuse" : gu), dim3(inter / 128, tiles), reuse ? 512 : 256,
+                img.launch("tf_dsv41_tfq3_gp_gu_" + (use_lane ? img.paired_variant : reuse ? "reuse" : gu), dim3(inter / 128, tiles), reuse ? 512 : 256,
                            gu_smem, l.words.ptr, l.scales.ptr, l.metas.ptr, l.tables.ptr, xr.ptr, pairs.ptr,
                            tile.ptr, nt.ptr, act.ptr, d, inter, k, 10.f, 0u);
-                if (record_stages) check(cudaEventRecord(stage[1]));
+                if (record_stages) check(cudaEventRecord(stage[gu_end]));
                 if (acc) {
                     img.launch("tf_dsv41_tfq3_gp_down_acc_" + dn, dim3(d / 128, tiles), 256,
                                m48 ? 13824 : ((generic || l.dn > 3) ? 29184 : 26112),
@@ -368,7 +373,7 @@ static bool run_case(Image (&images)[2], Layer &l, Buffer &flush, const std::str
                     return;
                 }
                 if ((use_lane || (down_reuse && reuse_arm && l.dn <= 3)) && d % 256 == 0) {
-                    img.launch(use_lane ? "tf_dsv41_tfq3_gp_down_lane_lut" : "tf_dsv41_tfq3_gp_down_reuse",
+                    img.launch("tf_dsv41_tfq3_gp_down_" + (use_lane ? img.paired_variant : "reuse"),
                                dim3(d / 256, tiles), 512, use_lane ? tfq3_lane_lut::shared_bytes : paired_smem,
                                l.words.ptr, l.scales.ptr, l.metas.ptr, l.tables.ptr, act.ptr, pairs.ptr,
                                tile.ptr, nt.ptr, ey.ptr, d, inter, k);
@@ -378,9 +383,10 @@ static bool run_case(Image (&images)[2], Layer &l, Buffer &flush, const std::str
                                l.words.ptr, l.scales.ptr, l.metas.ptr, l.tables.ptr, act.ptr,
                                pairs.ptr, tile.ptr, nt.ptr, ey.ptr, d, inter, k, k, 1u);
                 }
-                if (record_stages) check(cudaEventRecord(stage[2]));
+                if (record_stages) check(cudaEventRecord(stage[down_end]));
             }
             if (side_launch) check(cudaStreamWaitEvent(nullptr, join));
+            if (record_stages) check(cudaEventRecord(stage[combine_begin]));
             img.launch("tf_dsv41_tfq3_combine", dim3((d + 255) / 256, rows), 256, 0, ey.ptr, shared.ptr, weights.ptr,
                        picks.ptr, out.ptr, d, k, stride, l.experts);
         }
@@ -489,7 +495,7 @@ static bool run_case(Image (&images)[2], Layer &l, Buffer &flush, const std::str
     }
     float med[2]{};
     if (samples) {
-        std::vector<float> ms[2], stages[2][2];
+        std::vector<float> ms[2], stages[2][4], combines[2], shared_times[2];
         cudaEvent_t start, end;
         check(cudaEventCreate(&start));
         check(cudaEventCreate(&end));
@@ -512,9 +518,17 @@ static bool run_case(Image (&images)[2], Layer &l, Buffer &flush, const std::str
                 float elapsed;
                 check(cudaEventElapsedTime(&elapsed, start, end));
                 if (s >= 0) ms[i].push_back(elapsed);
-                if (record_stages) for (unsigned j = 0; j < 2; ++j) {
-                    check(cudaEventElapsedTime(&elapsed, stage[j], stage[j + 1]));
-                    stages[i][j].push_back(elapsed);
+                if (record_stages) {
+                    for (unsigned j = group_begin; j < combine_begin; ++j) {
+                        check(cudaEventElapsedTime(&elapsed, stage[j], stage[j + 1]));
+                        stages[i][j].push_back(elapsed);
+                    }
+                    check(cudaEventElapsedTime(&elapsed, stage[combine_begin], end));
+                    combines[i].push_back(elapsed);
+                    if (overlap) {
+                        check(cudaEventElapsedTime(&elapsed, stage[shared_begin], stage[shared_end]));
+                        shared_times[i].push_back(elapsed);
+                    }
                 }
             }
         }
@@ -530,8 +544,9 @@ static bool run_case(Image (&images)[2], Layer &l, Buffer &flush, const std::str
         if (stage_times) {
             for (auto event : stage) check(cudaEventDestroy(event));
             for (int i = 0; i < 2; ++i)
-                fprintf(stderr, "image=%d rows=%u gp_gu_ms=%.6f gp_down_ms=%.6f\n",
-                        i, rows, median(stages[i][0]), median(stages[i][1]));
+                fprintf(stderr, "image=%d rows=%u group_ms=%.6f gp_gu_ms=%.6f gp_down_ms=%.6f join_ms=%.6f combine_ms=%.6f shared_ms=%.6f\n",
+                        i, rows, median(stages[i][0]), median(stages[i][1]), median(stages[i][2]), median(stages[i][3]),
+                        median(combines[i]), overlap ? median(shared_times[i]) : 0.f);
         }
         check(cudaEventDestroy(start));
         check(cudaEventDestroy(end));
@@ -663,7 +678,7 @@ int main(int argc, char **argv) {
     if (!d || !inter || d % 128 || inter % 128 || gu < 2 || gu > 5 || dn < 2 || dn > 5 || experts < 6 ||
         experts > 1023 ||
         (path != "fused" && path != "decode" && path != "grouped" && path != "grouped-host" && path != "generic" && path != "mixed" && path != "slot" && path != "shared" && path != "shared4" && path != "exports" && path != "pf-acc" && path != "pf-acc-side" && path != "pf-ordered-side" && path != "pf-ordered-banked" && path != "bm-ab") ||
-        ((path == "grouped" || path == "grouped-host") && (gu > 3 || dn > 3)) || (path == "mixed" && (gu < 3 || dn < 3)) || !argv[10][0])
+        (path == "grouped" && (gu > 3 || dn > 3)) || (path == "mixed" && (gu < 3 || dn < 3)) || !argv[10][0])
         return 1;
     const int samples = number(argv[11]);
     if ((path == "exports" || path == "grouped-host") && (samples || argc == 13))
@@ -679,7 +694,9 @@ int main(int argc, char **argv) {
     const unsigned max_active = path == "exports" ? experts : 6 * *std::max_element(row_counts.begin(), row_counts.end());
     check(cudaSetDevice(0));
     check(cudaFree(nullptr));
-    Image images[2] = {Image(argv[1]), Image(argv[2], enabled("TF_DS_TFQ3_PF_LANE_LUT"))};
+    const bool r2 = enabled("TF_DS_TFQ3_PF_R2");
+    Image images[2] = {Image(argv[1], r2 ? "lane_lut" : ""),
+                       Image(argv[2], r2 ? "r2" : enabled("TF_DS_TFQ3_PF_LANE_LUT") ? "lane_lut" : "")};
     Layer layer(argv[3], d, inter, gu, dn, experts, max_active, path == "mixed", path == "grouped-host", path == "pf-ordered-banked");
     Buffer flush(16u << 20);
     std::ofstream pairs_csv;

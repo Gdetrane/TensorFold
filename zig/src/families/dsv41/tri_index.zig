@@ -126,6 +126,7 @@ pub fn indexKeysCand(t: Tri, q: u64, k: IndexK, w: u64, vis: u64, n: usize, cblk
 /// torch's top-k, topk_select's one step that is no Triton launch: keys.topk(k, sorted=False).values into top [R, k] int64.
 pub const TopK = struct {
     top: u64,
+    prefill512: ?cuda.Function = null,
     ctx: ?*anyopaque = null,
     run: *const fn (ctx: ?*anyopaque, t: Tri, keys: u64, ks: usize, rows: usize, n: usize, k: usize, top: u64) anyerror!void,
 };
@@ -136,7 +137,14 @@ pub fn topkSelect(t: Tri, keys: u64, ks: usize, k: usize, vis: u64, out: u64, to
     if (pow2(n) and pow2(k) and k <= n and n <= topk_fused_max and (ks == n or rows <= 1)) {
         return t.run("_topk_sel", .{ u(rows), 1, 1 }, &.{ p("KEYS", "*i64", keys), p("VIS", "*i64", vis), p("OUT", "*i64", out) }, &.{ ci("N", n), ci("KK", k), t.pdlConst() });
     }
-    try top.run(top.ctx, t, keys, ks, rows, n, k, top.top);
+    if (top.prefill512 != null and k == 512 and n >= 16384 and n <= 32768) {
+        var args: cuda.Args = .{};
+        args.add(keys);
+        args.add(@as(i64, @intCast(ks)));
+        args.add(@as(c_int, @intCast(n)));
+        args.add(top.top);
+        try cuda.launch.launch(top.prefill512.?, .{ .grid = .{ .x = u(rows) }, .block = .{ .x = 1024 } }, t.stream, &args);
+    } else try top.run(top.ctx, t, keys, ks, rows, n, k, top.top);
     try t.run("_topk_finish", .{ u(rows), 1, 1 }, &.{ p("TOP", "*i64", top.top), p("VIS", "*i64", vis), p("OUT", "*i64", out) }, &.{ ci("KK", k), t.pdlConst() });
 }
 

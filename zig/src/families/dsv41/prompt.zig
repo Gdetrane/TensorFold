@@ -1159,7 +1159,7 @@ pub var idx_split_min_comp: usize = 65536;
 /// (bf16 [window + RING_EXTRA, head_dim]). A compressed layer also attends to its kv source's latents the indexer picks
 /// (a kv source first compresses the chunk into them). `floor`: no window key before this position.
 pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize, ring: u64, floor: usize, kv_done: bool) !void {
-    return attentionImpl(false, e, ch, cs, sh, li, ring, floor, kv_done);
+    return attentionImpl(false, e, ch, cs, sh, li, ring, floor, kv_done, null);
 }
 
 fn useWindowRing(n: usize, start: usize, window: usize, floor: usize, enforce_floor: bool) bool {
@@ -1273,7 +1273,37 @@ test "a sliced loop pass and a one-row reference coda can only read replayed rin
     try std.testing.expect(!useWindowRing(128, floor + 128, 128, floor, true));
 }
 
-pub fn attentionImpl(comptime adapted: bool, e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize, ring: u64, floor: usize, kv_done: bool) !void {
+const PhaseTimer = @import("round.zig").PhaseTimer;
+
+// Null is a comptime type in the ordinary forward. Only the profiled forward
+// compiles CUDA event records into the attention dispatch.
+inline fn attentionMark(pt: anytype, stream: cuda.Stream, phase: PhaseTimer.Phase) !void {
+    if (@TypeOf(pt) != @TypeOf(null)) try pt.mark(stream, phase);
+}
+
+pub fn beginAttentionProfile(pt: *PhaseTimer, stream: cuda.Stream) !void {
+    // Deep recurrent fills can exceed the chunk timer's event pool. Leave room
+    // for this layer and its outer marks. Carry the last timestamp across a
+    // drain so the next interval and the count of chunks stay exact.
+    if (pt.n + 24 > pt.events.len) {
+        const last = pt.n - 1;
+        try pt.finish();
+        pt.rounds -= 1;
+        std.mem.swap(cuda.Event, &pt.events[0], &pt.events[last]);
+        pt.n = 1;
+    }
+    try pt.mark(stream, .mix_attn);
+}
+
+pub fn finishPrefillProfile(pt: *PhaseTimer) !void {
+    try pt.finish();
+    var attention_ms: f64 = 0;
+    inline for (.{ .a_in, .a_q, .a_idx, .a_core, .a_woa, .a_x }) |p|
+        attention_ms += pt.ms[@backingInt(@as(PhaseTimer.Phase, p))];
+    pt.ms[@backingInt(PhaseTimer.Phase.attn)] = attention_ms;
+}
+
+pub fn attentionImpl(comptime adapted: bool, e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize, ring: u64, floor: usize, kv_done: bool, pt: anytype) !void {
     const lay = e.w.layers[li];
     const c = e.c;
     const n = ch.n;
@@ -1297,9 +1327,12 @@ pub fn attentionImpl(comptime adapted: bool, e: *const Engine, ch: *Chunk, cs: *
         try grouped(e, ch, n, &.{ lay.wq_a, lay.wkv }, &.{ ch.x, ch.x }, &.{ c.hidden, c.hidden }, &.{ ch.qa, ch.y }, &.{ lay.wq_a.n, hd }, &.{ .bf16, .bf16 });
     }
     if (adapted) try addLoopInputs(e, li, n, ch.x, ch.qa, ch.y);
+    try attentionMark(pt, e.s, .a_q);
     try tri_basic.rmsnorm(e.t, ch.qa, lay.wq_a.n, lay.q_norm, ch.qr, lay.wq_a.n, c.eps, n, lay.wq_a.n);
+    try attentionMark(pt, e.s, .a_in);
     try mm(e, ch, lay.wq_b, ch.qr, lay.wq_a.n, ch.q, .bf16, hl * hd);
     if (adapted) try loopQ(e, li, n, ch.qr, ch.q, ch.pos, rope) else try tri_norm.ropeHeads(e.t, ch.q, rope.cos, rope.sin, ch.pos, rd, false, n, hl, hd);
+    try attentionMark(pt, e.s, .a_q);
     // the window keys: the ring's last window - 1 positions before start, then this chunk's rows
     const lo = @max(floor, start -| (c.window - 1));
     const wsrc_rows = if (ring_mode) ring_rows else start - lo + n;
@@ -1343,7 +1376,11 @@ pub fn attentionImpl(comptime adapted: bool, e: *const Engine, ch: *Chunk, cs: *
             for (0..n) |i| vis_host[i] = @intCast((start + i + 1) / r);
             try upload(e, ch.vis, &vis_host, n * 8);
         }
-        if (lay.idx_wq_b) |wqb| try indexer(e, ch, cs, sh, li, wqb, src, n_comp_end, rope);
+        if (lay.idx_wq_b) |wqb| {
+            try attentionMark(pt, e.s, .a_core);
+            try indexer(e, ch, cs, sh, li, wqb, src, n_comp_end, rope);
+            try attentionMark(pt, e.s, .a_idx);
+        }
         const kk = sh.kk orelse return error.NoIndexerSelection;
         comp = .{ .fp4 = .{ .codes = cs.comp_codes[src], .scales = cs.comp_scales[src] } };
         n_idx = kk;
@@ -1377,12 +1414,15 @@ pub fn attentionImpl(comptime adapted: bool, e: *const Engine, ch: *Chunk, cs: *
     };
     // TF_DS_KV_SHARD: the extent's compressed rows are on its owner only: the picked ones fetched to the other rank
     if (cs.own != null and n_idx > 0) try shardAttend(e, ch, cs, attn, n_comp_end) else try tri_attn.sparseAttn(e.t, attn);
+    try attentionMark(pt, e.s, .a_core);
     try tri_norm.ropeHeads(e.t, ch.o, rope.cos, rope.sin, ch.pos, rd, true, n, hl, hd);
+    try attentionMark(pt, e.s, .a_x);
     // ring[pos[-keep:] % R] = kv[-keep:] (ring mode wrote them before the attention)
     const keep = window.keep();
     if (!ring_mode and !store_tail and keep > 0) {
         try uploadRingIndices(e, ch.ring_idx, start + n - keep, keep, ring_rows);
         try e.ops.scatterRows(e.s, kv + (n - keep) * hd * 2, hd * 2, ch.ring_idx, ring, hd * 2, hd * 2, keep);
+        try attentionMark(pt, e.s, .a_core);
     }
     // wo_a: each group's column block of o read in place, written into its column block of u; then wo_b to fp32
     const groups = lay.groups;
@@ -1409,9 +1449,16 @@ pub fn attentionImpl(comptime adapted: bool, e: *const Engine, ch: *Chunk, cs: *
         try grouped(e, ch, n, lay.wo_a[0..groups], xs[0..groups], lds[0..groups], outs[0..groups], oss[0..groups], dts[0..groups]);
     }
     if (adapted) try loopWoA(e, li, n, ch.o, ch.u, 0, 0);
-    if (e.two) |t| return t.woB(e, ch, lay); // 2D: the column partner's groups first, then this pair's columns
+    if (e.two) |t| {
+        try t.woB(e, ch, lay);
+        return attentionMark(pt, e.s, .a_woa);
+    }
     try mm(e, ch, lay.wo_b, ch.u, uw, ch.pa, .fp32, c.hidden);
-    if (adapted) try loopWoB(e, li, n, ch.u, ch.pa);
+    try attentionMark(pt, e.s, .a_woa);
+    if (adapted) {
+        try loopWoB(e, li, n, ch.u, ch.pa);
+        try attentionMark(pt, e.s, .a_x);
+    }
 }
 
 /// TF_DS_KV_SHARD's prompt attention (GLM 0118's sparse fetch, its final form: the chunk's history rows sent once):

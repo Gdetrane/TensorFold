@@ -168,6 +168,7 @@ pub const Model = struct {
     ring_view: []u64, // a filling stream's slot of them
     rd: round.Round,
     graphs: ?round.Graphs = null,
+    capture: ?*draft.Capture = null,
     pgraphs: ?draft.PassGraphs = null, // the drafter pass as CUDA graphs (with graphs)
     dpool: ?draft.Pool = null,
     dr: ?draft.Drafter = null,
@@ -681,8 +682,16 @@ pub const Model = struct {
         m.ids64 = try a.alloc(i64, chunk_rows);
         m.vocab = sp.world * (if (m.two) |t| t.hw[0] + t.hw[1] else m.w.head.n); // 2D: both pairs' vocabulary parts
         m.logits = try a.alloc(f32, round.max_rows * m.vocab);
+        m.capture = try m.openCapture();
         if (mode != .off or window != pool) m.notePlan(mode, pl);
         return m;
+    }
+
+    fn openCapture(m: *Model) !?*draft.Capture {
+        const dir = envOf("TF_DS_MTP_CAPTURE_DIR") orelse return null;
+        if (dir.len == 0 or std.mem.eql(u8, dir, "0")) return null;
+        const options = try captureOptions(envOf("TF_DS_MTP_CAPTURE_MAX_FRAMES"), envOf("TF_DS_MTP_CAPTURE_BASE")) orelse return null;
+        return try draft.Capture.open(m, dir, options.limit, options.base);
     }
 
     /// The environment variable `name` (null when unset).
@@ -888,6 +897,7 @@ pub const Model = struct {
     }
 
     pub fn close(m: *Model) void {
+        if (m.capture) |c| c.file.close(m.io);
         m.joinAhead();
         m.stream.synchronize() catch {};
         if (m.img_buf) |*b| b.free();
@@ -1967,6 +1977,23 @@ pub const Model = struct {
         try dr.pass(&m.eng, &m.ch, pool, tokens, q0, slots, steps, null);
     }
 };
+
+const CaptureOptions = struct { limit: u64, base: bool };
+
+fn captureOptions(max_frames: ?[]const u8, capture_base: ?[]const u8) !?CaptureOptions {
+    const limit = try std.fmt.parseInt(u64, max_frames orelse "5000", 10);
+    if (limit == 0) return null;
+    const base = capture_base orelse "1";
+    if (!std.mem.eql(u8, base, "0") and !std.mem.eql(u8, base, "1")) return error.BadCaptureBase;
+    return .{ .limit = limit, .base = base[0] == '1' };
+}
+
+test "capture frame limit and optional FP32 bases" {
+    try std.testing.expectEqual(CaptureOptions{ .limit = 5000, .base = true }, (try captureOptions(null, null)).?);
+    try std.testing.expectEqual(CaptureOptions{ .limit = 3, .base = false }, (try captureOptions("3", "0")).?);
+    try std.testing.expect((try captureOptions("0", "ignored")) == null);
+    try std.testing.expectError(error.BadCaptureBase, captureOptions(null, "2"));
+}
 
 /// Full-vocabulary softmax in a max-shifted frame. Tied maxima represent two tokens.
 fn adaptiveWeight(logits: []const f32, omega: f32, threshold: f32) f32 {

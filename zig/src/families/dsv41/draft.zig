@@ -846,3 +846,344 @@ test "DSpark verify and pass costs select depth and preserve explicit table prec
         try std.testing.expectError(error.BadDraftMs, Costs.resolve(a, null, null, null, v));
     try std.testing.expectError(error.BadR23Curve, Costs.resolve(a, null, null, "on", null));
 }
+
+/// Slot zero of the TP2 serving lane. The five backbone rows are computed together from
+/// [pending, noise, ...]. Only the Markov previous-token chain is autoregressive.
+/// The pass and verify callbacks run after their existing stream synchronizations.
+pub const Capture = struct {
+    const Model = @import("model.zig").Model;
+    const Params = @import("loop.zig").LoopRunParams;
+    const Sha = std.crypto.hash.sha2.Sha256;
+    const block = 5;
+    const hidden = 5120;
+    const cols = 64640;
+    const k = 64;
+    const Header = extern struct {
+        magic: [8]u8 = "MTP2CAP1".*,
+        loop_digest: u64,
+        tfq3_digest: u64,
+        rank: u32,
+        has_base: u32,
+        scale: f32,
+        reserved: u32 = 0,
+        head_sha: [32]u8,
+        embed_sha: [32]u8,
+    };
+    const Frame = extern struct {
+        id: u64,
+        session: u64, // fill_begin wire step; prompt SHA groups repeated requests
+        pass: u64,
+        verify: u64,
+        q: u64,
+        prompt_sha: [32]u8,
+        inputs: [block]i32,
+        targets: [block]i32 = @splat(-1), // only rank zero draws
+        rows: u32, // matching input rows physically verified, before rejection
+        valid: u32 = 0,
+        omega: f32,
+        margin: f32,
+        depth: u8,
+        ref: u8,
+        space: u8,
+        commit_cut: u8 = 0, // a serving limit, forced token or stop shortened the sampled prefix
+        greedy: u32 = 0, // rank zero's actual sampling mode
+    };
+    const Top = extern struct {
+        ids: [k]i32,
+        values: [k]f32,
+        lse: f32,
+
+        fn summarize(logits: []const f32, offset: usize) !Top {
+            var top: Top = .{ .ids = @splat(-1), .values = @splat(-std.math.inf(f32)), .lse = undefined };
+            // Visit IDs in order, so ties retain the lower global ID. Only insert
+            // when the score beats the current cutoff.
+            for (logits, 0..) |v, i| {
+                if (!std.math.isFinite(v)) return error.NonfiniteCaptureLogit;
+                if (v <= top.values[k - 1]) continue;
+                var at: usize = k - 1;
+                while (at > 0 and v > top.values[at - 1]) : (at -= 1) {
+                    top.values[at] = top.values[at - 1];
+                    top.ids[at] = top.ids[at - 1];
+                }
+                top.values[at] = v;
+                top.ids[at] = @intCast(offset + i);
+            }
+            const mx: f64 = top.values[0];
+            var sum: f64 = 0;
+            for (logits) |v| sum += @exp(@as(f64, v) - mx);
+            top.lse = @floatCast(mx + @log(sum));
+            return top;
+        }
+    };
+    comptime {
+        std.debug.assert(@sizeOf(Header) == 104 and @sizeOf(Frame) == 136 and @sizeOf(Top) == 516);
+    }
+
+    pub const Draw = struct { stream: *const @import("lanes").Stream, picks: []const u32, greedy: bool };
+
+    file: std.Io.File,
+    owner: ?*const @import("lanes").Stream = null,
+    frame: Frame = undefined,
+    top: [block]Top = undefined,
+    limit: u64,
+    count: u64 = 0,
+    session: u64 = 0,
+    active: bool = false,
+    staged: usize = 0,
+    pass_step: u64 = 0,
+    q: i64 = 0,
+    prompt_sha: [32]u8 = undefined,
+    inputs: [block]i32 = undefined,
+    h: []u16,
+    base: []f32,
+    scratch: []f32,
+
+    fn deviceRead(m: *const Model, src: u64, bytes: []u8) !void {
+        if (bytes.len != 0) try m.ctx.d.check(m.ctx.d.api.cuMemcpyDtoH_v2(bytes.ptr, src, bytes.len), "capture DtoH");
+    }
+
+    fn tableSha(m: *const Model, src: u64, scratch: []u8) ![32]u8 {
+        const len = m.vocab * m.cfg.markov_rank * 2;
+        var sha = Sha.init(.{});
+        var at: usize = 0;
+        while (at < len) {
+            const bytes = scratch[0..@min(scratch.len, len - at)];
+            try deviceRead(m, src + at, bytes);
+            sha.update(bytes);
+            at += bytes.len;
+        }
+        return sha.finalResult();
+    }
+
+    pub fn open(m: *Model, dir: []const u8, limit: u64, with_base: bool) !*Capture {
+        if (m.world != 2 or m.dr == null or m.dr.?.n != block or m.cfg.hidden != hidden or
+            m.w.head.n != cols or m.vocab != cols * 2) return error.BadCaptureGeometry;
+        if (m.graphs != null) return error.CaptureRequiresGraphsOff;
+        const a = m.host.allocator();
+        const c = try a.create(Capture);
+        const scratch = try a.alloc(f32, cols);
+        const ds = m.dr.?.ds;
+        const header: Header = .{
+            .rank = m.rank,
+            .has_base = @intFromBool(with_base),
+            .loop_digest = m.loop_digest,
+            .tfq3_digest = m.tq_digest,
+            .scale = if (m.loop_adapter) |ad| ad.lora_scale else 0,
+            .head_sha = try tableSha(m, ds.markov_head, std.mem.sliceAsBytes(scratch)),
+            .embed_sha = try tableSha(m, ds.markov_embed, std.mem.sliceAsBytes(scratch)),
+        };
+        var folder = try std.Io.Dir.cwd().createDirPathOpen(m.io, dir, .{});
+        defer folder.close(m.io);
+        const h = try a.alloc(u16, if (m.rank == 0) block * hidden else 0);
+        const base = try a.alloc(f32, if (with_base) block * cols else 0);
+        const file = try folder.createFile(m.io, if (m.rank == 0) "rank0.bin" else "rank1.bin", .{ .exclusive = true });
+        errdefer file.close(m.io);
+        try file.writeStreamingAll(m.io, std.mem.asBytes(&header));
+        c.* = .{ .file = file, .limit = limit, .scratch = scratch, .h = h, .base = base };
+        return c;
+    }
+
+    pub fn begin(c: *Capture, slot: usize, depth_value: u8, step: u64, ids: []const i32) void {
+        if (slot != 0) return;
+        c.staged = 0;
+        c.active = depth_value == 2 and c.count < c.limit;
+        if (c.active) {
+            c.session = step;
+            Sha.hash(std.mem.sliceAsBytes(ids), &c.prompt_sha, .{});
+        }
+    }
+
+    pub fn stage(c: *Capture, m: *Model, step: u64, slots: []const i64, pos: []const i64, pending: []const i64) !void {
+        try c.confirm(m);
+        if (!c.active or c.count >= c.limit) return;
+        const i = std.mem.indexOfScalar(i64, slots, 0) orelse return;
+        c.staged = 0;
+        const dr = &m.dr.?;
+        const row = i * block;
+        try deviceRead(m, dr.xn + row * hidden * 2, std.mem.sliceAsBytes(c.h));
+        try deviceRead(m, dr.local + row * cols * 4, std.mem.sliceAsBytes(c.base));
+        c.inputs = @splat(-1);
+        c.inputs[0] = @intCast(pending[i]);
+        for (0..@min(block - 1, dr.steps)) |j| c.inputs[j + 1] = @intCast(dr.drafts[i][j]);
+        // A shorter Markov pass still produced all five backbone rows. Accepting
+        // its last proposal verifies one additional row with that token as input.
+        c.staged = @min(block, dr.steps + 1);
+        c.pass_step = step;
+        c.q = pos[i];
+    }
+
+    pub fn record(c: *Capture, m: *Model, params: Params, step: u64, slot: usize, q: usize, row0: usize, ids: []const i32, draw: ?Draw) !void {
+        if (slot != 0 or c.staged == 0) return;
+        const n = @min(c.staged, ids.len);
+        c.staged = 0; // the first verify of this slot consumes its pass, even a different window
+        if (params.depth != 2 or c.q != q) return;
+        var rows: usize = 0;
+        while (rows < n and ids[rows] == c.inputs[rows]) rows += 1;
+        if (rows == 0) return;
+        var frame: Frame = .{
+            .id = c.count,
+            .session = c.session,
+            .pass = c.pass_step,
+            .verify = step,
+            .q = q,
+            .prompt_sha = c.prompt_sha,
+            .inputs = c.inputs,
+            .rows = @intCast(rows),
+            .depth = params.depth,
+            .ref = @backingInt(params.cd_ref),
+            .space = @backingInt(params.cd_space),
+            .omega = params.cd_omega,
+            .margin = params.cd_margin,
+            .greedy = @intFromBool(if (draw) |d| d.greedy else false),
+        };
+        if (draw) |d| {
+            for (d.picks[0..rows], 0..) |pick, j| {
+                frame.targets[j] = @intCast(pick);
+                frame.valid += 1;
+                if (j + 1 < rows and frame.targets[j] != ids[j + 1]) break;
+            }
+        }
+        for (c.top[0..rows], 0..) |*t, j| {
+            const col = m.rank * cols;
+            // rd.logits is gathered and includes the final logit-space CD blend.
+            // Read only this rank's columns. m.logits may still serve other windows' draws.
+            try deviceRead(m, m.rd.logits + ((row0 + j) * m.vocab + col) * 4, std.mem.sliceAsBytes(c.scratch));
+            t.* = try Top.summarize(c.scratch, col);
+        }
+        c.frame = frame;
+        if (draw) |d| {
+            c.owner = d.stream;
+        } else try c.write(m);
+    }
+
+    /// The lane core can stop early or replace a target draw (e.g. at a thinking
+    /// budget). Compare to what it actually committed before persisting rank zero.
+    pub fn confirm(c: *Capture, m: *Model) !void {
+        const s = c.owner orelse return;
+        c.owner = null;
+        const f = &c.frame;
+        const ctx = s.context.items;
+        var valid: usize = 0;
+        if (f.q < ctx.len and ctx[f.q] == f.inputs[0]) {
+            const tail = ctx[f.q + 1 ..];
+            while (valid < @min(tail.len, f.valid) and tail[valid] == f.targets[valid]) valid += 1;
+        }
+        if (valid < f.valid) {
+            f.commit_cut = 1;
+            f.valid = @intCast(valid);
+            @memset(f.targets[valid..], -1);
+        }
+        try c.write(m);
+    }
+
+    fn write(c: *Capture, m: *Model) !void {
+        try c.file.writeStreamingAll(m.io, std.mem.asBytes(&c.frame));
+        try c.file.writeStreamingAll(m.io, std.mem.sliceAsBytes(c.top[0..c.frame.rows]));
+        try c.file.writeStreamingAll(m.io, std.mem.sliceAsBytes(c.h));
+        try c.file.writeStreamingAll(m.io, std.mem.sliceAsBytes(c.base));
+        c.count += 1;
+    }
+};
+
+test "capture snapshots slot zero from a batched pass, then follows sampled prefix on final target rows" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    const Fake = struct {
+        fn download(dst: ?*anyopaque, src: u64, n: usize) callconv(.c) c_int {
+            @memcpy(@as([*]u8, @ptrCast(dst.?))[0..n], @as([*]const u8, @ptrFromInt(src))[0..n]);
+            return 0;
+        }
+    };
+    var driver: cuda.Driver = undefined;
+    driver.api.cuMemcpyDtoH_v2 = Fake.download;
+    const ctx: cuda.Context = .{ .d = &driver, .device = 0, .handle = null };
+    const cols = Capture.cols;
+    const vocab = cols * 2;
+    const h = try a.alloc(u16, 10 * Capture.hidden);
+    defer a.free(h);
+    const base = try a.alloc(f32, 10 * cols);
+    defer a.free(base);
+    const lg = try a.alloc(f32, 7 * vocab);
+    defer a.free(lg);
+    const table = try a.alloc(u16, vocab);
+    defer a.free(table);
+    @memset(table, 0);
+    for (lg, 0..) |*x, i| x.* = @floatFromInt(i / vocab + i % vocab / cols);
+    for (0..2) |rank| {
+        var m: Capture.Model = undefined;
+        m.host = std.heap.ArenaAllocator.init(a);
+        defer m.host.deinit();
+        m.ctx = &ctx;
+        m.io = io;
+        m.world = 2;
+        m.rank = @intCast(rank);
+        m.vocab = vocab;
+        m.w.head.n = cols;
+        m.cfg.hidden = Capture.hidden;
+        m.cfg.markov_rank = 1;
+        m.loop_adapter = null;
+        m.loop_digest = 0;
+        m.tq_digest = 0;
+        m.graphs = null;
+        m.dr = @as(Drafter, undefined);
+        m.dr.?.n = Capture.block;
+        m.dr.?.steps = 5;
+        m.dr.?.ds.markov_embed = @intFromPtr(table.ptr);
+        m.dr.?.ds.markov_head = @intFromPtr(table.ptr);
+        m.dr.?.xn = @intFromPtr(h.ptr);
+        m.dr.?.local = @intFromPtr(base.ptr);
+        m.dr.?.drafts[1] = .{ 11, 12, 13, 14, 15, 0, 0, 0 };
+        m.rd.logits = @intFromPtr(lg.ptr);
+        const c = try Capture.open(&m, dir, 2, true);
+        defer c.file.close(io);
+        const ids = [_]i32{ 10, 11, 12, 13, 14, 15 };
+        var stream: @import("lanes").Stream = undefined;
+        var context = [_]u32{ 0, 0, 0, 0, 0, 0, 0, 0, 10, 11, 12, 99 };
+        stream.context = .empty;
+        stream.context.items = &context;
+        const sampled: ?Capture.Draw = if (rank == 0) .{ .stream = &stream, .picks = &.{ 11, 12, 99, 14, 15, 16 }, .greedy = false } else null;
+        c.begin(0, 1, 0, &.{8});
+        try c.stage(&m, 1, &.{ 1, 0 }, &.{ 777, 8 }, &.{ 88, 10 });
+        try std.testing.expectEqual(0, c.staged);
+        c.begin(0, 2, 0, &.{8});
+        m.dr.?.steps = 2;
+        try c.stage(&m, 1, &.{ 1, 0 }, &.{ 777, 8 }, &.{ 88, 10 });
+        try std.testing.expectEqual(3, c.staged);
+        try std.testing.expectEqualSlices(i32, &.{ 10, 11, 12, -1, -1 }, &c.inputs);
+        m.dr.?.steps = 5;
+        for (0..2) |frame| {
+            const start = 2 + 3 * frame;
+            const prompt_id: i32 = @intCast(frame + 8);
+            c.begin(0, 2, start, &.{prompt_id});
+            for (h, 0..) |*x, i| x.* = @intCast(0x3f80 + i / Capture.hidden);
+            for (base, 0..) |*x, i| x.* = @floatFromInt(rank * 10 + i / cols);
+            try c.stage(&m, start + 1, &.{ 1, 0 }, &.{ 777, 8 }, &.{ 88, 10 });
+            @memset(h, 0);
+            @memset(base, 0);
+            // An intervening pass on another slot must not replace the staged rows.
+            try c.stage(&m, start + 1, &.{1}, &.{900}, &.{70});
+            try c.record(&m, .{ .depth = 2 }, start + 2, 0, 8, 2, &ids, sampled);
+            if (frame == 1) stream.context.items = context[0..11]; // EOS/forced cut after two matching draws
+            try c.confirm(&m);
+            try std.testing.expectEqual(frame + 1, c.count);
+            try c.record(&m, .{ .depth = 2 }, start + 2, 0, 8, 2, &ids, sampled);
+            try std.testing.expectEqual(frame + 1, c.count);
+        }
+        c.begin(0, 2, 10, &.{30});
+        try c.stage(&m, 11, &.{0}, &.{19}, &.{30});
+        try std.testing.expectEqual(0, c.staged);
+        const name = if (rank == 0) "rank0.bin" else "rank1.bin";
+        const bytes = try tmp.dir.readFileAlloc(io, name, a, .limited(4 << 20));
+        defer a.free(bytes);
+        // Same raw-file golden as test_spark_capture.py. It covers both rank halves,
+        // stream and target row offsets, sampled-vs-greedy labels and BF16 storage.
+        var digest: [32]u8 = undefined;
+        Capture.Sha.hash(bytes, &digest, .{});
+        const sha = std.fmt.bytesToHex(digest, .lower);
+        try std.testing.expectEqualStrings(if (rank == 0) "e8f730cad5a7e9c9c62b0ab100c3a9758993a3da0ba1616496d1edaa203c5296" else "0d80633be3413ad053fa98435f5662f4dd1668a9b3ebe325c523f1c0c963c193", &sha);
+    }
+}

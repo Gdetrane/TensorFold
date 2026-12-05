@@ -98,8 +98,7 @@ fn read1(eh: *EngramHost, c: *const Config, seq: []const i32, start: usize, n: u
     for (0..n) |r| {
         for (0..k) |q| eh.ahead_flat[j][r * k + q] = hs[(r * eh.hasher.layers + j) * cols + eh.lo + q];
     }
-    try prompt.aioGather(ring, t, eh.ahead_flat[j][0..m], eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s]);
-    engram.decodeRows(eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s], eh.ahead_rows[j][0 .. m * t.row_w], m, t.row_w, t.row_s, 8);
+    try eh.readDecode(ring, t, eh.ahead_flat[j][0..m], eh.ahead_w[j], eh.ahead_s[j], eh.ahead_rows[j]);
     eh.lead_ready[j] = true;
 }
 
@@ -197,6 +196,25 @@ test "TF_DS_ENGRAM_LEAD: each layer's rows of the next chunk are read while this
     const ref = try prompt.engramRows(&eh, 0, tabs[0], p1[0..cap], 0, cap);
     try std.testing.expect(ref.ptr == eh.rows.ptr);
     try std.testing.expectEqualSlices(u16, want0, ref[0 .. cap * k * 32]);
+
+    // Repeat non-adjacent ids, including row zero, across an AIO batch boundary.
+    // Each distinct id needs exactly two reads (weight and scale).
+    const pattern = [_]i64{ 5, 0, 3, 5, 0, 6, 3, 5 };
+    var repeat: [64]i64 = undefined;
+    for (&repeat, 0..) |*id, i| id.* = pattern[i % pattern.len];
+    var w: [repeat.len * 32]u8 = undefined;
+    var s: [repeat.len]u8 = undefined;
+    var want: [w.len]u16 = undefined;
+    var decoded: [w.len]u16 = undefined;
+    eh.unique_reads = false;
+    try eh.readDecode(null, tabs[0], &repeat, &w, &s, &want);
+    eh.unique_reads = true;
+    const before = rings[0].head;
+    try eh.readDecode(rings[0], tabs[0], &repeat, &w, &s, &decoded);
+    try std.testing.expectEqual(2 * 4, rings[0].head - before);
+    try std.testing.expectEqualSlices(u16, &want, &decoded);
+    try eh.readDecode(null, tabs[0], &repeat, &w, &s, &decoded);
+    try std.testing.expectEqualSlices(u16, &want, &decoded);
 
     try eh.useLead(a, cap, rings);
     const Pass = struct {

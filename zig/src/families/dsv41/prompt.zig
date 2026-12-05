@@ -1850,6 +1850,7 @@ fn routeSpans(e: *const Engine, ch: *Chunk, lay: weights.Layer, shared_id: usize
 /// Engram on the host: the hasher (the compressed token map, the multipliers), this rank's hash columns [lo, hi) of
 /// each Engram layer's, its tables and readers, and host buffers for a chunk's rows (model.py's Engram).
 pub const EngramHost = struct {
+    unique_reads: bool = false,
     hasher: engram.Hasher,
     tables: *const engram_io.Tables,
     pool: *engram_io.Pool,
@@ -1924,6 +1925,7 @@ pub const EngramHost = struct {
             af[j] = try gpa.alloc(i64, cap * k);
         }
         return .{
+            .unique_reads = enabled("TF_DS_PREFILL_ENGRAM_UNIQUE"),
             .ahead_w = aw,
             .ahead_s = as,
             .ahead_rows = ar,
@@ -1939,6 +1941,17 @@ pub const EngramHost = struct {
             .s = try gpa.alloc(u8, cap * k * t.row_s),
             .rows = try gpa.alloc(u16, cap * k * t.row_w),
         };
+    }
+
+    pub fn readDecode(eh: *const EngramHost, ring: ?*engram_aio.Aio, t: engram_io.Table, ids: []const i64, w: []u8, s: []u8, rows: []u16) !void {
+        const out = rows[0 .. ids.len * t.row_w];
+        const plan = if (eh.unique_reads) UniqueRows.plan(ids, std.mem.sliceAsBytes(out)) else null;
+        const read_ids = if (plan) |p| p.ids else ids;
+        const rw = w[0 .. read_ids.len * t.row_w];
+        const rs = s[0 .. read_ids.len * t.row_s];
+        if (ring) |aio| try aioGather(aio, t, read_ids, rw, rs) else try eh.pool.gather(t, read_ids, rw, rs);
+        if (plan) |p| p.expand(w, s, t.row_w, t.row_s);
+        engram.decodeRows(w, s, out, ids.len, t.row_w, t.row_s, 8);
     }
 
     /// TF_DS_ENGRAM_LEAD: each Engram layer's prompt reader gets a hash buffer of its own and its ring, rings[j].
@@ -1979,8 +1992,7 @@ fn engramAhead1(eh: *EngramHost, c: *const Config, seq: []const i32, start: usiz
     }
     const m = n * k;
     // by AIO on the prompt's ring when it is open (the main thread reads by it only after joining this one)
-    if (eh.paio) |aio| try aioGather(aio, t, eh.ahead_flat[j][0..m], eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s]) else try eh.pool.gather(t, eh.ahead_flat[j][0..m], eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s]);
-    engram.decodeRows(eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s], eh.ahead_rows[j][0 .. m * t.row_w], m, t.row_w, t.row_s, 8);
+    try eh.readDecode(eh.paio, t, eh.ahead_flat[j][0..m], eh.ahead_w[j], eh.ahead_s[j], eh.ahead_rows[j]);
     eh.ahead_ready[j] = true;
 }
 
@@ -2020,11 +2032,49 @@ pub fn engramRows(eh: *EngramHost, l: usize, t: engram_io.Table, seq: []const i3
     }
     // (TF_DS_ENGRAM_LEAD: on this layer's ring, its reader joined; the other layer's may be reading on its own)
     const ring = if (lead) eh.lead_ring[l] else eh.paio;
-    const read = if (ring) |aio| aioGather(aio, t, eh.flat[0..m], eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s]) else eh.pool.gather(t, eh.flat[0..m], eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s]);
-    read catch |err| return rankFault(err);
-    engram.decodeRows(eh.w[0 .. m * t.row_w], eh.s[0 .. m * t.row_s], eh.rows[0 .. m * t.row_w], m, t.row_w, t.row_s, 8); // the rows on 8 threads
+    eh.readDecode(ring, t, eh.flat[0..m], eh.w, eh.s, eh.rows) catch |err| return rankFault(err);
     return eh.rows[0 .. m * t.row_w];
 }
+
+/// First occurrences retain their order. The lookup, compact ids and source indices
+/// live in this reader's BF16 output until decode starts. A narrow table can use
+/// the original read path if its output cannot hold the temporary indices.
+const UniqueRows = struct {
+    ids: []const i64,
+    source: []const u32,
+
+    fn plan(ids: []const i64, storage: []u8) ?UniqueRows {
+        var buffer = std.heap.FixedBufferAllocator.init(storage);
+        const a = buffer.allocator();
+        const unique = a.alloc(i64, ids.len) catch return null;
+        const source = a.alloc(u32, ids.len) catch return null;
+        var seen: std.AutoHashMapUnmanaged(i64, u32) = .empty;
+        seen.ensureTotalCapacity(a, @intCast(ids.len)) catch return null;
+        var count: u32 = 0;
+        for (ids, source) |id, *src| {
+            const entry = seen.getOrPutAssumeCapacity(id);
+            if (!entry.found_existing) {
+                entry.value_ptr.* = count;
+                unique[count] = id;
+                count += 1;
+            }
+            src.* = entry.value_ptr.*;
+        }
+        return if (count < ids.len) .{ .ids = unique[0..count], .source = source } else null;
+    }
+
+    fn expand(p: UniqueRows, w: []u8, s: []u8, row_w: usize, row_s: usize) void {
+        // source[i] <= i. Walk backwards so reads never see an expanded row.
+        var end = p.source.len;
+        while (end > 0) {
+            end -= 1;
+            const from: usize = p.source[end];
+            if (from == end) continue;
+            @memcpy(w[end * row_w ..][0..row_w], w[from * row_w ..][0..row_w]);
+            @memcpy(s[end * row_s ..][0..row_s], s[from * row_s ..][0..row_s]);
+        }
+    }
+};
 
 /// Layer li's Engram on the chunk (engram_apply, no image span), as _forward_k runs it before the attention mixes: a
 /// pending MoE post into the streams first (hc_post), then the rows of each position's n-grams (hashed on the host from

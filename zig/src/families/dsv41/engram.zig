@@ -1,5 +1,5 @@
 //! Engram's host side: the n-gram row ids of each position (DeepSeek's engram.py rule, as the served Engram.hashes
-//! computes it with numpy) and the FP8 row decode. Rows themselves are read by the I/O module.
+//! computes it with numpy), the FP8 row decode, and the TP2 prefill exchange layout. The I/O module reads the tables.
 const std = @import("std");
 const Config = @import("config.zig").Config;
 
@@ -7,6 +7,48 @@ pub const max_layers = 2;
 pub const max_ngram = 4;
 pub const max_heads = 8;
 pub const max_cols = (max_ngram - 1) * max_heads;
+
+/// One full TP2 prompt chunk. Each rank receives the other projection for its own
+/// token rows and sums in rank order. The hidden streams and gate weights are
+/// replicated, so each row-local gate can write directly into its owner's output slot.
+pub const PrefillHalf = struct {
+    rows: usize,
+    peer: u32,
+    send: u64,
+    partial_count: usize,
+    add: [2]u64,
+    stream_offset: usize,
+    stream_bytes: usize,
+
+    pub fn plan(rows: usize, rank: u32, width: usize, stream_width: usize, local: u64, received: u64) ?PrefillHalf {
+        if (rows != 2048) return null;
+        const half = rows / 2;
+        const count = half * width;
+        const peer = 1 - rank;
+        const own = local + rank * count * @sizeOf(f32);
+        const bytes = half * stream_width * @sizeOf(u16);
+        return .{
+            .rows = half,
+            .peer = peer,
+            .send = local + peer * count * @sizeOf(f32),
+            .partial_count = count,
+            .add = if (rank == 0) .{ own, received } else .{ received, own },
+            .stream_offset = rank * bytes,
+            .stream_bytes = bytes,
+        };
+    }
+
+    /// Word 4 of Model.agree. The validated prompt window occupies the low 32 bits.
+    pub fn agreement(window_rows: usize, enabled: bool) u64 {
+        return window_rows | (if (enabled) agreement_bit else 0);
+    }
+
+    const agreement_bit = @as(u64, 1) << 32;
+
+    pub fn checkAgreement(local: u64, remote: u64) !void {
+        if ((local ^ remote) & agreement_bit != 0) return error.EngramPrefillMismatch;
+    }
+};
 
 /// Miller-Rabin with the bases ops._is_prime uses (deterministic far past the bucket sizes).
 pub fn isPrime(n: u64) bool {
@@ -272,4 +314,80 @@ test "FP8 rows decode as the GPU does: exact values, power-of-two scales, bf16 r
     try std.testing.expectEqual(@as(u16, 0x3f80), bf16(1.0));
     try std.testing.expectEqual(@as(u16, 0x3f80), bf16(@bitCast(@as(u32, 0x3f808000)))); // a tie rounds to even
     try std.testing.expectEqual(@as(u16, 0x3f82), bf16(@bitCast(@as(u32, 0x3f818000))));
+}
+
+test "TP2 Engram partitions preserve rank order and place each gate row in its original slot" {
+    const n = 2048;
+    const width = 5;
+    const streams = 4;
+    var partial: [2][n * width]f32 = undefined;
+    var received: [2][n / 2 * width]f32 = undefined;
+    var gates: [2][n * streams]u16 = undefined;
+    var want: [n * streams]u16 = undefined;
+    var halves: [2]PrefillHalf = undefined;
+    const Oracle = struct {
+        // The scalar (D=1) gate, with a different replicated residual for each row and stream.
+        fn gate(row: usize, stream: usize, key: u16, value: u16) u16 {
+            const h: f32 = @floatFromInt(@as(i32, @intCast((row + stream) % 31)) - 15);
+            const k: f32 = @bitCast(@as(u32, key) << 16);
+            const v: f32 = @bitCast(@as(u32, value) << 16);
+            const dot = (h * k) * (1 / @sqrt(h * h + 1e-20)) * (1 / @sqrt(k * k + 1e-20));
+            const mag = @sqrt(@max(@abs(dot), 1e-6));
+            const weight = 1 / (1 + @exp(if (dot < 0) mag else -mag));
+            return bf16(h + weight * v);
+        }
+    };
+    for (0..2) |rank| halves[rank] = PrefillHalf.plan(n, @intCast(rank), width, streams, @intFromPtr(&partial[rank]), @intFromPtr(&received[rank])).?;
+    // Two visits per chunk, reusing the buffers on the next chunk. Duplicate projection
+    // rows straddle both ownership halves; the residual depends on position.
+    for (0..2) |chunk| for (0..2) |layer| {
+        for (0..n) |row| {
+            const token = (row + chunk * 17) % 29;
+            for (0..width) |col| {
+                partial[0][row * width + col] = @as(f32, @floatFromInt(token + 11 * col + layer)) / 13;
+                partial[1][row * width + col] = -@as(f32, @floatFromInt(token + 7 * col + chunk)) / 17;
+            }
+        }
+        for (0..n) |row| {
+            const at = row * width;
+            const v = bf16(partial[0][at + streams] + partial[1][at + streams]);
+            for (0..streams) |s| want[row * streams + s] = Oracle.gate(row, s, bf16(partial[0][at + s] + partial[1][at + s]), v);
+        }
+        for (halves) |p| {
+            const src: [*]const f32 = @ptrFromInt(p.send);
+            @memcpy(&received[p.peer], src[0..p.partial_count]);
+        }
+        for (halves, 0..) |p, rank| {
+            const g0: [*]const f32 = @ptrFromInt(p.add[0]);
+            const g1: [*]const f32 = @ptrFromInt(p.add[1]);
+            const first = p.stream_offset / @sizeOf(u16);
+            for (0..p.rows) |i| {
+                const row = first / streams + i;
+                // Check both FP32 operands independently: commutative addition alone
+                // would miss a rank-order reversal. Then exercise the BF16 row layout.
+                for (0..width) |col| {
+                    try std.testing.expectEqual(partial[0][row * width + col], g0[i * width + col]);
+                    try std.testing.expectEqual(partial[1][row * width + col], g1[i * width + col]);
+                }
+                const v = bf16(g0[i * width + streams] + g1[i * width + streams]);
+                for (0..streams) |s| gates[rank][first + i * streams + s] = Oracle.gate(row, s, bf16(g0[i * width + s] + g1[i * width + s]), v);
+            }
+        }
+        for (halves, 0..) |p, rank| {
+            const at = p.stream_offset / @sizeOf(u16);
+            const len = p.stream_bytes / @sizeOf(u16);
+            @memcpy(gates[p.peer][at..][0..len], gates[rank][at..][0..len]);
+        }
+        for (&gates) |*got| try std.testing.expectEqualSlices(u16, &want, got);
+    };
+    for ([_]usize{ 1, 2, 4, 16, 2047, 2049 }) |rows| try std.testing.expect(PrefillHalf.plan(rows, 1, width, streams, 0, 0) == null);
+    for ([_]usize{ 64, 128 }) |window| {
+        const off = PrefillHalf.agreement(window, false);
+        const on = PrefillHalf.agreement(window, true);
+        try std.testing.expectEqual(window, off);
+        try PrefillHalf.checkAgreement(off, off);
+        try PrefillHalf.checkAgreement(on, on);
+        try std.testing.expectError(error.EngramPrefillMismatch, PrefillHalf.checkAgreement(off, on));
+        try std.testing.expectError(error.EngramPrefillMismatch, PrefillHalf.checkAgreement(on, off));
+    }
 }

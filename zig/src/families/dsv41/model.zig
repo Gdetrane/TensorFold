@@ -671,6 +671,7 @@ pub const Model = struct {
             m.tables = try engram_io.Tables.open(gpa, io, edir);
             m.epool = try engram_io.Pool.init(gpa, io, 64);
             m.eh = try prompt.EngramHost.init(a, c, engram.Hasher.init(c.*, map, mult), &m.tables.?, m.epool.?, sp.rank, sp.world, chunk_rows);
+            m.eh.?.pf_opt = ag.engram_pf_opt;
             if (o.engram_aio) {
                 // a round's reads, 2 x 12 x its rows at most: 1,024 slots for each 16 rows of the round-row setting
                 m.aio = try engram_aio.Aio.init(gpa, io, 1024 * ((capacity + 15) / 16));
@@ -733,7 +734,7 @@ pub const Model = struct {
     }
 
     /// What every rank serves once agree has compared them.
-    const Agreed = struct { mode: shard.Mode, pool: usize, window: usize };
+    const Agreed = struct { mode: shard.Mode, pool: usize, window: usize, engram_pf_opt: bool };
 
     /// Every rank's (mode, pool, window, round rows, prompt window rows, prompt GEMM rows) gathered and compared before any buffer depends on them. A rank
     /// whose shard switch or pool did not parse sends a sentinel (bad_setting) instead of failing before the gather,
@@ -749,12 +750,13 @@ pub const Model = struct {
             .state = if (loop_error != null) .failed else if (m.loop_adapter != null) .loaded else .absent,
             .digest = m.loop_digest,
         };
+        const engram_pf_opt = o.world == 2 and engram_lead.enabled(envOf("TF_DS_ENGRAM_PF_OPT"));
         const mine = [n]u64{
             if (want_mode) |x| @backingInt(x) else |_| bad_setting,
             if (want_pool) |x| x else |_| 0,
             if (want_window) |x| x orelse 0 else |_| bad_setting,
             o.round_rows | (copy_bits << 32),
-            o.window_rows,
+            engram.PrefillHalf.agreement(o.window_rows, engram_pf_opt),
             prompt_word catch std.math.maxInt(u64),
             @backingInt(identity.state),
             identity.digest,
@@ -786,13 +788,14 @@ pub const Model = struct {
             if (r[3] >> 32 != copy_bits) return error.CopyConfigMismatch;
             if (r[0] == bad_setting or r[1] == 0 or r[2] == bad_setting) return error.KvShardMismatch;
             if (r[0] != all[0][0] or r[1] != all[0][1] or r[3] != all[0][3]) return error.KvShardMismatch;
+            try engram.PrefillHalf.checkAgreement(mine[4], r[4]);
             if (r[4] != all[0][4] or r[5] != all[0][5]) return error.PromptRowsMismatch;
             try identity.agree(.{ .state = @fromBackingInt(r[6]), .digest = r[7] });
             if (r[8] != all[0][8]) return error.Tfq3Mismatch;
             if (r[2] != 0 and all[0][2] != 0 and r[2] != all[0][2]) return error.KvShardMismatch;
         }
         const window = if (own_window) |w| w else if (all[0][2] != 0) all[0][2] else pool;
-        return .{ .mode = mode, .pool = pool, .window = window };
+        return .{ .mode = mode, .pool = pool, .window = window, .engram_pf_opt = engram_pf_opt };
     }
 
     /// The start-up's note of what it serves when the pool is not the window or the shard is on: the pool, its parts,

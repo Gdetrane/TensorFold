@@ -1901,6 +1901,7 @@ fn routeSpans(e: *const Engine, ch: *Chunk, lay: weights.Layer, shared_id: usize
 /// each Engram layer's, its tables and readers, and host buffers for a chunk's rows (model.py's Engram).
 pub const EngramHost = struct {
     unique_reads: bool = false,
+    pf_opt: bool = false, // enabled only after Model.agree on both TP2 ranks
     hasher: engram.Hasher,
     tables: *const engram_io.Tables,
     pool: *engram_io.Pool,
@@ -2155,7 +2156,15 @@ pub fn engramApply(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, seq
     const en = if (e.two) |two| two.engramWidth() else ew.n;
     // 2D chunks past the rings: the pair's sum then the pairs' bf16 halves (Two.engramSum), the same bits
     const psum = if (e.two) |two| two.rings == null or n >= 64 else false;
-    if (psum) {
+    const half = if (eh.pf_opt and e.two == null and e.world == 2)
+        engram.PrefillHalf.plan(n, e.comm.rank, en, c.hc * c.hidden, ch.ek, ch.ekg)
+    else
+        null;
+    if (half) |p| {
+        try e.comm.exchange(p.send, p.partial_count, ch.ekg, p.partial_count, .f32, p.peer, e.s);
+        if (prof) eh.p_x += lap(e, eh, &tq);
+        try e.ops.add2Bf16(e.s, p.add[0], p.add[1], ch.kv, p.partial_count);
+    } else if (psum) {
         try e.two.?.engramSum(e, ch.ek, ch.ekg, ch.kv, n);
         if (prof) eh.p_x += lap(e, eh, &tq);
     } else {
@@ -2164,7 +2173,13 @@ pub fn engramApply(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, seq
         if (e.world != 2) return notPorted(@src()); // Comm.sum of more ranks: acc += g[r]
         try e.ops.add2Bf16(e.s, ch.ekg, ch.ekg + n * en * 4, ch.kv, n * en);
     }
-    try tri_basic.engramGate(e.t, ch.h, ch.kv, lay.engram_qk, ch.h_alt, c.eps, n, c.hidden);
+    const offset = if (half) |p| p.stream_offset else 0;
+    try tri_basic.engramGate(e.t, ch.h + offset, ch.kv, lay.engram_qk, ch.h_alt + offset, c.eps, if (half) |p| p.rows else n, c.hidden);
+    if (half) |p| {
+        if (prof) eh.p_gate += lap(e, eh, &tq);
+        try e.comm.allGatherInPlace(ch.h_alt, p.stream_bytes, e.s);
+        if (prof) eh.p_x += lap(e, eh, &tq);
+    }
     swapStreams(ch, ch.h_alt);
     // image spans take no Engram contribution: their rows keep the streams they came with (engram_mask)
     const rowb = c.hc * c.hidden * 2;

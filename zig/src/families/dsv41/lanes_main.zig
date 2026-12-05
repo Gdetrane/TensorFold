@@ -279,6 +279,7 @@ pub fn main(init: std.process.Init) !u8 {
                 for (dsv41.round.PhaseTimer.phases, 0..) |name, i| w.print("{s}\"{s}\": {d:.3}", .{ if (i == 0) "" else ", ", name, if (tm.rounds == 0) 0 else tm.ms[i] / @as(f64, @floatFromInt(tm.rounds)) }) catch {};
                 w.print("}}, \"chunks\": {d}}}\n", .{tm.rounds}) catch {};
             }
+            printDecodePhases(w, o.rank, m.timer) catch {};
             w.flush() catch {};
         };
         var events: []cuda.Event = &.{};
@@ -467,12 +468,7 @@ pub fn main(init: std.process.Init) !u8 {
             for (dsv41.round.PhaseTimer.phases, 0..) |name, i| try w.print("{s}\"{s}\": {d:.3}", .{ if (i == 0) "" else ", ", name, if (tm.rounds == 0) 0 else tm.ms[i] / @as(f64, @floatFromInt(tm.rounds)) });
             try w.print("}}, \"chunks\": {d}}}\n", .{tm.rounds});
         }
-        if (m.timer) |tm| {
-            try w.print("{{\"rank\": 0, \"phases_ms\": {{", .{});
-            for (dsv41.round.PhaseTimer.phases, 0..) |name, i| try w.print("{s}\"{s}\": {d:.3}", .{ if (i == 0) "" else ", ", name, if (tm.rounds == 0) 0 else tm.ms[i] / @as(f64, @floatFromInt(tm.rounds)) });
-            try w.print("}}}}\n", .{});
-            try w.flush();
-        }
+        try printDecodePhases(w, 0, m.timer);
         if (m.eh) |eh| {
             try w.print("{{\"rank\": 0, \"engram\": {{\"calls_a_round\": {d:.2}, \"hash_ms\": {d:.3}, \"read_ms\": {d:.3}, \"decode_ms\": {d:.3}, \"upload_ms\": {d:.3}}}}}\n", .{ ms(eh.calls * 1000000, p.rounds), ms(eh.t_hash, p.rounds), ms(eh.t_read, p.rounds), ms(eh.t_decode, p.rounds), ms(eh.t_upload, p.rounds) });
             try w.flush();
@@ -544,6 +540,32 @@ fn printKvShard(w: *std.Io.Writer, rank: u32, m: *const dsv41.model.Model) !void
     inline for (@typeInfo(@TypeOf(kv.stats)).@"struct".field_names) |f| try w.print(", \"{s}\": {d}", .{ f, @field(kv.stats, f) });
     try w.print("}}}}\n", .{});
     try w.flush();
+}
+
+fn printDecodePhases(w: *std.Io.Writer, rank: u32, timer: ?*const dsv41.round.PhaseTimer) !void {
+    const tm = timer orelse return;
+    try w.print("{{\"rank\": {d}, \"phases_ms\": {{", .{rank});
+    for (dsv41.round.PhaseTimer.phases, 0..) |name, i| try w.print("{s}\"{s}\": {d:.3}", .{ if (i == 0) "" else ", ", name, if (tm.rounds == 0) 0 else tm.ms[i] / @as(f64, @floatFromInt(tm.rounds)) });
+    try w.print("}}}}\n", .{});
+    try w.flush();
+}
+
+test "follower decode phases use the eager round count" {
+    const Timer = dsv41.round.PhaseTimer;
+    var buffer: [2048]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buffer);
+    try printDecodePhases(&w, 1, null);
+    try std.testing.expectEqual(@as(usize, 0), w.buffered().len);
+
+    var tm: Timer = .{ .events = &.{}, .gpa = std.testing.allocator, .rounds = 2 };
+    tm.ms[@backingInt(Timer.Phase.attn)] = 7.5;
+    try printDecodePhases(&w, 1, &tm);
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, w.buffered(), .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(i64, 1), parsed.value.object.get("rank").?.integer);
+    const phases = parsed.value.object.get("phases_ms").?.object;
+    for (Timer.phases) |key| try std.testing.expect(phases.contains(key));
+    try std.testing.expectEqual(@as(f64, 3.75), phases.get("attn").?.float);
 }
 
 /// A profile's round GPU clock gaps (us a round): start to the first stretch, then each stretch and the wait after it.

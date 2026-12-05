@@ -1496,6 +1496,7 @@ pub const Graphs = struct {
     gpa: std.mem.Allocator,
     lru: graph_cache.Lru(Key, Entry),
     x4_opt: bool,
+    enqueue_opt: bool, // capture pinned Engram uploads without enabling graph row padding
     // One fixed, pinned source per Engram stretch across ALL graph keys.
     // Model.verify joins the stream before the next round reuses these rows.
     uploads: [2]?cuda.HostBuffer = .{ null, null },
@@ -1507,7 +1508,12 @@ pub const Graphs = struct {
     const Entry = struct { exec: cuda.graph.Exec, start: Carry, end: Carry };
 
     pub fn init(gpa: std.mem.Allocator, cap: usize) Graphs {
-        return .{ .gpa = gpa, .lru = .init(cap), .x4_opt = std.mem.eql(u8, getenv("TF_DS_X4_GRAPH_OPT") orelse "0", "1") };
+        return .{
+            .gpa = gpa,
+            .lru = .init(cap),
+            .x4_opt = std.mem.eql(u8, getenv("TF_DS_X4_GRAPH_OPT") orelse "0", "1"),
+            .enqueue_opt = std.mem.eql(u8, getenv(tfq3.env_enqueue_opt) orelse "0", "1"),
+        };
     }
 
     pub fn deinit(g: *Graphs) void {
@@ -1519,7 +1525,7 @@ pub const Graphs = struct {
     }
 
     fn uploadRows(g: *Graphs, e: *const Engine, j: usize, width: usize, rows: usize) !?[]u16 {
-        if (!g.x4_opt) return null;
+        if (!g.x4_opt and !g.enqueue_opt) return null;
         if (j >= g.uploads.len) return error.EngramShape;
         if (g.uploads[j] == null) g.uploads[j] = try cuda.HostBuffer.alloc(e.d, e.round_rows * width * @sizeOf(u16));
         return g.uploads[j].?.slice(u16)[0 .. rows * width];
@@ -2182,7 +2188,8 @@ test "CUDA graph Engram uploads use fresh pinned bytes and positional glue on ev
     defer a.free(got);
     var graphs = Graphs.init(a, 128);
     defer graphs.deinit();
-    graphs.x4_opt = true;
+    graphs.x4_opt = false;
+    graphs.enqueue_opt = true;
 
     const widths = [_]usize{ 6, 8, 12, 16 };
     var execs: [widths.len]cuda.graph.Exec = undefined;

@@ -4,7 +4,23 @@ const cuda = @import("cuda");
 
 pub const widths = [_]u32{ 4, 6, 8, 10, 12, 16 };
 const strip_widths = [_]u32{ 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16 };
-pub const Mode = struct { lanes: bool = false, lin2: bool = false, cluster: bool = false };
+const small_widths = [_]u32{ 10, 12, 16 };
+pub const Mode = struct { lanes: bool = false, lin2: bool = false, cluster: bool = false, v4: bool = false };
+
+pub fn smallBand(mode: Mode, lanes: bool, k2: u32, rows: usize, copy_exact: bool) ?usize {
+    if (!mode.v4 or !lanes or copy_exact or rows == 0 or rows > 24) return null;
+    if (std.mem.indexOfScalar(u32, &small_widths, k2) == null) return null;
+    return (rows - 1) / 8;
+}
+
+pub fn attentionProjection(k: usize, n: usize) bool {
+    return switch (k) {
+        5120 => n == 1280 or n == 512,
+        1280 => n == 16384,
+        4096 => n == 1024 or n == 5120,
+        else => false,
+    };
+}
 
 pub fn flag(value: ?[]const u8) !bool {
     const v = value orelse return false;
@@ -43,6 +59,9 @@ pub fn clusterVariant(mode: Mode, lanes: bool, m: usize) ClusterVariant {
 pub const Kernels = struct {
     module: cuda.Module,
     mode: Mode,
+    /// Zero for the legacy mode. Enabling V4 binds the packed image and layout switches.
+    agreement: u64 = 0,
+    small: [3][17][2]?cuda.Function = @splat(@splat(@splat(null))),
     project: [3][17][2]?cuda.Function = @splat(@splat(@splat(null))),
     clustered: [4][17]?cuda.Function = @splat(@splat(null)),
     unpack: [17]?cuda.Function = @splat(null),
@@ -50,7 +69,10 @@ pub const Kernels = struct {
 
     /// An explicit path wins. Otherwise use the kit first and allow a fatbin beside the executable.
     pub fn open(d: *const cuda.Driver, a: std.mem.Allocator, io: std.Io, kit: []const u8, override: ?[]const u8, mode: Mode) !Kernels {
-        const filename = "dsv41_dense3.fatbin";
+        var selected = mode;
+        selected.v4 = try flag(std.mem.span(std.c.getenv("TF_DS_DENSE_V4") orelse "0")) or mode.v4;
+        if (selected.v4 and !selected.lanes) return error.DenseV4NeedsPackedLanes;
+        const filename = if (selected.v4) "dsv41_dense3_v4.fatbin" else "dsv41_dense3.fatbin";
         const image = if (override) |path| try readImage(a, io, path) else image: {
             const path = try std.fs.path.join(a, &.{ kit, "cubins", filename });
             defer a.free(path);
@@ -66,7 +88,7 @@ pub const Kernels = struct {
             };
         };
         defer a.free(image);
-        return load(d, image, mode);
+        return load(d, image, selected);
     }
 
     fn readImage(a: std.mem.Allocator, io: std.Io, path: []const u8) ![]align(16) u8 {
@@ -78,6 +100,19 @@ pub const Kernels = struct {
         var k: Kernels = .{ .module = module, .mode = mode };
         errdefer k.module.unload();
         var name: [32]u8 = undefined;
+        if (mode.v4) {
+            if (!mode.lanes) return error.DenseV4NeedsPackedLanes;
+            for (small_widths) |w| {
+                for (0..3) |b| {
+                    for ([_]u32{ 4, 8 }, 0..) |wk, i| {
+                        k.small[b][w][i] = try module.function(try std.fmt.bufPrintSentinel(&name, "small{d}_{d}_{d}", .{ b + 1, w, wk }, 0));
+                    }
+                }
+            }
+            const seed = std.hash.Wyhash.hash(0, "TF_DS_DENSE_V4=1");
+            const config = [_]u8{ @intFromBool(mode.lin2), @intFromBool(mode.cluster) };
+            k.agreement = std.hash.Wyhash.hash(std.hash.Wyhash.hash(seed, &config), image) | 1;
+        }
         if (mode.lanes) {
             for (widths) |w| {
                 k.pack[w] = try module.function(try std.fmt.bufPrintSentinel(&name, "pack_{d}", .{w}, 0));
@@ -157,4 +192,15 @@ test "clusters keep supported served splits and the selected row tile and layout
         try std.testing.expectEqual(.strips2c, clusterVariant(mode, false, m));
         try std.testing.expectEqual(.stripsc, clusterVariant(.{ .cluster = true }, false, m));
     }
+}
+
+test "small-window bands use actual rows and keep the exact-copy path" {
+    const mode: Mode = .{ .v4 = true, .lanes = true };
+    for (1..25) |rows| try std.testing.expectEqual((rows - 1) / 8, smallBand(mode, true, 10, rows, false).?);
+    try std.testing.expect(smallBand(mode, true, 12, 25, false) == null);
+    try std.testing.expect(smallBand(mode, true, 16, 0, false) == null);
+    try std.testing.expect(smallBand(mode, true, 8, 24, false) == null);
+    try std.testing.expect(smallBand(mode, false, 10, 24, false) == null);
+    try std.testing.expect(smallBand(mode, true, 10, 128, true) == null);
+    try std.testing.expect(smallBand(.{}, true, 10, 6, false) == null);
 }

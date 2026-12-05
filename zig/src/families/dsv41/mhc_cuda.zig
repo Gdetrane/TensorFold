@@ -1,6 +1,6 @@
-//! Optional TP2 mHC images. V2 uses the existing TF_DS_MHC_PF=1 model gate.
-//! Set TF_DS_MHC_PF_V2=1 and point TF_DS_MHC_PF_FATBIN at dsv41_mhc_pf_v2.fatbin.
-//! Its second grid overwrites post/comb after the first grid consumes the prior coefficients.
+//! Optional TP2 mHC images. With TF_DS_MHC_PF=1, set TF_DS_MHC_PF_V2=1
+//! or TF_DS_MHC_PF_V3=1 and select the corresponding TF_DS_MHC_PF_FATBIN.
+//! The v3 image also contains v2 for short chunks and unposted sites.
 const std = @import("std");
 const cuda = @import("cuda");
 const Config = @import("config.zig").Config;
@@ -64,21 +64,24 @@ pub const Kind = enum { decode, prefill };
 const max_decode_rows = 16;
 const prefill_tile_rows = 8;
 
-// The startup switch selects both the image ABI and its arena footprint.
-fn prefillV2() bool {
-    const v = std.c.getenv("TF_DS_MHC_PF_V2") orelse return false;
+const v3_rows_per_cta = 4;
+const v3_threads = 512;
+const v3_shared = v3_rows_per_cta * 5120 * 2;
+
+fn enabled(comptime flag: [:0]const u8) bool {
+    const v = std.c.getenv(flag) orelse return false;
     return std.mem.eql(u8, std.mem.span(v), "1");
 }
 
 pub fn counterBytes(kind: Kind, capacity: usize) usize {
-    return counterStorage(kind, capacity, kind == .prefill and prefillV2());
+    return counterStorage(kind, capacity, kind == .prefill and (enabled("TF_DS_MHC_PF_V3") or enabled("TF_DS_MHC_PF_V2")));
 }
 
-/// Only r24's last-arrival kernels use tickets. The v2 passes use stream order.
-fn counterStorage(kind: Kind, capacity: usize, v2: bool) usize {
+/// Only r24's last-arrival kernels use tickets.
+fn counterStorage(kind: Kind, capacity: usize, ticketless: bool) usize {
     const slots: usize = switch (kind) {
         .decode => @min(capacity, max_decode_rows),
-        .prefill => if (v2) 0 else std.math.divCeil(usize, capacity, prefill_tile_rows) catch unreachable,
+        .prefill => if (ticketless) 0 else std.math.divCeil(usize, capacity, prefill_tile_rows) catch unreachable,
     };
     return slots * 3 * @sizeOf(u32);
 }
@@ -106,16 +109,23 @@ pub const Kernels = struct {
     site: cuda.Function,
     coef: ?cuda.Function,
     finish: ?cuda.Function = null,
+    full_site: ?cuda.Function = null,
 
     pub fn load(d: *const cuda.Driver, image: []const u8, kind: Kind) !Kernels {
         var m = try cuda.Module.load(d, image);
         errdefer m.unload();
-        if (kind == .prefill and prefillV2()) return .{
-            .module = m,
-            .site = try m.function("prefill_tile_v2"),
-            .finish = try m.function("prefill_finish_v2"),
-            .coef = null,
-        };
+        const v3 = kind == .prefill and enabled("TF_DS_MHC_PF_V3");
+        if (kind == .prefill and (v3 or enabled("TF_DS_MHC_PF_V2"))) {
+            const full_site = if (v3) try m.function("prefill_site_v3") else null;
+            if (full_site) |f| try f.allowDynamicShared(v3_shared);
+            return .{
+                .module = m,
+                .site = try m.function("prefill_tile_v2"),
+                .finish = try m.function("prefill_finish_v2"),
+                .coef = null,
+                .full_site = full_site,
+            };
+        }
         return .{
             .module = m,
             .site = try m.function(if (kind == .decode) "boundary_kernel" else "prefill_kernel"),
@@ -128,6 +138,13 @@ pub const Kernels = struct {
         a.add(args);
         if (k.finish) |finish| {
             const rows: u32 = @intCast(args.rows);
+            if (k.full_site) |f| {
+                // Keep short chunks and the lighter unposted operation on v2.
+                if (rows >= 2048 and args.g != 0) {
+                    const blocks = std.math.divCeil(u32, rows, v3_rows_per_cta) catch unreachable;
+                    return cuda.launch.launch(f, .{ .grid = .{ .x = blocks }, .block = .{ .x = v3_threads }, .shared = v3_shared }, s, &a);
+                }
+            }
             const tiles = std.math.divCeil(u32, rows, prefill_tile_rows) catch unreachable;
             try cuda.launch.launch(k.site, .{ .grid = .{ .x = tiles, .y = 10 }, .block = .{ .x = 256 } }, s, &a);
             return cuda.launch.launch(finish, .{ .grid = .{ .x = rows }, .block = .{ .x = 256 } }, s, &a);

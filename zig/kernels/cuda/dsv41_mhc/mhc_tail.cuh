@@ -46,9 +46,8 @@ __device__ __forceinline__ float pair_sum(float x, int a, int b) {
 }
 
 // A single warp, one lane per mix or sum of squares. All 40 partials in r24 block order.
-__device__ __forceinline__ void coefficients(const Args &a, int r) {
+__device__ __forceinline__ void coefficients_from_sum(const Args &a, int r, float v) {
     const int lane = threadIdx.x % 32;
-    float v = tf_common::sum_rn<NB>(NB, [&](int b) { return lane < 25 ? a.part[(r * NB + b) * 32 + lane] : 0.f; });
     v = __fmul_rn(v, rms(__shfl_sync(0xffffffff, v, 24), 4 * D, a.eps));
     if (lane < 24)
         v = __fmaf_rn(v, a.scale[min(lane / 4, 2)], a.base[lane]);
@@ -86,6 +85,12 @@ __device__ __forceinline__ void coefficients(const Args &a, int r) {
     }
     if (lane < 16)
         a.comb[r * 16 + e] = cm;
+}
+
+__device__ __forceinline__ void coefficients(const Args &a, int r) {
+    const int lane = threadIdx.x % 32;
+    const float v = tf_common::sum_rn<NB>(NB, [&](int b) { return lane < 25 ? a.part[(r * NB + b) * 32 + lane] : 0.f; });
+    coefficients_from_sum(a, r, v);
 }
 
 __device__ __forceinline__ float dot4(float a, float b, float c, float d, float4 w) {

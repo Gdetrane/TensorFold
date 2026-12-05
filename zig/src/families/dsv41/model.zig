@@ -1621,7 +1621,7 @@ pub const Model = struct {
                     // run while this one's last layers do; the profile alone waits
                     if (pt) |t| {
                         try m.stream.synchronize();
-                        try t.finish();
+                        try prompt.finishPrefillProfile(t);
                     }
                     return false;
                 }
@@ -1721,7 +1721,7 @@ pub const Model = struct {
         // The profile (--profile 2) times a chunk to its end, so it alone waits.
         if (pt) |t| {
             try m.stream.synchronize();
-            try t.finish();
+            try prompt.finishPrefillProfile(t);
         }
         return true;
     }
@@ -1784,9 +1784,10 @@ pub const Model = struct {
         // a DSpark tap reads the streams after the layer's Engram (_forward_k's order)
         const tap_index = if (taps) std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li)) else null;
         try prompt.attnMixesTapped(e, ch, li, tap_index);
-        if (pt) |t| try t.mark(m.stream, .mix_attn);
-        try prompt.attentionImpl(adapted, e, ch, &m.view, shared, li, ring, floor, kv_done);
-        if (pt) |t| try t.mark(m.stream, .attn);
+        if (pt) |t| {
+            try prompt.beginAttentionProfile(t, m.stream);
+            try prompt.attentionImpl(adapted, e, ch, &m.view, shared, li, ring, floor, kv_done, t);
+        } else try prompt.attentionImpl(adapted, e, ch, &m.view, shared, li, ring, floor, kv_done, null);
         try prompt.gather(e, ch, ch.pa, ch.ga);
         if (pt) |t| try t.mark(m.stream, .gather_a);
         try prompt.ffnMixes(e, ch, li);

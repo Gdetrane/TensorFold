@@ -9,6 +9,7 @@ const Config = @import("config.zig").Config;
 const plan = @import("plan.zig");
 const rank_cache = @import("rank_cache.zig");
 const checkpoint = @import("checkpoint.zig");
+const st = @import("core").safetensors;
 const dio = @import("core").direct_io;
 const tfq3 = @import("tfq3.zig");
 
@@ -396,6 +397,18 @@ const Loader = struct {
         L.span = &.{};
     }
 
+    /// Upload the replacement in the stock table's place, before Drafter.init fills its bias cache.
+    fn markovHead(L: *Loader, name: []const u8, c: Config) !u64 {
+        const path = std.c.getenv("TF_DS_MTP_OVERRIDE") orelse return L.plain(name, null);
+        if (std.mem.eql(u8, std.mem.span(path), "0")) return L.plain(name, null);
+        var threaded: std.Io.Threaded = .init_single_threaded;
+        const io = if (L.src == .cache) L.src.cache.io else threaded.io();
+        var file = try st.File.open(L.gpa, io, std.mem.span(path));
+        defer file.close(io);
+        const bytes = try overrideHead(&file, name, c.vocab, c.markov_rank);
+        return L.upload(name, bytes);
+    }
+
     /// plain(name, dtype).cuda(): the entry as it is.
     fn plain(L: *Loader, tensor: []const u8, dtype: ?rank_cache.DType) !u64 {
         var kb: [256]u8 = undefined;
@@ -781,13 +794,73 @@ pub fn loadDense(gpa: std.mem.Allocator, d: *const cuda.Driver, src: Source, c: 
             .main_norm = try L.plain("mtp.0.main_norm.weight", null),
             .norm = try L.plain(try std.fmt.bufPrint(&tb, "{s}.norm.weight", .{last}), null),
             .markov_embed = try L.plain(try std.fmt.bufPrint(&tb, "{s}.markov_head.embed.weight", .{last}), null),
-            .markov_head = try L.plain(try std.fmt.bufPrint(&tb, "{s}.markov_head.head.weight", .{last}), null),
+            .markov_head = try L.markovHead(try std.fmt.bufPrint(&tb, "{s}.markov_head.head.weight", .{last}), c),
             .conf = try L.plain(try std.fmt.bufPrint(&tb, "{s}.confidence_head.proj.weight", .{last}), null),
         };
     }
     if (L.plain_count > 0) std.log.info("mixed pack: {d} float linears", .{L.plain_count});
     if (L.span_bytes > 0) std.log.info("rank cache: {d:.1} GiB of expert entries read whole in {d:.1} s", .{ @as(f64, @floatFromInt(L.span_bytes)) / (1 << 30), @as(f64, @floatFromInt(L.span_ns)) / 1e9 });
     return w;
+}
+
+/// The entire FP16 Markov table is replicated, including on the TP2 rank-cache path.
+fn overrideHead(file: *const st.File, name: []const u8, vocab: usize, rank: usize) ![]const u8 {
+    if (file.names.count() != 1) return error.BadMtpOverride;
+    const t = file.get(name) orelse return error.BadMtpOverride;
+    if (!t.is(.f16, &.{ vocab, rank })) return error.BadMtpOverride;
+    return t.bytes;
+}
+
+test "MTP override reads only the native FP16 Markov table" {
+    const name = "mtp.2.markov_head.head.weight";
+    const header = "{\"" ++ name ++ "\":{\"dtype\":\"F16\",\"shape\":[1,2],\"data_offsets\":[0,4]}}";
+    const data = [_]u8{ 0, 60, 0, 188 };
+    var size: [8]u8 = undefined;
+    std.mem.writeInt(u64, &size, header.len, .little);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "head", .data = &(size ++ header.* ++ data) });
+    const path = try tmp.dir.realPathFileAlloc(io, "head", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    var file = try st.File.open(std.testing.allocator, io, path);
+    defer file.close(io);
+    try std.testing.expectEqualSlices(u8, &data, try overrideHead(&file, name, 1, 2));
+    try std.testing.expectError(error.BadMtpOverride, overrideHead(&file, name, 2, 1));
+    try std.testing.expectError(error.BadMtpOverride, overrideHead(&file, "head", 1, 2));
+    file.names.getPtr(name).?.dtype = .bf16;
+    try std.testing.expectError(error.BadMtpOverride, overrideHead(&file, name, 1, 2));
+}
+
+test "exported MTP override uploads exactly one replicated table to CUDA" {
+    const path = std.c.getenv("TF_DS_MTP_OVERRIDE") orelse return error.SkipZigTest;
+    if (std.mem.eql(u8, std.mem.span(path), "0")) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var d = try cuda.Driver.open();
+    defer d.close();
+    var ctx = try cuda.Context.init(&d, 0);
+    defer ctx.deinit();
+    var w = Weights{ .gpa = a };
+    defer w.deinit();
+    // An empty cache also proves the stock head is never read for the enabled case.
+    var index = try rank_cache.parseIndex(a, "[]", 0);
+    defer index.deinit();
+    var f = try st.File.open(a, std.testing.io, std.mem.span(path));
+    defer f.close(std.testing.io);
+    var L = Loader{ .gpa = a, .w = &w, .d = &d, .src = .{ .cache = .{ .io = std.testing.io, .index = &index, .file = f.file } } };
+    defer L.deinit();
+    var c: Config = undefined;
+    c.vocab = 129280;
+    c.markov_rank = 256;
+    const name = "mtp.2.markov_head.head.weight";
+    const ptr = try L.markovHead(name, c);
+    try std.testing.expectEqual(@as(usize, 1), w.buffers.items.len);
+    try std.testing.expectEqual(ptr, w.buffers.items[0].ptr);
+    try std.testing.expectEqual(@as(u64, 66191360), w.bytes);
+    const back = try a.alloc(u8, @intCast(w.bytes));
+    defer a.free(back);
+    try w.buffers.items[0].download(0, back);
+    try std.testing.expectEqualSlices(u8, f.get(name).?.bytes, back);
 }
 
 test "strips: each 128-column block's tiles in k order" {

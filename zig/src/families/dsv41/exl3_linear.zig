@@ -192,12 +192,14 @@ pub fn glinearRows(k: *const Kernels, stream: cuda.Stream, calls: []const Call, 
         var blocks: usize = 0;
         var zoff: u64 = 0;
         var any_z = false;
+        var attention = false;
         for (calls[i..], i..) |c, j| {
             const pj = plan(c.layer.k, planN(c.layer));
             if (done[j] or c.layer.k2 != first.layer.k2 or c.layer.lanes != first.layer.lanes or pj.wk != pf.wk) continue;
             // Contiguous ranks of a cluster are all the splits of one column block.
             if (dense3.clusterSize(mode, c.layer.k2, pj.sk, pj.wk) != cluster) continue;
             done[j] = true;
+            if (mode.v4) attention = attention or dense3.attentionProjection(c.layer.k, c.layer.n);
             const s = strides(c.layer);
             const n: usize = @intCast(a.n);
             a.l[n] = .{ .xh = c.xh, .ldx = @intCast(c.layer.k), .T = c.layer.words, .stride_k = s[0], .stride_nb = s[1], .svh = c.layer.svh, .y = c.y, .y_dtype = @intFromEnum(c.y_dtype), .ldy = c.ldy, .K = @intCast(c.layer.k), .N = @intCast(c.layer.n), .SK = @intCast(pj.sk), .counters = if (cluster == 0) c.counters else 0, .first = @intCast(blocks) };
@@ -226,8 +228,14 @@ pub fn glinearRows(k: *const Kernels, stream: cuda.Stream, calls: []const Call, 
         const w: usize = @intFromBool(pf.wk == 8);
         const v = dense3.variant(mode, first.layer.lanes, first.layer.k2, variant_rows);
         const cf = dense3.clusterVariant(mode, first.layer.lanes, variant_rows);
+        // Preserve grouped Q/KV and WO_A launches, even when a compressor
+        // projection shares the same packed width and warp plan.
+        const small_shape = if (pf.wk == 8) a.n == 1 and first.layer.k == 1280 and first.layer.n == 16384 else attention;
+        const band = if (small_shape) dense3.smallBand(mode, first.layer.lanes, first.layer.k2, m, copy_exact) else null;
         const f = (if (cluster != 0)
             k.dense.?.clustered[@backingInt(cf)][first.layer.k2]
+        else if (band) |b|
+            k.dense.?.small[b][first.layer.k2][w]
         else if (v) |kind|
             (k.dense orelse return error.MissingKernel).project[@backingInt(kind)][first.layer.k2][w]
         else
@@ -235,8 +243,11 @@ pub fn glinearRows(k: *const Kernels, stream: cuda.Stream, calls: []const Call, 
         var args: cuda.Args = .{};
         args.add(a);
         const cluster_rows = if (cluster == 0) 0 else @min(m, @as(usize, if (cf == .lanes2c or cf == .strips2c) 32 else 16));
-        const smem: u32 = @intCast((pf.wk * @min(m, 8) + cluster_rows) * 128 * 4);
-        try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(blocks) }, .block = .{ .x = pf.wk * 32 }, .shared = smem, .cluster = if (cluster != 0) .{ .x = cluster } else null, .pdl = pdl }, stream, &args);
+        const folded = cluster == 0 and band == 2 and pf.wk == 8;
+        const physical: u32 = if (folded) 4 else pf.wk;
+        const carry_rows = if (folded) m else cluster_rows;
+        const smem: u32 = @intCast((physical * @min(m, 8) + carry_rows) * 128 * 4);
+        try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(blocks) }, .block = .{ .x = physical * 32 }, .shared = smem, .cluster = if (cluster != 0) .{ .x = cluster } else null, .pdl = pdl }, stream, &args);
     }
 }
 
@@ -343,4 +354,53 @@ test "grouped split-K dispatch passes the cluster and PDL to cuLaunchKernelEx" {
     }
     try std.testing.expectEqual(2, Seen.calls[0].args.n);
     try std.testing.expectEqual(80, Seen.calls[0].args.l[1].first);
+}
+
+test "24-row Q_B folds eight ordered K stripes and four WO_A views stay grouped" {
+    const Seen = struct {
+        var count: usize = 0;
+        var cfg: cuda.abi.LaunchConfig = undefined;
+        var function: cuda.abi.Function = undefined;
+        var args: GArgs = undefined;
+        fn launch(c: *const cuda.abi.LaunchConfig, f: cuda.abi.Function, params: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) c_int {
+            count += 1;
+            cfg = c.*;
+            function = f;
+            args = @as(*const GArgs, @ptrCast(@alignCast(params.?[0].?))).*;
+            return 0;
+        }
+    };
+    var d: cuda.Driver = undefined;
+    d.api.cuLaunchKernelEx = Seen.launch;
+    const small: cuda.Function = .{ .d = &d, .handle = @ptrFromInt(1) };
+    const legacy: cuda.Function = .{ .d = &d, .handle = @ptrFromInt(2) };
+    var dk: dense3.Kernels = .{ .module = undefined, .mode = .{ .lanes = true, .lin2 = true, .v4 = true } };
+    dk.small[2][10] = .{ small, small };
+    dk.project[@backingInt(dense3.Variant.lanes2)][10][1] = legacy;
+    const k: Kernels = .{ .module = undefined, .dense = &dk, .rot_many = undefined };
+    const stream: cuda.Stream = .{ .d = &d, .handle = null };
+    const qb: Call = .{ .layer = .{ .k = 1280, .n = 16384, .k2 = 10, .lanes = true, .words = 1, .suh = 2, .svh = 3 }, .x = 0, .xh = 5, .y = 6, .ldx = 1280, .ldy = 16384, .x_dtype = .bf16, .y_dtype = .bf16, .counters = 7 };
+    Seen.count = 0;
+    try glinear(&k, stream, &.{qb}, 24, 42, true, true);
+    try std.testing.expectEqual(small.handle, Seen.function);
+    try std.testing.expectEqual(128, Seen.cfg.grid_x);
+    try std.testing.expectEqual(128, Seen.cfg.block_x);
+    try std.testing.expectEqual((32 + 24) * 512, Seen.cfg.shared_bytes);
+    try std.testing.expectEqual(1, Seen.args.l[0].SK);
+    try std.testing.expectEqual(0, Seen.args.l[0].Z);
+    // The Q_B specialization has a single layer. Mixed wide groups use the generic entry point.
+    try glinear(&k, stream, &.{ qb, qb }, 24, 42, true, true);
+    try std.testing.expectEqual(legacy.handle, Seen.function);
+    try std.testing.expectEqual(256, Seen.cfg.block_x);
+    var wo = qb;
+    wo.layer.k = 4096;
+    wo.layer.n = 1024;
+    try glinear(&k, stream, &@as([4]Call, @splat(wo)), 24, 4096, true, true);
+    try std.testing.expectEqual(3, Seen.count);
+    try std.testing.expectEqual(4, Seen.args.n);
+    try std.testing.expectEqual(256, Seen.cfg.grid_x);
+    try std.testing.expectEqual(128, Seen.cfg.block_x);
+    try std.testing.expectEqual(32 * 512, Seen.cfg.shared_bytes);
+    try std.testing.expectEqual(3 * 64, Seen.args.l[3].first);
+    try std.testing.expectEqual(4096 + 3 * 8 * 24 * 1024 * 4, Seen.args.l[3].Z);
 }

@@ -315,9 +315,60 @@ __device__ HCOutput entry_out(const bf16 *anchor, const bf16 *state, const float
     return round_hc((a + tanhf(gs[gate]) * (shat - a)) + gm[gate] * delta);
 }
 
+// Each lane owns an output column and consumes its B weight across several
+// HC rows. Parts are accumulated in precisely the order of reduce_parts.
+template<int Rows, int Parts>
+__device__ void entry_rows(const bf16 *anchor, const bf16 *state,
+        const float *gs, const float *gm, const float *b, const float *stats,
+        const float *mid, HCOutput *out, float (*latent)[ER]) {
+    int first = blockIdx.y * Rows;
+    int tid = threadIdx.y * blockDim.x + threadIdx.x;
+    int threads = blockDim.y * blockDim.x;
+    for (int i = tid; i < Rows * ER; i += threads) {
+        int row = first + i / ER, col = i % ER;
+        const float *p = mid + row * Parts * ER + col;
+        float value = p[0];
+        #pragma unroll 8
+        for (int k = 1; k < Parts; ++k) value += p[k * ER];
+        latent[i / ER][col] = value;
+    }
+    __syncthreads();
+    int j = blockIdx.x * threads + tid;
+    float delta[Rows] = {};
+    #pragma unroll 4
+    for (int k = 0; k < ER; ++k) {
+        float w = b[k * D + j];
+        #pragma unroll
+        for (int r = 0; r < Rows; ++r) delta[r] = fmaf(latent[r][k], w, delta[r]);
+    }
+    #pragma unroll
+    for (int r = 0; r < Rows; ++r)
+        out[(first + r) * D + j] = entry_out(anchor, state, gs, gm, stats, first + r, j, delta[r]);
+}
+
+__device__ void entry_rows_dispatch(const bf16 *anchor, const bf16 *state,
+        const float *gs, const float *gm, const float *b, const float *stats,
+        const float *mid, HCOutput *out, int parts) {
+    __shared__ float latent[16][ER];
+    if (blockDim.y == 16) return entry_rows<16, 1>(anchor, state, gs, gm, b, stats, mid, out, latent);
+    if (parts == 1) return entry_rows<4, 1>(anchor, state, gs, gm, b, stats, mid, out, latent);
+    entry_rows<4, 2 * D / 256>(anchor, state, gs, gm, b, stats, mid, out, latent);
+}
+
+extern "C" __global__ void tf_dsv41_entry_rows(const bf16 *anchor, const bf16 *state,
+        const float *gs, const float *gm, const float *b, const float *stats,
+        const float *mid, HCOutput *out, int parts) {
+    entry_rows_dispatch(anchor, state, gs, gm, b, stats, mid, out, parts);
+}
+
 extern "C" __global__ void tf_dsv41_loop_entry_bf16(const bf16 *anchor, const bf16 *state,
         const float *gs, const float *gm, const float *b, const float *stats,
         const float *mid, HCOutput *out, int parts) {
+#ifdef TF_LOOP_TEST_FP32
+    // The Zig/PyTorch probe substitutes this FP32 entry point for either
+    // production image's epilogue and retains the caller's launch geometry.
+    if (blockDim.y > 1) return entry_rows_dispatch(anchor, state, gs, gm, b, stats, mid, out, parts);
+#endif
     if (blockDim.x == 128) {
         constexpr int panels = 2 * D / 256;
         __shared__ float latent[HC][ER];
@@ -410,6 +461,44 @@ extern "C" __global__ void tf_dsv41_lora_add(const float *mid, const float *b, v
     lora_add(mid, b + g * 16 * n, dst, n, y_row, fp32_out, parts, scale);
 }
 
+// For the short shared-down input one CTA can form the entire rank-16
+// latent and consume it immediately. Four warps own each 256-element split
+// (the last has 128 elements), retaining the eight original FMA stripes.
+extern "C" __global__ void tf_dsv41_shared_down(const bf16 *act, const float *a,
+        const float *b, float *out, float scale) {
+    constexpr int width = 1152, parts = 5;
+    __shared__ float sums[parts][8][16], partial[parts][16], z[16];
+    int tid = threadIdx.x;
+    int part = tid / 128, stripe = (tid / 16) % 8, col = tid % 16;
+    float acc = 0;
+    #pragma unroll
+    for (int step = 0; step < 32; ++step) {
+        int j = part * 256 + step * 8 + stripe;
+        if (j < width) acc = fmaf(__bfloat162float(act[j]), a[j * 16 + col], acc);
+    }
+    sums[part][stripe][col] = acc;
+    __syncthreads();
+    if (tid < parts * 16) {
+        float sum = 0;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) sum += sums[tid / 16][k][col];
+        partial[tid / 16][col] = sum;
+    }
+    __syncthreads();
+    if (tid < 16) {
+        float sum = partial[0][tid];
+        #pragma unroll
+        for (int k = 1; k < parts; ++k) sum += partial[k][tid];
+        z[tid] = sum;
+    }
+    __syncthreads();
+    constexpr int tile = 512;
+    if (tid < tile) {
+        int j = blockIdx.x * tile + tid;
+        out[j] += lora_delta(z, b, D, j, scale);
+    }
+}
+
 extern "C" __global__ void tf_dsv41_shared_add(const float *mid, const float *gate_b,
         const float *up_b, bf16 *gate_up, int n, int parts, float scale) {
     bool u = blockIdx.z != 0;
@@ -435,25 +524,64 @@ extern "C" __global__ void tf_dsv41_qkv_add(const float *mid, const float *qb,
     *base = corrected(*base, lora_delta(z, key ? kvb : qb, n, j, scale));
 }
 
-// One lane per column; adjacent lanes exchange the rounded corrected q in
-// the rotary tail. All loads precede the in-place store for that pair.
-extern "C" __global__ void tf_dsv41_q_add_rope(const float *mid, const float *b, bf16 *q,
-        const float *cs, const float *sn, const int64_t *pos, float scale) {
-    constexpr int n = 16384, hd = 512, rd = 64;
-    __shared__ float z[16];
-    int r = blockIdx.y, j = blockIdx.x * blockDim.x + threadIdx.x;
-    reduce_parts(mid, z, r, 1280 / 256);
-    bf16 *base = q + r * n + j;
-    bf16 v = corrected(*base, lora_delta(z, b, n, j, scale));
+__device__ bf16 q_rope(bf16 v, int j, const float *cs, const float *sn, const int64_t *pos) {
+    constexpr int hd = 512, rd = 64;
     if (j % hd >= hd - rd) {
         float me = __bfloat162float(v), other = __shfl_xor_sync(0xffffffff, me, 1);
-        int64_t phase = pos[r] * (rd / 2) + (j % rd) / 2;
+        int64_t phase = *pos * (rd / 2) + (j % rd) / 2;
         float x = (j & 1) ? other : me, y = (j & 1) ? me : other;
         float rotated = (j & 1) ? fmaf(x, sn[phase], y * cs[phase])
                                 : fmaf(x, cs[phase], -(y * sn[phase]));
         v = __float2bfloat16_rn(rotated);
     }
-    *base = v;
+    return v;
+}
+
+// One lane per column; adjacent lanes exchange the rounded corrected q in
+// the rotary tail. All loads precede the in-place store for that pair.
+extern "C" __global__ void tf_dsv41_q_add_rope(const float *mid, const float *b, bf16 *q,
+        const float *cs, const float *sn, const int64_t *pos, float scale) {
+    constexpr int n = 16384;
+    __shared__ float z[16];
+    int r = blockIdx.y, j = blockIdx.x * blockDim.x + threadIdx.x;
+    reduce_parts(mid, z, r, 1280 / 256);
+    bf16 *base = q + r * n + j;
+    bf16 v = corrected(*base, lora_delta(z, b, n, j, scale));
+    *base = q_rope(v, j, cs, sn, pos + r);
+}
+
+// Four rows consume each rank-16 B panel. Prefill uses the unsplit A
+// latent; decode reduces the same five partials as q_add_rope.
+extern "C" __global__ void tf_dsv41_q_rows(const float *mid, const float *b, bf16 *q,
+        const float *cs, const float *sn, const int64_t *pos, float scale, int rows, int parts) {
+    constexpr int tile = 4, n = 16384;
+    __shared__ float z[tile][16];
+    int first = blockIdx.y * tile, tid = threadIdx.x, j = blockIdx.x * blockDim.x + tid;
+    if (tid < tile * 16) {
+        int row = first + tid / 16, l = tid % 16;
+        float sum = 0;
+        if (row < rows) {
+            const float *p = mid + row * parts * 16 + l;
+            sum = p[0];
+            for (int k = 1; k < parts; ++k) sum += p[k * 16];
+        }
+        z[tid / 16][l] = sum;
+    }
+    __syncthreads();
+    float delta[tile] = {};
+    #pragma unroll
+    for (int l = 0; l < 16; ++l) {
+        float w = b[l * n + j];
+        #pragma unroll
+        for (int r = 0; r < tile; ++r) delta[r] = fmaf(z[r][l], w, delta[r]);
+    }
+    #pragma unroll
+    for (int r = 0; r < tile; ++r) {
+        if (first + r < rows) {
+            bf16 *base = q + (first + r) * n + j;
+            *base = q_rope(corrected(*base, scale * delta[r]), j, cs, sn, pos + first + r);
+        }
+    }
 }
 
 // One CTA owns a 256-column K panel of wo_b (two independent FWHT tiles).

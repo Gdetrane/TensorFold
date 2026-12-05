@@ -93,6 +93,56 @@ pub fn indexScore(t: Tri, q: u64, k: IndexK, w: u64, vis: u64, n: usize, out: u6
     });
 }
 
+/// Native packed prefill scores. Tag the existing prompt agreement word so the off
+/// case preserves the wire protocol, including an independently enabled sparse MLA.
+pub const NativeScore = struct {
+    module: cuda.Module,
+    function: cuda.Function,
+    digest: u64,
+
+    pub fn load(d: *const cuda.Driver, image: []const u8) !NativeScore {
+        var module = try cuda.Module.load(d, image);
+        errdefer module.unload();
+        return .{ .module = module, .function = try module.function("dsv41_index_score"), .digest = std.hash.Wyhash.hash(0, image) };
+    }
+
+    const tag: u64 = (@as(u64, 1) << 63) | 1;
+    const failed: u64 = std.math.maxInt(u64) - 2;
+
+    pub fn promptAgreement(previous: anyerror!u64, result: anyerror!?NativeScore) !u64 {
+        const word = try previous;
+        const optional = result catch return failed;
+        const loaded = optional orelse return word;
+        // Sparse MLA uses an even high-bit tag. Clear bit 2 to reserve both failure sentinels.
+        return (std.hash.Wyhash.hash(word, std.mem.asBytes(&loaded.digest)) | tag) & ~@as(u64, 4);
+    }
+
+    pub fn checkAgreement(mine: u64, peer: u64) !void {
+        if (mine == failed or peer == failed) return error.IndexScoreLoadFailed;
+        if (mine != peer and (mine & tag == tag or peer & tag == tag)) return error.IndexScoreConfigMismatch;
+    }
+};
+
+/// Only the keyed prompt caller opts in. Round/rowwise, based and FP32 calls use indexScore.
+pub fn prefillKeys(t: Tri, native: ?cuda.Function, q: u64, k: IndexK, w: u64, vis: u64, n: usize, out: u64, tmax: ?u64, rows: usize, ih: usize, id: usize) !void {
+    const fits_grid = rows >= 64 and rows <= 65535 * 16 and n > 0 and n <= std.math.maxInt(i32);
+    const aligned_keys = k == .fp4 and k.fp4.codes % 8 == 0 and k.fp4.scales % 4 == 0;
+    if (native == null or !fits_grid or ih != 32 or id != 128 or !aligned_keys or q % 16 != 0 or w % 4 != 0)
+        return indexScore(t, q, k, w, vis, n, out, null, true, tmax, false, rows, ih, id);
+
+    var args: cuda.Args = .{};
+    args.add(q);
+    args.add(k.fp4.codes);
+    args.add(k.fp4.scales);
+    args.add(w);
+    args.add(vis);
+    args.add(out);
+    args.add(tmax orelse @as(u64, 0));
+    args.add(@as(c_int, @intCast(rows)));
+    args.add(@as(c_int, @intCast(n)));
+    return cuda.launch.launch(native.?, .{ .grid = .{ .x = tri.cdiv(n, tile), .y = tri.cdiv(rows, 16) }, .block = .{ .x = 256 } }, t.stream, &args);
+}
+
 /// index_keys: index_score's int64 keys (decode windows), apply_candidates' mask folded in; pruned_k: topk_select_pruned's k.
 pub fn indexKeys(t: Tri, q: u64, k: IndexK, w: u64, vis: u64, n: usize, base: ?u64, cand: ?Cand, cand_block: usize, tmax: ?u64, pruned_k: usize, out: u64, rows: usize, ih: usize, id: usize) !void {
     std.debug.assert(rows <= tri.decode_rows);

@@ -281,6 +281,7 @@ pub const Engine = struct {
     comm: *const comm.Comm,
     pf: *const exl3_prefill.Kernels,
     sparse_mla_pf: ?cuda.Function = null,
+    index_score: ?cuda.Function = null,
     pf_lanes: ?*const exl3_prefill.Kernels = null, // same rot_in; only the unpack table differs
     lin: *const exl3_linear.Kernels,
     ex: *const exl3_experts.Kernels,
@@ -1702,7 +1703,7 @@ fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usi
         const vr = try visBlock(e, ch, r0, m);
         const out = ch.cidx + r0 * kk * 8;
         if (keyed) {
-            try tri_index.indexScore(e.t, q, k, wb, vr, n_comp_end, ch.keys, null, true, ch.tmax, false, m, ih, id);
+            try tri_index.prefillKeys(e.t, e.index_score, q, k, wb, vr, n_comp_end, ch.keys, ch.tmax, m, ih, id);
             try tri_index.topkSelectPruned(e.t, ch.keys, n_comp_end, ch.tmax, kk, vr, out, ch.pbufs, torch_topk, m, n_comp_end);
         } else {
             try tri_index.indexScore(e.t, q, k, wb, vr, n_comp_end, ch.score, null, false, null, false, m, ih, id);

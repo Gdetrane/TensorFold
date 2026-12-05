@@ -2189,7 +2189,13 @@ test "CUDA graph Engram uploads use fresh pinned bytes and positional glue on ev
     var graphs = Graphs.init(a, 128);
     defer graphs.deinit();
     graphs.x4_opt = false;
+    graphs.enqueue_opt = false;
+    try std.testing.expect(try graphs.uploadRows(&e, 0, width, 1) == null);
+    graphs.x4_opt = true;
+    const legacy = (try graphs.uploadRows(&e, 0, width, 1)).?;
+    graphs.x4_opt = false;
     graphs.enqueue_opt = true;
+    try std.testing.expectEqual(legacy.ptr, (try graphs.uploadRows(&e, 0, width, 1)).?.ptr);
 
     const widths = [_]usize{ 6, 8, 12, 16 };
     var execs: [widths.len]cuda.graph.Exec = undefined;

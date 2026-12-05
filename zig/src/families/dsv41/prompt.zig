@@ -2227,11 +2227,26 @@ fn indexRowBlock(n: usize, n_comp_end: usize) usize {
 /// on those rows with no window key before replay and this layer's update done. False: an encoder-only chunk (no
 /// row at or past replay), which ends here.
 pub fn replayCut(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize, replay: usize, host_pos: []i64) !bool {
+    _ = host_pos;
+    return replayCutImpl(e, ch, cs, sh, li, replay, null);
+}
+
+/// Replay prepares the decoder's KV source even when the chunk ends at the cut.
+pub fn replayCutTimed(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize, replay: usize, pt: ?*PhaseTimer) !bool {
+    if (pt) |t| return replayCutImpl(e, ch, cs, sh, li, replay, t);
+    return replayCutImpl(e, ch, cs, sh, li, replay, null);
+}
+
+fn replayCutImpl(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize, replay: usize, pt: anytype) !bool {
     try attnMixes(e, ch, li);
+    if (@TypeOf(pt) != @TypeOf(null)) try beginAttentionProfile(pt, e.s);
     if (e.w.layers[li].comp_wkv == null) return error.NoKvSource;
     try kvSourceUpdate(e, ch, cs, sh, li);
-    _ = host_pos;
-    return keepReplayRows(e, ch, sh, e.w.layers[li].idx_wq_b == null, replay);
+    try attentionMark(pt, e.s, .a_core);
+    const before = ch.n;
+    const keep = try keepReplayRows(e, ch, sh, e.w.layers[li].idx_wq_b == null, replay);
+    if (@TypeOf(pt) != @TypeOf(null) and ch.n != before) try pt.mark(e.s, .a_x);
+    return keep;
 }
 
 fn keepReplayRows(e: *const Engine, ch: *Chunk, sh: *const Shared, inherited_picks: bool, replay: usize) !bool {

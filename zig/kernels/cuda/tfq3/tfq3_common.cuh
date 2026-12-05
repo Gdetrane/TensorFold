@@ -128,7 +128,9 @@ __device__ __forceinline__ uint32_t tfq3_history(const uint32_t (&words)[NW], ui
     return shift ? __funnelshift_l(words[word], prev, shift) : prev;
 }
 
-template <uint32_t BITS, bool LaneTables = false, uint32_t NW>
+template <uint32_t BITS, bool LaneTables = false,
+          uint32_t copies = LaneTables ? tfq3_lane_lut::centroid_copies<BITS> : 1,
+          uint32_t affine_copies = LaneTables ? tfq3_lane_lut::affine_copies : 1, uint32_t NW>
 __device__ __forceinline__ void tfq3_decode_mma(const uint32_t (&words)[NW], uint32_t seed, uint32_t j,
                                                  const uint32_t* lut, const uint2* c64,
                                                  __half2& q0a, __half2& q0b, __half2& q1a, __half2& q1b) {
@@ -143,8 +145,6 @@ __device__ __forceinline__ void tfq3_decode_mma(const uint32_t (&words)[NW], uin
         const uint32_t sym = tfq3_history(words, seed, pos + width);
         index[i] = ((sym << (index_bits - width)) ^ (hash[i] >> (32 - index_bits))) & ((1u << index_bits) - 1);
     }
-    constexpr uint32_t copies = LaneTables ? tfq3_lane_lut::centroid_copies<BITS> : 1;
-    constexpr uint32_t affine_copies = LaneTables ? tfq3_lane_lut::affine_copies : 1;
     const uint2 c0 = c64[((hash[0] >> 16) & 63u) * affine_copies];
     const uint2 c2 = c64[((hash[2] >> 16) & 63u) * affine_copies];
     q0a = __hfma2(tfq3_u32_to_h2(lut[copies * index[0]]), tfq3_u32_to_h2(c0.x), tfq3_u32_to_h2(c0.y));

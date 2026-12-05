@@ -47,6 +47,7 @@ pub const env_pf_down_reuse = "TF_DS_TFQ3_PF_DOWN_REUSE";
 pub const env_pf_lane_lut = "TF_DS_TFQ3_PF_LANE_LUT";
 pub const env_pf_r2 = "TF_DS_TFQ3_PF_R2";
 pub const env_pf_timing = "TF_DS_TFQ3_PF_TIMING";
+pub const env_dw_v8 = "TF_DS_TFQ3_DW_V8";
 pub const env_enqueue_opt = "TF_DS_DECODE_ENQUEUE_OPT";
 pub const env_dw_side = "TF_DS_TFQ3_DW_SIDE"; // optional, with DW: "0" runs the shared expert on the caller's stream (default "1": its own)
 pub const tables_name = "pw_v3_tables.bin";
@@ -267,7 +268,7 @@ pub const Loaded = struct {
         var hh = l.hasher;
         hh.update(&tables_sha);
         hh.update(std.mem.asBytes(&l.layers));
-        inline for (.{ env_pf_lane_lut, env_pf_r2, env_enqueue_opt }) |flag| {
+        inline for (.{ env_pf_lane_lut, env_pf_r2, env_dw_v8, env_enqueue_opt }) |flag| {
             if (std.c.getenv(flag)) |v| {
                 if (std.mem.eql(u8, std.mem.span(v), "1")) hh.update(flag);
             }
@@ -379,6 +380,8 @@ pub const Kernels = struct {
     };
 
     pub const DwKernels = struct {
+        v8: ?struct { gu: cuda.Function, gu_adapted: cuda.Function, down: cuda.Function } = null,
+
         prep: cuda.Function, // tf_tfq3d_prep_v2
         gu: [3]cuda.Function, // tf_tfq3d_gu_b3, _b4, _b5
         down: [3]cuda.Function, // tf_tfq3d_down_k1_b3, _b4, _b5 (dw_down_threads a block)
@@ -388,6 +391,10 @@ pub const Kernels = struct {
         gu_fused: ?cuda.Function = null, // tf_tfq3d_gu_fused (block-uniform 2/3/4/5-bit dispatch)
         gu_fused_adapted: ?cuda.Function = null,
         down_fused: ?cuda.Function = null, // tf_tfq3d_down_k1_fused (3-PDL fused shared + combine + down_bits)
+
+        fn useV8(k: DwKernels, lay: Layer) bool {
+            return k.v8 != null and lay.dims == 5120 and lay.inter == 1152;
+        }
     };
 
     // A qualified TFQ3 image may omit independently selected kernel variants.
@@ -460,6 +467,11 @@ pub const Kernels = struct {
     pub fn loadDw(k: *Kernels) !void {
         const m = k.module;
         k.dw = .{
+            .v8 = if (try parseDw(std.mem.span(std.c.getenv(env_dw_v8) orelse ""))) .{
+                .gu = try m.function("tf_tfq3d_gu_v8"),
+                .gu_adapted = try m.function("tf_tfq3d_gu_adapted_v8"),
+                .down = try m.function("tf_tfq3d_down_k1_v8"),
+            } else null,
             .prep = try m.function("tf_tfq3d_prep_v2"),
             .gu = .{ try m.function("tf_tfq3d_gu_b3"), try m.function("tf_tfq3d_gu_b4"), try m.function("tf_tfq3d_gu_b5") },
             .down = .{ try m.function("tf_tfq3d_down_k1_b3"), try m.function("tf_tfq3d_down_k1_b4"), try m.function("tf_tfq3d_down_k1_b5") },
@@ -855,20 +867,26 @@ pub fn dwGateUp(t: *const Engine, s: cuda.Stream, lay: Layer, x: u64, x_stride: 
     a.add(w.ready_dn);
     a.add(u(r * (d / 128)));
     try launchPdl(k.prep, s, .{ 1 + (d / 128 * r + 7) / 8, 1 }, 256, &a);
+    if (k.useV8(lay)) return dwRoutedGu(t, s, lay, r, limit, k.v8.?.gu);
     for (2..6) |b| {
         if (lay.bits_hist[b] == 0) continue;
         const f = if (b == 2) (k.gu_b2 orelse return error.Tfq3Dw2BitNotLoaded) else k.gu[b - 3];
-        a = .{};
-        for ([_]u64{ lay.words, lay.scales, lay.metas, t.tables, t.sc.xrot, w.place_expert, w.place_count, w.place_members, w.n_places }) |v| a.add(v);
-        a.add(u(p));
-        a.add(u(routed_slots));
-        for ([_]u64{ w.raw, t.sc.act, w.ready_gu }) |v| a.add(v);
-        a.add(u(d));
-        a.add(u(i));
-        a.add(limit);
-        a.add(@as(u32, act_mode));
-        try launchPdl(f, s, .{ DwScratch.places(r, e), i / 16 }, 256, &a);
+        try dwRoutedGu(t, s, lay, r, limit, f);
     }
+}
+
+fn dwRoutedGu(t: *const Engine, s: cuda.Stream, lay: Layer, r: usize, limit: f32, f: cuda.Function) !void {
+    const w = t.dw.?;
+    var a: cuda.Args = .{};
+    for ([_]u64{ lay.words, lay.scales, lay.metas, t.tables, t.sc.xrot, w.place_expert, w.place_count, w.place_members, w.n_places }) |v| a.add(v);
+    a.add(u(r * routed_slots));
+    a.add(u(routed_slots));
+    for ([_]u64{ w.raw, t.sc.act, w.ready_gu }) |v| a.add(v);
+    a.add(lay.dims);
+    a.add(lay.inter);
+    a.add(limit);
+    a.add(@as(u32, act_mode));
+    try launchPdl(f, s, .{ DwScratch.places(r, lay.experts), lay.inter / 16 }, 256, &a);
 }
 
 /// The decode-window kernels' second stage, after the shared expert wrote sc.shared: down per bit width into sc.ey
@@ -884,6 +902,7 @@ pub fn dwDown(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, wts: u64,
     const e: usize = lay.experts;
     if (r == 0 or r > w.rows or r > t.sc.rows) return error.Tfq3RowsOverScratch;
     if (!dwShapeOk(d, i, e)) return error.UnsupportedShape;
+    if (k.useV8(lay)) return dwDownAll(t, s, lay, pick, wts, out, r, k.v8.?.down, false, first_pdl);
     const p = r * routed_slots;
     const bands = d / 128;
     const use_dn_hist = (lay.down_bits_hist[2] + lay.down_bits_hist[3] + lay.down_bits_hist[4] + lay.down_bits_hist[5]) > 0;
@@ -1105,8 +1124,11 @@ pub fn dwFusedAdapted(t: *const Engine, s: cuda.Stream, lay: Layer, l: SharedLor
 fn dwFusedImpl(comptime adapted: bool, t: *const Engine, s: cuda.Stream, lay: Layer, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32, l: SharedLora, scratch: u64) !void {
     const k = t.k.dw orelse return error.Tfq3DwNotLoaded;
     const prep_v3 = k.prep_v3 orelse return error.Tfq3DwFusedNotLoaded;
-    const gu_fused = (if (adapted) k.gu_fused_adapted else k.gu_fused) orelse return error.Tfq3DwFusedNotLoaded;
-    const down_fused = k.down_fused orelse return error.Tfq3DwFusedNotLoaded;
+    const gu_fused = if (k.useV8(lay))
+        (if (adapted) k.v8.?.gu_adapted else k.v8.?.gu)
+    else
+        (if (adapted) k.gu_fused_adapted else k.gu_fused) orelse return error.Tfq3DwFusedNotLoaded;
+    const down_fused = (if (k.useV8(lay)) k.v8.?.down else k.down_fused) orelse return error.Tfq3DwFusedNotLoaded;
     const w = t.dw orelse return error.Tfq3DwNotLoaded;
     if (!w.fused_shared) return error.Tfq3DwScratchNotFused;
     const d: usize = lay.dims;
@@ -1160,28 +1182,33 @@ fn dwFusedImpl(comptime adapted: bool, t: *const Engine, s: cuda.Stream, lay: La
 }
 
 fn dwFusedDown(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, wts: u64, out: u64, r: usize, down_fused: cuda.Function) !void {
+    return dwDownAll(t, s, lay, pick, wts, out, r, down_fused, true, true);
+}
+
+fn dwDownAll(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, wts: u64, out: u64, r: usize, f: cuda.Function, fused: bool, pdl: bool) !void {
     const w = t.dw.?;
-    const slot_stride = routed_slots + 1;
+    const slot_stride = routed_slots + @as(usize, @intFromBool(fused));
     const bands = lay.dims / 128;
-    const u_max = DwScratch.placesFor(r, lay.experts, true);
+    const u_max = DwScratch.placesFor(r, lay.experts, fused);
     var a: cuda.Args = .{};
     for ([_]u64{ lay.words, lay.scales, lay.metas, t.tables, t.sc.act, w.place_expert, w.place_count, w.place_members, w.n_places }) |v| a.add(v);
     a.add(u(r * slot_stride));
     a.add(u(routed_slots));
     a.add(u(slot_stride));
-    a.add(@as(u32, 1));
+    a.add(@as(u32, @intFromBool(fused)));
     a.add(t.sc.ey);
     a.add(lay.dims);
     a.add(lay.inter);
     a.add(pick);
     a.add(wts);
-    a.add(u(slot_stride));
+    a.add(u(routed_slots + 1));
     a.add(lay.experts);
     for ([_]u64{ t.sc.shared, out, w.ready_dn }) |v| a.add(v);
     a.add(u(r));
     a.add(w.row_need);
     a.add(@as(u32, 1));
-    try launchPdl(down_fused, s, .{ @max(u_max, r), (bands + dw_bands_per_block - 1) / dw_bands_per_block }, dw_down_threads, &a);
+    const grid: [2]usize = .{ @max(u_max, r), (bands + dw_bands_per_block - 1) / dw_bands_per_block };
+    if (pdl) try launchPdl(f, s, grid, dw_down_threads, &a) else try launch(f, s, grid, dw_down_threads, 0, &a);
 }
 
 /// Scratch bytes needed inside `t.sc.ey` for Opt 2 dense shared expert (W_f16 [2*I, D] fp16 + 4KB-aligned C_buf fp32).

@@ -1616,7 +1616,7 @@ pub const Model = struct {
         const prelude_end = if (recurrent) m.loop_state.rings.first else c.layers;
         for (0..prelude_end) |li| {
             if (li == c.layers / 2 and (!recurrent or bounded_loop or m.loop_state.adapter.is_zero)) {
-                if (!try prompt.replayCut(e, ch, &m.view, &shared, li, decoder_floor, m.host_pos)) {
+                if (!try prompt.replayCutTimed(e, ch, &m.view, &shared, li, decoder_floor, pt)) {
                     // encoder-only: no synchronize either (as at the chunk's end below), so the next chunk's host steps
                     // run while this one's last layers do; the profile alone waits
                     if (pt) |t| {

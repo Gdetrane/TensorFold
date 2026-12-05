@@ -567,7 +567,11 @@ pub const Drafter = struct {
         // the head on every row (this rank's columns: the Markov loop scores them without a gather)
         try tri_basic.collapse(t, h, pre, dr.xc, R, d);
         try tri_basic.rmsnorm(t, dr.xc, d, dr.ds.norm, dr.xn, d, c.eps, R, d);
-        try prompt.grouped(e, ch, R, &.{e.w.head}, &.{dr.xn}, &.{d}, &.{dr.local}, &.{e.w.head.n}, &.{.f32});
+        const head_input = if (dr.ds.adapter) |*adapter| blk: {
+            try adapter.apply(e.s, dr.xn, dr.xf, dr.x, R);
+            break :blk dr.x;
+        } else dr.xn;
+        try prompt.grouped(e, ch, R, &.{e.w.head}, &.{head_input}, &.{d}, &.{dr.local}, &.{e.w.head.n}, &.{.f32});
         try Probe.check(probe, .local, S, dr.local);
         // the Markov loop: out [N, steps + 1], each stream's last token first
         const ts = steps + 1;

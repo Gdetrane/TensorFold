@@ -266,6 +266,10 @@ pub fn copy(e: *const Engine, src: u64, dst: u64, bytes: usize) !void {
     try e.d.check(e.d.api.cuMemcpyDtoDAsync_v2(dst, src, bytes, e.s.handle), "cuMemcpyDtoDAsync");
 }
 
+fn enabled(comptime name: [:0]const u8) bool {
+    return std.mem.eql(u8, std.mem.span(std.c.getenv(name) orelse return false), "1");
+}
+
 /// What a chunk's steps run on: one rank's weights, kernels, stream and gather.
 pub const Engine = struct {
     recurrent: ?*const Recurrent = null,
@@ -336,6 +340,8 @@ fn overlap(sp: Span, start: usize, n: usize) ?[2]usize {
 }
 
 pub const Chunk = struct {
+    window_store: bool = false,
+    staged_window: ?Window = null,
     strict_replay_floor: bool = false, // bounded recurrent prefill can restore encoder-only snapshots
     cap: usize,
     spans: []const Span = &.{}, // the prompt's image spans (absolute positions)
@@ -369,7 +375,7 @@ pub const Chunk = struct {
     u: u64, // bf16 [cap, groups * o_lora]
     pa: u64, // fp32 [cap, D]: the attention partial
     ga: u64, // fp32 [world, cap, D]: its gather
-    neg: u64, // int64 [cap], -1: no ring slot (model.py _neg)
+    neg: u64, // int64 [cap], -1 in the reference path, or the kept tail's slots under TF_DS_PREFILL_RING_STORE
     ring_idx: u64, // int64 [ring]
     rslot: u64 = 0, // int64 [RING_EXTRA]: ring mode's slots, pos % R
     pm_: u64 = 0, // fp32 [16, heads, 8]: the split attention's partials (ring mode's rows)
@@ -472,6 +478,8 @@ pub const Chunk = struct {
         };
         const sl = e.slots();
         var ch: Chunk = undefined;
+        ch.window_store = enabled("TF_DS_PREFILL_RING_STORE");
+        ch.staged_window = null;
         ch.strict_replay_floor = false;
         ch.pool = 0;
         ch.pool_ms = 0;
@@ -1049,6 +1057,7 @@ pub fn begin(e: *const Engine, ch: *Chunk, ids: []const i64, start: usize, host_
     if (n > ch.cap or host_pos.len < n) return error.ChunkTooLong;
     ch.n = n;
     ch.start = start;
+    ch.staged_window = null;
     ch.pending = false;
     for (host_pos[0..n], 0..) |*p, i| p.* = @intCast(start + i);
     try upload(e, ch.ids, ids.ptr, n * 8);
@@ -1157,6 +1166,100 @@ fn useWindowRing(n: usize, start: usize, window: usize, floor: usize, enforce_fl
     return n <= ring_extra and !(enforce_floor and floor > start -| (window - 1));
 }
 
+const Window = struct {
+    start: usize,
+    n: usize,
+    lo: usize,
+    ring_rows: usize,
+
+    fn keep(w: Window) usize {
+        return @min(w.n, w.ring_rows);
+    }
+
+    /// Gather the old ring prefix before kv_norm_rope writes this layer's new keys.
+    /// Its OUT and RING stores use the same BF16 values. Only the last lap writes
+    /// RING, so concurrent rows cannot race, even for chunks spanning many laps.
+    fn stage(w: Window, e: *const Engine, ch: *Chunk) !void {
+        if (ch.staged_window) |previous| if (std.meta.eql(previous, w)) return;
+        ch.staged_window = null;
+        if (w.start > w.lo) {
+            try uploadRingIndices(e, ch.ring_idx, w.lo, w.start - w.lo, w.ring_rows);
+            try fill(e, ch.invalid, 0, 4);
+        }
+        const skip = w.n - w.keep();
+        if (skip > 0) try fill(e, ch.neg, 0xff, skip * 8);
+        try uploadRingIndices(e, ch.neg + skip * 8, w.start + skip, w.keep(), w.ring_rows);
+        const lo: i64 = @intCast(w.lo);
+        try upload(e, ch.wlo, &lo, 8);
+        ch.staged_window = w;
+    }
+};
+
+fn uploadRingIndices(e: *const Engine, dst: u64, start: usize, n: usize, ring_rows: usize) !void {
+    var idx: [256 + 48]i64 = undefined;
+    if (n > idx.len) return error.WindowTooLong;
+    for (idx[0..n], 0..) |*slot, j| slot.* = @intCast((start + j) % ring_rows);
+    try upload(e, dst, &idx, n * 8);
+}
+
+test "staged KV slots reproduce scatter and preserve old history across wraps and replay cuts" {
+    const Host = struct {
+        var calls: usize = 0;
+        fn uploadBytes(dst: u64, src: ?*const anyopaque, n: usize, _: cuda.abi.Stream) callconv(.c) c_int {
+            @memcpy(@as([*]u8, @ptrFromInt(dst))[0..n], @as([*]const u8, @ptrCast(src.?))[0..n]);
+            calls += 1;
+            return 0;
+        }
+        fn fillBytes(dst: u64, byte: u8, n: usize, _: cuda.abi.Stream) callconv(.c) c_int {
+            @memset(@as([*]u8, @ptrFromInt(dst))[0..n], byte);
+            calls += 1;
+            return 0;
+        }
+    };
+    var driver: cuda.Driver = undefined;
+    driver.api.cuMemcpyHtoDAsync_v2 = Host.uploadBytes;
+    driver.api.cuMemsetD8Async = Host.fillBytes;
+    var e: Engine = undefined;
+    e.d = &driver;
+    e.s = .{ .d = &driver, .handle = null };
+    var slots: [2048]i64 = undefined;
+    var history: [144]i64 = undefined;
+    var lo: i64 = undefined;
+    var invalid: u32 = undefined;
+    var ch: Chunk = undefined;
+    ch.staged_window = null;
+    ch.neg = @intFromPtr(&slots);
+    ch.ring_idx = @intFromPtr(&history);
+    ch.wlo = @intFromPtr(&lo);
+    ch.invalid = @intFromPtr(&invalid);
+    for ([_]usize{ 1, 17, 127, 128, 143, 144, 145, 512, 2048 }) |n| {
+        for ([_]usize{ 0, 1, 143, 2048, 320513 }) |start| {
+            for ([_]usize{ start -| 127, start -| 3, start }) |floor| {
+                const w: Window = .{ .n = n, .start = start, .lo = floor, .ring_rows = history.len };
+                try w.stage(&e, &ch);
+                try std.testing.expectEqual(@as(i64, @intCast(floor)), lo);
+                for (history[0 .. start - floor], 0..) |idx, j| try std.testing.expectEqual(@as(i64, @intCast((floor + j) % history.len)), idx);
+                var want: [144]u16 = @splat(0xfebe);
+                var got = want;
+                var written: [144]bool = @splat(false);
+                // Reference scatter publishes the final lap, after all W rows are normalized.
+                for (n - w.keep()..n) |j| want[(start + j) % want.len] = @truncate(j * 17389);
+                for (slots[0..n], 0..) |slot, j| {
+                    if (slot < 0) continue;
+                    const k: usize = @intCast(slot);
+                    try std.testing.expect(!written[k]);
+                    written[k] = true;
+                    got[k] = @truncate(j * 17389);
+                }
+                try std.testing.expectEqualSlices(u16, &want, &got);
+                const before = Host.calls;
+                try w.stage(&e, &ch); // different layer, same geometry: no transfers
+                try std.testing.expectEqual(before, Host.calls);
+            }
+        }
+    }
+}
+
 test "a sliced loop pass and a one-row reference coda can only read replayed ring positions" {
     const floor = 2041;
     for (1..ring_extra + 1) |n| {
@@ -1200,6 +1303,9 @@ pub fn attentionImpl(comptime adapted: bool, e: *const Engine, ch: *Chunk, cs: *
     // the window keys: the ring's last window - 1 positions before start, then this chunk's rows
     const lo = @max(floor, start -| (c.window - 1));
     const wsrc_rows = if (ring_mode) ring_rows else start - lo + n;
+    const window: Window = .{ .start = start, .n = n, .lo = lo, .ring_rows = ring_rows };
+    const store_tail = ch.window_store and !ring_mode;
+    if (store_tail) try window.stage(e, ch) else ch.staged_window = null;
     if (ring_mode) {
         // kv_norm_rope into ring rows pos % R (and its rows out), the attention's window keys the ring, WLO zero
         var slots: [ring_extra]i64 = undefined;
@@ -1208,17 +1314,18 @@ pub fn attentionImpl(comptime adapted: bool, e: *const Engine, ch: *Chunk, cs: *
         try tri_norm.kvNormRope(e.t, ch.y, lay.kv_norm, rope.cos, rope.sin, ch.pos, ring, ring_rows, ch.rslot, c.eps, true, rd, ch.wsrc, n, hd);
     } else if (start > lo) {
         // wsrc[:start - lo] = ring[arange(lo, start) % R]
-        var ridx: [256]i64 = undefined;
-        if (start - lo > ridx.len) return error.WindowTooLong;
-        for (0..start - lo) |j| ridx[j] = @intCast((lo + j) % ring_rows);
-        try upload(e, ch.ring_idx, &ridx, (start - lo) * 8);
-        try fill(e, ch.invalid, 0, 4);
+        if (!store_tail) {
+            try uploadRingIndices(e, ch.ring_idx, lo, start - lo, ring_rows);
+            try fill(e, ch.invalid, 0, 4);
+        }
         try e.ops.gatherRows(e.s, ring, ring_rows, ch.ring_idx, ch.wsrc, hd * 2, start - lo, ch.invalid);
     }
-    var lo64: i64 = if (ring_mode) 0 else @intCast(lo);
-    try upload(e, ch.wlo, &lo64, 8);
+    if (!store_tail) {
+        const lo64: i64 = if (ring_mode) 0 else @intCast(lo);
+        try upload(e, ch.wlo, &lo64, 8);
+    }
     const kv = ch.wsrc + (start - lo) * hd * 2;
-    // slots -1: the keys go to wsrc only (ring_mode is off); the ring is written after the attention
+    // Outside ring mode, attention reads only wsrc, including the gathered old prefix.
     if (!ring_mode) try tri_norm.kvNormRope(e.t, ch.y, lay.kv_norm, rope.cos, rope.sin, ch.pos, ring, ring_rows, ch.neg, c.eps, true, rd, kv, n, hd);
     var comp: tri_attn.Comp = .none;
     var n_idx: usize = 0;
@@ -1229,11 +1336,13 @@ pub fn attentionImpl(comptime adapted: bool, e: *const Engine, ch: *Chunk, cs: *
         if (lay.comp_wkv != null and !kv_done) try kvSourceUpdate(e, ch, cs, sh, li);
         const src = sh.kv_layer orelse return error.NoKvSource;
         n_comp_end = (start + n) / r;
-        // vis = (pos + 1) // ratio: the compressed entries row i may see (host-made: the same integers)
-        var vis_host: [4096]i64 = undefined;
-        if (n > vis_host.len) return error.ChunkTooLong;
-        for (0..n) |i| vis_host[i] = @intCast((start + i + 1) / r);
-        try upload(e, ch.vis, &vis_host, n * 8);
+        // Only a new index selection reads vis. Other layers use the source's cidx.
+        if (!store_tail or lay.idx_wq_b != null) {
+            var vis_host: [4096]i64 = undefined;
+            if (n > vis_host.len) return error.ChunkTooLong;
+            for (0..n) |i| vis_host[i] = @intCast((start + i + 1) / r);
+            try upload(e, ch.vis, &vis_host, n * 8);
+        }
         if (lay.idx_wq_b) |wqb| try indexer(e, ch, cs, sh, li, wqb, src, n_comp_end, rope);
         const kk = sh.kk orelse return error.NoIndexerSelection;
         comp = .{ .fp4 = .{ .codes = cs.comp_codes[src], .scales = cs.comp_scales[src] } };
@@ -1270,12 +1379,9 @@ pub fn attentionImpl(comptime adapted: bool, e: *const Engine, ch: *Chunk, cs: *
     if (cs.own != null and n_idx > 0) try shardAttend(e, ch, cs, attn, n_comp_end) else try tri_attn.sparseAttn(e.t, attn);
     try tri_norm.ropeHeads(e.t, ch.o, rope.cos, rope.sin, ch.pos, rd, true, n, hl, hd);
     // ring[pos[-keep:] % R] = kv[-keep:] (ring mode wrote them before the attention)
-    const keep: usize = if (ring_mode) 0 else @min(n, ring_rows);
-    if (keep > 0) {
-        var idx: [256 + 48]i64 = undefined;
-        if (keep > idx.len) return error.WindowTooLong;
-        for (0..keep) |j| idx[j] = @intCast((start + n - keep + j) % ring_rows);
-        try upload(e, ch.ring_idx, &idx, keep * 8);
+    const keep = window.keep();
+    if (!ring_mode and !store_tail and keep > 0) {
+        try uploadRingIndices(e, ch.ring_idx, start + n - keep, keep, ring_rows);
         try e.ops.scatterRows(e.s, kv + (n - keep) * hd * 2, hd * 2, ch.ring_idx, ring, hd * 2, hd * 2, keep);
     }
     // wo_a: each group's column block of o read in place, written into its column block of u; then wo_b to fp32

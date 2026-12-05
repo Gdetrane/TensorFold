@@ -20,6 +20,17 @@
 #define TFQ3_V4_SHARED 0
 #endif
 
+// Replicate the centroid and affine tables across shared banks. Both table
+// widths occupy the same arena, so an expert can choose its width on device.
+namespace tfq3_lane_lut {
+template <uint32_t Bits> constexpr uint32_t centroid_copies = Bits <= 3 ? 32 : 8;
+constexpr uint32_t affine_copies = 16;
+constexpr uint32_t centroid_words = 256 * centroid_copies<2>;
+constexpr uint32_t affine_pairs = 64 * affine_copies;
+constexpr uint32_t shared_bytes = 2 * 16 * 128 * sizeof(float) +
+                                  centroid_words * sizeof(uint32_t) + affine_pairs * sizeof(uint2);
+}
+
 struct Tfq3Tables {
     uint32_t magic;
     uint32_t version;
@@ -117,25 +128,29 @@ __device__ __forceinline__ uint32_t tfq3_history(const uint32_t (&words)[NW], ui
     return shift ? __funnelshift_l(words[word], prev, shift) : prev;
 }
 
-template <uint32_t BITS, uint32_t NW>
+template <uint32_t BITS, bool LaneTables = false, uint32_t NW>
 __device__ __forceinline__ void tfq3_decode_mma(const uint32_t (&words)[NW], uint32_t seed, uint32_t j,
                                                  const uint32_t* lut, const uint2* c64,
                                                  __half2& q0a, __half2& q0b, __half2& q1a, __half2& q1b) {
-    static_assert(BITS == 2 || BITS == 3);
+    static_assert(BITS == 2 || BITS == 3 || (LaneTables && (BITS == 4 || BITS == 5)));
     constexpr uint32_t width = 2 * BITS;
+    constexpr uint32_t index_bits = BITS <= 3 ? 8 : 10;
     uint32_t index[4], hash[4];
 #pragma unroll
     for (uint32_t i = 0; i < 4; ++i) {
         const uint32_t pos = (4 * j + i) * width;
         hash[i] = tfq3_history(words, seed, pos) * 0x9E3779B1u;
         const uint32_t sym = tfq3_history(words, seed, pos + width);
-        index[i] = ((sym << (8 - width)) ^ (hash[i] >> 24)) & 255u;
+        index[i] = ((sym << (index_bits - width)) ^ (hash[i] >> (32 - index_bits))) & ((1u << index_bits) - 1);
     }
-    const uint2 c0 = c64[(hash[0] >> 16) & 63u], c2 = c64[(hash[2] >> 16) & 63u];
-    q0a = __hfma2(tfq3_u32_to_h2(lut[index[0]]), tfq3_u32_to_h2(c0.x), tfq3_u32_to_h2(c0.y));
-    q0b = __hfma2(tfq3_u32_to_h2(lut[index[1]]), tfq3_u32_to_h2(c0.x), tfq3_u32_to_h2(c0.y));
-    q1a = __hfma2(tfq3_u32_to_h2(lut[index[2]]), tfq3_u32_to_h2(c2.x), tfq3_u32_to_h2(c2.y));
-    q1b = __hfma2(tfq3_u32_to_h2(lut[index[3]]), tfq3_u32_to_h2(c2.x), tfq3_u32_to_h2(c2.y));
+    constexpr uint32_t copies = LaneTables ? tfq3_lane_lut::centroid_copies<BITS> : 1;
+    constexpr uint32_t affine_copies = LaneTables ? tfq3_lane_lut::affine_copies : 1;
+    const uint2 c0 = c64[((hash[0] >> 16) & 63u) * affine_copies];
+    const uint2 c2 = c64[((hash[2] >> 16) & 63u) * affine_copies];
+    q0a = __hfma2(tfq3_u32_to_h2(lut[copies * index[0]]), tfq3_u32_to_h2(c0.x), tfq3_u32_to_h2(c0.y));
+    q0b = __hfma2(tfq3_u32_to_h2(lut[copies * index[1]]), tfq3_u32_to_h2(c0.x), tfq3_u32_to_h2(c0.y));
+    q1a = __hfma2(tfq3_u32_to_h2(lut[copies * index[2]]), tfq3_u32_to_h2(c2.x), tfq3_u32_to_h2(c2.y));
+    q1b = __hfma2(tfq3_u32_to_h2(lut[copies * index[3]]), tfq3_u32_to_h2(c2.x), tfq3_u32_to_h2(c2.y));
 }
 
 __device__ __forceinline__ void tfq3_fwht128_simd4(float4& v, uint32_t lane) {

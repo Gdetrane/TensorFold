@@ -134,6 +134,96 @@ class Calibration(unittest.TestCase):
                   f"{metrics[-1]['mean_matching_prefix']}, reload max_abs_diff=0")
 
 
+    def test_masked_v2_modes(self):
+        from train_mtp_t2 import frame
+        from extract_head_fp16 import extract, read_head
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vocab, features = 24, 64
+            head = torch.eye(vocab, features).half()
+            embed = torch.eye(vocab, features).bfloat16()
+            shared = torch.eye(vocab).half()
+            save_file({"lm_head.weight": shared.bfloat16()}, root / "hf")
+            cache = root / "frozen"
+            sha = extract(root / "hf", cache, shared.shape)
+            self.assertEqual(sha, tensor_digest(shared))
+            self.assertTrue(torch.equal(read_head(cache, shared.shape), shared))
+            for split in ("train", "val"):
+                folder = root / split
+                folder.mkdir()
+                frames = []
+                for i, length in enumerate((2, 4, 3, 5)):
+                    tokens = torch.tensor([1, 2, 1, 2, 1, 2]).roll(i % 2)
+                    hidden = (torch.eye(vocab)[tokens[:-1]] + torch.randn(5, vocab) * .03).bfloat16()
+                    teacher = torch.zeros(5, vocab).scatter_(1, tokens[1:, None], 6.)
+                    values, ids = teacher.topk(4)
+                    mask = torch.arange(5) < length
+                    # Invalid suffixes intentionally contain values that cannot be indexed or trained on.
+                    tokens[length + 1:] = -1
+                    ids[~mask] = -1
+                    values[~mask] = torch.nan
+                    hidden[~mask] = torch.nan
+                    name = f"{i}.safetensors"
+                    tensors = {"tokens": tokens, "top_ids": ids, "top_logits": values,
+                               "logsumexp": teacher.logsumexp(-1), "teacher_argmax": teacher.argmax(-1),
+                               "h_draft_final": hidden, "valid_slots": mask}
+                    if i % 2:
+                        tensors["base"] = hidden.float()
+                    save_file(tensors, folder / name)
+                    frames.append({"file": name, "group": split, "valid_slots": length})
+                manifest = {"schema": "dspark-t2-replay-v2", "head_sha256": tensor_digest(head),
+                            "embed_sha256": tensor_digest(embed), "shared_head_sha256": sha,
+                            "depth": 2, "scale": 2., "source": "spark-tp2", "loop_digest": "a" * 16,
+                            "tfq3_digest": "b" * 16, "cd_ref": 0, "cd_space": 0, "cd_omega": 0.,
+                            "cd_margin": 0., "frames": frames}
+                (folder / "manifest.json").write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(ValueError, "valid_slots"):
+                frame(folder, {**frames[0], "valid_slots": 5}, manifest["schema"], vocab, vocab)
+            for mode, rank in (("markov", 8), ("markov", 64), ("adapter", 128), ("joint", 128)):
+                with self.subTest(mode=mode, rank=rank):
+                    directory = root / f"{mode}-{rank}"
+                    args = argparse.Namespace(train=root / "train", val=root / "val", out=directory,
+                                              mode=mode, rank=rank, markov_rank=8, vocab_chunk=7, batch_size=4,
+                                              lr=.035, epochs=20, seed=3, ce_weight=.5, device="cpu")
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        fit(args, head, embed, shared)
+                    metrics = [json.loads(s) for s in buf.getvalue().splitlines()]
+                    init, final = metrics[0], metrics[-1]
+                    self.assertLess(final["loss"], init["loss"])
+                    self.assertEqual(final["valid_slots"], 14)
+                    self.assertEqual(final["mean_matching_prefix"], 3.5)
+                    self.assertGreater(final["mean_matching_prefix"], init["mean_matching_prefix"])
+                    print(f"{mode}/{rank} held-out loss {init['loss']:.5f} -> {final['loss']:.5f}, "
+                          f"tau {init['mean_matching_prefix']} -> {final['mean_matching_prefix']}")
+                    ck = directory / "best.safetensors"
+                    out = directory / "deployed"
+                    mk = directory / "table" if mode == "joint" else None
+                    result = exporter.export(ck, out, tuple(head.shape), mode=mode, markov_output=mk, width=vocab)
+                    for path, digest in (result if mode == "joint" else {out: result}).items():
+                        native = exporter.verified(path, digest, tuple(head.shape), vocab)
+                        fitted = load_file(ck)
+                        if isinstance(native, dict):
+                            self.assertTrue(torch.equal(native[exporter.DOWN], fitted["down"]))
+                            self.assertTrue(torch.equal(native[exporter.UP], fitted["up"]))
+                            self.assertEqual(digest, exporter.export(ck, directory / "repeat",
+                                             tuple(head.shape), mode="adapter", width=vocab))
+                        else:
+                            self.assertTrue(torch.equal(native, fitted["merged"]))
+
+    def test_chunked_frozen_head_gradient(self):
+        from train_mtp_t2 import FrozenProjection, Residual
+        x = torch.randn(2, 5, 13, requires_grad=True)
+        w = torch.randn(27, 13).half()
+        upstream = torch.randn(2, 5, 27)
+        out = FrozenProjection.apply(x, w, 7)
+        torch.testing.assert_close(out, x @ w.float().T)
+        out.backward(upstream)
+        torch.testing.assert_close(x.grad, upstream @ w.float(), atol=2e-6, rtol=2e-5)
+        h = x.detach().bfloat16()
+        self.assertTrue(torch.equal(Residual(13, 128, "cpu")(h), h.float()))
+
+
 class Integration(unittest.TestCase):
     @unittest.skipUnless(os.getenv("MTP_TEST_TRAINER"), "needs the r29 MLX trainer and its CPU test dependencies")
     def test_r29_forward_and_teacher_alignment(self):

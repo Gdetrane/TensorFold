@@ -367,6 +367,11 @@ pub const Model = struct {
             m.tq_k = try tfq3.Kernels.load(d, image);
             m.tq_digest = std.hash.Wyhash.hash(tq_got.finish(sha), image);
             m.tq_digest = std.hash.Wyhash.hash(m.tq_digest, &.{@intFromBool(tc.pf_acc)});
+            if (try tfq3.parseDw(envOf(tfq3.env_shared_join) orelse "")) {
+                const join_img = try optionalImage(a, io, o.kit_dir, tfq3.env_join_fatbin, tfq3.join_image_name);
+                try m.tq_k.?.loadSharedJoin(d, join_img);
+                m.tq_digest = std.hash.Wyhash.hash(m.tq_digest, join_img);
+            }
             if (tc.dw) {
                 // the decode-window kernels: both ranks must agree, so the switch is part of the digest agree compares
                 try m.tq_k.?.loadDw();

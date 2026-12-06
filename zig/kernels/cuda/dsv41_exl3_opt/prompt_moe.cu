@@ -1,7 +1,10 @@
 // Build an optional full TFQ3 image with the production ABI. The engine includes
 // that image in its TP agreement word. All other TFQ3 entries come from the
 // normal translation unit with the release build flags.
-#ifdef DSV41_TFQ3_SHARED_R31
+#if defined(DSV41_TFQ3_SHARED_R31) || defined(DSV41_TFQ3_JOIN_PROBE)
+#ifdef DSV41_TFQ3_JOIN_PROBE
+#include "../tfq3/tfq3_common.cuh"
+#else
 #define tf_tfq3_dequant_f16 tf_tfq3_dequant_f16_reference
 #define tf_tfq3_shared_glu_fwht tf_tfq3_shared_glu_fwht_reference
 #define tf_tfq3_shared_down_fwht tf_tfq3_shared_down_fwht_reference
@@ -9,6 +12,7 @@
 #undef tf_tfq3_dequant_f16
 #undef tf_tfq3_shared_glu_fwht
 #undef tf_tfq3_shared_down_fwht
+#endif
 
 namespace {
 // Four consecutive columns per lane, with the original 1,2,...,64 butterfly
@@ -32,6 +36,34 @@ __device__ __forceinline__ void shared_fwht(float (&v)[4], unsigned lane) {
 }
 } // namespace
 
+#ifdef DSV41_TFQ3_JOIN_PROBE
+// The unadapted ordered joined path can consume raw cuBLAS down output. The
+// caller joins the side stream after GEMM, before this kernel; shared LoRA and
+// atomic routed down require their original epilogues. Grid [D/1024, M].
+extern "C" __global__ __launch_bounds__(256) void dsv41_tf_shared_combine(
+    const float* ey, const float* raw, const float* wts, const int* picks, float* out,
+    unsigned d, unsigned routed, unsigned stride, unsigned experts) {
+    const unsigned lane = threadIdx.x % 32, row = blockIdx.y, col = blockIdx.x * 1024 + threadIdx.x * 4;
+    const size_t at = size_t(row) * d + col;
+    const float4 v = *reinterpret_cast<const float4*>(raw + at);
+    float shared[4] = {v.x, v.y, v.z, v.w};
+    shared_fwht(shared, lane);
+    float sum[4] = {};
+    for (unsigned q = 0; q < routed; ++q) {
+        if (unsigned(picks[row * stride + q]) >= experts) continue;
+        const float wt = wts[row * stride + q];
+        const float4 y = *reinterpret_cast<const float4*>(ey + (size_t(row) * routed + q) * d + col);
+        sum[0] = __fmaf_rn(wt, y.x, sum[0]);
+        sum[1] = __fmaf_rn(wt, y.y, sum[1]);
+        sum[2] = __fmaf_rn(wt, y.z, sum[2]);
+        sum[3] = __fmaf_rn(wt, y.w, sum[3]);
+    }
+    const float wt = wts[row * stride + routed];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) sum[j] = __fmaf_rn(wt, shared[j] * tfq3_sgn(0x9E3779B9u, col + j), sum[j]);
+    *reinterpret_cast<float4*>(out + at) = make_float4(sum[0], sum[1], sum[2], sum[3]);
+}
+#else
 // The supplied production grid has 72 GU and 120 down CTAs. Replicate the
 // 4-bit lookups across banks and derive the four state hashes independently.
 extern "C" __global__ __launch_bounds__(256) void tf_tfq3_dequant_f16(
@@ -121,6 +153,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_tfq3_shared_down_fwht(
     for (int j = 0; j < 4; ++j) v[j] *= tfq3_sgn(0x9E3779B9u, col + j);
     *reinterpret_cast<float4*>(output + at) = make_float4(v[0], v[1], v[2], v[3]);
 }
+#endif // DSV41_TFQ3_JOIN_PROBE
 #else
 // Large-chunk EXL3 kernels. The prompt's slot layout and FWHT rounding are
 // shared with experts.cu, including for the shared expert in the last slot.
@@ -667,4 +700,4 @@ extern "C" __global__ __launch_bounds__(256) void dsv41_prompt_ordered_sum(
 }
 #endif
 
-#endif // DSV41_TFQ3_SHARED_R31
+#endif // TFQ3 or EXL3 image

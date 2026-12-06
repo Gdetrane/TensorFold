@@ -10,10 +10,23 @@ mkdir -p "$out"
 # Wave 3 images: build.sh build/w3 router_gemv x3pf
 names=(pfdense x3ld)
 if (( $# > 1 )); then names=("${@:2}"); fi
+# The prompt_moe kit carries both the legacy image and the opt-in combined one.
+for name in "${names[@]}"; do
+    if [[ $name == prompt_moe ]]; then names+=(prompt_moe_r31); break; fi
+done
 for name in "${names[@]}"; do
     flags=()
     case "$name" in
         pfdense|pfdense_v2|pfdense_v3|pfdense_topk|x3pf|prompt_moe) unit=$name ;;
+        tfq3_shared)
+            # Match the r30-10 R2 release image (also used by r30-11).
+            flags=(--use_fast_math -DTFQ3_PF_ATOMICS=0 -DTFQ3_V4_GROUPED=0 -DTFQ3_V4_DW=1 -DTFQ3_V4_SLOT=1 -DTFQ3_V4_SHARED=1)
+            case "${TF_DS_SHARED_PF_OPT:-0}" in
+                0) unit=../dsv41_tfq3 ;;
+                1) unit=prompt_moe; flags+=(-DDSV41_TFQ3_SHARED_R31) ;;
+                *) echo "TF_DS_SHARED_PF_OPT must be 0 or 1" >&2; exit 1 ;;
+            esac ;;
+        prompt_moe_r31) unit=prompt_moe; flags=(-DDSV41_PROMPT_MOE_R31) ;;
         x3pf_v2) unit=x3pf; flags=(-DDSV41_X3PF_V2) ;;
         x3ld) unit=x3ld_epi ;;
         router_gemv) unit=../dsv41_router/router_gemv ;;

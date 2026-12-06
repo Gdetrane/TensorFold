@@ -51,10 +51,53 @@ pub fn memberStride(r: usize) usize {
     return @max(tile, (r + tile - 1) / tile * tile);
 }
 
+const PromptV2 = struct {
+    counts385: cuda.Function,
+    places385: cuda.Function,
+    ordered_sum: cuda.Function,
+    unpack: cuda.Function,
+    gu: cuda.Function,
+    down: cuda.Function,
+
+    fn project(v: PromptV2, s: cuda.Stream, ex: weights.Experts, sc: Scratch, r: usize, limit: f32) !void {
+        const d: usize = ex.dims;
+        const i: usize = ex.width;
+        const expert: usize = ex.count - 1;
+        const up = sc.z + 2 * d * i;
+        try v.unpackMatrix(s, ex.gate_ptr, ex.gate_k2, expert, d, i, sc.z);
+        try v.unpackMatrix(s, ex.up_ptr, ex.up_k2, expert, d, i, up);
+
+        var a: cuda.Args = .{};
+        for ([_]u64{ sc.xg, sc.xu, sc.z, up, sc.members, sc.counts, sc.count }) |arg| a.add(arg);
+        for ([_]usize{ expert, memberStride(r), sc.slots, i }) |arg| i32a(&a, arg);
+        for ([_]u64{ ex.svh_g, ex.svh_u, ex.suh_d, sc.xd }) |arg| a.add(arg);
+        a.add(limit);
+        try launch(v.gu, s, .{ i / 128, (r + 31) / 32, 1 }, 256, &a);
+
+        // Gate/up consumed xg, and z is now free for the ordinary down partials.
+        try v.unpackMatrix(s, ex.down_ptr, ex.down_k2, expert, i, d, sc.xg);
+        a = .{};
+        for ([_]u64{ sc.xd, sc.xg, sc.members, sc.counts, sc.count }) |arg| a.add(arg);
+        for ([_]usize{ expert, memberStride(r), sc.slots }) |arg| i32a(&a, arg);
+        a.add(sc.z);
+        try launch(v.down, s, .{ d / 128, (r + 31) / 32, 1 }, 256, &a);
+    }
+
+    fn unpackMatrix(v: PromptV2, s: cuda.Stream, table: u64, widths: u64, expert: usize, k: usize, n: usize, dst: u64) !void {
+        var a: cuda.Args = .{};
+        a.add(table);
+        a.add(widths);
+        for ([_]usize{ expert, k, n }) |arg| i32a(&a, arg);
+        a.add(dst);
+        try launch(v.unpack, s, .{ (k + 127) / 128, n / 16, 1 }, 256, &a);
+    }
+};
+
 const PromptMoe = struct {
     module: cuda.Module,
     rot7: ?cuda.Function,
     gu_act: ?cuda.Function,
+    v2: ?PromptV2 = null,
 
     fn enabled(comptime name: [:0]const u8) bool {
         return std.mem.eql(u8, std.mem.span(std.c.getenv(name) orelse return false), "1");
@@ -64,7 +107,8 @@ const PromptMoe = struct {
     fn load(d: *const cuda.Driver) !?PromptMoe {
         const rot = enabled("TF_DS_PREFILL_MOE_ROT7");
         const gu = enabled("TF_DS_PREFILL_MOE_GU_ACT");
-        if (!rot and !gu) return null;
+        const v2 = enabled("TF_DS_PREFILL_MOE_V2");
+        if (!rot and !gu and !v2) return null;
         const path = std.c.getenv("TF_DS_PREFILL_MOE_FATBIN") orelse return error.MissingPromptMoeImage;
         var io: std.Io.Threaded = .init_single_threaded;
         const alloc = std.heap.page_allocator;
@@ -76,6 +120,14 @@ const PromptMoe = struct {
             .module = module,
             .rot7 = if (rot) try module.function("dsv41_prompt_rot7") else null,
             .gu_act = if (gu) try module.function("dsv41_prompt_gu_act") else null,
+            .v2 = if (v2) .{
+                .counts385 = try module.function("dsv41_prompt_counts385"),
+                .places385 = try module.function("dsv41_prompt_places385"),
+                .ordered_sum = try module.function("dsv41_prompt_ordered_sum"),
+                .unpack = try module.function("dsv41_prompt_unpack_shared"),
+                .gu = try module.function("dsv41_prompt_shared_gu"),
+                .down = try module.function("dsv41_prompt_shared_down"),
+            } else null,
         };
     }
 };
@@ -258,8 +310,7 @@ pub fn prompt(k: *const Kernels, s: cuda.Stream, ex: weights.Experts, sc: Scratc
     // the served fast path: mma for gate / up (K chains a multiple of MMA_KB), grouped_rows for down
     const chain_gu = (d / 16) / (cgu[1] * cgu[2]);
     if ((d / 16) % (cgu[1] * cgu[2]) != 0 or chain_gu % 4 != 0) return error.UnsupportedShape;
-    // Only the Flash target EXL3 group (including its shared slot). TFQ3's
-    // shared-only group and the drafter keep their original implementations.
+    // The grouped x3pf and fused rotation/GU kernels require the seven-slot Flash layout.
     const flash = e == 385 and slots == 7 and d == 5120 and
         (i == 1152 or i == 2304) and ex.down_k == i and ex.down_n == d and ex.k2_gu[0] >= 2 and ex.k2_gu[1] <= 12 and
         ex.k2_d[0] >= 2 and ex.k2_d[1] <= 12;
@@ -268,6 +319,14 @@ pub fn prompt(k: *const Kernels, s: cuda.Stream, ex: weights.Experts, sc: Scratc
     const rotated = sc.xg | sc.xu;
     const rot7 = if (opt != null and (x | ex.suh_g | ex.suh_u | rotated) % 8 == 0 and x_stride % 4 == 0) opt.?.rot7 else null;
     const gu_act = if (opt != null and rotated % 16 == 0) opt.?.gu_act else null;
+    const single = e == 1 and slots == 1 and ex.k2_gu[0] >= 2 and ex.k2_gu[1] <= 12 and
+        ex.k2_d[0] >= 2 and ex.k2_d[1] <= 12;
+    // Sparse groups keep the grouped GEMMs. For one expert at R >= I, z can
+    // hold both FP16 gate/up matrices and xg can hold the FP16 down matrix.
+    const v2 = if (k.prompt_moe != null and (flash or (single and r >= i)) and
+        d == 5120 and i == 1152 and ex.down_k == i and ex.down_n == d and r >= 512 and r <= 2048 and
+        (rotated | sc.z | sc.xd | out) % 16 == 0 and ex.svh_d % 8 == 0) k.prompt_moe.?.v2 else null;
+    const dense = single and v2 != null;
     const chain_d = (i / 16) / (cd[1] * cd[2]);
     if (!use_pf and (i / 16) % (cd[1] * cd[2]) == 0 and chain_d % 4 == 0) return error.UnsupportedShape; // down would take mma
     if (cd[2] != 1) return error.UnsupportedShape;
@@ -280,27 +339,42 @@ pub fn prompt(k: *const Kernels, s: cuda.Stream, ex: weights.Experts, sc: Scratc
     const down = if (use_pf) k.pf.?.down else k.rows[range(ex.k2_d[0], ex.k2_d[1])] orelse return error.MissingKernel;
 
     var a: cuda.Args = .{};
-    a.add(pick);
-    a.add(sc.counts);
-    i32a(&a, p);
-    try launch(k.group_count, s, .{ e, 1, 1 }, place_threads, &a);
+    if (v2 != null and !single) {
+        a.add(pick);
+        i32a(&a, p);
+        a.add(sc.z);
+        try launch(v2.?.counts385, s, .{ (p + 255) / 256, 1, 1 }, 256, &a);
+        a = .{};
+        a.add(pick);
+        i32a(&a, p);
+        for ([_]u64{ sc.z, sc.counts, sc.ids, sc.count, sc.members }) |v| a.add(v);
+        i32a(&a, maxm);
+        try launch(v2.?.places385, s, .{ e, 1, 1 }, 256, &a);
+    } else {
+        a.add(pick);
+        a.add(sc.counts);
+        i32a(&a, p);
+        try launch(k.group_count, s, .{ e, 1, 1 }, place_threads, &a);
 
-    a = .{};
-    for ([_]u64{ pick, sc.counts, sc.ids, sc.count, sc.members }) |v| a.add(v);
-    for ([_]usize{ p, slots, e, maxm }) |v| i32a(&a, v);
-    try launch(k.group_place, s, .{ e, 1, 1 }, place_threads, &a);
+        a = .{};
+        for ([_]u64{ pick, sc.counts, sc.ids, sc.count, sc.members }) |v| a.add(v);
+        for ([_]usize{ p, slots, e, maxm }) |v| i32a(&a, v);
+        try launch(k.group_place, s, .{ e, 1, 1 }, place_threads, &a);
+    }
 
-    a = .{};
-    for ([_]u64{ sc.counts, sc.ids, sc.count }) |v| a.add(v);
-    i32a(&a, maxu);
-    a.add(sc.work_gu);
-    i32a(&a, mma_rows_gu);
-    i32a(&a, n_gu);
-    a.add(sc.work_d);
-    i32a(&a, rows_rows_d);
-    i32a(&a, n_d);
-    a.add(@as(c_int, -1)); // skip_e: no shared-dense GEMM
-    try launch(k.work_list, s, .{ 1, 1, 1 }, list_threads, &a);
+    if (!dense) {
+        a = .{};
+        for ([_]u64{ sc.counts, sc.ids, sc.count }) |v| a.add(v);
+        i32a(&a, maxu);
+        a.add(sc.work_gu);
+        i32a(&a, mma_rows_gu);
+        i32a(&a, n_gu);
+        a.add(sc.work_d);
+        i32a(&a, rows_rows_d);
+        i32a(&a, n_d);
+        a.add(@as(c_int, -1));
+        try launch(k.work_list, s, .{ 1, 1, 1 }, list_threads, &a);
+    }
 
     a = .{};
     a.add(x);
@@ -315,41 +389,50 @@ pub fn prompt(k: *const Kernels, s: cuda.Stream, ex: weights.Experts, sc: Scratc
         try launch(k.rot_in, s, .{ p, d / 128, 2 }, 32, &a);
     }
 
-    // gate and up: grid (1, N / 64, pairs x 2 matrices), the K splits summed in the program (FOLD)
-    a = .{};
-    for ([_]u64{ sc.xg, sc.xu, ex.gate_ptr, ex.up_ptr, ex.gate_k2, ex.up_k2, sc.ids, sc.count, sc.members }) |v| a.add(v);
-    if (gu_act) |fused| {
-        // The 32-member list is already populated for down. One CTA owns both
-        // halves of the activation for each 128-column Hadamard block.
-        a.add(sc.work_d);
-        i32a(&a, maxm);
-        i32a(&a, i);
-        for ([_]u64{ ex.svh_g, ex.svh_u, ex.suh_d, sc.xd }) |v| a.add(v);
-        a.add(limit);
-        try launch(fused, s, .{ i / 128, n_d, 1 }, 256, &a);
-    } else {
-        a.add(sc.z);
-        for ([_]usize{ d, i, p, cgu[2], cgu[1], maxm, slots, n_gu }) |v| i32a(&a, v);
-        a.add(sc.work_gu);
-        // x3pf splits the list's 64 members into two 32-row CTAs.
-        if (n_gu > 0) try launch(mma, s, .{ if (use_pf) 2 else 1, i / mma_cols, n_gu * 2 }, if (use_pf) 128 else 256, &a);
-
+    if (!dense) {
+        // gate and up: grid (1, N / 64, pairs x 2 matrices), the K splits summed in the program (FOLD)
         a = .{};
-        for ([_]u64{ sc.z, pick, ex.svh_g, ex.svh_u, ex.suh_d, sc.xd }) |v| a.add(v);
-        for ([_]usize{ p, i, 1, e }) |v| i32a(&a, v);
-        a.add(limit);
-        a.add(@as(c_int, act_f32));
-        try launch(k.gateup_epilogue, s, .{ p, i / 128, 1 }, 32, &a);
+        for ([_]u64{ sc.xg, sc.xu, ex.gate_ptr, ex.up_ptr, ex.gate_k2, ex.up_k2, sc.ids, sc.count, sc.members }) |v| a.add(v);
+        if (gu_act) |fused| {
+            // The 32-member list is already populated for down. One CTA owns both
+            // halves of the activation for each 128-column Hadamard block.
+            a.add(sc.work_d);
+            i32a(&a, maxm);
+            i32a(&a, i);
+            for ([_]u64{ ex.svh_g, ex.svh_u, ex.suh_d, sc.xd }) |v| a.add(v);
+            a.add(limit);
+            try launch(fused, s, .{ i / 128, n_d, 1 }, 256, &a);
+        } else {
+            a.add(sc.z);
+            for ([_]usize{ d, i, p, cgu[2], cgu[1], maxm, slots, n_gu }) |v| i32a(&a, v);
+            a.add(sc.work_gu);
+            // x3pf splits the list's 64 members into two 32-row CTAs.
+            if (n_gu > 0) try launch(mma, s, .{ if (use_pf) 2 else 1, i / mma_cols, n_gu * 2 }, if (use_pf) 128 else 256, &a);
+
+            a = .{};
+            for ([_]u64{ sc.z, pick, ex.svh_g, ex.svh_u, ex.suh_d, sc.xd }) |v| a.add(v);
+            for ([_]usize{ p, i, 1, e }) |v| i32a(&a, v);
+            a.add(limit);
+            a.add(@as(c_int, act_f32));
+            try launch(k.gateup_epilogue, s, .{ p, i / 128, 1 }, 32, &a);
+        }
+
+        // down: grid (1, D / 128, pairs), 4 warps, two 16-row member tiles a program, one split
+        a = .{};
+        for ([_]u64{ sc.xd, sc.xd, ex.down_ptr, ex.down_ptr, ex.down_k2, ex.down_k2, sc.ids, sc.count, sc.members, sc.z }) |v| a.add(v);
+        for ([_]usize{ i, d, p, 1, maxm, slots, n_d }) |v| i32a(&a, v);
+        a.add(sc.work_d);
+        if (n_d > 0) try launch(down, s, .{ 1, d / @as(usize, if (use_pf) 64 else 128), n_d }, 4 * 32, &a);
+    } else {
+        try v2.?.project(s, ex, sc, r, limit);
     }
 
-    // down: grid (1, D / 128, pairs), 4 warps, two 16-row member tiles a program, one split
     a = .{};
-    for ([_]u64{ sc.xd, sc.xd, ex.down_ptr, ex.down_ptr, ex.down_k2, ex.down_k2, sc.ids, sc.count, sc.members, sc.z }) |v| a.add(v);
-    for ([_]usize{ i, d, p, 1, maxm, slots, n_d }) |v| i32a(&a, v);
-    a.add(sc.work_d);
-    if (n_d > 0) try launch(down, s, .{ 1, d / @as(usize, if (use_pf) 64 else 128), n_d }, 4 * 32, &a);
-
-    a = .{};
+    if (v2) |v| {
+        for ([_]u64{ sc.z, pick, ex.svh_d, wts, out }) |arg| a.add(arg);
+        for ([_]usize{ d, slots, e }) |arg| i32a(&a, arg);
+        return launch(v.ordered_sum, s, .{ d / 1024, r, 1 }, 256, &a);
+    }
     for ([_]u64{ sc.z, pick, ex.svh_d, sc.no_y, wts, 0, out }) |v| a.add(v);
     for ([_]usize{ p, d, 1, e, slots, 0 }) |v| i32a(&a, v);
     try launch(k.down_combine, s, .{ r, d / 128, 1 }, 32 * slots, &a);
@@ -561,6 +644,78 @@ test "a TP2 DeepSeek-V4.1 rank's prompt experts: settings, lists and ranges" {
     try std.testing.expectEqual(@as(usize, 1), range(3, 10));
     try std.testing.expectEqual(@as(usize, 2), range(4, 12));
     try std.testing.expectEqual(@as(usize, 5120), Scratch.promptZ(5120, 1152));
+}
+
+test "prompt V2 selects grouping and ordered combine for the mixture and dense projections only for one expert" {
+    const Trace = struct {
+        const Id = enum(usize) { count = 1, place, work, rot, rot7, mma, epi, fused, down, combine, hist, sparse, sum, unpack, gu1, down1 };
+        const Params = ?[*]?*anyopaque;
+        var ids: [16]Id = undefined;
+        var len: usize = 0;
+
+        fn kernel(d: *const cuda.Driver, id: Id) cuda.Function {
+            return .{ .d = d, .handle = @ptrFromInt(@backingInt(id)) };
+        }
+
+        fn record(f: cuda.abi.Function, _: u32, _: u32, _: u32, _: u32, _: u32, _: u32, _: u32, _: cuda.abi.Stream, _: Params, _: Params) callconv(.c) c_int {
+            ids[len] = @fromBackingInt(@intFromPtr(f));
+            len += 1;
+            return 0;
+        }
+    };
+    var driver: cuda.Driver = undefined;
+    driver.api.cuLaunchKernel = Trace.record;
+    const stream: cuda.Stream = .{ .d = &driver, .handle = null };
+    var k: Kernels = .{
+        .base = undefined,
+        .cb = undefined,
+        .decode_prep = undefined,
+        .group_count = Trace.kernel(&driver, .count),
+        .group_place = Trace.kernel(&driver, .place),
+        .work_list = Trace.kernel(&driver, .work),
+        .rot_in = Trace.kernel(&driver, .rot),
+        .gateup_epilogue = Trace.kernel(&driver, .epi),
+        .down_combine = Trace.kernel(&driver, .combine),
+        .prompt_moe = .{
+            .module = undefined,
+            .rot7 = Trace.kernel(&driver, .rot7),
+            .gu_act = Trace.kernel(&driver, .fused),
+            .v2 = .{
+                .counts385 = Trace.kernel(&driver, .hist),
+                .places385 = Trace.kernel(&driver, .sparse),
+                .ordered_sum = Trace.kernel(&driver, .sum),
+                .unpack = Trace.kernel(&driver, .unpack),
+                .gu = Trace.kernel(&driver, .gu1),
+                .down = Trace.kernel(&driver, .down1),
+            },
+        },
+    };
+    k.mma[1] = Trace.kernel(&driver, .mma);
+    k.rows[1] = Trace.kernel(&driver, .down);
+    var ex: weights.Experts = std.mem.zeroes(weights.Experts);
+    ex.dims = 5120;
+    ex.width = 1152;
+    ex.down_k = ex.width;
+    ex.down_n = ex.dims;
+    ex.k2_gu = .{ 6, 10 };
+    ex.k2_d = .{ 6, 10 };
+    var sc: Scratch = std.mem.zeroes(Scratch);
+    sc.rows = 2048;
+    const mixed = [_]Trace.Id{ .hist, .sparse, .work, .rot7, .fused, .down, .sum };
+    const single = [_]Trace.Id{ .count, .place, .rot, .unpack, .unpack, .gu1, .unpack, .down1, .sum };
+    const original = [_]Trace.Id{ .count, .place, .work, .rot, .mma, .epi, .down, .combine };
+    const Case = struct { e: u32, r: usize, calls: []const Trace.Id };
+    for ([_]Case{
+        .{ .e = 385, .r = 2048, .calls = &mixed },   .{ .e = 385, .r = 512, .calls = &mixed },
+        .{ .e = 385, .r = 511, .calls = &original }, .{ .e = 1, .r = 2048, .calls = &single },
+        .{ .e = 1, .r = 1152, .calls = &single },    .{ .e = 1, .r = 1151, .calls = &original },
+    }) |case| {
+        ex.count = case.e;
+        sc.slots = if (case.e == 1) 1 else 7;
+        Trace.len = 0;
+        try prompt(&k, stream, ex, sc, 0, 5120, 0, 0, 0, case.r, 10);
+        try std.testing.expectEqualSlices(Trace.Id, case.calls, Trace.ids[0..Trace.len]);
+    }
 }
 
 test "a TP2 DeepSeek-V4.1 rank's decode scratch and windows" {

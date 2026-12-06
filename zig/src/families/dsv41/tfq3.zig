@@ -52,6 +52,9 @@ pub const env_dw_v8 = "TF_DS_TFQ3_DW_V8";
 // covers the complete image actually loaded, including other enabled tracks.
 const dw_v8_sm121_sha256 = "74968b42206eb900477f8c7cc2749175470d2ed92c8e15b50cce0af03a0813ef";
 pub const env_enqueue_opt = "TF_DS_DECODE_ENQUEUE_OPT";
+pub const env_shared_join = "TF_DS_TFQ3_SHARED_JOIN";
+pub const env_join_fatbin = "TF_DS_TFQ3_JOIN_FATBIN";
+pub const join_image_name = "dsv41_tfq3_join.fatbin";
 pub const env_dw_side = "TF_DS_TFQ3_DW_SIDE"; // optional, with DW: "0" runs the shared expert on the caller's stream (default "1": its own)
 pub const tables_name = "pw_v3_tables.bin";
 pub const image_name = "dsv41_tfq3.fatbin";
@@ -271,7 +274,7 @@ pub const Loaded = struct {
         var hh = l.hasher;
         hh.update(&tables_sha);
         hh.update(std.mem.asBytes(&l.layers));
-        inline for (.{ env_pf_lane_lut, env_pf_r2, env_dw_v8, env_enqueue_opt }) |flag| {
+        inline for (.{ env_pf_lane_lut, env_pf_r2, env_dw_v8, env_enqueue_opt, env_shared_join }) |flag| {
             if (std.c.getenv(flag)) |v| {
                 if (std.mem.eql(u8, std.mem.span(v), "1")) {
                     hh.update(flag);
@@ -375,6 +378,8 @@ pub const Kernels = struct {
     dequant_f16: ?cuda.Function = null,
     shared_glu_fwht: ?cuda.Function = null,
     shared_down_fwht: ?cuda.Function = null,
+    join_module: ?cuda.Module = null,
+    shared_combine: ?cuda.Function = null,
     dw: ?DwKernels = null, // TF_DS_TFQ3_DW: resolved by loadDw only, so the switch off loads an image without them
 
     const Acc = struct {
@@ -498,7 +503,17 @@ pub const Kernels = struct {
         k.dw.?.down_fused = try m.function("tf_tfq3d_down_k1_fused");
     }
 
+    pub fn loadSharedJoin(k: *Kernels, d: *const cuda.Driver, image: []const u8) !void {
+        var m = try cuda.Module.load(d, image);
+        errdefer m.unload();
+        const f = try m.function("dsv41_tf_shared_combine");
+        if (k.join_module) |*old| old.unload();
+        k.join_module = m;
+        k.shared_combine = f;
+    }
+
     pub fn unload(k: *Kernels) void {
+        if (k.join_module) |*jm| jm.unload();
         k.module.unload();
     }
 };
@@ -1306,23 +1321,27 @@ fn prefillMoe(comptime adapted: bool, t: *const Engine, s: cuda.Stream, lay: Lay
     try fwhtX(t, s, lay.dims, x, stride, r);
     if (timing) |pt| try pt.mark(.rotated, s);
     const direct = directDown(t, lay, r, wts, out);
+    var join_raw: ?u64 = null;
     const on_side = side: {
         if (t.pf_acc) if (t.prefill_side) |p| {
             const sd = p.side;
             // A direct down leaves all of ey free, including space for the shared
             // activation after the GEMM result. Ordered down needs its own ey.
-            const dense_bytes = sharedFastScratchBytes(r, lay.dims, lay.inter).total;
+            const sc_need = sharedFastScratchBytes(r, lay.dims, lay.inter);
+            const dense_bytes = sc_need.total;
             const ey_bytes = t.sc.rows * routed_slots * lay.dims * 4;
             const need_act = r * lay.inter * @as(usize, if (adapted) 8 else 2);
             const borrow_ey = direct != null and dense_bytes + need_act <= ey_bytes;
             if (r >= shared_fast_min_rows and (borrow_ey or p.fits(adapted, r, lay.dims, lay.inter))) {
+                const raw_join = !adapted and !borrow_ey and direct == null and t.k.shared_combine != null and lay.dims % 1024 == 0;
                 try sd.fork.record(s);
                 try sd.s.wait(sd.fork);
                 errdefer sd.s.synchronize() catch {};
                 if (timing) |pt| try pt.mark(.shared_start, sd.s);
-                try sharedDenseBuffers(adapted, t, sd.s, lay, r, limit, l, p.blas, if (borrow_ey) t.sc.ey else p.dense, if (borrow_ey) t.sc.ey + dense_bytes else p.act);
+                try sharedDenseBuffers(adapted, raw_join, t, sd.s, lay, r, limit, l, p.blas, if (borrow_ey) t.sc.ey else p.dense, if (borrow_ey) t.sc.ey + dense_bytes else p.act);
                 if (timing) |pt| try pt.mark(.shared_end, sd.s);
                 try sd.join.record(sd.s);
+                if (raw_join) join_raw = p.dense + sc_need.c_off;
                 break :side true;
             }
         };
@@ -1336,15 +1355,23 @@ fn prefillMoe(comptime adapted: bool, t: *const Engine, s: cuda.Stream, lay: Lay
     if (timing) |pt| try pt.mark(.down_end, s);
     if (on_side) try s.wait(t.prefill_side.?.side.join);
     if (timing) |pt| try pt.mark(.joined, s);
-    try finishPrefill(t, s, lay, pick, wts, out, r, direct != null);
+    try finishPrefill(t, s, lay, pick, wts, out, r, direct != null, join_raw);
     if (timing) |pt| {
         try pt.mark(.end, s);
         try pt.report(lay.index, r, on_side);
     }
 }
 
-fn finishPrefill(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, wts: u64, out: u64, r: usize, direct: bool) !void {
-    if (!direct) return combine(t, s, lay.dims, lay.experts, pick, wts, out, r);
+fn finishPrefill(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, wts: u64, out: u64, r: usize, direct: bool, join_raw: ?u64) !void {
+    if (!direct) {
+        if (join_raw) |raw| {
+            var a: cuda.Args = .{};
+            for ([_]u64{ t.sc.ey, raw, wts, pick, out }) |v| a.add(v);
+            for ([_]usize{ lay.dims, routed_slots, routed_slots + 1, lay.experts }) |v| a.add(u(v));
+            return launch(t.k.shared_combine.?, s, .{ lay.dims / 1024, r }, 256, 0, &a);
+        }
+        return combine(t, s, lay.dims, lay.experts, pick, wts, out, r);
+    }
     var a: cuda.Args = .{};
     for ([_]u64{ out, t.sc.shared, wts }) |v| a.add(v);
     a.add(u(lay.dims));
@@ -1356,10 +1383,10 @@ fn sharedDense(comptime adapted: bool, t: *const Engine, s: cuda.Stream, lay: La
     const need = sharedFastScratchBytes(r, lay.dims, lay.inter);
     if (4 * t.sc.rows * routed_slots * lay.dims < need.total) return error.Tfq3SharedFastScratchTooSmall;
     const blas = t.blas orelse return error.Tfq3SharedFastUnavailable;
-    return sharedDenseBuffers(adapted, t, s, lay, r, limit, l, blas, t.sc.ey, t.sc.act);
+    return sharedDenseBuffers(adapted, false, t, s, lay, r, limit, l, blas, t.sc.ey, t.sc.act);
 }
 
-fn sharedDenseBuffers(comptime adapted: bool, t: *const Engine, s: cuda.Stream, lay: Layer, r: usize, limit: f32, l: SharedLora, blas: *const cublas.Blas, w_f16: u64, rotated: u64) !void {
+fn sharedDenseBuffers(comptime adapted: bool, skip_down_fwht: bool, t: *const Engine, s: cuda.Stream, lay: Layer, r: usize, limit: f32, l: SharedLora, blas: *const cublas.Blas, w_f16: u64, rotated: u64) !void {
     if (!lay.has_fused_shared) return error.Tfq3NoFusedShared;
     const dq = t.k.dequant_f16 orelse return error.Tfq3SharedFastUnavailable;
     const glu_k = t.k.shared_glu_fwht orelse return error.Tfq3SharedFastUnavailable;
@@ -1426,6 +1453,8 @@ fn sharedDenseBuffers(comptime adapted: bool, t: *const Engine, s: cuda.Stream, 
 
     // 5. cuBLAS C_dn[r, D] = (1/64) * act_rot[r, I] @ W_dn[D, I]^T
     try blas.gemmF16ToF32(rotated, w_f16, c_buf, r, i, d, shared_dequant_alpha);
+
+    if (skip_down_fwht) return;
 
     // 6. inv-FWHT + row sign -> t.sc.shared [r, D] fp32
     a = .{};

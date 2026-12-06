@@ -2,6 +2,7 @@
 
 uv run --no-project -p 3.12 check_x3pf.py FORK/src/tensorfold/cuda/exl3 OUT_DIR [V1.fatbin V2.fatbin]
 Append --prompt-moe IMAGE [X3PF_IMAGE] for the independent rotation and gate/up ablations.
+Use --r31 PROMPT_R31 X3PF_V2 [--check-only] [ROWS ...] for both EXL3 group sizes.
 """
 import subprocess
 import sys
@@ -9,7 +10,10 @@ from pathlib import Path
 
 
 def main(reference, output, *images):
-    if images[:1] == ("--prompt-moe",):
+    if images[:1] == ("--r31",):
+        if len(images) < 3:
+            raise ValueError("--r31 needs the combined and x3pf_v2 sm_75 images, then optional row counts")
+    elif images[:1] == ("--prompt-moe",):
         if len(images) not in (2, 3):
             raise ValueError("--prompt-moe requires IMAGE and optionally a reference X3PF_IMAGE")
     elif len(images) not in (0, 2):

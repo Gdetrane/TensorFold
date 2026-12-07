@@ -56,7 +56,13 @@ pub const env_shared_join = "TF_DS_TFQ3_SHARED_JOIN";
 pub const env_join_fatbin = "TF_DS_TFQ3_JOIN_FATBIN";
 pub const join_image_name = "dsv41_tfq3_join.fatbin";
 pub const env_dw_side = "TF_DS_TFQ3_DW_SIDE"; // optional, with DW: "0" runs the shared expert on the caller's stream (default "1": its own)
+pub const env_fp8_dir = "TF_DS_TFQ3_FP8_DIR"; // optional: r33 Direct-E4M3-LUT override directory (pw_fp8_tables.bin + layer_XX.rank{0,1}.fp8.tffpw)
 pub const tables_name = "pw_v3_tables.bin";
+pub const fp8_tables_name = "pw_fp8_tables.bin";
+pub const fp8_tables_bytes: usize = 13328;
+pub const fp8_tables_magic: u32 = 0x54385046; // "FP8T"
+pub const direct_fp8_gp_smem: u32 = 25088; // 2*4*512*4 + 2*4*16*4 + 8192 = 25,088 B (< 48 KiB default)
+pub const direct_fp8_slot_smem: u32 = 8192; // 8 KiB LUT
 pub const image_name = "dsv41_tfq3.fatbin";
 pub const default_slot_rows = 16;
 pub const max_layers = 64;
@@ -91,6 +97,7 @@ pub const Config = struct {
     dw: bool = false, // TF_DS_TFQ3_DW: decode windows through the decode-window kernels
     pf_acc: bool = true, // release images overlap the ordered combine; experimental images also export atomic down
     dw_side: bool = true, // TF_DS_TFQ3_DW_SIDE: with dw, the shared expert on a stream of its own (Side)
+    fp8_dir: ?[]const u8 = null, // TF_DS_TFQ3_FP8_DIR: opt-in r33 Direct-E4M3-LUT shard/table directory
 
     pub fn has(c: Config, i: usize) bool {
         return i < max_layers and (c.layers >> @intCast(i)) & 1 == 1;
@@ -143,6 +150,10 @@ pub fn fromEnv(n_layers: usize) !?Config {
     if (std.c.getenv(env_dw)) |v| c.dw = try parseDw(std.mem.span(v));
     if (std.c.getenv(env_pf_acc)) |v| c.pf_acc = try parsePfAcc(std.mem.span(v));
     if (std.c.getenv(env_dw_side)) |v| c.dw_side = try parseDwSide(std.mem.span(v));
+    if (std.c.getenv(env_fp8_dir)) |v| {
+        const s = std.mem.span(v);
+        if (s.len > 0) c.fp8_dir = s;
+    }
     return c;
 }
 
@@ -181,6 +192,7 @@ pub const Layer = struct {
     routed_down_bits_hist: [6]u32 = @splat(0), // routed experts [0..experts) by down bit width
     index: u8 = 0, // the model layer
     has_fused_shared: bool = false, // true when TFPW holds num_experts == experts + 1 (slot 6 at index `experts`)
+    is_direct_fp8: bool = false, // true when loaded from TF_DS_TFQ3_FP8_DIR (*.fp8.tffpw)
 
     pub fn has2Bit(self: Layer) bool {
         return self.bits_hist[2] > 0 or self.down_bits_hist[2] > 0;
@@ -190,6 +202,25 @@ pub const Layer = struct {
 /// The file name of layer `i`, rank `rank`.
 pub fn fileName(buf: []u8, i: usize, rank: usize) ![]u8 {
     return std.fmt.bufPrint(buf, "layer_{d:0>2}.rank{d}.tffpw", .{ i, rank });
+}
+
+/// The Direct-E4M3-LUT override file name of layer `i`, rank `rank`.
+pub fn fp8FileName(buf: []u8, i: usize, rank: usize) ![]u8 {
+    return std.fmt.bufPrint(buf, "layer_{d:0>2}.rank{d}.fp8.tffpw", .{ i, rank });
+}
+
+/// Validates pw_fp8_tables.bin (13,328 bytes, magic FP8T, version 1, finite alpha/inv_alpha, zero E4M3FN NaN bytes).
+pub fn validateDirectFp8Tables(raw: []const u8) !void {
+    if (raw.len != fp8_tables_bytes) return error.InvalidDirectFp8Tables;
+    const magic = std.mem.readInt(u32, raw[0..4], .little);
+    const ver = std.mem.readInt(u32, raw[4..8], .little);
+    if (magic != fp8_tables_magic or ver != 1) return error.InvalidDirectFp8Tables;
+    const alpha: f32 = @bitCast(std.mem.readInt(u32, raw[8..12], .little));
+    const inv_alpha: f32 = @bitCast(std.mem.readInt(u32, raw[12..16], .little));
+    if (!std.math.isFinite(alpha) or alpha <= 0 or !std.math.isFinite(inv_alpha) or inv_alpha <= 0) return error.InvalidDirectFp8Tables;
+    for (raw[16..]) |b| {
+        if ((b & 0x7f) == 0x7f) return error.InvalidDirectFp8Tables;
+    }
 }
 
 /// The header fields both ranks must share, with the rank tag cleared: the digest's input.
@@ -260,6 +291,7 @@ pub fn checkMetas(h: fmt.TfpwHeader, metas: []align(1) const fmt.TfpwExpertMeta,
 /// folded into one digest the ranks compare (Model.agree).
 pub const Loaded = struct {
     layers: u64 = 0,
+    fp8_layers: u64 = 0,
     digest: u64 = 0,
     hasher: std.hash.Wyhash = .init(0x7466_7133), // "tfq3"
     bytes: u64 = 0,
@@ -268,6 +300,11 @@ pub const Loaded = struct {
         l.layers |= @as(u64, 1) << @intCast(i);
         const k = headerKey(h);
         l.hasher.update(std.mem.asBytes(&k));
+    }
+
+    pub fn addFp8(l: *Loaded, i: usize, h: fmt.TfpwHeader) void {
+        l.fp8_layers |= @as(u64, 1) << @intCast(i);
+        l.add(i, h);
     }
 
     pub fn finish(l: *Loaded, tables_sha: [32]u8) u64 {
@@ -295,6 +332,24 @@ pub fn loadLayer(gpa: std.mem.Allocator, d: *const cuda.Driver, w: *weights.Weig
     const name = try fileName(&nb, i, rank);
     const path = try std.fs.path.joinZ(gpa, &.{ dir, name });
     defer gpa.free(path);
+    return loadLayerAtPath(gpa, d, w, path, false, i, rank, experts, dims, inter, host, got);
+}
+
+/// Like `loadLayer`, but prefers `{fp8_dir}/layer_XX.rankR.fp8.tffpw` when `fp8_dir` is set and the file exists.
+pub fn loadLayerFp8(gpa: std.mem.Allocator, d: *const cuda.Driver, w: *weights.Weights, dir: []const u8, fp8_dir: ?[]const u8, i: usize, rank: usize, experts: u32, dims: u32, inter: u32, host: *?dio.Buffer, got: *Loaded) !Layer {
+    if (fp8_dir) |fdir| {
+        var nb: [64]u8 = undefined;
+        const name = try fp8FileName(&nb, i, rank);
+        const fpath = try std.fs.path.joinZ(gpa, &.{ fdir, name });
+        defer gpa.free(fpath);
+        if (std.c.access(fpath, 0) == 0) {
+            return loadLayerAtPath(gpa, d, w, fpath, true, i, rank, experts, dims, inter, host, got);
+        }
+    }
+    return loadLayer(gpa, d, w, dir, i, rank, experts, dims, inter, host, got);
+}
+
+fn loadLayerAtPath(gpa: std.mem.Allocator, d: *const cuda.Driver, w: *weights.Weights, path: [:0]const u8, is_direct_fp8: bool, i: usize, rank: usize, experts: u32, dims: u32, inter: u32, host: *?dio.Buffer, got: *Loaded) !Layer {
     var f = dio.File.open(path) catch |err| {
         std.log.err("tfq3: cannot open {s}: {t}", .{ path, err });
         return err;
@@ -310,7 +365,7 @@ pub fn loadLayer(gpa: std.mem.Allocator, d: *const cuda.Driver, w: *weights.Weig
     try checkHeader(h, file_len, i, rank, experts, dims, inter);
 
     const fused = h.num_experts == experts + 1;
-    var lay: Layer = .{ .words = 0, .scales = 0, .metas = 0, .experts = experts, .dims = dims, .inter = inter, .index = @intCast(i), .has_fused_shared = fused };
+    var lay: Layer = .{ .words = 0, .scales = 0, .metas = 0, .experts = experts, .dims = dims, .inter = inter, .index = @intCast(i), .has_fused_shared = fused, .is_direct_fp8 = is_direct_fp8 };
     // metas and scales (under 1 MiB together): one read of [off_meta, off_weights)
     const meta_bytes: usize = @as(usize, h.num_experts) * @sizeOf(fmt.TfpwExpertMeta);
     const sc_bytes: usize = @intCast(h.scale_halfs * 2);
@@ -319,6 +374,7 @@ pub fn loadLayer(gpa: std.mem.Allocator, d: *const cuda.Driver, w: *weights.Weig
     const small = try f.read(buf, h.off_meta, small_len);
     const metas: []align(1) const fmt.TfpwExpertMeta = std.mem.bytesAsSlice(fmt.TfpwExpertMeta, small[0..meta_bytes]);
     try checkMetasDetailed(h, metas, experts, &lay.bits_hist, &lay.down_bits_hist, &lay.routed_bits_hist, &lay.routed_down_bits_hist);
+    if (is_direct_fp8 and (lay.routed_bits_hist[5] > 0 or lay.routed_down_bits_hist[5] > 0)) return error.InvalidTfq3Shard;
     const sc_at: usize = @intCast(h.off_scales - h.off_meta);
     var sec: [2]cuda.DeviceBuffer = undefined;
     sec[0] = try cuda.DeviceBuffer.fromHost(d, small[0..meta_bytes]);
@@ -345,7 +401,7 @@ pub fn loadLayer(gpa: std.mem.Allocator, d: *const cuda.Driver, w: *weights.Weig
         try w.named.append(gpa, .{ .name = try std.fmt.allocPrint(gpa, "layers.{d}.ffn.tfq3.{s}", .{ i, p.what }), .ptr = p.b.ptr, .len = p.b.len });
         w.bytes += p.b.len;
     }
-    got.add(i, h);
+    if (is_direct_fp8) got.addFp8(i, h) else got.add(i, h);
     got.bytes += meta_bytes + sc_bytes + w_bytes;
     return lay;
 }
@@ -380,7 +436,20 @@ pub const Kernels = struct {
     shared_down_fwht: ?cuda.Function = null,
     join_module: ?cuda.Module = null,
     shared_combine: ?cuda.Function = null,
+    direct_fp8: ?DirectFp8 = null,
     dw: ?DwKernels = null, // TF_DS_TFQ3_DW: resolved by loadDw only, so the switch off loads an image without them
+
+    const DirectFp8 = struct {
+        fwht_x_fp8: cuda.Function,
+        gp_gu_8k: cuda.Function,
+        gp_down_8k: cuda.Function,
+        slot_gu: cuda.Function,
+        slot_down: cuda.Function,
+        dw_prep_v3: ?cuda.Function = null,
+        dw_gu_fused: ?cuda.Function = null,
+        dw_gu_fused_adapted: ?cuda.Function = null,
+        dw_down_fused: ?cuda.Function = null,
+    };
 
     const Acc = struct {
         b2: cuda.Function,
@@ -469,6 +538,17 @@ pub const Kernels = struct {
             .dequant_f16 = m.function("tf_tfq3_dequant_f16") catch null,
             .shared_glu_fwht = m.function("tf_tfq3_shared_glu_fwht") catch null,
             .shared_down_fwht = m.function("tf_tfq3_shared_down_fwht") catch null,
+            .direct_fp8 = if (try optionalFunction(m, "tf_tfq3_fwht_x_fp8")) |fwht_fp8| .{
+                .fwht_x_fp8 = fwht_fp8,
+                .gp_gu_8k = try m.function("tf_dsv41_direct_fp8_gp_gu_8k"),
+                .gp_down_8k = try m.function("tf_dsv41_direct_fp8_gp_down_8k"),
+                .slot_gu = try m.function("tf_dsv41_direct_fp8_slot_gu"),
+                .slot_down = try m.function("tf_dsv41_direct_fp8_slot_down"),
+                .dw_prep_v3 = try optionalFunction(m, "tf_tfq3d_prep_v3_fp8"),
+                .dw_gu_fused = try optionalFunction(m, "tf_tfq3d_direct_fp8_gu_fused"),
+                .dw_gu_fused_adapted = try optionalFunction(m, "tf_tfq3d_direct_fp8_gu_fused_adapted"),
+                .dw_down_fused = try optionalFunction(m, "tf_tfq3d_direct_fp8_down_k1_fused"),
+            } else null,
         };
     }
 
@@ -554,6 +634,27 @@ pub const Scratch = struct {
 
     pub fn sizes(rows: usize, d: usize, i: usize, experts: usize) [10]usize {
         return sizesFor(rows, d, i, experts, false);
+    }
+};
+
+/// Opt-in r33 Direct-E4M3-LUT activation & scale scratch (only allocated when TF_DS_TFQ3_FP8_DIR is set; ~26.5 MiB).
+pub const DirectFp8Scratch = struct {
+    rows: usize,
+    xrot_fp8: u64, // u8 [rows, D]
+    xrot_sc: u64, // f32 [rows, D/128]
+    act_fp8: u64, // u8 [rows * (6 + fused_shared), I]
+    act_sc: u64, // f32 [rows * (6 + fused_shared), I/128]
+    fused_shared: bool = false,
+
+    pub const fields = .{ "xrot_fp8", "xrot_sc", "act_fp8", "act_sc" };
+
+    pub fn sizesFor(rows: usize, d: usize, i: usize, fused_shared: bool) [4]usize {
+        const p_act = rows * (routed_slots + @as(usize, @intFromBool(fused_shared)));
+        return .{ rows * d, 4 * rows * (d / 128), p_act * i, 4 * p_act * (i / 128) };
+    }
+
+    pub fn sizes(rows: usize, d: usize, i: usize) [4]usize {
+        return sizesFor(rows, d, i, false);
     }
 };
 
@@ -679,6 +780,8 @@ pub const Engine = struct {
     dw: ?DwScratch = null, // TF_DS_TFQ3_DW: the decode-window kernels' scratch (null: off)
     side: ?Side = null, // TF_DS_TFQ3_DW_SIDE: the shared expert's stream in decode windows (null: the caller's stream)
     blas: ?*const cublas.Blas = null, // r23 Opt 2: cuBLAS handle for dense shared expert GEMM (r >= 128)
+    fp8_tables: u64 = 0, // r33 DirectFp8Tables device buffer (0 when unused)
+    fp8_sc: ?DirectFp8Scratch = null,
 };
 
 /// The shared expert's stream in a decode window (round 20) and its two ordering-only events. One engine, one forward
@@ -954,6 +1057,24 @@ pub fn dwDown(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, wts: u64,
     if (first == 1) return error.Tfq3NoWidths; // a layer without experts: nothing would write out
 }
 
+/// Rotates x bf16 [r, D] (row stride x_stride) into t.sc.xrot fp16 [r, D], and for r33 direct-fp8 layers
+/// also emits E4M3FN xrot_fp8 + float xrot_sc in one fused read.
+pub fn fwhtXFor(t: *const Engine, s: cuda.Stream, lay: Layer, x: u64, x_stride: usize, r: usize) !void {
+    if (!lay.is_direct_fp8) return fwhtX(t, s, lay.dims, x, x_stride, r);
+    const df = t.k.direct_fp8 orelse return error.Tfq3DirectFp8NotLoaded;
+    const fsc = t.fp8_sc orelse return error.Tfq3DirectFp8NotLoaded;
+    if (r == 0 or r > t.sc.rows or r > fsc.rows) return error.Tfq3RowsOverScratch;
+    if (lay.dims % 128 != 0) return error.UnsupportedShape;
+    var a: cuda.Args = .{};
+    a.add(x);
+    a.add(t.sc.xrot);
+    a.add(fsc.xrot_fp8);
+    a.add(fsc.xrot_sc);
+    a.add(lay.dims);
+    a.add(u(x_stride));
+    try launch(df.fwht_x_fp8, s, .{ lay.dims / 128, r }, 32, 0, &a);
+}
+
 /// Rotates x bf16 [r, D] (row stride x_stride) into t.sc.xrot fp16 [r, D].
 pub fn fwhtX(t: *const Engine, s: cuda.Stream, dims: usize, x: u64, x_stride: usize, r: usize) !void {
     if (r == 0 or r > t.sc.rows) return error.Tfq3RowsOverScratch;
@@ -1009,6 +1130,7 @@ fn hasM48(t: *const Engine, lay: Layer, r: usize) bool {
 }
 
 fn directDown(t: *const Engine, lay: Layer, r: usize, wts: u64, out: u64) ?Direct {
+    if (lay.is_direct_fp8) return null;
     const acc = t.k.acc orelse return null;
     if (!t.pf_acc or r < shared_fast_min_rows or perSlot(t, r)) return null;
     const kernel = if (hasM48(t, lay, r)) acc.m48 else if (t.k.gp_gu_v2 != null) selectGpDown(t.k, lay).acc else null;
@@ -1027,6 +1149,45 @@ fn routedGrouped(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, r: usi
     const sl = routed_slots + 1;
     if (r == 0 or r > t.sc.rows) return error.Tfq3RowsOverScratch;
     if (d % 128 != 0 or i % 128 != 0) return error.UnsupportedShape;
+    if (lay.is_direct_fp8) {
+        const df = t.k.direct_fp8 orelse return error.Tfq3DirectFp8NotLoaded;
+        const fsc = t.fp8_sc orelse return error.Tfq3DirectFp8NotLoaded;
+        if (r > fsc.rows) return error.Tfq3RowsOverScratch;
+        if (t.fp8_tables == 0) return error.Tfq3DirectFp8NotLoaded;
+        var fa: cuda.Args = .{};
+        if (perSlot(t, r)) {
+            for ([_]u64{ lay.words, lay.scales, lay.metas, t.fp8_tables, fsc.xrot_fp8, fsc.xrot_sc, pick, fsc.act_fp8, fsc.act_sc }) |v| fa.add(v);
+            for ([_]usize{ d, i, e, routed_slots, sl }) |v| fa.add(u(v));
+            fa.add(limit);
+            fa.add(@as(u32, act_mode));
+            try launch(df.slot_gu, s, .{ i / 128, r * routed_slots }, 256, direct_fp8_slot_smem, &fa);
+            fa = .{};
+            for ([_]u64{ lay.words, lay.scales, lay.metas, t.fp8_tables, fsc.act_fp8, fsc.act_sc, pick, t.sc.ey }) |v| fa.add(v);
+            for ([_]usize{ d, i, e, routed_slots, sl, routed_slots }) |v| fa.add(u(v));
+            try launch(df.slot_down, s, .{ d / 128, r * routed_slots }, 256, direct_fp8_slot_smem, &fa);
+            return;
+        }
+        if (e > 1024 or d % 256 != 0) return error.UnsupportedShape;
+        const mt_fp8 = maxTilesFor(r * routed_slots, e, bm_v2);
+        fa.add(pick);
+        for ([_]usize{ r, routed_slots, sl, e, bm_v2 }) |v| fa.add(u(v));
+        for ([_]u64{ t.sc.pair_src, t.sc.expert_off, t.sc.tiles, t.sc.n_tiles }) |v| fa.add(v);
+        if (timing) |pt| try pt.mark(.route_start, s);
+        try launch(t.k.group, s, .{ 1, 1 }, 1024, 0, &fa);
+        if (timing) |pt| try pt.mark(.route_end, s);
+        fa = .{};
+        for ([_]u64{ lay.words, lay.scales, lay.metas, t.fp8_tables, fsc.xrot_fp8, fsc.xrot_sc, t.sc.pair_src, t.sc.tiles, t.sc.n_tiles, fsc.act_fp8, fsc.act_sc }) |v| fa.add(v);
+        for ([_]usize{ d, i, routed_slots }) |v| fa.add(u(v));
+        fa.add(limit);
+        fa.add(@as(u32, act_mode));
+        try launch(df.gp_gu_8k, s, .{ i / 128, mt_fp8 }, 512, direct_fp8_gp_smem, &fa);
+        if (timing) |pt| try pt.mark(.gu_end, s);
+        fa = .{};
+        for ([_]u64{ lay.words, lay.scales, lay.metas, t.fp8_tables, fsc.act_fp8, fsc.act_sc, t.sc.pair_src, t.sc.tiles, t.sc.n_tiles, t.sc.ey }) |v| fa.add(v);
+        for ([_]usize{ d, i, routed_slots }) |v| fa.add(u(v));
+        try launch(df.gp_down_8k, s, .{ d / 256, mt_fp8 }, 512, direct_fp8_gp_smem, &fa);
+        return;
+    }
     var a: cuda.Args = .{};
     if (perSlot(t, r)) {
         for ([_]u64{ lay.words, lay.scales, lay.metas, t.tables, t.sc.xrot, pick, t.sc.act }) |v| a.add(v);
@@ -1091,7 +1252,7 @@ fn routedGrouped(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, r: usi
 
 /// The routed slots 0..5 of `r` rows into t.sc.ey: x bf16 [r, D] (row stride x_stride), pick int32 [r, 7].
 pub fn routed(t: *const Engine, s: cuda.Stream, lay: Layer, x: u64, x_stride: usize, pick: u64, r: usize, limit: f32) !void {
-    try fwhtX(t, s, lay.dims, x, x_stride, r);
+    try fwhtXFor(t, s, lay, x, x_stride, r);
     try routedNoFwht(t, s, lay, pick, r, limit);
 }
 
@@ -1127,8 +1288,21 @@ pub fn dwFused(t: *const Engine, s: cuda.Stream, lay: Layer, x: u64, x_stride: u
     return dwFusedImpl(false, t, s, lay, x, x_stride, pick, wts, out, r, limit, undefined, 0);
 }
 
+/// True when an r33 Direct-E4M3-LUT layer can run the 3-PDL fused decode-window path.
+pub fn canUseDwFusedFp8(t: *const Engine, lay: Layer, window: bool, rows: usize) bool {
+    if (!lay.is_direct_fp8 or !lay.has_fused_shared or !useDw(t, window, rows) or !t.dw.?.fused_shared) return false;
+    if (t.fp8_tables == 0) return false;
+    const fsc = t.fp8_sc orelse return false;
+    if (!fsc.fused_shared or rows > fsc.rows) return false;
+    const df = t.k.direct_fp8 orelse return false;
+    return df.dw_prep_v3 != null and df.dw_gu_fused != null and df.dw_down_fused != null;
+}
+
 /// Older TFQ3 images, routed-only scratch and windows outside capacity use the regular adapted path.
 pub fn canUseDwFusedAdapted(t: *const Engine, lay: Layer, window: bool, rows: usize) bool {
+    if (lay.is_direct_fp8) {
+        return canUseDwFusedFp8(t, lay, window, rows) and t.k.direct_fp8.?.dw_gu_fused_adapted != null;
+    }
     if (!lay.has_fused_shared or !useDw(t, window, rows) or !t.dw.?.fused_shared) return false;
     const k = t.k.dw orelse return false;
     return k.prep_v3 != null and k.gu_fused_adapted != null and k.down_fused != null;
@@ -1142,7 +1316,82 @@ pub fn dwFusedAdapted(t: *const Engine, s: cuda.Stream, lay: Layer, l: SharedLor
     return dwFusedImpl(true, t, s, lay, l.x, lay.dims, pick, wts, out, r, limit, l, scratch);
 }
 
+fn dwFusedFp8Impl(comptime adapted: bool, t: *const Engine, s: cuda.Stream, lay: Layer, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32, l: SharedLora, scratch: u64) !void {
+    const df = t.k.direct_fp8 orelse return error.Tfq3DirectFp8NotLoaded;
+    const fsc = t.fp8_sc orelse return error.Tfq3DirectFp8NotLoaded;
+    if (t.fp8_tables == 0 or !fsc.fused_shared) return error.Tfq3DirectFp8NotLoaded;
+    const prep_v3 = df.dw_prep_v3 orelse return error.Tfq3DwFusedNotLoaded;
+    const gu_fused = (if (adapted) df.dw_gu_fused_adapted else df.dw_gu_fused) orelse return error.Tfq3DwFusedNotLoaded;
+    const down_fused = df.dw_down_fused orelse return error.Tfq3DwFusedNotLoaded;
+    const w = t.dw orelse return error.Tfq3DwNotLoaded;
+    if (!w.fused_shared) return error.Tfq3DwScratchNotFused;
+    const d: usize = lay.dims;
+    const i: usize = lay.inter;
+    const e: usize = lay.experts;
+    if (r == 0 or r > w.rows or r > t.sc.rows or r > fsc.rows) return error.Tfq3RowsOverScratch;
+    if (!dwShapeOk(d, i, e + 1)) return error.UnsupportedShape;
+    const slot_stride = routed_slots + 1;
+    const p = r * slot_stride;
+    const u_max = DwScratch.placesFor(r, e, true);
+    const bands = d / 128;
+
+    const shared_act = scratch + 4 * r * i;
+    if (adapted) {
+        if (lay.inter != l.layer.get(.shexp_w1).n or lay.dims != l.layer.get(.shexp_w1).k) return error.UnsupportedShape;
+        try l.gateUpDelta(s, r, scratch);
+    }
+
+    var a: cuda.Args = .{};
+    a.add(x);
+    a.add(u(x_stride));
+    for ([_]u64{ t.sc.xrot, fsc.xrot_fp8, fsc.xrot_sc }) |v| a.add(v);
+    a.add(u(d));
+    a.add(pick);
+    for ([_]usize{ r, routed_slots, slot_stride, e, 1, p }) |v| a.add(u(v));
+    for ([_]u64{ w.place_expert, w.place_count, w.place_members, w.n_places, w.row_need }) |v| a.add(v);
+    a.add(w.ready_gu);
+    a.add(u(u_max * (i / 128)));
+    a.add(w.ready_dn);
+    a.add(u(r * bands));
+    try launchPdl(prep_v3, s, .{ 1 + (bands * r + 7) / 8, 1 }, 256, &a);
+
+    a = .{};
+    for ([_]u64{ lay.words, lay.scales, lay.metas, t.tables, t.fp8_tables, t.sc.xrot, fsc.xrot_fp8, fsc.xrot_sc, w.place_expert, w.place_count, w.place_members, w.n_places }) |v| a.add(v);
+    for ([_]usize{ p, slot_stride, e }) |v| a.add(u(v));
+    for ([_]u64{ w.raw, t.sc.act, fsc.act_fp8, fsc.act_sc, w.ready_gu }) |v| a.add(v);
+    a.add(u(d));
+    a.add(u(i));
+    a.add(limit);
+    a.add(@as(u32, act_mode));
+    if (adapted) {
+        a.add(scratch);
+        a.add(shared_act);
+    }
+    try launchPdl(gu_fused, s, .{ u_max, i / 16 }, 256, &a);
+
+    a = .{};
+    for ([_]u64{ lay.words, lay.scales, lay.metas, t.tables, t.fp8_tables, t.sc.act, fsc.act_fp8, fsc.act_sc, w.place_expert, w.place_count, w.place_members, w.n_places }) |v| a.add(v);
+    a.add(u(p));
+    a.add(u(routed_slots));
+    a.add(u(slot_stride));
+    a.add(@as(u32, 1));
+    a.add(t.sc.ey);
+    a.add(lay.dims);
+    a.add(lay.inter);
+    a.add(pick);
+    a.add(wts);
+    a.add(u(routed_slots + 1));
+    a.add(lay.experts);
+    for ([_]u64{ t.sc.shared, out, w.ready_dn }) |v| a.add(v);
+    a.add(u(r));
+    a.add(w.row_need);
+    a.add(@as(u32, 1));
+    try launchPdl(down_fused, s, .{ @max(u_max, r), (bands + dw_bands_per_block - 1) / dw_bands_per_block }, dw_down_threads, &a);
+    if (adapted) try l.down(s, r, shared_act, out);
+}
+
 fn dwFusedImpl(comptime adapted: bool, t: *const Engine, s: cuda.Stream, lay: Layer, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32, l: SharedLora, scratch: u64) !void {
+    if (lay.is_direct_fp8) return dwFusedFp8Impl(adapted, t, s, lay, x, x_stride, pick, wts, out, r, limit, l, scratch);
     const k = t.k.dw orelse return error.Tfq3DwNotLoaded;
     const prep_v3 = k.prep_v3 orelse return error.Tfq3DwFusedNotLoaded;
     const gu_fused = if (k.useV8(lay))
@@ -1318,7 +1567,7 @@ fn prefillMoe(comptime adapted: bool, t: *const Engine, s: cuda.Stream, lay: Lay
     const timing = if (profile) |*pt| pt else null;
     defer if (timing) |pt| pt.deinit();
     if (timing) |pt| try pt.mark(.start, s);
-    try fwhtX(t, s, lay.dims, x, stride, r);
+    try fwhtXFor(t, s, lay, x, stride, r);
     if (timing) |pt| try pt.mark(.rotated, s);
     const direct = directDown(t, lay, r, wts, out);
     var join_raw: ?u64 = null;
@@ -1519,7 +1768,11 @@ pub fn sharedTfq3(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, r: us
 /// production's EXL3 decode window or prompt path), and the combine into `out`.
 pub fn moe(t: *const Engine, caller: Caller, ex: *const exl3_experts.Kernels, s: cuda.Stream, lay: Layer, group: weights.Experts, window: bool, xsd: exl3_experts.DecodeScratch, xs: ?exl3_experts.Scratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) !void {
     if (t.trace) |tr| tr.note(caller, lay.index, r, routedPath(t, window, r));
-    if (useDw(t, window, r)) {
+    if (lay.is_direct_fp8 and canUseDwFusedFp8(t, lay, window, r)) {
+        try dwFused(t, s, lay, x, x_stride, pick, wts, out, r, limit);
+        return;
+    }
+    if (!lay.is_direct_fp8 and useDw(t, window, r)) {
         if (lay.has_fused_shared) {
             try dwFused(t, s, lay, x, x_stride, pick, wts, out, r, limit);
             return;
@@ -1589,6 +1842,26 @@ pub fn allocScratchFor(d: *const cuda.Driver, rows: usize, dims: usize, inter: u
 
 pub fn allocScratch(d: *const cuda.Driver, rows: usize, dims: usize, inter: usize, experts: usize, bufs: *[10]cuda.DeviceBuffer) !Scratch {
     return allocScratchFor(d, rows, dims, inter, experts, false, bufs);
+}
+
+/// Device buffers for r33 DirectFp8Scratch (~26.5 MiB at 2048 rows with fused shared); caller frees `bufs`.
+pub fn allocDirectFp8ScratchFor(d: *const cuda.Driver, rows: usize, dims: usize, inter: usize, fused_shared: bool, bufs: *[4]cuda.DeviceBuffer) !DirectFp8Scratch {
+    const sz = DirectFp8Scratch.sizesFor(rows, dims, inter, fused_shared);
+    var sc: DirectFp8Scratch = undefined;
+    sc.rows = rows;
+    sc.fused_shared = fused_shared;
+    var made: usize = 0;
+    errdefer for (bufs[0..made]) |*b| b.free();
+    inline for (DirectFp8Scratch.fields, 0..) |f, j| {
+        bufs[j] = try cuda.DeviceBuffer.alloc(d, sz[j]);
+        made += 1;
+        @field(sc, f) = bufs[j].ptr;
+    }
+    return sc;
+}
+
+pub fn allocDirectFp8Scratch(d: *const cuda.Driver, rows: usize, dims: usize, inter: usize, bufs: *[4]cuda.DeviceBuffer) !DirectFp8Scratch {
+    return allocDirectFp8ScratchFor(d, rows, dims, inter, false, bufs);
 }
 
 /// Device buffers for a DwScratch of `rows` rows, every byte zero (prep zeroes the ready counters each call anyway); the caller

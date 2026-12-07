@@ -225,7 +225,9 @@ pub const Model = struct {
     // (0: off, production)
     tq_k: ?tfq3.Kernels = null,
     tq_tables: ?cuda.DeviceBuffer = null,
+    tq_fp8_tables: ?cuda.DeviceBuffer = null,
     tq_bufs: ?[10]cuda.DeviceBuffer = null,
+    tq_fp8_bufs: ?[4]cuda.DeviceBuffer = null,
     tq_dw_bufs: ?[8]cuda.DeviceBuffer = null, // TF_DS_TFQ3_DW: the decode-window kernels' scratch
     tq_side: ?tfq3.Side = null, // TF_DS_TFQ3_DW_SIDE (round 20): the shared expert's stream in decode windows
     tq_side_blas: ?cublas.Blas = null,
@@ -297,7 +299,9 @@ pub const Model = struct {
         m.kvs = null;
         m.tq_k = null;
         m.tq_tables = null;
+        m.tq_fp8_tables = null;
         m.tq_bufs = null;
+        m.tq_fp8_bufs = null;
         m.tq_dw_bufs = null;
         m.tq_side = null;
         m.tq_side_blas = null;
@@ -344,6 +348,7 @@ pub const Model = struct {
         m.w = try weights.loadDense(gpa, d, .{ .cache = .{ .file = m.cache_file, .index = &m.ix, .io = io } }, c.*, sp, o.drafts, tq_cfg, &tq_got, if (dense_mode.lanes) &m.dense.? else null);
         errdefer m.w.deinit();
         errdefer if (m.tq_tables) |*b| b.free();
+        errdefer if (m.tq_fp8_tables) |*b| b.free();
         errdefer if (m.tq_k) |*k| k.unload();
         if (tq_cfg) |tc| {
             if (tq_got.layers != tc.layers) {
@@ -380,6 +385,20 @@ pub const Model = struct {
                     break;
                 };
                 m.tq_digest = std.hash.Wyhash.hash(m.tq_digest, tfq3.env_dw ++ "=1");
+            }
+            if (tc.fp8_dir) |fdir| {
+                if (m.tq_k.?.direct_fp8 == null) {
+                    std.log.err("tfq3: {s} set but fatbin lacks r33 direct_fp8 kernels", .{tfq3.env_fp8_dir});
+                    return error.Tfq3DirectFp8NotLoaded;
+                }
+                const fp8_tbl = try std.Io.Dir.cwd().readFileAllocOptions(io, try std.fs.path.join(a, &.{ fdir, tfq3.fp8_tables_name }), a, .limited(1 << 20), .@"16", null);
+                try tfq3.validateDirectFp8Tables(fp8_tbl);
+                var fsha: [32]u8 = undefined;
+                std.crypto.hash.sha2.Sha256.hash(fp8_tbl, &fsha, .{});
+                m.tq_fp8_tables = try cuda.DeviceBuffer.fromHost(d, fp8_tbl);
+                m.tq_digest = std.hash.Wyhash.hash(m.tq_digest, &fsha);
+                m.tq_digest = std.hash.Wyhash.hash(m.tq_digest, std.mem.asBytes(&tq_got.fp8_layers));
+                std.log.info("tfq3: direct-fp8 active on {d} layers (mask 0x{x}) from {s}; fp8_tables sha256 {x}; digest {x:0>16}", .{ @popCount(tq_got.fp8_layers), tq_got.fp8_layers, fdir, fsha[0..4], m.tq_digest });
             }
             std.log.info("tfq3: {d} layers (mask 0x{x}) from {s}: {d:.2} GiB of TFPW sections; codebook sha256 {x}; digest {x:0>16}; per-slot kernels up to {d} rows; decode-window kernels {s}", .{ @popCount(tq_got.layers), tq_got.layers, tc.dir, @as(f64, @floatFromInt(tq_got.bytes)) / (1 << 30), sha[0..4], m.tq_digest, tc.slot_rows, if (!tc.dw) "off" else if (tc.dw_side) "on (up to 128 rows), the shared expert on its own stream" else "on (up to 128 rows), the shared expert on the caller's stream" });
         }
@@ -562,6 +581,7 @@ pub const Model = struct {
         m.eng.plain_cap = if (m.copy_config.rows != 0) o.round_rows else 0;
         // (null until set below: registered first, so an error inside the block frees what it made)
         errdefer if (m.tq_bufs) |*bs| for (bs) |*b| b.free();
+        errdefer if (m.tq_fp8_bufs) |*bs| for (bs) |*b| b.free();
         errdefer if (m.tq_dw_bufs) |*bs| for (bs) |*b| b.free();
         errdefer if (m.tq_side) |*x| x.deinit();
         var prefill_side = false;
@@ -581,6 +601,12 @@ pub const Model = struct {
             m.tq_bufs = bufs;
             m.tq_trace = .{ .want = tc.layers };
             m.tq_eng = .{ .pf_acc = tc.pf_acc, .k = &m.tq_k.?, .tables = m.tq_tables.?.ptr, .slot_rows = tc.slot_rows, .sc = sc, .trace = &m.tq_trace };
+            if (m.tq_fp8_tables) |ft| {
+                var fbufs: [4]cuda.DeviceBuffer = undefined;
+                m.tq_eng.fp8_sc = try tfq3.allocDirectFp8ScratchFor(d, chunk_rows, tl.dims, tl.inter, any_fused, &fbufs);
+                m.tq_eng.fp8_tables = ft.ptr;
+                m.tq_fp8_bufs = fbufs;
+            }
             if (tc.dw) {
                 // every decode window (EXL3's takes at most 128 rows) on the decode-window kernels: one arithmetic
                 // for every window size, so a row's result does not depend on the rows beside it
@@ -966,8 +992,10 @@ pub const Model = struct {
         if (m.loop_adapter) |*ad| ad.deinit();
         m.arena.deinit();
         if (m.tq_bufs) |*bs| for (bs) |*b| b.free();
+        if (m.tq_fp8_bufs) |*bs| for (bs) |*b| b.free();
         if (m.tq_dw_bufs) |*bs| for (bs) |*b| b.free();
         if (m.tq_side) |*x| x.deinit();
+        if (m.tq_fp8_tables) |*b| b.free();
         if (m.tq_tables) |*b| b.free();
         if (m.tq_k) |*k| k.unload();
         m.rope_buf.free();
@@ -2022,7 +2050,25 @@ pub const Model = struct {
         const d = m.ctx.d;
         try m.stream.synchronize();
         try d.check(d.api.cuMemcpyDtoH_v2(m.logits.ptr, m.ch.head_g, m.vocab * 4), "cuMemcpyDtoH");
-        return m.logits[0..m.vocab];
+        const out = m.logits[0..m.vocab];
+        if (std.c.getenv("TF_DS_DUMP_PROMPT_LOGITS")) |p| {
+            if (p[0] != 0) appendPromptLogits(p, out);
+        }
+        return out;
+    }
+
+    fn appendPromptLogits(path: [*:0]const u8, logits: []const f32) void {
+        const flags: std.c.O = .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true };
+        const fd = std.c.open(path, flags, @as(std.c.mode_t, 0o644));
+        if (fd < 0) return;
+        defer _ = std.c.close(fd);
+        const bytes = std.mem.sliceAsBytes(logits);
+        var off: usize = 0;
+        while (off < bytes.len) {
+            const n = std.c.write(fd, bytes.ptr + off, bytes.len - off);
+            if (n <= 0) break;
+            off += @intCast(n);
+        }
     }
 
     /// The drafter's batched pass for N streams: each one's pending token at position q0 in its slot (its rings hold

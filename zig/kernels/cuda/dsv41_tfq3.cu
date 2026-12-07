@@ -6,6 +6,8 @@
 #include "tfq3/tfq3_moe.cu"
 #include "tfq3/tfq3_decode.cu"
 #include "tfq3/tfq3_grouped_v2.cuh"
+#include "tfq3/tfq3_direct_fp8.cuh"
+#include "tfq3/tfq3_direct_fp8_decode.cuh"
 
 extern "C" {
 

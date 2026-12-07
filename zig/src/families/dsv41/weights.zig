@@ -777,7 +777,7 @@ pub fn loadDense(gpa: std.mem.Allocator, d: *const cuda.Driver, src: Source, c: 
             continue;
         }
         const xp = s.expertParts(c);
-        const tl = try tfq3.loadLayer(gpa, d, &w, tq.?.dir, i, s.rank, @intCast(c.experts), @intCast(c.hidden), @intCast(xp.gu[1] - xp.gu[0]), &tq_host, got.?);
+        const tl = try tfq3.loadLayerFp8(gpa, d, &w, tq.?.dir, tq.?.fp8_dir, i, s.rank, @intCast(c.experts), @intCast(c.hidden), @intCast(xp.gu[1] - xp.gu[0]), &tq_host, got.?);
         w.layers[i] = try L.block(c, s, p, i, if (tl.has_fused_shared) null else @as(?usize, 0));
         if (!tl.has_fused_shared) try L.widenK2(p, c.experts, xp.half, xp.gu, xp.dcols, &w.layers[i].experts);
         w.layers[i].tfq3 = tl;

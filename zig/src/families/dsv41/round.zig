@@ -1327,7 +1327,10 @@ fn moe(comptime adapted: bool, e: *const Engine, rd: *Round, ch: *const Chunk, l
     var width = R;
     if (e.copy_exact) if (lay.tfq3) |tl| {
         const t = e.tq.?;
-        const dw = if (adapted) tfq3.canUseDwFusedAdapted(t, tl, true, 1) else tfq3.useDw(t, true, 1);
+        const dw = if (tl.is_direct_fp8)
+            (if (adapted) tfq3.canUseDwFusedAdapted(t, tl, true, 1) else tfq3.canUseDwFusedFp8(t, tl, true, 1))
+        else
+            (if (adapted) tfq3.canUseDwFusedAdapted(t, tl, true, 1) else tfq3.useDw(t, true, 1));
         width = @min(R, if (dw) t.dw.?.rows else @max(1, t.slot_rows));
     };
     var at: usize = 0;

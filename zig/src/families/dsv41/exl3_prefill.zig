@@ -38,6 +38,20 @@ const Tile = enum {
         return if (l.n == 512) .v3_m64 else .v3_m128;
     }
 
+    fn selectPacked(l: weights.Linear, m: usize) Tile {
+        if (!l.lanes or m < 256) return .legacy;
+        const eligible = switch (l.k) {
+            5120 => (l.n == 1280 or l.n == 512) and (l.k2 == 10 or l.k2 == 12),
+            1280 => (l.n == 16384 or l.n == 4096) and l.k2 == 10,
+            4096 => (l.n == 1024 or l.n == 5120) and l.k2 == 10,
+            3072 => l.n == 25600 and (l.k2 == 8 or l.k2 == 10),
+            512 => l.n == 128 and l.k2 == 16,
+            else => false,
+        };
+        if (!eligible) return .legacy;
+        return if (l.n <= 512) .v3_m64 else .v3_m128;
+    }
+
     fn rows(t: Tile) usize {
         return if (t == .narrow or t == .v3_m64) 64 else 128;
     }
@@ -90,6 +104,7 @@ pub const Kernels = struct {
     fused_lanes: ?FusedFuncs = null,
     v3: ?struct { m64: cuda.Function, m128: cuda.Function } = null,
     v4: ?struct { rot_in_fp8: cuda.Function, m64: cuda.Function, m128: cuda.Function } = null,
+    packed_fp8: ?struct { prepare: cuda.Function, m64: cuda.Function, m128: cuda.Function } = null,
     direct: ?struct { narrow: FusedFuncs, wide: FusedFuncs } = null,
     unpack: [17][3]?cuda.Function = @splat(@splat(null)),
 
@@ -136,7 +151,15 @@ pub const Kernels = struct {
         const selector = if (topk) try module.function("dsv41_prefill_topk512") else null;
         const v3 = std.mem.eql(u8, std.mem.span(std.c.getenv("TF_DS_PFDENSE_V3") orelse "0"), "1");
         const v4 = std.mem.eql(u8, std.mem.span(std.c.getenv("TF_DS_PFDENSE_V4") orelse "0"), "1");
-        if (v4 and lanes) {
+        const ext = std.mem.eql(u8, std.mem.span(std.c.getenv("TF_DS_PFDENSE_V4_EXT") orelse "0"), "1");
+        if (ext and lanes) {
+            k.packed_fp8 = .{
+                .prepare = try module.function("dsv41_pfdense_pack_fp8"),
+                .m64 = try module.function("dsv41_pfdense_packed_m64"),
+                .m128 = try module.function("dsv41_pfdense_packed_m128"),
+            };
+        }
+        if ((v4 or ext) and lanes) {
             k.v4 = .{
                 .rot_in_fp8 = try module.function("dsv41_rot_in_fp8"),
                 .m64 = try module.function("dsv41_pfdense_v4_m64_k10"),
@@ -249,7 +272,9 @@ pub fn matmul(k: *const Kernels, t: tri.Tri, ws: Workspace, l: weights.Linear, x
     const table = if (l.lanes) &k.fused_lanes else &k.fused;
     if (table.*) |*funcs| {
         if (fusedIndex(l, ws.xh, out, out_type, os)) |j| {
-            const v4_tile: Tile = if (k.v4 != null and l.k <= 8192) Tile.selectV3(l, m) else .legacy;
+            const packed_tile = if (k.packed_fp8 != null) Tile.selectPacked(l, m) else Tile.legacy;
+            const use_packed = packed_tile != .legacy;
+            const v4_tile: Tile = if (use_packed) packed_tile else if (k.v4 != null and l.k <= 8192) Tile.selectV3(l, m) else .legacy;
             const use_v4 = v4_tile != .legacy;
             if (use_v4) {
                 try rotInFp8(k, t.stream, x, x_dtype, ldx, l.suh, ws.xh, m, l.k);
@@ -257,8 +282,7 @@ pub fn matmul(k: *const Kernels, t: tri.Tri, ws: Workspace, l: weights.Linear, x
                 try rotIn(k, t.stream, x, x_dtype, ldx, l.suh, ws.xh, m, l.k);
             }
             const strides = exl3_linear.strides(l);
-            var args: cuda.Args = .{};
-            args.add(DenseArgs{
+            var dense_args = DenseArgs{
                 .xh = ws.xh,
                 .words = l.words,
                 .stride_k = strides[0],
@@ -270,7 +294,20 @@ pub fn matmul(k: *const Kernels, t: tri.Tri, ws: Workspace, l: weights.Linear, x
                 .k = @intCast(l.k),
                 .n = @intCast(l.n),
                 .out_type = if (out_type == .bf16) 1 else 2,
-            });
+            };
+            if (use_packed) {
+                var prep: cuda.Args = .{};
+                prep.add(dense_args);
+                prep.add(ws.w);
+                prep.add(l.k2);
+                try cuda.launch.launch(k.packed_fp8.?.prepare, .{
+                    .grid = .{ .x = l.k / 32, .y = l.n / 128 },
+                    .block = .{ .x = 256 },
+                }, t.stream, &prep);
+                dense_args.words = ws.w;
+            }
+            var args: cuda.Args = .{};
+            args.add(dense_args);
             const tile: Tile = if (use_v4)
                 v4_tile
             else if (k.v3 != null)
@@ -279,7 +316,9 @@ pub fn matmul(k: *const Kernels, t: tri.Tri, ws: Workspace, l: weights.Linear, x
                 Tile.select(l.k, l.n, m)
             else
                 .legacy;
-            const func = if (use_v4) switch (tile) {
+            const func = if (use_packed)
+                (if (tile == .v3_m64) k.packed_fp8.?.m64 else k.packed_fp8.?.m128)
+            else if (use_v4) switch (tile) {
                 .v3_m64 => k.v4.?.m64,
                 .v3_m128 => k.v4.?.m128,
                 else => unreachable,
@@ -371,4 +410,16 @@ test "v3 handles only the five 5-bit lanes projections on large prefill chunks" 
     l.k2 = 10;
     l.lanes = false;
     try std.testing.expectEqual(Tile.legacy, Tile.selectV3(l, 2048));
+}
+
+test "packed FP8 prefill admits only checkpoint lanes, sizes and widths" {
+    var l: weights.Linear = .{ .words = 16, .suh = 2, .svh = 4, .k = 3072, .n = 25600, .k2 = 8, .lanes = true };
+    try std.testing.expectEqual(Tile.v3_m128, Tile.selectPacked(l, 257));
+    try std.testing.expectEqual(Tile.legacy, Tile.selectPacked(l, 255));
+    l.k2 = 12;
+    try std.testing.expectEqual(Tile.legacy, Tile.selectPacked(l, 257));
+    l.k, l.n = .{ 5120, 512 };
+    try std.testing.expectEqual(Tile.v3_m64, Tile.selectPacked(l, 256));
+    l.lanes = false;
+    try std.testing.expectEqual(Tile.legacy, Tile.selectPacked(l, 256));
 }

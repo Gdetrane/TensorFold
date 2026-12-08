@@ -276,7 +276,33 @@ struct GroupedArgs {
     const float*           wts;
 };
 
-template <uint32_t Bits, int MS, bool Down, bool Lookahead, bool Acc = false, bool EyBf16 = false>
+// One warp owns the 128 signed down outputs of one (row, slot, band).
+// Quantize the same BF16 values as the ordered r33b path. A separate FP32
+// scale per band bounds each extra rounding error by half a quantization step.
+__device__ __forceinline__ void store_ey_i8(const GroupedArgs& a, uint32_t pair, uint32_t col,
+                                            uint32_t lane, float4 v) {
+    float y[4] = {v.x, v.y, v.z, v.w};
+    float peak = 0.f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        y[j] = __bfloat162float(__float2bfloat16_rn(y[j] * tfq3_sgn(0x9E3779B9u, col + j * 32)));
+        peak = fmaxf(peak, fabsf(y[j]));
+    }
+#pragma unroll
+    for (int offset = 16; offset; offset >>= 1)
+        peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, offset));
+    // Keep the reciprocal finite even on an all-zero band with FTZ enabled.
+    const float scale = fmaxf(peak * (1.f / 127.f), 0x1p-120f);
+    const float inv = __frcp_rn(scale);
+    const size_t at = size_t(pair) * a.n + col;
+    if (lane == 0) a.out_scales[at / 128] = scale;
+    auto* dst = static_cast<int8_t*>(a.out) + at;
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+        dst[j * 32] = static_cast<int8_t>(max(-127, min(127, __float2int_rn(y[j] * inv))));
+}
+
+template <uint32_t Bits, int MS, bool Down, bool Lookahead, bool Acc = false, bool EyBf16 = false, bool EyInt8 = false>
 __device__ __forceinline__ void project_pair_8k(const GroupedArgs& a, const Tfq3ExpertMeta& em, Tfq3Tile tl, unsigned char* smem) {
     constexpr uint32_t stage_u32     = MS * 512u;
     constexpr uint32_t lut_off_bytes = ((2u * stage_u32 * 4u + 2u * MS * 16u * 4u) + 15u) & ~15u;
@@ -436,6 +462,8 @@ __device__ __forceinline__ void project_pair_8k(const GroupedArgs& a, const Tfq3
                     atomicAdd(dst + 32, v.y * tfq3_sgn(0x9E3779B9u, col + 32u) * weight);
                     atomicAdd(dst + 64, v.z * tfq3_sgn(0x9E3779B9u, col + 64u) * weight);
                     atomicAdd(dst + 96, v.w * tfq3_sgn(0x9E3779B9u, col + 96u) * weight);
+                } else if constexpr (EyInt8) {
+                    store_ey_i8(a, pair, col, lane, v);
                 } else if constexpr (EyBf16) {
                     __nv_bfloat16* dst = static_cast<__nv_bfloat16*>(a.out) + static_cast<uint64_t>(pair) * a.n + col;
                     dst[0]  = __float2bfloat16_rn(v.x * tfq3_sgn(0x9E3779B9u, col));
@@ -483,12 +511,12 @@ __device__ __forceinline__ void project_pair_8k(const GroupedArgs& a, const Tfq3
     }
 }
 
-template <uint32_t Bits, bool Down, bool Acc = false, bool EyBf16 = false>
+template <uint32_t Bits, bool Down, bool Acc = false, bool EyBf16 = false, bool EyInt8 = false>
 __device__ __forceinline__ void pair_rows_8k(const GroupedArgs& a, const Tfq3ExpertMeta& em, Tfq3Tile tl, unsigned char* smem) {
-    if (tl.nb <= 16u)      project_pair_8k<Bits, 1, Down, true, Acc, EyBf16>(a, em, tl, smem);
-    else if (tl.nb <= 32u) project_pair_8k<Bits, 2, Down, true, Acc, EyBf16>(a, em, tl, smem);
-    else if (tl.nb <= 48u) project_pair_8k<Bits, 3, Down, false, Acc, EyBf16>(a, em, tl, smem);
-    else                   project_pair_8k<Bits, 4, Down, false, Acc, EyBf16>(a, em, tl, smem);
+    if (tl.nb <= 16u)      project_pair_8k<Bits, 1, Down, true, Acc, EyBf16, EyInt8>(a, em, tl, smem);
+    else if (tl.nb <= 32u) project_pair_8k<Bits, 2, Down, true, Acc, EyBf16, EyInt8>(a, em, tl, smem);
+    else if (tl.nb <= 48u) project_pair_8k<Bits, 3, Down, false, Acc, EyBf16, EyInt8>(a, em, tl, smem);
+    else                   project_pair_8k<Bits, 4, Down, false, Acc, EyBf16, EyInt8>(a, em, tl, smem);
 }
 
 template <uint32_t Bits, int Projs>
@@ -737,6 +765,24 @@ __global__ __launch_bounds__(512, 1) void tf_dsv41_direct_fp8_gp_down_8k_bf16(
     else if (db == 4u) tfq3_direct_fp8::pair_rows_8k<4u, true, false, true>(a, em, tl, smem);
 }
 
+__global__ __launch_bounds__(512, 1) void tf_dsv41_direct_fp8_gp_down_8k_i8(
+    const uint32_t* words, const __half* scales, const Tfq3ExpertMeta* metas, const DirectFp8Tables* tables,
+    const uint8_t* act_fp8, const float* act_scales, const uint32_t* pairs, const Tfq3Tile* tiles,
+    const uint32_t* n_tiles, int8_t* ey, uint32_t dims, uint32_t inter, uint32_t slots, float* ey_scales
+) {
+    if (blockIdx.y >= *n_tiles) return;
+    extern __shared__ __align__(16) unsigned char smem[];
+    const Tfq3Tile tl = tiles[blockIdx.y];
+    const Tfq3ExpertMeta em = metas[tl.expert];
+    const tfq3_direct_fp8::GroupedArgs a{words, scales, tables, act_fp8, act_scales, pairs, ey, ey_scales,
+                                         inter, dims, slots, 0.f, 0u, nullptr};
+    switch (tfq3_down_bits(em)) {
+        case 2: return tfq3_direct_fp8::pair_rows_8k<2, true, false, false, true>(a, em, tl, smem);
+        case 3: return tfq3_direct_fp8::pair_rows_8k<3, true, false, false, true>(a, em, tl, smem);
+        case 4: return tfq3_direct_fp8::pair_rows_8k<4, true, false, false, true>(a, em, tl, smem);
+    }
+}
+
 // Paired with tf_dsv41_direct_fp8_gp_down_8k_bf16: reads BF16 ey (8B uint2 per 4 elems instead of 16B float4),
 // widens to FP32, accumulates routed slots + FWHT'd raw shared down into FP32 out. Grid [D/1024, M].
 __global__ __launch_bounds__(256) void dsv41_tf_shared_combine_bf16(
@@ -770,6 +816,36 @@ __global__ __launch_bounds__(256) void dsv41_tf_shared_combine_bf16(
         sum[1] = __fmaf_rn(wt, y01.y, sum[1]);
         sum[2] = __fmaf_rn(wt, y23.x, sum[2]);
         sum[3] = __fmaf_rn(wt, y23.y, sum[3]);
+    }
+    const float wt = wts[row * stride + routed];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) sum[j] = __fmaf_rn(wt, shared[j] * tfq3_sgn(0x9E3779B9u, col + j), sum[j]);
+    *reinterpret_cast<float4*>(out + at) = make_float4(sum[0], sum[1], sum[2], sum[3]);
+}
+
+__global__ __launch_bounds__(256) void dsv41_tf_shared_combine_i8(
+    const int8_t* ey, const float* raw, const float* wts, const int* picks, float* out,
+    unsigned d, unsigned routed, unsigned stride, unsigned experts, const float* scales
+) {
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned row = blockIdx.y;
+    const unsigned col = blockIdx.x * 1024u + threadIdx.x * 4u;
+    const size_t at = static_cast<size_t>(row) * d + col;
+    const float4 v = *reinterpret_cast<const float4*>(raw + at);
+    float shared[4] = {v.x, v.y, v.z, v.w};
+    tfq3_direct_fp8::shared_fwht_4(shared, lane);
+    float sum[4] = {};
+    for (unsigned q = 0u; q < routed; ++q) {
+        if (static_cast<unsigned>(picks[row * stride + q]) >= experts) continue;
+        const float wt = wts[row * stride + q];
+        const size_t at_slot = (size_t(row) * routed + q) * d + col;
+        const char4 codes = *reinterpret_cast<const char4*>(ey + at_slot);
+        const float scale = scales[at_slot / 128];
+        const float4 y = make_float4(codes.x * scale, codes.y * scale, codes.z * scale, codes.w * scale);
+        sum[0] = __fmaf_rn(wt, y.x, sum[0]);
+        sum[1] = __fmaf_rn(wt, y.y, sum[1]);
+        sum[2] = __fmaf_rn(wt, y.z, sum[2]);
+        sum[3] = __fmaf_rn(wt, y.w, sum[3]);
     }
     const float wt = wts[row * stride + routed];
 #pragma unroll

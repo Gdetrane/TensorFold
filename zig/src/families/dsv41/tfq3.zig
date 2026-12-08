@@ -58,6 +58,7 @@ pub const join_image_name = "dsv41_tfq3_join.fatbin";
 pub const env_dw_side = "TF_DS_TFQ3_DW_SIDE"; // optional, with DW: "0" runs the shared expert on the caller's stream (default "1": its own)
 pub const env_fp8_dir = "TF_DS_TFQ3_FP8_DIR"; // optional: r33 Direct-E4M3-LUT override directory (pw_fp8_tables.bin + layer_XX.rank{0,1}.fp8.tffpw)
 pub const env_fp8_acc = "TF_DS_TFQ3_FP8_ACC"; // optional: "1" enables r33b zero-ey atomic down accumulate for r >= shared_fast_min_rows
+pub const env_pf_v4 = "TF_DS_TFQ3_PF_V4";
 pub const env_ey_bf16 = "TF_DS_TFQ3_EY_BF16"; // optional: "1" enables r33b zero-atomic BF16 ey + shared_combine_bf16 for r >= shared_fast_min_rows
 pub const tables_name = "pw_v3_tables.bin";
 pub const fp8_tables_name = "pw_fp8_tables.bin";
@@ -313,7 +314,7 @@ pub const Loaded = struct {
         var hh = l.hasher;
         hh.update(&tables_sha);
         hh.update(std.mem.asBytes(&l.layers));
-        inline for (.{ env_pf_lane_lut, env_pf_r2, env_dw_v8, env_enqueue_opt, env_shared_join, env_fp8_acc, env_ey_bf16 }) |flag| {
+        inline for (.{ env_pf_lane_lut, env_pf_r2, env_dw_v8, env_enqueue_opt, env_shared_join, env_fp8_acc, env_ey_bf16, env_pf_v4 }) |flag| {
             if (std.c.getenv(flag)) |v| {
                 if (std.mem.eql(u8, std.mem.span(v), "1")) {
                     hh.update(flag);
@@ -446,6 +447,7 @@ pub const Kernels = struct {
         gp_gu_8k: cuda.Function,
         gp_down_8k: cuda.Function,
         gp_down_8k_acc: ?cuda.Function = null,
+        int8: ?struct { down: cuda.Function, combine: cuda.Function } = null,
         gp_down_8k_bf16: ?cuda.Function = null,
         shared_combine_bf16: ?cuda.Function = null,
         add_shared: ?cuda.Function = null,
@@ -550,6 +552,10 @@ pub const Kernels = struct {
                 .gp_down_8k = try m.function("tf_dsv41_direct_fp8_gp_down_8k"),
                 .gp_down_8k_acc = if (if (std.c.getenv(env_fp8_acc)) |v| std.mem.eql(u8, std.mem.span(v), "1") else false) try optionalFunction(m, "tf_dsv41_direct_fp8_gp_down_8k_acc") else null,
                 .gp_down_8k_bf16 = if (if (std.c.getenv(env_ey_bf16)) |v| std.mem.eql(u8, std.mem.span(v), "1") else false) try optionalFunction(m, "tf_dsv41_direct_fp8_gp_down_8k_bf16") else null,
+                .int8 = if (try reuseFunction(m, env_pf_v4, "tf_dsv41_direct_fp8_gp_down_8k_i8")) |down|
+                    .{ .down = down, .combine = try m.function("dsv41_tf_shared_combine_i8") }
+                else
+                    null,
                 .shared_combine_bf16 = if (if (std.c.getenv(env_ey_bf16)) |v| std.mem.eql(u8, std.mem.span(v), "1") else false) try optionalFunction(m, "dsv41_tf_shared_combine_bf16") else null,
                 .add_shared = try optionalFunction(m, "tf_dsv41_loop_add_shared"),
                 .slot_gu = try m.function("tf_dsv41_direct_fp8_slot_gu"),
@@ -1133,6 +1139,14 @@ fn useM48(lay: Layer, pairs: usize) bool {
         lay.routed_down_bits_hist[2] + lay.routed_down_bits_hist[3] == lay.experts;
 }
 
+const EyFormat = enum { fp32, bf16, int8 };
+
+// The existing FP32 ey arena has four bytes per value. Compact ey occupies
+// one byte per value, then one aligned f32 scale per 128 adjacent columns.
+fn eyScales(t: *const Engine, rows: usize, dims: usize) u64 {
+    return t.sc.ey + rows * routed_slots * dims;
+}
+
 const Direct = struct { kernel: cuda.Function, wts: u64, out: u64 };
 
 fn hasM48(t: *const Engine, lay: Layer, r: usize) bool {
@@ -1143,6 +1157,7 @@ fn directDown(t: *const Engine, lay: Layer, r: usize, wts: u64, out: u64) ?Direc
     if (lay.is_direct_fp8) {
         if (!t.pf_acc or r < shared_fast_min_rows or perSlot(t, r)) return null;
         const df = t.k.direct_fp8 orelse return null;
+        if (df.int8 != null) return null;
         const k = df.gp_down_8k_acc orelse return null;
         if (df.add_shared == null) return null;
         return .{ .kernel = k, .wts = wts, .out = out };
@@ -1155,10 +1170,10 @@ fn directDown(t: *const Engine, lay: Layer, r: usize, wts: u64, out: u64) ?Direc
 
 /// The routed slots 0..5 of `r` rows into t.sc.ey, assuming t.sc.xrot already holds FWHT(x).
 pub fn routedNoFwht(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, r: usize, limit: f32) !void {
-    return routedGrouped(t, s, lay, pick, r, limit, null, false, null);
+    return routedGrouped(t, s, lay, pick, r, limit, null, .fp32, null);
 }
 
-fn routedGrouped(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, r: usize, limit: f32, direct: ?Direct, ey_bf16: bool, timing: ?*PrefillTiming) !void {
+fn routedGrouped(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, r: usize, limit: f32, direct: ?Direct, ey: EyFormat, timing: ?*PrefillTiming) !void {
     const d: usize = lay.dims;
     const i: usize = lay.inter;
     const e: usize = lay.experts;
@@ -1210,7 +1225,14 @@ fn routedGrouped(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, r: usi
         fa = .{};
         for ([_]u64{ lay.words, lay.scales, lay.metas, t.fp8_tables, fsc.act_fp8, fsc.act_sc, t.sc.pair_src, t.sc.tiles, t.sc.n_tiles, t.sc.ey }) |v| fa.add(v);
         for ([_]usize{ d, i, routed_slots }) |v| fa.add(u(v));
-        const down_k = if (ey_bf16) df.gp_down_8k_bf16.? else df.gp_down_8k;
+        const down_k = switch (ey) {
+            .fp32 => df.gp_down_8k,
+            .bf16 => df.gp_down_8k_bf16.?,
+            .int8 => blk: {
+                fa.add(eyScales(t, r, d));
+                break :blk df.int8.?.down;
+            },
+        };
         try launch(down_k, s, .{ d / 256, mt_fp8 }, 512, direct_fp8_gp_smem, &fa);
         return;
     }
@@ -1626,26 +1648,39 @@ fn prefillMoe(comptime adapted: bool, t: *const Engine, s: cuda.Stream, lay: Lay
         break :side false;
     };
     errdefer if (on_side) t.prefill_side.?.side.s.synchronize() catch {};
-    const ey_bf16 = lay.is_direct_fp8 and direct == null and join_raw != null and !perSlot(t, r) and
-        if (t.k.direct_fp8) |df| (df.gp_down_8k_bf16 != null and df.shared_combine_bf16 != null) else false;
-    try routedGrouped(t, s, lay, pick, r, limit, direct, ey_bf16, timing);
+    const ey: EyFormat = blk: {
+        if (lay.is_direct_fp8 and direct == null and join_raw != null and !perSlot(t, r)) {
+            const df = t.k.direct_fp8 orelse return error.Tfq3DirectFp8NotLoaded;
+            if (df.int8 != null) break :blk .int8;
+            if (df.gp_down_8k_bf16 != null and df.shared_combine_bf16 != null) break :blk .bf16;
+        }
+        break :blk .fp32;
+    };
+    try routedGrouped(t, s, lay, pick, r, limit, direct, ey, timing);
     if (timing) |pt| try pt.mark(.down_end, s);
     if (on_side) try s.wait(t.prefill_side.?.side.join);
     if (timing) |pt| try pt.mark(.joined, s);
-    try finishPrefill(t, s, lay, pick, wts, out, r, direct != null, join_raw, ey_bf16);
+    try finishPrefill(t, s, lay, pick, wts, out, r, direct != null, join_raw, ey);
     if (timing) |pt| {
         try pt.mark(.end, s);
         try pt.report(lay.index, r, on_side);
     }
 }
 
-fn finishPrefill(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, wts: u64, out: u64, r: usize, direct: bool, join_raw: ?u64, ey_bf16: bool) !void {
+fn finishPrefill(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, wts: u64, out: u64, r: usize, direct: bool, join_raw: ?u64, ey: EyFormat) !void {
     if (!direct) {
         if (join_raw) |raw| {
             var a: cuda.Args = .{};
             for ([_]u64{ t.sc.ey, raw, wts, pick, out }) |v| a.add(v);
             for ([_]usize{ lay.dims, routed_slots, routed_slots + 1, lay.experts }) |v| a.add(u(v));
-            const combine_k = if (ey_bf16) t.k.direct_fp8.?.shared_combine_bf16.? else t.k.shared_combine.?;
+            const combine_k = switch (ey) {
+                .fp32 => t.k.shared_combine.?,
+                .bf16 => t.k.direct_fp8.?.shared_combine_bf16.?,
+                .int8 => blk: {
+                    a.add(eyScales(t, r, lay.dims));
+                    break :blk t.k.direct_fp8.?.int8.?.combine;
+                },
+            };
             return launch(combine_k, s, .{ lay.dims / 1024, r }, 256, 0, &a);
         }
         return combine(t, s, lay.dims, lay.experts, pick, wts, out, r);

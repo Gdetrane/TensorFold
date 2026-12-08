@@ -363,6 +363,7 @@ pub const Chunk = struct {
     h_alt: u64, // their second buffer (hc_pre_pf writes the posted streams there)
     x: u64, // bf16 [cap, D]: a block's input rows
     mhc_cnt: u64,
+    mhc_prefill: ?mhc.Kernels = null, // borrows the engine module
     part: u64, // fp32 [cap * HC_BLOCKS * 32]
     pre: u64, // fp32 [cap, hc]: the layer's input pre (the previous layer's FFN pre_out)
     pre_a: u64, // fp32 [cap, hc]
@@ -510,11 +511,13 @@ pub const Chunk = struct {
         ch.x = try a.take(cap * d * 2);
         ch.part = try a.take(cap * tri_basic.hc_blocks * 32 * 4);
         ch.mhc_cnt = 0;
-        if (e.mhc_pf != null and mhc.supported(.prefill, cap)) {
+        ch.mhc_prefill = null;
+        if (e.mhc_pf) |k| if (mhc.supported(.prefill, cap)) {
+            ch.mhc_prefill = try prefillMhcKernels(k.*);
             const bytes = mhc.counterBytes(.prefill, cap);
             ch.mhc_cnt = try a.take(bytes);
             try fill(e, ch.mhc_cnt, 0, bytes);
-        }
+        };
         ch.pre = try a.take(cap * hc * 4);
         ch.pre_a = try a.take(cap * hc * 4);
         ch.pre_f = try a.take(cap * hc * 4);
@@ -1096,8 +1099,23 @@ pub fn attnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
     return attnMixesTapped(e, ch, li, null);
 }
 
+// Resolve the optional full-site entry once per chunk allocation, before graph
+// capture. Kernels.run retains V2 for short chunks and unposted sites.
+pub fn prefillMhcKernels(base: mhc.Kernels) !mhc.Kernels {
+    if (!enabled("TF_DS_MHC_PF_V4")) return base;
+    var k = base;
+    const site = try k.module.function("prefill_site_v4");
+    const shared = 65280;
+    try site.allowDynamicShared(shared);
+    k.site = try k.module.function("prefill_tile_v2");
+    k.finish = try k.module.function("prefill_finish_v2");
+    k.coef = null;
+    k.full_site = .{ .kernel = site, .rows_per_cta = 8, .threads = 512, .shared = shared };
+    return k;
+}
+
 fn fusedMix(e: *const Engine, ch: *Chunk, params: [3]u64, pre: u64, norm_w: u64, pre_out: u64, gathered: ?u64, tap_dst: u64) !bool {
-    const kernels = e.mhc_pf orelse return false;
+    const kernels = ch.mhc_prefill orelse return false;
     if (!mhc.supported(.prefill, ch.n)) return false;
     const args = mhc.Args.init(e.c, ch, ch.n, ch.h, ch.h_alt, gathered, params, pre, norm_w, pre_out, tap_dst, e.c.hidden);
     try kernels.run(e.s, args);

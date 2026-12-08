@@ -29,28 +29,30 @@ __device__ __forceinline__ float reduce_rows(float (&v)[rows_per_tile], int lane
     return pair_sum(v[0], 2, 1);
 }
 
-__device__ __forceinline__ void post_columns(const Args &a, int r, int d, Bf16x8 (&h)[4]) {
+template <class Pack>
+__device__ __forceinline__ void post_columns(const Args &a, int r, int d, Pack (&h)[4]) {
+    constexpr int width = sizeof(Pack) / sizeof(bf16);
     const float4 *g = reinterpret_cast<const float4 *>(a.g + r * D + d);
-    Bf16x8 br;
+    Pack br;
 #pragma unroll
-    for (int j = 0; j < 2; ++j) {
+    for (int j = 0; j < width / 4; ++j) {
         float4 x = g[j], y = g[a.rows * (D / 4) + j];
         br.v[4 * j] = bf16(x.x + y.x);
         br.v[4 * j + 1] = bf16(x.y + y.y);
         br.v[4 * j + 2] = bf16(x.z + y.z);
         br.v[4 * j + 3] = bf16(x.w + y.w);
     }
-    Bf16x8 ys[4];
+    Pack ys[4];
 #pragma unroll
     for (int s = 0; s < 4; ++s) {
         const float *m = a.comb + 16 * r + s;
         const float4 w = make_float4(m[0], m[4], m[8], m[12]);
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
+        for (int j = 0; j < width; ++j) {
             const float dot = dot4(h[0].v[j], h[1].v[j], h[2].v[j], h[3].v[j], w);
             ys[s].v[j] = bf16(__fmaf_rn(a.post[4 * r + s], float(br.v[j]), dot));
         }
-        *reinterpret_cast<Bf16x8 *>(a.xout + (4 * r + s) * D + d) = ys[s];
+        *reinterpret_cast<Pack *>(a.xout + (4 * r + s) * D + d) = ys[s];
     }
 #pragma unroll
     for (int s = 0; s < 4; ++s) h[s] = ys[s];
@@ -172,3 +174,191 @@ extern "C" __global__ __launch_bounds__(NT) void prefill_finish_v2(Args a) {
     }
     if (t < 32) coefficients(a, r);
 }
+
+#ifdef DSV41_MHC_PF_V4
+// The standalone V4 image accepts the original loader and the V2 loader.
+#include "mhc_pf.cu"
+
+namespace {
+// A CTA keeps eight full rows until it publishes normalized outputs and new
+// coefficients. Only one 512-column stripe of the four streams is live.
+constexpr int stripes_v4 = D / KB;
+struct alignas(16) SiteV4 {
+    bf16 vals[4][rows_per_tile][KB];
+    float ordered[rows_per_tile][NB][25];
+    float halves[4][rows_per_tile][2];
+    float norm[rows_per_tile][8];
+};
+static_assert(sizeof(SiteV4) == 65280);
+
+__device__ __forceinline__ int staged_row_v4(int row, int col) {
+    return row ^ ((col / 16) & 7);
+}
+
+// Row XOR makes each descending-distance partner the next fixed register.
+// At exit lane 4*r contains the same ordered sum as V2's row r.
+__device__ __forceinline__ float reduce_swizzled(float (&dots)[rows_per_tile]) {
+#pragma unroll
+    for (int half = 4; half; half >>= 1)
+#pragma unroll
+        for (int r = 0; r < half; ++r)
+            dots[r] = __fadd_rn(dots[r], __shfl_xor_sync(0xffffffff, dots[r + half], 4 * half));
+    return pair_sum(dots[0], 2, 1);
+}
+} // namespace
+
+extern "C" __global__ __launch_bounds__(512) void prefill_site_v4(Args a) {
+    extern __shared__ __align__(16) unsigned char storage[];
+    auto& tile = *reinterpret_cast<SiteV4*>(storage);
+    const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+    const int first = blockIdx.x * rows_per_tile, row = tid / 64, r = first + row;
+    const int j = (tid % 64) * 8;
+    const float4 pre = r < a.rows ? reinterpret_cast<const float4*>(a.pre)[r] : float4{};
+#if __CUDA_ARCH__ >= 800
+    using PostPack = Bf16x8;
+    constexpr int cached = 4;
+    __shared__ Bf16x8 cache[cached][512];
+#else
+    using PostPack = Bf16x4;
+    constexpr int cached = 0;
+#endif
+    uint4 registers[stripes_v4 - cached]{};
+    auto collapsed = [&](int k) -> Bf16x8 {
+#if __CUDA_ARCH__ >= 800
+        if (k < cached) return cache[k][tid];
+#endif
+        return reinterpret_cast<const Bf16x8&>(registers[k - cached]);
+    };
+
+#pragma unroll 1
+    for (int stripe = 0; stripe < stripes_v4; ++stripe) {
+        const int d = stripe * KB + j;
+        constexpr int width = sizeof(PostPack) / sizeof(bf16);
+        Bf16x8 col{};
+#pragma unroll
+        for (int offset = 0; offset < 8; offset += width) {
+            const int c = j + offset;
+            PostPack h[4]{};
+            if (r < a.rows) {
+#pragma unroll
+                for (int s = 0; s < 4; ++s)
+                    h[s] = *reinterpret_cast<const PostPack*>(a.x + (4 * r + s) * D + d + offset);
+                if (a.g) post_columns(a, r, d + offset, h);
+                PostPack tap;
+#pragma unroll
+                for (int i = 0; i < width; ++i) {
+                    float x0 = h[0].v[i], x1 = h[1].v[i], x2 = h[2].v[i], x3 = h[3].v[i];
+                    col.v[offset + i] = collapse(x0, x1, x2, x3, pre, i);
+                    tap.v[i] = bf16(__fmul_rn(__fadd_rn(0.f, ((x0 + x1) + x2) + x3), 0.25f));
+                }
+                if (a.tap) *reinterpret_cast<PostPack*>(a.tap + r * a.ts + d + offset) = tap;
+            }
+#pragma unroll
+            for (int s = 0; s < 4; ++s)
+                *reinterpret_cast<PostPack*>(&tile.vals[s][staged_row_v4(row, c)][c]) = h[s];
+        }
+        // Fixed register indices keep each lane's 80 columns out of local memory.
+#if __CUDA_ARCH__ >= 800
+        if (stripe < cached) cache[stripe][tid] = col;
+        else
+#endif
+        {
+#pragma unroll
+            for (int k = 1; k < stripes_v4 - cached; ++k) registers[k - 1] = registers[k];
+            registers[stripes_v4 - cached - 1] = reinterpret_cast<const uint4&>(col);
+        }
+        __syncthreads();
+
+#pragma unroll 1
+        for (int s = warp / 8; s < 4; s += 2) {
+            const int b = s * stripes_v4 + stripe;
+            float sums[3]{};
+#pragma unroll 1
+            for (int k = 0; k < 4; ++k) {
+                const int c = k * 128 + lane * 4;
+                float4 x[rows_per_tile];
+#pragma unroll
+                for (int i = 0; i < rows_per_tile; ++i) {
+                    const bf16* v = &tile.vals[s][i][c];
+                    x[i] = make_float4(v[0], v[1], v[2], v[3]);
+                }
+#pragma unroll
+                for (int g = 0; g < 3; ++g) {
+                    const int mix = warp % 8 + 8 * g;
+                    const float4 w = *reinterpret_cast<const float4*>(a.fn + mix * 4 * D + b * KB + c);
+                    float dots[rows_per_tile];
+#pragma unroll
+                    for (int i = 0; i < rows_per_tile; ++i)
+                        dots[i] = dot4(x[i].x, x[i].y, x[i].z, x[i].w, w);
+                    sums[g] = __fadd_rn(sums[g], reduce_swizzled(dots));
+                }
+            }
+            if (lane % 4 == 0) {
+#pragma unroll
+                for (int g = 0; g < 3; ++g)
+                    tile.ordered[lane / 4][b][warp % 8 + 8 * g] = sums[g];
+            }
+        }
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            float x = 0.f, y = 0.f;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int c = k * 128 + 2 * (tid % 64);
+                const bf16* p = &tile.vals[s][staged_row_v4(row, c)][c];
+                const float v = p[0], w = p[1];
+                x = __fmaf_rn(v, v, x);
+                y = __fmaf_rn(w, w, y);
+            }
+            const float sum = warp_sum(x + y);
+            if (lane == 0) tile.halves[s][row][warp % 2] = sum;
+        }
+        __syncthreads();
+        if (warp == 0)
+            tile.ordered[lane % 8][(lane / 8) * stripes_v4 + stripe][24] =
+                tile.halves[lane / 8][lane % 8][0] + tile.halves[lane / 8][lane % 8][1];
+    }
+
+    // One lane owns two adjacent four-column groups. Preserve the V2
+    // five-square chains and its exact 32-lane and eight-warp reductions.
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        float ss[8]{};
+#pragma unroll
+        for (int k = half; k < stripes_v4; k += 2)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float v = collapsed(k).v[i];
+                ss[i] = __fmaf_rn(v, v, ss[i]);
+            }
+        float lo = ((ss[0] + ss[1]) + ss[2]) + ss[3];
+        float hi = ((ss[4] + ss[5]) + ss[6]) + ss[7];
+#pragma unroll
+        for (int off = 8; off; off >>= 1) {
+            lo += __shfl_xor_sync(0xffffffff, lo, off);
+            hi += __shfl_xor_sync(0xffffffff, hi, off);
+        }
+        if (lane % 16 == 0) tile.norm[row][half * 4 + (tid % 64) / 16] = lo + hi;
+    }
+    __syncthreads();
+    if (r < a.rows) {
+        float v = lane < 8 ? tile.norm[row][lane] : 0.f;
+        v += __shfl_xor_sync(0xffffffff, v, 4);
+        const float rinv = rms(__shfl_sync(0xffffffff, pair_sum(v, 2, 1), 0), D, a.eps);
+#pragma unroll
+        for (int k = 0; k < stripes_v4; ++k) {
+            const int d = k * KB + j;
+            const Bf16x8 nw = *reinterpret_cast<const Bf16x8*>(a.nw + d);
+            Bf16x8 out;
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                out.v[i] = bf16((float(collapsed(k).v[i]) * rinv) * float(nw.v[i]));
+            *reinterpret_cast<Bf16x8*>(a.out + r * D + d) = out;
+        }
+    }
+    if (warp < rows_per_tile && first + warp < a.rows)
+        coefficients_from_sum(a, first + warp, tf_common::sum_rn<NB>(NB, [&](int b) {
+            return lane < 25 ? tile.ordered[warp][b][lane] : 0.f;
+        }));
+}
+#endif

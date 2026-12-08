@@ -103,12 +103,13 @@ struct Buffers {
 };
 
 struct Errors {
-    unsigned count, max_abs;
+    unsigned count, max_abs, nonfinite;
 };
 template <class T> __global__ void compare(const T *x, const T *ref, int n, Errors *e, bool partial) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n || (partial && i % 32 >= 25))
         return;
+    if (!isfinite(float(x[i])) || !isfinite(float(ref[i]))) atomicAdd(&e->nonfinite, 1);
     using Bits = typename std::conditional<sizeof(T) == 2, unsigned short, unsigned>::type;
     if (reinterpret_cast<const Bits *>(x)[i] != reinterpret_cast<const Bits *>(ref)[i]) {
         atomicAdd(&e->count, 1);
@@ -125,7 +126,8 @@ unsigned mismatches(const char *name, const T *x, const T *ref, int n, Errors *d
     std::memcpy(&max_abs, &e.max_abs, 4);
     if (e.count)
         printf(" %s=%u(max_abs=%g)", name, e.count, max_abs);
-    return e.count;
+    if (e.nonfinite) printf(" %s_nonfinite=%u", name, e.nonfinite);
+    return e.count + e.nonfinite;
 }
 
 struct Streams {
@@ -153,13 +155,17 @@ struct Streams {
     }
 };
 
-enum class Site { native, triton, v2, v3, v3b };
+enum class Site { native, triton, v2, v3, v3b, v4 };
 
 static void boundary(Images &images, Streams &s, Args a, Site site, bool side_stream, bool force_pf) {
     const int r = a.rows, stride = r * D;
     const bool pf = force_pf || r > 16;
     auto &k = images.kernels;
     if (site != Site::triton) {
+        if (site == Site::v4) {
+            k.at("prefill_site_v4").run(s.main, (r + 7) / 8, a);
+            return;
+        }
         if (site == Site::v3b) {
             k.at("prefill_site_v3b").run(s.main, (r + 1) / 2, a);
             return;
@@ -301,9 +307,9 @@ static unsigned cell(Images &images, Streams &streams, int r, bool post, bool ta
         p->tap = tapped ? b.make<bf16>(tap_count, 10) + D : nullptr;
         p->cnt = b.make<unsigned>(counters);
     }
-    auto *errors = reinterpret_cast<Errors *>(b.make<unsigned>(2)); // zeroed scratch for bitwise comparisons
+    auto *errors = reinterpret_cast<Errors *>(b.make<unsigned>(sizeof(Errors) / sizeof(unsigned))); // zeroed scratch for bitwise comparisons
     check(cudaDeviceSynchronize());
-    const bool full_site = site == Site::v3 || site == Site::v3b;
+    const bool full_site = site == Site::v3 || site == Site::v3b || site == Site::v4;
     const bool force_pf = full_site || site == Site::v2;
     // The full-row kernel keeps the partials within the CTA. A null pointer
     // also makes an accidental spill into the old global scratch detectable.
@@ -390,9 +396,11 @@ int main(int argc, char **argv) {
     bool v2 = argc == 4 && std::strcmp(argv[3], "--v2") == 0;
     const bool v3 = argc >= 4 && std::strcmp(argv[3], "--v3") == 0;
     const bool v3b = argc >= 4 && std::strcmp(argv[3], "--v3b") == 0;
-    const bool paired = (v3 || v3b) && argc == 5 && std::strcmp(argv[4], "--compare-v2") == 0;
-    if (argc != 3 && !check_only && !v2 && !((v3 || v3b) && (argc == 4 || paired))) {
-        fprintf(stderr, "usage: parity IMAGE_DIR REFERENCE_DIR [--check-only|--v2|--v3|--v3b [--compare-v2]]\n");
+    const bool v4 = argc >= 4 && std::strcmp(argv[3], "--v4") == 0;
+    const bool small = v4 && argc == 5 && std::strcmp(argv[4], "--quick") == 0;
+    const bool paired = (v3 || v3b || v4) && argc == 5 && std::strcmp(argv[4], "--compare-v2") == 0;
+    if (argc != 3 && !check_only && !v2 && !((v3 || v3b || v4) && (argc == 4 || paired || small))) {
+        fprintf(stderr, "usage: parity IMAGE_DIR REFERENCE_DIR [--check-only|--v2|--v3|--v3b [--compare-v2]|--v4 [--compare-v2|--quick]]\n");
         return 2;
     }
     check(cudaFree(nullptr));
@@ -408,7 +416,7 @@ int main(int argc, char **argv) {
     im.load("boundary_kernel", bin + "/dsv41_mhc.fatbin", "boundary_kernel", NT, 0);
     im.load("coef_kernel", bin + "/dsv41_mhc.fatbin", "coef_kernel", 32, 0);
     im.load("prefill_kernel", bin + "/dsv41_mhc_pf.fatbin", "prefill_kernel", NT, 0);
-    if (v2 || v3 || v3b) {
+    if (v2 || v3 || v3b || v4) {
         for (auto name : {"prefill_tile_v2", "prefill_finish_v2"})
             im.load(name, bin + "/dsv41_mhc_pf_v2.fatbin", name, NT, 0);
     }
@@ -416,9 +424,19 @@ int main(int argc, char **argv) {
         im.load("prefill_site_v3", bin + "/dsv41_mhc_pf_v3.fatbin", "prefill_site_v3", 512, 4 * D * sizeof(bf16), true);
     if (v3b)
         im.load("prefill_site_v3b", bin + "/dsv41_mhc_pf_v3b.fatbin", "prefill_site_v3b", 256, 0);
+    if (v4)
+        im.load("prefill_site_v4", bin + "/dsv41_mhc_pf_v4.fatbin", "prefill_site_v4", 512, 65280, true);
     Streams streams;
     unsigned failed = 0, cells = 0;
-    if (v3 || v3b) {
+    if (v4) {
+        const std::vector<int> sizes = small ? std::vector<int>{9} : std::vector<int>{1, 8, 9, 257, 2048, 2049};
+        for (int r : sizes)
+            for (bool post : {false, true})
+                for (bool tap : {false, true}) {
+                    failed += cell(im, streams, r, post, tap, false, false, Site::v4, paired ? Site::v2 : Site::triton) != 0;
+                    ++cells;
+                }
+    } else if (v3 || v3b) {
         for (int r : {1, 16, 128, 256, 257, 512, 1024, 1536, 2048})
             for (bool post : {false, true})
                 for (bool tap : {false, true}) {

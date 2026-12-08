@@ -208,6 +208,32 @@ pub const PassGraphs = struct {
     }
 };
 
+/// Expand a single-stream conditional row from the retained output of the last DSpark pass.
+pub const TreeProvider = struct {
+    e: *const Engine,
+    dr: *Drafter,
+    st: *const @import("tree_gpu.zig").Storage,
+    pub fn expand(self: *TreeProvider, level: u8, prev: u32) !@import("tree_spec.zig").Top {
+        const gpu = @import("tree_gpu.zig");
+        const e = self.e;
+        const dr = self.dr;
+        const mk = dr.mk;
+        const s = self.st;
+        const n = (mk.cols + 255) / 256;
+        if (n > 256 or mk.world != 2 or mk.lg_w != 0) return error.BadTreeLayout;
+        const token: i64 = @intCast(prev);
+        try prompt.upload(e, s.token, &token, 8);
+        try mk.bias(e.t, s.token, 1, mk.slot, dr.msc.stage, mk.cols, 1);
+        try gpu.run(s.k.tiles, e.s, .{ .x = @intCast(n) }, .{ .x = 256 }, .{ dr.local + 4 * @as(usize, level) * mk.cols, dr.msc.stage, mk.cache, mk.slot, @as(i32, @intCast(prev)), gpu.int(mk.cols), gpu.int(mk.seg0 * mk.n_cols), s.partials });
+        try gpu.run(s.k.rank, e.s, .{ .x = 1 }, .{ .x = 256 }, .{ s.partials, gpu.int(n), s.local });
+        try e.gatherF32(s.local, s.ranks, @sizeOf(gpu.Stats) / 4);
+        var both: [2]gpu.Stats = undefined;
+        try e.d.check(e.d.api.cuMemcpyDtoHAsync_v2(&both, s.ranks, @sizeOf(@TypeOf(both)), e.s.handle), "tree Markov ranks");
+        try e.s.synchronize();
+        return gpu.merge(&both);
+    }
+};
+
 pub const Drafter = struct {
     ds: weights.DSpark,
     n: usize, // a stream's block rows: [token, noise x (n - 1)]

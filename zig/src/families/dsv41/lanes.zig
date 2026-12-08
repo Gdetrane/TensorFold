@@ -66,7 +66,7 @@ pub fn loopMaxDepth(m: *const Model) u8 {
 
 fn fillChunk(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize, p: LoopRunParams) !bool {
     const chunk = seq[0 .. start + n];
-    if (@hasDecl(Model, "fillChunkAtFloors")) return m.fillChunkAtFloors(chunk, start, n, replay, seq.len -| m.cfg.window, p);
+    if (@hasDecl(Model, "fillChunkAtFloors")) return m.fillChunkAtFloors(chunk, start, n, replay, seq.len -| @max(m.cfg.window, m.eng.draft_window), p);
     if (@hasDecl(Model, "fillChunkLoop")) return m.fillChunkLoop(chunk, start, n, replay, p);
     if (p.active()) return error.LoopEngineUnavailable;
     return m.fillChunk(chunk, start, n, replay);
@@ -1108,7 +1108,7 @@ pub const Lanes = struct {
             try self.wire.loopParams(self.gpa, l.loop_params);
             try self.flush();
         }
-        try self.m.fillBegin(f.slot, l.base);
+        try self.m.fillResume(f.slot, l.base);
         // TF_DS_KV_SHARD: the cut-in's fill bound its own twins' view; the paused pass's comes back as the planner holds
         // it now (given back meanwhile: plain, as Model.fillBegin left it), on the follower at the same frame
         if (f.part) |id| try self.kv.?.fillBegin(id, l.base);
@@ -2300,7 +2300,7 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
                 if (slot >= max_streams) return error.BadSlot;
                 if (!std.meta.eql(slot_params[slot], try r.loopParams())) return error.LoopParamsMismatch;
                 fill_base = @intCast(base); // the paused pass's extent, for the spill tier's bumps (not a new prompt: no bumpSlot)
-                if (m.fillBegin(slot, @intCast(base))) {
+                if (m.fillResume(slot, @intCast(base))) {
                     if (kvf) |k| try k.fillBegin(slot, @intCast(base)); // (its twins' view again, as rank 0 binds it at its resume)
                 } else |err| refused(err);
                 m.fill_seq = seqs[slot].items;

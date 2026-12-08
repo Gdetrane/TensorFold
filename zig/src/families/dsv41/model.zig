@@ -444,8 +444,9 @@ pub const Model = struct {
         const local_gate = loadEngramGate(a, io, d, o);
         m.engram_local = local_gate catch null;
         errdefer if (m.engram_local) |*k| k.module.unload();
+        const wide = draft.parseWindow(envOf("TF_DS_DRAFT_WINDOW"));
         const combined = IndexScore.promptAgreement(prompt_word, idx);
-        const ag = agree(m, o, want_mode, want_pool, want_window, loop_error, copy_bits, replay_config, combined, local_gate) catch |err| {
+        const ag = agree(m, o, want_mode, want_pool, want_window, loop_error, copy_bits, wide, replay_config, combined, local_gate) catch |err| {
             _ = try local_gate;
             _ = try idx;
             return err;
@@ -579,6 +580,7 @@ pub const Model = struct {
             m.eng.pf_lanes = &m.pf_lanes;
         }
         m.eng.round_rows = capacity;
+        m.eng.draft_window = try wide;
         m.eng.swa_extra = std.mem.alignForward(usize, @max(prompt.ring_extra, m.copy_config.rows), 16);
         if (m.rank == 0 and m.copy_config.rows != 0)
             std.log.info("dsv41: solo copy rows={d} match={d} ring slack={d}", .{ m.copy_config.rows, m.copy_config.match, m.eng.swa_extra });
@@ -685,6 +687,10 @@ pub const Model = struct {
         if (o.drafts) {
             m.dpool = try draft.Pool.init(&m.eng, &m.arena, m.streams);
             m.dr = try draft.Drafter.init(&m.eng, &m.arena, sp);
+            if (m.rank == 0 and m.eng.draft_window != 0) {
+                const p = &m.dpool.?;
+                std.log.info("dsv41: DSpark window={d} ring={d} bytes/rank={d}", .{ m.eng.draft_window, p.ring, p.stages * p.planeBytes() });
+            }
             if (o.graphs) {
                 m.pgraphs = draft.PassGraphs.init(gpa);
                 m.dr.?.graphs = &m.pgraphs.?;
@@ -787,7 +793,7 @@ pub const Model = struct {
     /// (KvShardMismatch, on both at once), a window given on both must match, and a rank without one takes rank 0's
     /// (the follower lane has no --context). Ranks on different prompt rows refuse too (PromptRowsMismatch): they would
     /// launch different kernels for one chunk and sum wrong partials.
-    fn agree(m: *Model, o: Options, want_mode: anyerror!shard.Mode, want_pool: anyerror!usize, want_window: anyerror!?usize, loop_error: ?anyerror, copy_bits: u64, replay_config: anyerror!LoopReplay, prompt_word: anyerror!u64, local_gate: anyerror!?engram.LocalGate) !Agreed {
+    fn agree(m: *Model, o: Options, want_mode: anyerror!shard.Mode, want_pool: anyerror!usize, want_window: anyerror!?usize, loop_error: ?anyerror, copy_bits: u64, draft_window: anyerror!usize, replay_config: anyerror!LoopReplay, prompt_word: anyerror!u64, local_gate: anyerror!?engram.LocalGate) !Agreed {
         const n: usize = 11;
         const bad_setting: u64 = 0xff;
         const identity: LoopIdentity = .{
@@ -799,7 +805,7 @@ pub const Model = struct {
             if (want_mode) |x| @backingInt(x) else |_| bad_setting,
             if (want_pool) |x| x else |_| 0,
             if (want_window) |x| x orelse 0 else |_| bad_setting,
-            o.round_rows | (copy_bits << 32),
+            o.round_rows | (copy_bits << 32) | (@as(u64, draft_window catch 0xffff) << 48),
             engram.LocalGate.agreement(engram.PrefillHalf.agreement(o.window_rows, engram_pf_opt), local_gate),
             prompt_word catch std.math.maxInt(u64),
             @backingInt(identity.state),
@@ -821,6 +827,7 @@ pub const Model = struct {
         const pool = try want_pool;
         const own_window = try want_window;
         if (loop_error) |err| return err;
+        const draft_width = try draft_window;
         _ = try replay_config;
         _ = try prompt_word;
         for (all[0..o.world]) |r| {
@@ -828,8 +835,10 @@ pub const Model = struct {
             try IndexScore.checkAgreement(mine[5], r[5]);
             if (r[5] != mine[5] and (r[5] | mine[5]) >> 63 != 0) return error.SparseMlaConfigMismatch;
             if (r[9] != mine[9] or r[10] != mine[10]) return error.LoopReplayMismatch;
-            if (r[3] >> 32 == 0xffff) return error.BadCopyConfig;
-            if (r[3] >> 32 != copy_bits) return error.CopyConfigMismatch;
+            if (r[3] >> 48 == 0xffff) return error.BadDraftWindow;
+            if (r[3] >> 48 != draft_width) return error.DraftWindowMismatch;
+            if ((r[3] >> 32) & 0xffff == 0xffff) return error.BadCopyConfig;
+            if ((r[3] >> 32) & 0xffff != copy_bits) return error.CopyConfigMismatch;
             if (r[0] == bad_setting or r[1] == 0 or r[2] == bad_setting) return error.KvShardMismatch;
             if (r[0] != all[0][0] or r[1] != all[0][1] or r[3] != all[0][3]) return error.KvShardMismatch;
             try engram.LocalGate.checkAgreement(mine[4], r[4]);
@@ -1617,6 +1626,12 @@ pub const Model = struct {
     }
 
     pub fn fillBegin(m: *Model, slot: usize, base: usize) !void {
+        try m.fillResume(slot, base);
+        if (m.dpool) |*p| p.available[slot] = .{};
+    }
+
+    /// Rebind the paused prompt without discarding its materialized DSpark taps.
+    pub fn fillResume(m: *Model, slot: usize, base: usize) !void {
         if (slot >= m.streams) return error.BadSlot;
         // a read-ahead an earlier pass left (cancelled between chunks) never feeds this one: a resume at that pass's
         // next chunk start would otherwise take its rows, hashed from the other prompt's ids
@@ -1798,15 +1813,20 @@ pub const Model = struct {
         if (recurrent and params.logitCd()) m.promptLogitCd(params, ref_selection, floor) catch |err| return m.readoutError(err);
         if (pt) |t| try t.mark(m.stream, .head);
         if (m.dr) |*dr| {
-            if (draftTapTail(ch.start, ch.n, absorb_floor, c.window)) |tail| {
+            if (draftTapTail(ch.start, ch.n, absorb_floor, @max(e.draft_window, c.window))) |tail| {
                 const row_bytes = c.hidden * 2;
-                for (c.dspark_taps.slice(), 0..) |li, j| {
-                    // Taps taken before the cut still use the original chunk origin.
-                    const off = if (li < c.layers / 2) tail.lo - start else tail.off;
-                    const src = prompt.tapRows(e, ch, j) + off * row_bytes;
-                    try e.ops.copyRows(e.s, src, row_bytes, dr.at + j * row_bytes, dr.taps_w * 2, row_bytes, tail.keep);
+                var at: usize = 0;
+                while (at < tail.keep) {
+                    const tile = @min(draft.prompt_absorb_rows, tail.keep - at);
+                    for (c.dspark_taps.slice(), 0..) |li, j| {
+                        // Taps taken before the cut still use the original chunk origin.
+                        const off = if (li < c.layers / 2) tail.lo - start else tail.off;
+                        const src = prompt.tapRows(e, ch, j) + (off + at) * row_bytes;
+                        try e.ops.copyRows(e.s, src, row_bytes, dr.at + j * row_bytes, dr.taps_w * 2, row_bytes, tile);
+                    }
+                    try dr.absorb(e, ch, &m.dpool.?, m.fill_slot, dr.at, tile, tail.lo + at);
+                    at += tile;
                 }
-                try dr.absorb(e, ch, &m.dpool.?, m.fill_slot, dr.at, tail.keep, tail.lo);
             }
         }
         // no synchronize: the next chunk's host steps (its first Engram layer's hashing, table reads and decode, ~0.14 s
@@ -2122,10 +2142,22 @@ pub const Model = struct {
         if (m.dr == null) return error.NoDrafter;
         const dr = &m.dr.?;
         const pool = &m.dpool.?;
-        for (q0, slots) |q, s| pool.absorbed[@intCast(s)] = @intCast(q);
         try dr.pass(&m.eng, &m.ch, pool, tokens, q0, slots, steps, null);
+        for (q0, slots) |q, s| pool.absorbed[@intCast(s)] = @intCast(q);
     }
 };
+
+test "pass rejects invalid ring coordinates before updating the committed cursor" {
+    var m: Model = undefined;
+    m.dr = @as(draft.Drafter, undefined);
+    m.dr.?.n = 5;
+    m.dpool = .{ .stages = 3, .slots = 4, .hd = 512, .ring = 272 };
+    m.dpool.?.absorbed[0] = 100;
+    try std.testing.expectError(error.BadSlot, m.pass(&.{1}, &.{42}, &.{-1}, 5));
+    try std.testing.expectError(error.BadSlot, m.pass(&.{1}, &.{42}, &.{16}, 5));
+    try std.testing.expectError(error.BadDraftPass, m.pass(&.{1}, &.{-1}, &.{0}, 5));
+    try std.testing.expectEqual(100, m.dpool.?.absorbed[0]);
+}
 
 const CaptureOptions = struct { limit: u64, base: bool };
 
@@ -2294,6 +2326,26 @@ fn draftTapTail(start: usize, rows: usize, absorb_floor: usize, window: usize) ?
     const lo = @max(start, absorb_floor, end -| window);
     if (lo >= end) return null;
     return .{ .lo = lo, .off = lo - start, .keep = end - lo };
+}
+
+test "wide drafter absorbs only available decoder rows across partial prompt tiles" {
+    const end = 4103;
+    for ([_]usize{ 128, 256, 512, 1024 }) |w| {
+        for ([_]usize{ 128, 512, 2048 }) |decoder_tail| {
+            const floor = end - decoder_tail;
+            const requested = end - w;
+            var next = @max(floor, requested);
+            for ([_]usize{ 0, 2048, 4096 }) |start| {
+                const chunk_end = @min(end, start + chunk_rows);
+                const compact = @min(chunk_end, @max(start, floor));
+                const tail = draftTapTail(compact, chunk_end - compact, requested, w) orelse continue;
+                try std.testing.expectEqual(next, tail.lo);
+                try std.testing.expectEqual(next, compact + tail.off);
+                next += tail.keep;
+            }
+            try std.testing.expectEqual(end, next);
+        }
+    }
 }
 
 test "DSpark prompt tap tail fits one window for every supported chunk size" {

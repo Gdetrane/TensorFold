@@ -566,7 +566,12 @@ pub const Model = struct {
         m.eng.mhc_defer = std.mem.eql(u8, envOf("TF_DS_MHC_DEFER") orelse "0", "1");
         m.eng.mhc_dec = if (m.mhc_dec) |*k| k else null;
         if (m.index_score) |k| m.eng.index_score = k.function;
-        if (m.sparse_mla) |k| m.eng.sparse_mla_pf = k.function;
+        if (m.sparse_mla) |k| {
+            m.eng.sparse_mla_pf = k.function;
+            m.eng.sparse_mla_pf_grid_y = k.grid_y;
+            m.eng.sparse_mla_pf_block_x = k.block_x;
+            m.eng.sparse_mla_pf_shared = k.shared;
+        }
         m.eng.mhc_pf = if (m.mhc_pf) |*k| k else null;
         if (dense_mode.lanes) {
             m.pf_lanes = m.pf;

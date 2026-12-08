@@ -89,6 +89,7 @@ pub const Kernels = struct {
     fused: ?FusedFuncs = null,
     fused_lanes: ?FusedFuncs = null,
     v3: ?struct { m64: cuda.Function, m128: cuda.Function } = null,
+    v4: ?struct { rot_in_fp8: cuda.Function, m64: cuda.Function, m128: cuda.Function } = null,
     direct: ?struct { narrow: FusedFuncs, wide: FusedFuncs } = null,
     unpack: [17][3]?cuda.Function = @splat(@splat(null)),
 
@@ -134,6 +135,14 @@ pub const Kernels = struct {
         const topk = std.mem.eql(u8, std.mem.span(std.c.getenv("TF_DS_PREFILL_TOPK") orelse "0"), "1");
         const selector = if (topk) try module.function("dsv41_prefill_topk512") else null;
         const v3 = std.mem.eql(u8, std.mem.span(std.c.getenv("TF_DS_PFDENSE_V3") orelse "0"), "1");
+        const v4 = std.mem.eql(u8, std.mem.span(std.c.getenv("TF_DS_PFDENSE_V4") orelse "0"), "1");
+        if (v4 and lanes) {
+            k.v4 = .{
+                .rot_in_fp8 = try module.function("dsv41_rot_in_fp8"),
+                .m64 = try module.function("dsv41_pfdense_v4_m64_k10"),
+                .m128 = try module.function("dsv41_pfdense_v4_m128_k10"),
+            };
+        }
         if (v3 and lanes) {
             k.v3 = .{
                 .m64 = try module.function("dsv41_pfdense_v3_m64_k10"),
@@ -216,13 +225,37 @@ fn dtypeBytes(t: DType) usize {
 /// largest call's, reused by every call on the stream, and the bf16 Hadamard (hadamard()).
 pub const Workspace = struct { xh: u64, w: u64, h: u64 };
 
+/// rot_in_fp8: xh_fp8 [M, K] u8 + aligned x_scales [M] f32 packed inside ws.xh.
+pub fn rotInFp8(k: *const Kernels, stream: cuda.Stream, x: u64, x_dtype: DType, ldx: usize, suh: u64, xh: u64, m: usize, kdim: usize) !void {
+    if (kdim % 128 != 0 or kdim > 8192 or x % 16 != 0 or (ldx * dtypeBytes(x_dtype)) % 16 != 0) return error.Unaligned;
+    var args: cuda.Args = .{};
+    args.add(x);
+    args.add(@as(c_int, @backingInt(x_dtype)));
+    args.add(@as(c_longlong, @intCast(ldx)));
+    args.add(suh);
+    args.add(xh);
+    args.add(@as(c_int, @intCast(m)));
+    args.add(@as(c_int, @intCast(kdim)));
+    try cuda.launch.launch(k.v4.?.rot_in_fp8, .{
+        .grid = .{ .x = @intCast(m) },
+        .block = .{ .x = 256 },
+        .shared = @intCast(kdim * 4),
+    }, stream, &args);
+}
+
 /// prefill.matmul without a bias (no DeepSeek-V4.1 linear has one): out [M, N] (row stride os elements) =
 /// x [M, K] (row stride ldx) @ W, the prompt path's arithmetic.
 pub fn matmul(k: *const Kernels, t: tri.Tri, ws: Workspace, l: weights.Linear, x: u64, x_dtype: DType, ldx: usize, out: u64, out_type: tri_markov.OutType, os: usize, m: usize) !void {
-    try rotIn(k, t.stream, x, x_dtype, ldx, l.suh, ws.xh, m, l.k);
     const table = if (l.lanes) &k.fused_lanes else &k.fused;
     if (table.*) |*funcs| {
         if (fusedIndex(l, ws.xh, out, out_type, os)) |j| {
+            const v4_tile: Tile = if (k.v4 != null and l.k <= 8192) Tile.selectV3(l, m) else .legacy;
+            const use_v4 = v4_tile != .legacy;
+            if (use_v4) {
+                try rotInFp8(k, t.stream, x, x_dtype, ldx, l.suh, ws.xh, m, l.k);
+            } else {
+                try rotIn(k, t.stream, x, x_dtype, ldx, l.suh, ws.xh, m, l.k);
+            }
             const strides = exl3_linear.strides(l);
             var args: cuda.Args = .{};
             args.add(DenseArgs{
@@ -238,13 +271,19 @@ pub fn matmul(k: *const Kernels, t: tri.Tri, ws: Workspace, l: weights.Linear, x
                 .n = @intCast(l.n),
                 .out_type = if (out_type == .bf16) 1 else 2,
             });
-            const tile: Tile = if (k.v3 != null)
+            const tile: Tile = if (use_v4)
+                v4_tile
+            else if (k.v3 != null)
                 Tile.selectV3(l, m)
             else if (l.lanes and k.direct != null)
                 Tile.select(l.k, l.n, m)
             else
                 .legacy;
-            const func = switch (tile) {
+            const func = if (use_v4) switch (tile) {
+                .v3_m64 => k.v4.?.m64,
+                .v3_m128 => k.v4.?.m128,
+                else => unreachable,
+            } else switch (tile) {
                 .legacy => funcs[j],
                 .v3_m64 => k.v3.?.m64,
                 .v3_m128 => k.v3.?.m128,
@@ -258,6 +297,7 @@ pub fn matmul(k: *const Kernels, t: tri.Tri, ws: Workspace, l: weights.Linear, x
             }, t.stream, &args);
         }
     }
+    try rotIn(k, t.stream, x, x_dtype, ldx, l.suh, ws.xh, m, l.k);
     try unpack(k, t.stream, l, ws.w);
     try tri_markov.matmul(t, ws.xh, ws.w, ws.h, l.svh, null, out, out_type, os, m, l.k, l.n);
 }

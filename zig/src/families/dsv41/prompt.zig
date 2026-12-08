@@ -281,6 +281,9 @@ pub const Engine = struct {
     comm: *const comm.Comm,
     pf: *const exl3_prefill.Kernels,
     sparse_mla_pf: ?cuda.Function = null,
+    sparse_mla_pf_grid_y: u32 = 2,
+    sparse_mla_pf_block_x: u32 = 256,
+    sparse_mla_pf_shared: u32 = 0,
     index_score: ?cuda.Function = null,
     pf_lanes: ?*const exl3_prefill.Kernels = null, // same rot_in; only the unpack table differs
     lin: *const exl3_linear.Kernels,
@@ -1414,6 +1417,9 @@ pub fn attentionImpl(comptime adapted: bool, e: *const Engine, ch: *Chunk, cs: *
         .window = c.window,
         .one_split = one_split,
         .native_prefill = e.sparse_mla_pf,
+        .native_prefill_grid_y = e.sparse_mla_pf_grid_y,
+        .native_prefill_block_x = e.sparse_mla_pf_block_x,
+        .native_prefill_shared = e.sparse_mla_pf_shared,
     };
     // TF_DS_KV_SHARD: the extent's compressed rows are on its owner only: the picked ones fetched to the other rank
     if (cs.own != null and n_idx > 0) try shardAttend(e, ch, cs, attn, n_comp_end) else try tri_attn.sparseAttn(e.t, attn);

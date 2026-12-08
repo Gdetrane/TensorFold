@@ -17,7 +17,7 @@ done
 for name in "${names[@]}"; do
     flags=()
     case "$name" in
-        pfdense|pfdense_v2|pfdense_v3|pfdense_topk|x3pf|prompt_moe) unit=$name ;;
+        pfdense|pfdense_v2|pfdense_v3|pfdense_v4|pfdense_topk|x3pf|prompt_moe) unit=$name ;;
         tfq3_join) unit=prompt_moe; flags=(--use_fast_math -DDSV41_TFQ3_JOIN_PROBE) ;;
         tfq3_shared)
             # Match the r30-10 R2 release image (also used by r30-11).

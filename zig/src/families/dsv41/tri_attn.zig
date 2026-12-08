@@ -35,15 +35,26 @@ pub const Comp = union(enum) { none, bf16: u64, fp4: struct { codes: u64, scales
 pub const Prefill = struct {
     module: cuda.Module,
     function: cuda.Function,
+    grid_y: u32 = 2,
+    block_x: u32 = 256,
+    shared: u32 = 0,
     agreement: u64,
 
     pub fn load(d: *const cuda.Driver, image: []const u8, gemm_rows: usize) !Prefill {
         var module = try cuda.Module.load(d, image);
         errdefer module.unload();
+        const h32 = if (std.c.getenv("TF_DS_SPARSE_MLA_H32")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+        const func = try module.function(if (h32) "dsv41_sparse_mla_pf_h32" else "dsv41_sparse_mla_pf");
+        const shared: u32 = if (h32) 65536 else 0;
+        if (shared > 48 * 1024) try func.allowDynamicShared(shared);
+        const base_agree = (std.hash.Wyhash.hash(gemm_rows, image) | (@as(u64, 1) << 63)) & ~@as(u64, 1);
         return .{
             .module = module,
-            .function = try module.function("dsv41_sparse_mla_pf"),
-            .agreement = (std.hash.Wyhash.hash(gemm_rows, image) | (@as(u64, 1) << 63)) & ~@as(u64, 1),
+            .function = func,
+            .grid_y = if (h32) 1 else 2,
+            .block_x = if (h32) 512 else 256,
+            .shared = shared,
+            .agreement = if (h32) (base_agree ^ 0x2) else base_agree,
         };
     }
 };
@@ -89,6 +100,9 @@ pub const Attn = struct {
     /// a small prompt chunk run as a large one (one split, out directly: the prompt chunks' variant)
     one_split: bool = false,
     native_prefill: ?cuda.Function = null,
+    native_prefill_grid_y: u32 = 2,
+    native_prefill_block_x: u32 = 256,
+    native_prefill_shared: u32 = 0,
 };
 
 /// sparse_attn: q -> out (o [R, H, HD]); window keys from wsrc, compressed keys comp[idx[r, j]].
@@ -127,7 +141,7 @@ pub fn sparseAttn(t: Tri, a: Attn) !void {
             var args: cuda.Args = .{};
             for ([_]u64{ a.q, a.wsrc, a.wlo, codes, csc, a.idx, a.pos, a.sink, a.out }) |ptr| args.add(ptr);
             args.add(@as(i32, if (a.ring) @intCast(ring_size) else 0));
-            return cuda.launch.launch(f, .{ .grid = .{ .x = u(a.rows), .y = 2 }, .block = .{ .x = 256 }, .pdl = t.pdl }, t.stream, &args);
+            return cuda.launch.launch(f, .{ .grid = .{ .x = u(a.rows), .y = a.native_prefill_grid_y }, .block = .{ .x = a.native_prefill_block_x }, .shared = a.native_prefill_shared, .pdl = t.pdl }, t.stream, &args);
         }
     }
     // switch "attn_pf" (on in the served build): a split's window keys into L2 before its PDL wait

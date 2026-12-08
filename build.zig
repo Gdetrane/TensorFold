@@ -127,6 +127,12 @@ pub fn build(b: *std.Build) void {
     const ids_files = b.addWriteFiles();
     _ = ids_files.addCopyFile(b.path("zig/src/families/nemotron/draft_ids.txt"), "draft_ids.txt");
     const draft_ids = b.createModule(.{ .root_source_file = ids_files.add("draft_ids.zig", "pub const text = @embedFile(\"draft_ids.txt\");\n") });
+    // Optional family image, installed beside the other kit fatbins.
+    const tree_nvcc = b.option([]const u8, "tree-nvcc", "CUDA compiler for the DSpark tree kit image") orelse "nvcc";
+    const tree_compile = b.addSystemCommand(&.{ tree_nvcc, "-O3", "-arch=sm_121", "--fatbin", "-o" });
+    const tree_image = tree_compile.addOutputFileArg("dsv41_tree_attn.fatbin");
+    tree_compile.addFileArg(b.path("zig/kernels/cuda/dsv41_tree_attn.cu"));
+    b.step("dsv41-tree-fatbin", "Build the optional DSpark tree image").dependOn(&b.addInstallFile(tree_image, "fatbin/dsv41_tree_attn.fatbin").step);
     const test_step = b.step("test", "Host-side unit tests (no GPU work)");
     switch (target.result.os.tag) {
         .macos => metalTargets(b, target, optimize, draft_ids, build_options, test_step),

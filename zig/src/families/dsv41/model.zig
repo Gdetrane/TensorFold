@@ -41,6 +41,8 @@ const rdma = @import("rdma.zig");
 const rdma_env = @import("rdma_env.zig");
 const pool_mod = @import("pool.zig");
 const shard = @import("shard.zig");
+const tree = @import("tree_spec.zig");
+const tree_gpu = @import("tree_gpu.zig");
 const shard_ops = @import("shard_ops.zig");
 const prompt_rows = @import("prompt_rows.zig");
 const tfq3 = @import("tfq3.zig");
@@ -123,6 +125,10 @@ pub const Options = struct {
 };
 
 pub const Model = struct {
+    tree_config: ?tree.Config = null,
+    tree_storage: ?tree_gpu.Storage = null,
+    proposal: ?tree.Tree = null,
+    retained_base: ?struct { slot: i64, q0: i64, token: i64 } = null,
     loop_replay: LoopReplay = .{},
     copy_config: @import("lanes").copy_index.Config = .{},
     batch_rows: usize = round.default_rows,
@@ -446,12 +452,32 @@ pub const Model = struct {
         errdefer if (m.engram_local) |*k| k.module.unload();
         const wide = draft.parseWindow(envOf("TF_DS_DRAFT_WINDOW"));
         const combined = IndexScore.promptAgreement(prompt_word, idx);
-        const ag = agree(m, o, want_mode, want_pool, want_window, loop_error, copy_bits, wide, replay_config, combined, local_gate) catch |err| {
+        const parsed_tree = readTreeConfig();
+        const loaded_tree: anyerror!?tree_gpu.Kernels = blk: {
+            const cfg = parsed_tree catch |err| break :blk err;
+            if (cfg == null) break :blk null;
+            if (o.world != 2 or !o.drafts) break :blk error.BadTreeLayout;
+            if ((want_mode catch |err| break :blk err) != .off) break :blk null;
+            const image = if (envOf("TF_DS_TREE_FATBIN")) |p|
+                std.Io.Dir.cwd().readFileAllocOptions(io, p, a, .limited(1 << 26), .@"16", null) catch |err| break :blk err
+            else
+                readKit(a, io, o.kit_dir, "dsv41_tree_attn.fatbin") catch |err| break :blk err;
+            break :blk tree_gpu.Kernels.load(d, image) catch |err| break :blk err;
+        };
+        var tree_kernels = loaded_tree catch null;
+        errdefer if (tree_kernels) |*k| k.module.unload();
+        const tree_config: anyerror!?tree.Config = if (loaded_tree) |_| parsed_tree else |err| err;
+        m.tree_config = tree_config catch null;
+        m.tree_storage = null;
+        m.proposal = null;
+        m.retained_base = null;
+        const ag = agree(m, o, want_mode, want_pool, want_window, loop_error, copy_bits, wide, replay_config, combined, local_gate, tree_config) catch |err| {
             _ = try local_gate;
             _ = try idx;
             return err;
         };
         const mode = ag.mode;
+        if (mode != .off) m.tree_config = null; // owner-sharded compressed planes use the linear lane
         const pool = ag.pool;
         const window = ag.window;
         m.pool_cap = pool;
@@ -680,6 +706,9 @@ pub const Model = struct {
         errdefer if (m.eng.recurrent != null) m.loop_state.scratch.deinit();
         m.rd = try round.Round.init(&m.eng, &m.arena, a, m.request_cap);
         if (m.kvs != null) try m.rd.useShard(&m.eng, &m.arena, a);
+        if (m.tree_config) |cfg| {
+            m.tree_storage = try tree_gpu.Storage.init(&m.eng, &m.arena, tree_kernels.?, &m.caches, m.rings, m.rd.taps, m.request_cap, cfg.max_draft);
+        }
         m.amax = try m.arena.take(round.max_rows * 4);
         if (o.graphs) m.graphs = round.Graphs.init(gpa, o.graph_cap);
         if (o.side) try m.rd.useSide(&m.eng);
@@ -763,6 +792,12 @@ pub const Model = struct {
     }
 
     /// The environment variable `name` (null when unset).
+    fn readTreeConfig() !?tree.Config {
+        const master = envOf("TF_DS_TREE_SPEC") orelse return null;
+        if (std.mem.eql(u8, master, "0")) return null;
+        return tree.Config.parse(master, envOf("TF_DS_TREE_TAU"), envOf("TF_DS_TREE_MAX_DRAFT"), envOf("TF_DS_TREE_MAX_BRANCH"));
+    }
+
     fn envOf(name: [:0]const u8) ?[]const u8 {
         return std.mem.span(std.c.getenv(name) orelse return null);
     }
@@ -793,7 +828,7 @@ pub const Model = struct {
     /// (KvShardMismatch, on both at once), a window given on both must match, and a rank without one takes rank 0's
     /// (the follower lane has no --context). Ranks on different prompt rows refuse too (PromptRowsMismatch): they would
     /// launch different kernels for one chunk and sum wrong partials.
-    fn agree(m: *Model, o: Options, want_mode: anyerror!shard.Mode, want_pool: anyerror!usize, want_window: anyerror!?usize, loop_error: ?anyerror, copy_bits: u64, draft_window: anyerror!usize, replay_config: anyerror!LoopReplay, prompt_word: anyerror!u64, local_gate: anyerror!?engram.LocalGate) !Agreed {
+    fn agree(m: *Model, o: Options, want_mode: anyerror!shard.Mode, want_pool: anyerror!usize, want_window: anyerror!?usize, loop_error: ?anyerror, copy_bits: u64, draft_window: anyerror!usize, replay_config: anyerror!LoopReplay, prompt_word: anyerror!u64, local_gate: anyerror!?engram.LocalGate, tree_config: anyerror!?tree.Config) !Agreed {
         const n: usize = 11;
         const bad_setting: u64 = 0xff;
         const identity: LoopIdentity = .{
@@ -811,7 +846,7 @@ pub const Model = struct {
             @backingInt(identity.state),
             identity.digest,
             m.tq_digest, // arm T: the TFQ3 layers, their files' shared headers and the codebook (0: off)
-            if (replay_config) |r| @intFromBool(r.cut) else |_| 2,
+            (if (replay_config) |r| @as(u64, @intFromBool(r.cut)) else |_| @as(u64, 2)) | tree.Config.agreement(tree_config),
             m.loop_replay.window,
         };
         var dev = try cuda.DeviceBuffer.alloc(m.ctx.d, (1 + o.world) * n * 8);
@@ -828,12 +863,14 @@ pub const Model = struct {
         const own_window = try want_window;
         if (loop_error) |err| return err;
         const draft_width = try draft_window;
+        _ = try tree_config;
         _ = try replay_config;
         _ = try prompt_word;
         for (all[0..o.world]) |r| {
             if (r[5] == std.math.maxInt(u64)) return error.SparseMlaLoadFailed;
             try IndexScore.checkAgreement(mine[5], r[5]);
             if (r[5] != mine[5] and (r[5] | mine[5]) >> 63 != 0) return error.SparseMlaConfigMismatch;
+            try tree.Config.check(mine[9], r[9]);
             if (r[9] != mine[9] or r[10] != mine[10]) return error.LoopReplayMismatch;
             if (r[3] >> 48 == 0xffff) return error.BadDraftWindow;
             if (r[3] >> 48 != draft_width) return error.DraftWindowMismatch;
@@ -978,6 +1015,7 @@ pub const Model = struct {
         if (m.capture) |c| c.file.close(m.io);
         m.joinAhead();
         m.stream.synchronize() catch {};
+        if (m.tree_storage) |*st| st.k.module.unload();
         if (m.img_buf) |*b| b.free();
         m.spans.deinit(m.gpa);
         if (m.graphs) |*g| g.deinit();
@@ -1941,11 +1979,12 @@ pub const Model = struct {
     pub fn verifyLoop(m: *Model, rows: round.Rows, absorb: []const bool, params: LoopRunParams) !void {
         const p = try m.checkLoop(params);
         if (rows.copy_exact and (rows.windows == null or rows.windows.?.len != 1 or rows.ids.len > m.copy_config.rows)) return error.BadCopyWindow;
-        if (rows.copy_exact) {
+        const exact_rows = rows.copy_exact or rows.tree != null;
+        if (exact_rows) {
             m.eng.copy_exact = true;
             if (m.eng.recurrent != null) m.loop_state.scratch.copy_exact = true;
         }
-        defer if (rows.copy_exact) {
+        defer if (exact_rows) {
             m.eng.copy_exact = false;
             if (m.eng.recurrent != null) m.loop_state.scratch.copy_exact = false;
         };
@@ -1999,7 +2038,7 @@ pub const Model = struct {
             }
         }
         const t1 = m.now();
-        if (m.dr) |*dr| {
+        if (rows.tree == null) if (m.dr) |*dr| {
             const wins = rows.windows orelse return error.BadRound;
             var items: [max_streams]draft.Item = undefined;
             var n: usize = 0;
@@ -2009,7 +2048,7 @@ pub const Model = struct {
                 n += 1;
             }
             if (n > 0) try dr.absorbMany(e, &m.ch, &m.dpool.?, items[0..n]);
-        }
+        };
         try m.stream.synchronize();
         if (m.prof) m.t_absorb = m.now() - t1;
     }
@@ -2138,12 +2177,22 @@ pub const Model = struct {
 
     /// The drafter's batched pass for N streams: each one's pending token at position q0 in its slot (its rings hold
     /// its positions below q0), `steps` drafts each (the drafter's drafts and confidences on the host).
+    pub fn buildTree(m: *Model, token: i64, q0: i64, slot: i64) !void {
+        const source = m.retained_base orelse return error.BadTreeFrame;
+        if (source.q0 != q0 or source.token != token or source.slot != slot) return error.BadTreeFrame;
+        const dr = &m.dr.?;
+        var provider = draft.TreeProvider{ .e = &m.eng, .dr = dr, .st = &m.tree_storage.? };
+        m.proposal = try tree.build(&provider, m.tree_config.?, @intCast(token), @intCast(q0), dr.n, m.cfg.window, m.cfg.window + m.eng.swa_extra);
+        m.retained_base = null;
+    }
+
     pub fn pass(m: *Model, tokens: []const i64, q0: []const i64, slots: []const i64, steps: usize) !void {
         if (m.dr == null) return error.NoDrafter;
         const dr = &m.dr.?;
         const pool = &m.dpool.?;
         try dr.pass(&m.eng, &m.ch, pool, tokens, q0, slots, steps, null);
         for (q0, slots) |q, s| pool.absorbed[@intCast(s)] = @intCast(q);
+        if (m.tree_config != null) m.retained_base = if (tokens.len == 1) .{ .slot = slots[0], .q0 = q0[0], .token = tokens[0] } else null;
     }
 };
 

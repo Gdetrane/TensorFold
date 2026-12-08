@@ -1,0 +1,252 @@
+//! Adaptive best-first expansion of DSpark's conditional Markov rows.
+const std = @import("std");
+
+pub const max_rows = 16;
+pub const max_depth = 5;
+// Full commit bound: mandatory pending root plus up to max_depth (5) drafted tokens
+// matching lanes.window_rows (6), Path.rows ([6]u8), and CUDA Commit.path ([6]i32).
+pub const max_commit = 1 + max_depth;
+pub const Top = extern struct { ids: [4]u32, probabilities: [4]f32 };
+
+pub const Config = struct {
+    tau: f32 = 0.15,
+    max_draft: u8 = 8,
+    max_branch: u8 = 3,
+
+    pub fn parse(master: ?[]const u8, tau: ?[]const u8, budget: ?[]const u8, branch: ?[]const u8) !?Config {
+        const flag = master orelse return null;
+        if (std.mem.eql(u8, flag, "0")) return null;
+        if (!std.mem.eql(u8, flag, "1")) return error.BadTreeConfig;
+        const c: Config = .{
+            .tau = if (tau) |v| std.fmt.parseFloat(f32, v) catch return error.BadTreeConfig else 0.15,
+            .max_draft = if (budget) |v| std.fmt.parseInt(u8, v, 10) catch return error.BadTreeConfig else 8,
+            .max_branch = if (branch) |v| std.fmt.parseInt(u8, v, 10) catch return error.BadTreeConfig else 3,
+        };
+        if (!(c.tau > 0 and c.tau < 1) or c.max_draft < 1 or c.max_draft >= max_rows or
+            c.max_branch < 1 or c.max_branch > 4) return error.BadTreeConfig;
+        return c;
+    }
+
+    /// The low two bits of startup word 9 belong to loop replay, including its error sentinel.
+    /// Keep the full fp32 threshold, so adjacent representable settings disagree.
+    pub fn agreement(setting: anyerror!?Config) u64 {
+        const c = (setting catch return @as(u64, 1) << 63) orelse return 0;
+        return @as(u64, @as(u32, @bitCast(c.tau))) << 16 | @as(u64, c.max_draft) << 8 |
+            @as(u64, c.max_branch) << 4 | 4;
+    }
+
+    pub fn check(local: u64, remote: u64) !void {
+        if ((local | remote) >> 63 != 0) return error.BadTreeConfig;
+        if (local >> 2 != remote >> 2) return error.TreeConfigMismatch;
+    }
+};
+
+pub fn eligible(config: ?Config, active_streams: usize, draft_streams: usize, linear_suffix: bool) bool {
+    return config != null and active_streams == 1 and draft_streams == 1 and !linear_suffix;
+}
+
+const Candidate = struct { score: f64, parent: u8, token: u32, prob: f32, rank: u8 };
+
+pub const Tree = struct {
+    len: usize = 0,
+    tokens: [max_rows]u32 = undefined,
+    parents: [max_rows]i8 = undefined,
+    depths: [max_rows]u8 = undefined,
+    pos: [max_rows]usize = undefined,
+    wslot: [max_rows]usize = undefined,
+    mask: [max_rows]u16 = undefined,
+    p_draft: [max_rows]f32 = undefined,
+    ranks: [max_rows]u8 = undefined,
+
+    /// Copy the most recent tokens ending at row r in forward order for the Engram hasher.
+    /// At the start of a prompt the shorter slice preserves the hasher's padding rule.
+    pub fn suffix(t: *const Tree, prefix: []const i32, r: usize, buf: []i32) []const i32 {
+        var i = buf.len;
+        var node: i8 = @intCast(r);
+        while (i != 0 and node >= 0) {
+            i -= 1;
+            const j: usize = @intCast(node);
+            buf[i] = @intCast(t.tokens[j]);
+            node = t.parents[j];
+        }
+        const take = @min(i, prefix.len);
+        @memcpy(buf[i - take .. i], prefix[prefix.len - take ..]);
+        return buf[i - take ..];
+    }
+
+    pub fn child(t: *const Tree, parent: usize, token: u32) ?u8 {
+        for (parent + 1..t.len) |r| if (t.parents[r] == parent and t.tokens[r] == token) return @intCast(r);
+        return null;
+    }
+
+    /// A deterministic top-k proposal has point mass at each candidate tried. On rejection
+    /// its mass is removed from the target and the remainder is renormalized. One categorical
+    /// target draw followed by membership has this same joint law for the hit and the bonus.
+    /// The caller can therefore use the unmodified stock keyed sampler (including truncation).
+    pub fn walk(t: *const Tree, picks: []const u32, limit: usize) Path {
+        std.debug.assert(picks.len == t.len and limit > 0);
+        var path: Path = .{};
+        var r: u8 = 0;
+        while (true) {
+            path.rows[path.len] = r;
+            path.len += 1;
+            path.bonus = picks[r];
+            if (path.len == limit) break;
+            r = t.child(r, picks[r]) orelse break;
+            path.branch_hits += @intFromBool(t.ranks[r] != 0);
+        }
+        return path;
+    }
+};
+
+pub const Path = struct { rows: [1 + max_depth]u8 = undefined, len: usize = 0, bonus: u32 = 0, branch_hits: usize = 0 };
+
+/// provider.expand(depth, previous_token) returns full-vocabulary softmax probabilities,
+/// descending by logit. Ties in the frontier retain insertion order as in the offline replay.
+pub fn build(provider: anytype, config: Config, pending: u32, q0: usize, block: usize, window: usize, ring_rows: usize) !Tree {
+    if (block == 0 or block > max_depth or config.max_draft == 0 or config.max_draft >= max_rows or
+        config.max_branch == 0 or config.max_branch > 4 or !(config.tau > 0 and config.tau < 1)) return error.BadTreeConfig;
+    if (ring_rows < window or ring_rows - window < 1 + @as(usize, config.max_draft)) return error.TreeRingSlack;
+    if (q0 > std.math.maxInt(usize) - max_rows) return error.BadTreePosition;
+    var t: Tree = .{};
+    t.len = 1;
+    t.tokens[0] = pending;
+    t.parents[0] = -1;
+    t.depths[0] = 0;
+    t.pos[0] = q0;
+    t.wslot[0] = q0 % ring_rows;
+    t.mask[0] = 1;
+    t.p_draft[0] = 1;
+    t.ranks[0] = 0;
+    var queue: [4 * max_rows]Candidate = undefined;
+    var count: usize = 0;
+    var parent: usize = 0;
+    var score: f64 = 1;
+    while (t.len <= config.max_draft) {
+        const depth = t.depths[parent];
+        if (depth < block) {
+            const top = try provider.expand(depth, t.tokens[parent]);
+            const children: usize = if (parent == 0) 4 else config.max_branch;
+            for (top.ids[0..children], top.probabilities[0..children], 0..) |token, p, j| {
+                if (!(p >= 0 and p <= 1)) return error.BadMarkovProbability;
+                queue[count] = .{ .score = score * p, .parent = @intCast(parent), .token = token, .prob = p, .rank = @intCast(j) };
+                count += 1;
+            }
+        }
+        if (count == 0) break;
+        var best: usize = 0;
+        for (1..count) |j| if (queue[j].score > queue[best].score) {
+            best = j;
+        };
+        const v = queue[best];
+        if (t.len > 1 and v.score < config.tau) break;
+        count -= 1;
+        std.mem.copyForwards(Candidate, queue[best..count], queue[best + 1 ..][0 .. count - best]);
+        const r = t.len;
+        t.len += 1;
+        t.tokens[r] = v.token;
+        t.parents[r] = @intCast(v.parent);
+        t.depths[r] = t.depths[v.parent] + 1;
+        t.pos[r] = q0 + t.depths[r];
+        t.wslot[r] = (q0 + r) % ring_rows;
+        t.mask[r] = t.mask[v.parent] | (@as(u16, 1) << @intCast(r));
+        t.p_draft[r] = v.prob;
+        t.ranks[r] = v.rank;
+        parent = r;
+        score = v.score;
+    }
+    return t;
+}
+
+test "disabled tree preserves agreement bytes and ignores dormant settings" {
+    for ([_]?[]const u8{ null, "0" }) |flag| {
+        const disabled = try Config.parse(flag, "nan", "16", "5");
+        try std.testing.expectEqual(@as(?Config, null), disabled);
+        for (0..3) |word| try std.testing.expectEqual(word, word | Config.agreement(disabled));
+    }
+    for ([_][]const u8{ "0", "nan", "inf", "1", "-0.1" }) |tau| try std.testing.expectError(error.BadTreeConfig, Config.parse("1", tau, null, null));
+    const a = Config.agreement(try Config.parse("1", null, null, null));
+    for ([_]u64{ 0, a ^ (1 << 16), a ^ (1 << 4), a ^ (1 << 8) }) |b| try std.testing.expectError(error.TreeConfigMismatch, Config.check(a, b));
+    try std.testing.expectError(error.BadTreeConfig, Config.check(a, Config.agreement(error.BadTreeConfig)));
+    try std.testing.expect(eligible(.{}, 1, 1, false));
+    try std.testing.expect(!eligible(.{}, 2, 1, false) and !eligible(.{}, 1, 0, false) and !eligible(.{}, 1, 1, true));
+}
+
+const Example = struct {
+    pub fn expand(_: @This(), depth: u8, prev: u32) !Top {
+        const first = 4 * prev + 1;
+        return .{ .ids = .{ first, first + 1, first + 2, first + 3 }, .probabilities = if (depth == 0) .{ 0.45, 0.35, 0.15, 0.05 } else .{ 0.85, 0.08, 0.05, 0.02 } };
+    }
+};
+
+test "wrapped tree slots, ancestry, ngrams and keyed target walk" {
+    const t = try build(Example{}, .{}, 0, 142, 5, 128, 144);
+    try std.testing.expectError(error.TreeRingSlack, build(Example{}, .{}, 0, 142, 5, 128, 136));
+    var picks: [max_rows]u32 = @splat(90000);
+    picks[0] = 2;
+    const second = t.child(0, 2).?;
+    picks[second] = 9;
+    const grand = t.child(second, 9).?;
+    const path = t.walk(picks[0..t.len], 5);
+    try std.testing.expectEqualSlices(u8, &.{ 0, second, grand }, path.rows[0..path.len]);
+    try std.testing.expectEqual(@as(usize, 1), path.branch_hits);
+    try std.testing.expectEqual(@as(u32, 90000), path.bonus);
+    var buf: [3]i32 = undefined;
+    try std.testing.expectEqualSlices(i32, &.{ -1, 0, 2 }, t.suffix(&.{ 17, -1 }, second, &buf));
+    try std.testing.expectEqualSlices(i32, &.{ 0, 2, 9 }, t.suffix(&.{}, grand, &buf));
+    for (0..t.len) |r| {
+        try std.testing.expectEqual(142 + @as(usize, t.depths[r]), t.pos[r]);
+        try std.testing.expectEqual((142 + r) % 144, t.wslot[r]);
+        try std.testing.expect(t.wslot[r] < 7 or t.wslot[r] >= 142);
+        try std.testing.expectEqual(t.depths[r] + 1, @popCount(t.mask[r]));
+    }
+}
+
+test "forced primary below threshold, stable frontier ties, full width and finite depth" {
+    const Uniform = struct {
+        pub fn expand(_: @This(), _: u8, tok: u32) !Top {
+            return .{ .ids = .{ tok * 4 + 1, tok * 4 + 2, tok * 4 + 3, tok * 4 + 4 }, .probabilities = @splat(0.25) };
+        }
+    };
+    const cold = try build(Uniform{}, .{ .tau = 0.5 }, 0, 0, 5, 128, 144);
+    try std.testing.expectEqual(@as(usize, 2), cold.len);
+    try std.testing.expectEqual(@as(u32, 1), cold.tokens[1]);
+    const full = try build(Uniform{}, .{ .tau = 0.001, .max_draft = 15, .max_branch = 4 }, 0, 0, 5, 128, 144);
+    try std.testing.expectEqual(@as(usize, 16), full.len);
+    for (0..16) |r| try std.testing.expectEqual(r, full.tokens[r]);
+    try std.testing.expectEqual(@as(u16, 0x8009), full.mask[15]);
+    const edge = try build(Uniform{}, .{ .tau = 0.25 }, 0, 0, 1, 128, 144);
+    try std.testing.expectEqual(@as(usize, 5), edge.len);
+}
+
+test "greedy and stochastic walks reproduce serial keyed targets including residual bonuses" {
+    const sampling = @import("sampling.zig");
+    const Source = struct {
+        pub fn expand(_: @This(), _: u8, _: u32) !Top {
+            return .{ .ids = .{ 1, 2, 0, 3 }, .probabilities = .{ 0.50, 0.28, 0.14, 0.07 } };
+        }
+    };
+    const t = try build(Source{}, .{ .tau = 0.08, .max_draft = 11 }, 3, 137, 5, 128, 144);
+    const logits = [4][4]f32{ .{ 1, 0, 2, 0 }, .{ 0, 0, 0, 2 }, .{ 2, 0, 1, 0 }, .{ 0, 1, 2, 0 } };
+    var counts: [4]usize = @splat(0);
+    const trials = 12000;
+    for (0..trials + 1) |seed| {
+        const sm: sampling.Sampling = .{ .seed = seed, .temperature = if (seed == trials) 0 else 0.7, .top_k = 4, .top_p = 1 };
+        var draws: [max_rows]u32 = undefined;
+        for (0..t.len) |r| draws[r] = @intCast(try sampling.sampleRow(&logits[t.tokens[r]], t.pos[r] + 1, sm));
+        const path = t.walk(draws[0..t.len], 5);
+        var prev: u32 = t.tokens[0];
+        for (path.rows[0..path.len], 0..) |r, i| {
+            const serial: u32 = @intCast(try sampling.sampleRow(&logits[prev], 138 + i, sm));
+            try std.testing.expectEqual(serial, if (i + 1 == path.len) path.bonus else t.tokens[path.rows[i + 1]]);
+            try std.testing.expectEqual(prev, t.tokens[r]);
+            prev = serial;
+            if (i == 0 and seed < trials) counts[serial] += 1;
+        }
+    }
+    var mass: f64 = 0;
+    for (logits[3]) |v| mass += @exp(@as(f64, v) / 0.7);
+    var tv: f64 = 0;
+    for (counts, logits[3]) |n, v| tv += @abs(@as(f64, @floatFromInt(n)) / trials - @exp(@as(f64, v) / 0.7) / mass);
+    try std.testing.expect(tv / 2 < 0.015);
+}

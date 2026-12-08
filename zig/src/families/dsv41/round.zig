@@ -73,7 +73,11 @@ pub const Probe = struct {
 /// A round's rows: token ids at positions pos. One stream's (consecutive positions) in pool slot 0 with its extent [base,
 /// end) of positions; or a concurrent round's (MultiDecoder: several streams' windows, each window's rows contiguous):
 /// each row's pool slot and its stream's extent, and each window's first row with its stream's ids through the window.
+const tree_gpu = @import("tree_gpu.zig");
+pub const TreeRows = struct { t: *const @import("tree_spec.zig").Tree, storage: *const tree_gpu.Storage };
+
 pub const Rows = struct {
+    tree: ?TreeRows = null,
     copy_exact: bool = false,
     ids: []const i64,
     pos: []const i64,
@@ -115,6 +119,8 @@ const glue_n = @as(usize, @backingInt(Glue.gi)) + 2; // gi (the last) takes two
 
 /// A round's buffers for up to max_rows rows (Python allocates them a round; their contents never carry over).
 pub const Round = struct {
+    tree_storage: ?*const tree_gpu.Storage = null,
+    tree_read_row: ?usize = null, // Alternate Coda reads this node against its final-state ancestors.
     ref_selection: prompt.Shared = .{},
     r: usize = 0,
     bucket: usize = 0,
@@ -270,6 +276,8 @@ pub const Round = struct {
         const nb_max = bucketFor(pool_cap, pool_cap);
         var rd: Round = undefined;
         rd.r = 0;
+        rd.tree_storage = null;
+        rd.tree_read_row = null;
         rd.ref_selection = .{};
         // the profile's clocks off until Model.useClock (rd starts undefined: a field default does not apply)
         rd.launches = @splat(0);
@@ -729,6 +737,12 @@ fn setGlue(e: *const Engine, rd: *Round, rows: Rows) !void {
         const gi0 = @as(usize, @backingInt(Glue.gi)) * max_rows;
         hg[gi0 + 2 * i] = slot * raw + @mod(groups * 2, raw);
         hg[gi0 + 2 * i + 1] = slot * raw + @mod(groups * 2 + 1, raw);
+        if (rows.tree) |tr| {
+            at(&hg, .wslot, i).* = @intCast(tr.t.wslot[i]);
+            at(&hg, .wbase, i).* = @intCast(i * e.c.window);
+            at(&hg, .ctarget1, i).* = @intCast(i);
+            at(&hg, .ctarget2, i).* = @intCast(i);
+        }
     }
     try prompt.upload(e, rd.glue, &hg, hg.len * 8);
     // RoundDecoder.set: [ids, pos, slots, base, end] in one [5, R] copy
@@ -824,7 +838,7 @@ fn ropeOf(e: *const Engine, lay: weights.Layer) prompt.Rope {
 
 /// _attention2 with _kv_idx (kv_done: q_kv_norm wrote the window KV), the served switches, xh none (hc_rot off): the
 /// layer's attention partial pa [R, D] fp32 from its mixed rows x.
-fn attention(comptime adapted: bool, e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ring: u64, sh: *prompt.Shared, li: usize) !void {
+fn attention(comptime adapted: bool, e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ring: u64, sh: *prompt.Shared, li: usize, pass: usize) !void {
     const lay = e.w.layers[li];
     const c = e.c;
     const t = e.t;
@@ -837,6 +851,10 @@ fn attention(comptime adapted: bool, e: *const Engine, rd: *Round, ch: *const Ch
 
     const ring_rows = c.window + e.swa_extra;
     const pos = rd.pos;
+    const st = rd.tree_storage;
+    const tree_write = if (rd.tree_read_row == null) st else null;
+    const writes = if (tree_write) |s| &s.cs else cs;
+    const write_ring = if (tree_write) |s| (if (pass == 0) s.rings[li] else s.extra[li]) else ring;
     // attn_in: wq_a, wkv and (a kv source of a compressed layer) the compressor's, one group
     const has_comp = ratio != 0 and lay.comp_wkv != null;
     const ck_dt: exl3_linear.DType = if (ratio == 1) .bf16 else .f32;
@@ -905,7 +923,7 @@ fn attention(comptime adapted: bool, e: *const Engine, rd: *Round, ch: *const Ch
             ne += 1;
             n += 1;
         }
-        try tri_norm.qKvNorm(t, rd.qa, lay.wq_a.n, lay.q_norm, c.eps, rot[0..ne], rd.ykv, lay.kv_norm, rope.cos, rope.sin, pos, ring, ring_rows, rd.g(.wslot), true, rd_dim, rd.qr, rd.kout, R, lay.wq_a.n, hd);
+        try tri_norm.qKvNorm(t, rd.qa, lay.wq_a.n, lay.q_norm, c.eps, rot[0..ne], rd.ykv, lay.kv_norm, rope.cos, rope.sin, pos, write_ring, ring_rows, rd.g(.wslot), true, rd_dim, rd.qr, rd.kout, R, lay.wq_a.n, hd);
         try prompt.groupedRotated(e, ch, R, calls[0..n]);
     }
     if (adapted) try prompt.loopQ(e, li, R, rd.qr, rd.q, pos, rope);
@@ -939,11 +957,17 @@ fn attention(comptime adapted: bool, e: *const Engine, rd: *Round, ch: *const Ch
             } else if (ratio == 2) {
                 // rk[rslot] = kv, rs[rslot] = score; the group's two rows back (rk[gi], rs[gi]); the pair's softmax-
                 // weighted sum to bf16 (torch's ops: exact.compress2's bytes), then the RMSNorm (Triton's)
-                try e.ops.scatterRows(e.s, rd.ckv, hd * 4, rd.g(.rslot), cs.raw_kv[li], hd * 4, hd * 4, R);
-                try e.ops.scatterRows(e.s, rd.cgate, hd * 4, rd.g(.rslot), cs.raw_score[li], hd * 4, hd * 4, R);
-                try e.d.check(e.d.api.cuMemsetD8Async(ch.invalid, 0, 4, e.s.handle), "cuMemsetD8Async");
-                try e.ops.gatherRows(e.s, cs.raw_kv[li], cs.slots * raw_rows, rd.g(.gi), rd.kvg, hd * 4, 2 * R, ch.invalid);
-                try e.ops.gatherRows(e.s, cs.raw_score[li], cs.slots * raw_rows, rd.g(.gi), rd.sg, hd * 4, 2 * R, ch.invalid);
+                if (st) |s| {
+                    try prompt.copy(e, rd.ckv, writes.raw_kv[li], R * hd * 4);
+                    try prompt.copy(e, rd.cgate, writes.raw_score[li], R * hd * 4);
+                    try tree_gpu.run(s.k.pairs, e.s, .{ .x = @intCast(R) }, .{ .x = 256 }, .{ cs.raw_kv[li], cs.raw_score[li], rd.ckv, rd.cgate, rd.kvg, rd.sg, s.rows, tree_gpu.int(hd), tree_gpu.int(raw_rows), tree_gpu.int(ring_rows) });
+                } else {
+                    try e.ops.scatterRows(e.s, rd.ckv, hd * 4, rd.g(.rslot), cs.raw_kv[li], hd * 4, hd * 4, R);
+                    try e.ops.scatterRows(e.s, rd.cgate, hd * 4, rd.g(.rslot), cs.raw_score[li], hd * 4, hd * 4, R);
+                    try e.d.check(e.d.api.cuMemsetD8Async(ch.invalid, 0, 4, e.s.handle), "cuMemsetD8Async");
+                    try e.ops.gatherRows(e.s, cs.raw_kv[li], cs.slots * raw_rows, rd.g(.gi), rd.kvg, hd * 4, 2 * R, ch.invalid);
+                    try e.ops.gatherRows(e.s, cs.raw_score[li], cs.slots * raw_rows, rd.g(.gi), rd.sg, hd * 4, 2 * R, ch.invalid);
+                }
                 try e.exact.compress2(e.s, rd.kvg, rd.sg, rd.lat2, R, hd);
                 try tri_basic.rmsnorm(t, rd.lat2, hd, lay.comp_norm, rd.lat, hd, c.eps, R, hd);
             } else return notPorted(@src());
@@ -955,13 +979,13 @@ fn attention(comptime adapted: bool, e: *const Engine, rd: *Round, ch: *const Ch
                 try prompt.grouped(e, ch, R, &.{iwk}, &.{rd.lat}, &.{hd}, &.{rd.ikp}, &.{id}, &.{.bf16});
                 try tri_basic.rmsnorm(t, rd.ikp, id, lay.idx_k_norm, rd.ik, id, c.eps, R, id);
                 try tri_norm.ropeHeads(t, rd.ik, rope.cos, rope.sin, gpos, rd_dim, false, R, 1, id);
-                try tri_attn.fp4Store(t, rd.ik, id, cs.idx_codes[li], cs.idx_scales[li], ctarget, R, id, 32, false);
+                try tri_attn.fp4Store(t, rd.ik, id, writes.idx_codes[li], writes.idx_scales[li], ctarget, R, id, 32, false);
             }
             // the latent rotated in place (it is not read again), then stored (TF_DS_KV_SHARD: into this rank's plane,
             // the owner's row or the round row's trash row)
             try tri_norm.ropeHeads(t, rd.lat, rope.cos, rope.sin, gpos, rd_dim, false, R, 1, hd);
             const ltarget = if (e.kv != null) rd.sgl(if (ratio == 1) .ltarget1 else .ltarget2) else ctarget;
-            try tri_attn.fp4Store(t, rd.lat, hd, cs.comp_codes[li], cs.comp_scales[li], ltarget, R, hd, 16, true);
+            try tri_attn.fp4Store(t, rd.lat, hd, writes.comp_codes[li], writes.comp_scales[li], ltarget, R, hd, 16, true);
         }
         const src = sh.kv_layer orelse return error.NoKvSource;
         const vis = rd.g(if (ratio == 1) .vis1 else .vis2);
@@ -974,7 +998,11 @@ fn attention(comptime adapted: bool, e: *const Engine, rd: *Round, ch: *const Ch
         } else if (lay.idx_wq_b != null) {
             const ih = c.index_heads;
             const id = c.index_head_dim;
-            const k: tri_index.IndexK = .{ .fp4 = .{ .codes = cs.idx_codes[src], .scales = cs.idx_scales[src] } };
+            if (st) |s| {
+                try s.packedView(e, cs, src, ratio, R, nb, null, rd.tree_read_row orelse 0);
+                cbase = s.index_bases + (ratio - 1) * @import("tree_spec.zig").max_rows * 8;
+            }
+            const k: tri_index.IndexK = .{ .fp4 = .{ .codes = if (st) |s| s.index_codes else cs.idx_codes[src], .scales = if (st) |s| s.index_scales else cs.idx_scales[src] } };
             try tri_norm.ropeHeads(t, rd.iq, rope.cos, rope.sin, pos, rd_dim, false, R, ih, id);
             try tri_attn.fp4QdP2(t, rd.iq, rd.iq4, R * ih * id);
             try tri_norm.rowmmWts(t, rd.x, c.hidden, lay.idx_proj_h, exact.indexScale(c.index_head_dim, c.index_heads), rd.iw, R, c.hidden, ih);
@@ -1029,10 +1057,16 @@ fn attention(comptime adapted: bool, e: *const Engine, rd: *Round, ch: *const Ch
             rd.kk = kk;
         }
         comp = .{ .fp4 = .{ .codes = cs.comp_codes[src], .scales = cs.comp_scales[src] } };
+        if (st) |s| {
+            if (rd.kk > 0) try s.packedView(e, cs, src, ratio, R, rd.kk, rd.cidx, rd.tree_read_row orelse 0);
+            comp = .{ .fp4 = .{ .codes = s.pick_codes, .scales = s.pick_scales } };
+            cbase = s.zeros;
+        }
     }
     try rd.mark(e, .a_idx);
     // rot_attn: the merge applies the inverse RoPE and writes wo_a's rotated input rows; wo_ab with its fold
     const gk = lay.wo_a[0].k;
+    if (tree_write) |s| try tree_gpu.run(s.k.window, e.s, .{ .x = @intCast(c.window), .y = @intCast(R) }, .{ .x = 64 }, .{ ring, write_ring, s.ring_view, s.rows, tree_gpu.int(c.window), tree_gpu.int(ring_rows), tree_gpu.int(hd / 8) });
     const attn: tri_attn.Attn = .{
         .q = rd.q,
         .out = rd.o,
@@ -1040,19 +1074,19 @@ fn attention(comptime adapted: bool, e: *const Engine, rd: *Round, ch: *const Ch
         .h = hl,
         .hd = hd,
         .sink = lay.sink,
-        .wsrc = ring,
-        .wsrc_rows = ring_rows,
+        .wsrc = if (tree_write) |s| s.ring_view else ring,
+        .wsrc_rows = if (tree_write != null) R * c.window else ring_rows,
         .wlo = rd.zero,
         .ring = true,
         .comp = comp,
-        .idx = if (ratio != 0) rd.cidx else 0,
+        .idx = if (st) |s| s.picks else if (ratio != 0) rd.cidx else 0,
         .n_idx = if (ratio != 0) rd.kk else 0,
         .pos = pos,
         .scale = prompt.scale(hd),
         .window = c.window,
         .wbase = rd.g(.wbase),
         .cbase = cbase,
-        .ring_rows = ring_rows,
+        .ring_rows = if (tree_write != null) c.window else ring_rows,
         .rot = .{ .cos = rope.cos, .sin = rope.sin, .rd = rd_dim, .suh = rd.wo_suh[li], .xh = rd.xhwo, .gh = gk / hd },
         .parts = .{ .pm = rd.pm_, .pl = rd.pl_, .po = rd.po_ },
     };
@@ -1626,6 +1660,9 @@ pub fn forwardLoop(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Ca
     rd.has_cand = false;
     rd.has_cblk = false;
     rd.kk = 0;
+    rd.tree_storage = if (rows.tree) |tr| tr.storage else null;
+    defer rd.tree_storage = null;
+    if (rows.tree) |tr| try tr.storage.stage(e, tr.t, @intCast(rows.slotOf(0)), @intCast(rows.baseOf(0)), rd.bucket);
     try setGlue(e, rd, rows);
     rd.smode = .off;
     rd.sring = false;
@@ -1660,6 +1697,7 @@ pub fn forwardLoop(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Ca
         if (graphs) |g| {
             var key = stretchKey(R, rd.bucket, sn, rd.smode, params);
             key.copy_exact = rows.copy_exact;
+            if (rows.tree != null) key.mode |= 0x80;
             try g.run(key, e, rd, ch, cs, rings, &cy, li, end, upload);
         } else try stretch(e, rd, ch, cs, rings, &cy, li, end, probe, params);
         try rd.clock(e, Round.clock_tail);
@@ -1734,6 +1772,20 @@ pub fn referenceCoda(e: *const Engine, rd: *const Round, ch: *const Chunk, cs: *
     var cy: Carry = .{ .h = single.h, .spare = single.h_alt, .pre = single.pre, .pre_f = single.pre_f, .sh = rd.ref_selection };
     var scratch: [@import("config.zig").max_layers]u64 = undefined;
     try copyCodaRings(e, rings, @intCast(rows.slotOf(i)), &scratch);
+    if (rows.tree) |tr| {
+        single.tree_read_row = i;
+        single.tree_storage = tr.storage;
+        // The reference Coda reads final-state ancestors and replaces only the query's KV.
+        // Its private ring already holds the history preceding q0 in this stream.
+        var ancestor = tr.t.parents[i];
+        while (ancestor >= 0) {
+            const j: usize = @intCast(ancestor);
+            const bytes = c.head_dim * 2;
+            const target = tr.t.pos[j] % (c.window + e.swa_extra);
+            for (first..c.layers) |li| try prompt.copy(e, tr.storage.rings[li] + tr.t.wslot[j] * bytes, scratch[li] + target * bytes, bytes);
+            ancestor = tr.t.parents[j];
+        }
+    }
     if (r.adapter.is_zero)
         try layerRange(false, false, e, &single, ch, cs, &scratch, &cy, first, c.layers, null, 0)
     else
@@ -1888,7 +1940,7 @@ inline fn layerRange(comptime adapted: bool, collect_taps: bool, e: *const Engin
         }
         try Probe.check(probe, .attn_in, l, rd.x);
         const ring = if (pass != 0) e.recurrent.?.rings.base(rings[l], pass, l) else rings[l];
-        try attention(adapted, e, rd, ch, cs, ring, &sh, l);
+        try attention(adapted, e, rd, ch, cs, ring, &sh, l, pass);
         try rd.mark(e, .attn);
         try Probe.check(probe, .attn_out, l, rd.pa);
         if (e.two) |tw| try tw.quarters(e, rd.pa, rd.ga, R, tw.ow, 4) else try e.gatherF32(rd.pa, rd.ga, R * d);
@@ -2022,8 +2074,17 @@ fn engramAhead(e: *const Engine, eh: *prompt.EngramHost, seq: []const i32, rows:
     const t0 = stamp(eh);
     for (windows) |w| {
         const start: usize = @intCast(rows.pos[w.row]);
-        if (w.row + w.n > R or w.seq.len < start + w.n) return error.ShortSequence;
         const per = eh.hasher.layers * cols;
+        if (rows.tree) |tr| {
+            if (w.row != 0 or w.n != R or w.seq.len < start) return error.ShortSequence;
+            for (0..R) |r| {
+                var history: [engram.max_ngram]i32 = undefined;
+                const suffix = tr.t.suffix(w.seq[0..start], r, history[0..eh.hasher.ngram]);
+                eh.hasher.hashes(suffix, suffix.len - 1, 1, eh.hashes[r * per ..][0..per]);
+            }
+            continue;
+        }
+        if (w.row + w.n > R or w.seq.len < start + w.n) return error.ShortSequence;
         eh.hasher.hashes(w.seq, start, w.n, eh.hashes[w.row * per .. (w.row + w.n) * per]);
     }
     ah.* = .{ .aio = eh.aio != null, .R = R };

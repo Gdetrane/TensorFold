@@ -120,15 +120,38 @@ __device__ __forceinline__ void qmma16832_e4m3(float (&d)[4], const uint32_t (&a
 #endif
 }
 
+#ifdef DSV41_PFDENSE_V4_EXT
+// Materialize one K32 x N128 tile in the native operand order once per
+// projection. All M tiles then read it from the stream-local W workspace.
+__device__ __forceinline__ uint32_t pack_weight4(uint32_t x, uint32_t y) {
+    const float2 a = __half22float2(*reinterpret_cast<const half2*>(&x));
+    const float2 b = __half22float2(*reinterpret_cast<const half2*>(&y));
+    return uint32_t(pack2_e4m3_f32(a.x * 128.f, a.y * 128.f)) |
+           (uint32_t(pack2_e4m3_f32(b.x * 128.f, b.y * 128.f)) << 16);
+}
+
+template<int K2>
+__device__ __forceinline__ void pack_weights(const Args& a, uint4* packed) {
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const size_t stage = blockIdx.x, pn = blockIdx.y;
+    const uint32_t* src = a.T + pn * a.stride_nb + 2 * stage * a.stride_k;
+    const uint4 lo = frag_lanes<K2>(src, warp, lane);
+    const uint4 hi = frag_lanes<K2>(src, warp + 8, lane);
+    packed[(pn * (a.K / 32) + stage) * 256 + tid] = make_uint4(
+        repack_k16(pack_weight4(lo.x, lo.y), lane), repack_k16(pack_weight4(hi.x, hi.y), lane),
+        repack_k16(pack_weight4(lo.z, lo.w), lane), repack_k16(pack_weight4(hi.z, hi.w), lane));
+}
+#endif
+
 // Conflict-free swizzle for 32-byte (2 x 16B chunk) rows under ldmatrix.m8n8.x4.
 __device__ __forceinline__ int swz2(int r, int c) { return c ^ ((r >> 2) & 1); }
 
-template <int BM>
+template <int BM, bool Packed = false>
 __device__ __forceinline__ void v4_kernel(const Args& a) {
     using C = Cfg<BM, 1, 8, 2, 2>;
     constexpr int A_BYTES = BM * 32;            // 4 KiB (BM=128) or 2 KiB (BM=64)
     constexpr int W_BYTES = 2 * 8 * 40 * 4;     // 2,560 B (K32 x 8 tiles x 40 u32)
-    constexpr int STAGE = A_BYTES + W_BYTES;
+    constexpr int STAGE = A_BYTES + (Packed ? 0 : W_BYTES);
     constexpr int EPI = BM * 256;
     static_assert((BM == 64 || BM == 128) && 2 * STAGE <= EPI);
     extern __shared__ __align__(128) unsigned char smem[];
@@ -177,32 +200,37 @@ __device__ __forceinline__ void v4_kernel(const Args& a) {
 
     float acc[C::MT][2][4] = {};
     copy_a(0, 0);
-    if (tid < 160) publish_w(fetch_w(0), 0);
+    if constexpr (!Packed) {
+        if (tid < 160) publish_w(fetch_w(0), 0);
+    }
 #pragma unroll 2
     for (unsigned s = 0; s < stages; ++s) {
         cp_wait<0>();
         bar_sync();
         uint4 next;
-        const bool load_next = s + 1 < stages && tid < 160;
+        const bool load_next = !Packed && s + 1 < stages && tid < 160;
         if (s + 1 < stages) copy_a(s + 1, (s + 1) & 1);
         if (load_next) next = fetch_w(s + 1);
         const uint8_t* A = smem + (s & 1) * STAGE;
         const uint32_t* W = reinterpret_cast<const uint32_t*>(A + A_BYTES);
 
-        const uint2 f0 = v4_frag_e4m3(W, warp, lane);
-        const uint2 f1 = v4_frag_e4m3(W, 8 + warp, lane);
-        const uint32_t b0_lo = repack_k16(f0.x, lane);
-        const uint32_t b1_lo = repack_k16(f1.x, lane);
-        const uint32_t b0_hi = repack_k16(f0.y, lane);
-        const uint32_t b1_hi = repack_k16(f1.y, lane);
+        uint4 b;
+        if constexpr (Packed) {
+            b = reinterpret_cast<const uint4*>(a.T)[(size_t(pn) * stages + s) * 256 + tid];
+        } else {
+            const uint2 f0 = v4_frag_e4m3(W, warp, lane);
+            const uint2 f1 = v4_frag_e4m3(W, 8 + warp, lane);
+            b = make_uint4(repack_k16(f0.x, lane), repack_k16(f1.x, lane),
+                           repack_k16(f0.y, lane), repack_k16(f1.y, lane));
+        }
 #pragma unroll
         for (int mt = 0; mt < C::MT; ++mt) {
             const int r = mt * 16 + (lane & 15);
             const int c = lane >> 4;
             uint32_t af[4];
             ldmatrix4(af, A + r * 32 + swz2(r, c) * 16);
-            qmma16832_e4m3(acc[mt][0], af, b0_lo, b1_lo);
-            qmma16832_e4m3(acc[mt][1], af, b0_hi, b1_hi);
+            qmma16832_e4m3(acc[mt][0], af, b.x, b.y);
+            qmma16832_e4m3(acc[mt][1], af, b.z, b.w);
         }
         if (load_next) publish_w(next, (s + 1) & 1);
     }
@@ -323,3 +351,19 @@ void dsv41_pfdense_v4_m64_k10(Args a) { dsv41_pfd::v4_kernel<64>(a); }
 
 extern "C" __global__ __launch_bounds__(256, 2)
 void dsv41_pfdense_v4_m128_k10(Args a) { dsv41_pfd::v4_kernel<128>(a); }
+
+#ifdef DSV41_PFDENSE_V4_EXT
+extern "C" __global__ __launch_bounds__(256)
+void dsv41_pfdense_pack_fp8(Args a, uint4* packed, int k2) {
+    switch (k2) {
+        case 8:  return dsv41_pfd::pack_weights<8>(a, packed);
+        case 10: return dsv41_pfd::pack_weights<10>(a, packed);
+        case 12: return dsv41_pfd::pack_weights<12>(a, packed);
+        case 16: return dsv41_pfd::pack_weights<16>(a, packed);
+    }
+}
+extern "C" __global__ __launch_bounds__(256, 3)
+void dsv41_pfdense_packed_m64(Args a) { dsv41_pfd::v4_kernel<64, true>(a); }
+extern "C" __global__ __launch_bounds__(256, 2)
+void dsv41_pfdense_packed_m128(Args a) { dsv41_pfd::v4_kernel<128, true>(a); }
+#endif

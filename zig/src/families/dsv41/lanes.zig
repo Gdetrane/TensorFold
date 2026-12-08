@@ -286,7 +286,8 @@ fn graphPadding(wins: []const Win, bound: usize, cap: usize) ?Win {
 fn checkVerifyParams(slots: []const LoopRunParams, wins: []const Win, params: LoopRunParams) !void {
     for (wins) |w| {
         if (w.slot >= slots.len) return error.BadSlot;
-        if (!std.meta.eql(slots[w.slot], params)) return error.LoopParamsMismatch;
+        // r34 adaptive loop depth: an active recurrent slot may downshift to stock depth=1 on a verify round.
+        if (!std.meta.eql(slots[w.slot], params) and !(slots[w.slot].active() and !params.active())) return error.LoopParamsMismatch;
     }
 }
 
@@ -568,6 +569,8 @@ const Lane = struct {
     confs: [draft.max_block]f32 = undefined,
     nheld: usize = 0,
     suffix_count: usize = 0,
+    saw_think_end: bool = false,
+    think_scan_pos: usize = 0,
     // While a longer trunk-confirmed proposal is queued, a plain copy (which
     // the core considers first) would hide it. Resume that proposer when the
     // window is consumed, the stream is cancelled, or its prompt is replaced.
@@ -643,6 +646,8 @@ pub const Lanes = struct {
     peer: ?link.Link, // rank 1 (null: one rank); every follower gets each frame (Model.followers)
     vision: ?*@import("vision.zig").Vision = null, // rank 0's tower (a vision checkpoint served with its kit's vision/)
     loop_max_depth: u8 = 1,
+    loop_think_only: bool = false, // TF_DS_LOOP_THINK_ONLY=1: downshift T>=2 -> T=1 once </think> closes
+    loop_min_think_tokens: u32 = 0, // TF_DS_LOOP_MIN_THINK_TOKENS=N: stay T=1 until emitted >= N inside <think>
     step: u64 = 0,
     wire: Wire = .{},
     capture: ?*draft.Capture = null,
@@ -681,6 +686,11 @@ pub const Lanes = struct {
 
     pub fn initDepth(gpa: std.mem.Allocator, m: *Model, default_depth: u8) Lanes {
         var ln: Lanes = .{ .gpa = gpa, .m = m, .loop_max_depth = loopMaxDepth(m), .peer = if (m.world > 1) m.peer() else null };
+        ln.loop_think_only = if (getenv("TF_DS_LOOP_THINK_ONLY")) |v| (std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "true")) else false;
+        ln.loop_min_think_tokens = if (getenv("TF_DS_LOOP_MIN_THINK_TOKENS")) |v| std.fmt.parseInt(u32, v, 10) catch 0 else 0;
+        if (ln.loop_max_depth > 1 and (ln.loop_think_only or ln.loop_min_think_tokens > 0)) {
+            std.log.info("dsv41: adaptive loop depth enabled: think_only={} min_think_tokens={d}", .{ ln.loop_think_only, ln.loop_min_think_tokens });
+        }
         ln.capture = m.capture;
         ln.solo_copy = m.copy_config;
         ln.suffix_fill = SuffixFill.parse(getenv("TF_DS_FILL_LANES"), getenv("TF_DS_FILL_MATCH")) catch blk: {
@@ -1383,6 +1393,24 @@ pub const Lanes = struct {
         }
     }
 
+    fn updateThinkClosed(l: *Lane, stream: *const lanes.Stream) void {
+        if (l.saw_think_end or stream.think_end < 0) return;
+        const emitted = stream.emitted();
+        if (l.think_scan_pos > emitted.len) l.think_scan_pos = 0;
+        const target: u32 = @intCast(stream.think_end);
+        if (std.mem.indexOfScalar(u32, emitted[l.think_scan_pos..], target) != null) {
+            l.saw_think_end = true;
+        }
+        l.think_scan_pos = emitted.len;
+    }
+
+    fn wantDownshiftToT1(self: *const Lanes, base: LoopRunParams, l: *const Lane, stream: *const lanes.Stream) bool {
+        if (!base.active()) return false;
+        if (self.loop_think_only and l.saw_think_end) return true;
+        if (self.loop_min_think_tokens > 0 and stream.emitted().len < self.loop_min_think_tokens) return true;
+        return false;
+    }
+
     /// verifyFn's windows as both ranks build them (each stream's Lane: slot, extent, part, generation; its pending
     /// row, held drafts and host drafts), then the planner's round (kvRound: its frames go out before the verify's).
     fn roundWins(self: *Lanes, windows: []const be.Window, ids: *[max_streams][max_rows]i32, wins: *[max_streams]Win) !void {
@@ -1404,6 +1432,24 @@ pub const Lanes = struct {
             for (l.held[0..w.held], 0..) |t, j| ids[k][1 + j] = @intCast(t);
             for (w.tokens, 0..) |t, j| ids[k][1 + w.held + j] = @intCast(t);
             wins[k] = .{ .loop_params = l.loop_params, .slot = l.slot, .base = l.base, .end = l.end, .start = start, .absorb = self.m.drafting() and w.stream.drafts, .ids = ids[k][0..rows], .part = if (self.kv != null) l.part else -1, .gen = l.gen };
+        }
+        if (self.loop_think_only or self.loop_min_think_tokens > 0) {
+            // Downshift eligible T>=2 streams to T=1 only when no active stream in the same batch requires T>=2,
+            // avoiding any double-pass split penalty on concurrent x4 batches while capturing 100% of x1 and all-easy x4 gains.
+            var any_active_kept = false;
+            for (windows, 0..) |w, k| {
+                const l = self.streams.getPtr(w.stream).?;
+                updateThinkClosed(l, w.stream);
+                if (wins[k].loop_params.active() and !self.wantDownshiftToT1(wins[k].loop_params, l, w.stream)) {
+                    any_active_kept = true;
+                }
+            }
+            if (!any_active_kept) {
+                for (windows, 0..) |w, k| {
+                    const l = self.streams.getPtr(w.stream).?;
+                    if (self.wantDownshiftToT1(wins[k].loop_params, l, w.stream)) wins[k].loop_params = .{};
+                }
+            }
         }
         if (self.kv) |kvp| try self.kvRound(kvp, windows);
     }
@@ -3358,6 +3404,73 @@ test "verify groups use the full loop tuple and write each draw to its caller's 
         try std.testing.expectEqualSlices(usize, case.sizes, probe.sizes[0..probe.count]);
         try std.testing.expectEqualSlices(u32, &.{ 100, 101, 102, 103 }, &draws);
     }
+}
+
+test "r34 adaptive loop depth downshifts post-think and short-think windows without splitting active x4 batches" {
+    const gpa = std.testing.allocator;
+    const t2: LoopRunParams = .{ .depth = 2 };
+    const t1: LoopRunParams = .{};
+    const st2: lanes.stream.LoopRunParams = .{ .depth = 2 };
+
+    // checkVerifyParams allows active T=2 slot -> T=1 downshift, still rejects T=1 -> T=2 or mismatched cd_omega
+    const slots = [_]LoopRunParams{ t2, t1 };
+    const w0: Win = .{ .slot = 0, .base = 0, .end = 16, .start = 0, .absorb = false, .ids = &.{1} };
+    const w1: Win = .{ .slot = 1, .base = 16, .end = 32, .start = 0, .absorb = false, .ids = &.{1} };
+    try checkVerifyParams(&slots, &.{w0}, t2);
+    try checkVerifyParams(&slots, &.{w0}, t1);
+    try std.testing.expectError(error.LoopParamsMismatch, checkVerifyParams(&slots, &.{w1}, t2));
+    try std.testing.expectError(error.LoopParamsMismatch, checkVerifyParams(&slots, &.{w0}, .{ .depth = 2, .cd_omega = 0.3 }));
+
+    var m: Model = undefined;
+    m.dr = null;
+    var ln = testLanes(&m);
+    defer ln.streams.deinit(ln.gpa);
+
+    var s0 = try lanes.Stream.init(gpa, .{ .id = "s0", .prompt = &.{1}, .max_new = 32, .loop_params = st2, .think_collapse_guard = false, .think_close = &.{128822}, .think_end = 128822 });
+    defer s0.deinit(gpa);
+    var s1 = try lanes.Stream.init(gpa, .{ .id = "s1", .prompt = &.{1}, .max_new = 32, .loop_params = st2, .think_collapse_guard = true, .think_close = &.{128822}, .think_end = 128822 });
+    defer s1.deinit(gpa);
+    try ln.streams.put(ln.gpa, &s0, .{ .loop_params = t2, .slot = 0, .base = 0, .end = 64 });
+    try ln.streams.put(ln.gpa, &s1, .{ .loop_params = t2, .slot = 1, .base = 64, .end = 128 });
+
+    var ids: [max_streams][max_rows]i32 = undefined;
+    var wins: [max_streams]Win = undefined;
+
+    // 1. Unguarded stream (think_open=false initially!) with think_only=true MUST STAY T=2 until </think> (128822) is emitted!
+    try std.testing.expect(!s0.think_open);
+    ln.loop_think_only = true;
+    const w_single = [_]be.Window{.{ .stream = &s0, .pending = 1, .held = 0, .tokens = &.{}, .parents = null, .positions = &.{1} }};
+    try ln.roundWins(&w_single, &ids, &wins);
+    try std.testing.expectEqual(t2, wins[0].loop_params);
+
+    // 2. min_think_tokens=3 -> emitted < 3 stays T=1, emitted >= 3 (before </think>) escalates to T=2
+    ln.loop_min_think_tokens = 3;
+    try ln.roundWins(&w_single, &ids, &wins);
+    try std.testing.expectEqual(t1, wins[0].loop_params);
+    try s0.context.appendSlice(gpa, &.{ 10, 11, 12 });
+    try ln.roundWins(&w_single, &ids, &wins);
+    try std.testing.expectEqual(t2, wins[0].loop_params);
+
+    // 3. Mixed batch: s0 needs T=2 (emitted=3, no </think> yet), s1 eligible for T=1 (emitted=0) -> no split!
+    const w_pair = [_]be.Window{
+        .{ .stream = &s0, .pending = 1, .held = 0, .tokens = &.{}, .parents = null, .positions = &.{1} },
+        .{ .stream = &s1, .pending = 2, .held = 0, .tokens = &.{}, .parents = null, .positions = &.{1} },
+    };
+    try ln.roundWins(&w_pair, &ids, &wins);
+    try std.testing.expectEqual(t2, wins[0].loop_params);
+    try std.testing.expectEqual(t2, wins[1].loop_params);
+
+    // 4. Once s0 actually emits </think> (128822), both streams downshift together into a single T=1 pass!
+    try s0.context.append(gpa, 128822);
+    try ln.roundWins(&w_pair, &ids, &wins);
+    try std.testing.expectEqual(t1, wins[0].loop_params);
+    try std.testing.expectEqual(t1, wins[1].loop_params);
+
+    // 5. Flags off -> always stays T=2 even after </think>
+    ln.loop_think_only = false;
+    ln.loop_min_think_tokens = 0;
+    try ln.roundWins(&w_single, &ids, &wins);
+    try std.testing.expectEqual(t2, wins[0].loop_params);
 }
 
 test "the stock frame carries no loop bytes and recurrent frames round trip the full tuple" {

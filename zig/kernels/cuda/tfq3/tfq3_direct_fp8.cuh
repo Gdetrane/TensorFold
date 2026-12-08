@@ -273,9 +273,10 @@ struct GroupedArgs {
     uint32_t               k, n, slots;
     float                  limit;
     uint32_t               act_mode;
+    const float*           wts;
 };
 
-template <uint32_t Bits, int MS, bool Down, bool Lookahead>
+template <uint32_t Bits, int MS, bool Down, bool Lookahead, bool Acc = false>
 __device__ __forceinline__ void project_pair_8k(const GroupedArgs& a, const Tfq3ExpertMeta& em, Tfq3Tile tl, unsigned char* smem) {
     constexpr uint32_t stage_u32     = MS * 512u;
     constexpr uint32_t lut_off_bytes = ((2u * stage_u32 * 4u + 2u * MS * 16u * 4u) + 15u) & ~15u;
@@ -426,11 +427,22 @@ __device__ __forceinline__ void project_pair_8k(const GroupedArgs& a, const Tfq3
                 const float4 v = paired_fwht(folded + matrix * slab_elems + m * 128u, lane);
                 const uint32_t pair = a.pairs[tl.p0 + member];
                 const uint32_t col  = band * 128u + lane;
-                float* dst = static_cast<float*>(a.out) + static_cast<uint64_t>(pair) * a.n + col;
-                dst[0]  = v.x * tfq3_sgn(0x9E3779B9u, col);
-                dst[32] = v.y * tfq3_sgn(0x9E3779B9u, col + 32u);
-                dst[64] = v.z * tfq3_sgn(0x9E3779B9u, col + 64u);
-                dst[96] = v.w * tfq3_sgn(0x9E3779B9u, col + 96u);
+                if constexpr (Acc) {
+                    const uint32_t row = pair / a.slots;
+                    const uint32_t s   = pair - row * a.slots;
+                    const float weight = a.wts[static_cast<uint64_t>(row) * (a.slots + 1u) + s];
+                    float* dst = static_cast<float*>(a.out) + static_cast<uint64_t>(row) * a.n + col;
+                    atomicAdd(dst +  0, v.x * tfq3_sgn(0x9E3779B9u, col)       * weight);
+                    atomicAdd(dst + 32, v.y * tfq3_sgn(0x9E3779B9u, col + 32u) * weight);
+                    atomicAdd(dst + 64, v.z * tfq3_sgn(0x9E3779B9u, col + 64u) * weight);
+                    atomicAdd(dst + 96, v.w * tfq3_sgn(0x9E3779B9u, col + 96u) * weight);
+                } else {
+                    float* dst = static_cast<float*>(a.out) + static_cast<uint64_t>(pair) * a.n + col;
+                    dst[0]  = v.x * tfq3_sgn(0x9E3779B9u, col);
+                    dst[32] = v.y * tfq3_sgn(0x9E3779B9u, col + 32u);
+                    dst[64] = v.z * tfq3_sgn(0x9E3779B9u, col + 64u);
+                    dst[96] = v.w * tfq3_sgn(0x9E3779B9u, col + 96u);
+                }
             }
         } else if (static_cast<uint32_t>(ms) * 16u + warp < tl.nb) {
             const float* row = folded + warp * 128u;
@@ -465,12 +477,12 @@ __device__ __forceinline__ void project_pair_8k(const GroupedArgs& a, const Tfq3
     }
 }
 
-template <uint32_t Bits, bool Down>
+template <uint32_t Bits, bool Down, bool Acc = false>
 __device__ __forceinline__ void pair_rows_8k(const GroupedArgs& a, const Tfq3ExpertMeta& em, Tfq3Tile tl, unsigned char* smem) {
-    if (tl.nb <= 16u)      project_pair_8k<Bits, 1, Down, true>(a, em, tl, smem);
-    else if (tl.nb <= 32u) project_pair_8k<Bits, 2, Down, true>(a, em, tl, smem);
-    else if (tl.nb <= 48u) project_pair_8k<Bits, 3, Down, false>(a, em, tl, smem);
-    else                   project_pair_8k<Bits, 4, Down, false>(a, em, tl, smem);
+    if (tl.nb <= 16u)      project_pair_8k<Bits, 1, Down, true, Acc>(a, em, tl, smem);
+    else if (tl.nb <= 32u) project_pair_8k<Bits, 2, Down, true, Acc>(a, em, tl, smem);
+    else if (tl.nb <= 48u) project_pair_8k<Bits, 3, Down, false, Acc>(a, em, tl, smem);
+    else                   project_pair_8k<Bits, 4, Down, false, Acc>(a, em, tl, smem);
 }
 
 template <uint32_t Bits, int Projs>
@@ -612,7 +624,7 @@ __global__ __launch_bounds__(512, 1) void tf_dsv41_direct_fp8_gp_gu_8k(
     extern __shared__ __align__(16) unsigned char smem[];
     const Tfq3Tile tl = tiles[blockIdx.y];
     const Tfq3ExpertMeta em = metas[tl.expert];
-    const tfq3_direct_fp8::GroupedArgs a{words, scales, tables, x_fp8, x_scales, pairs, act_fp8, act_scales, dims, inter, slots, limit, act_mode};
+    const tfq3_direct_fp8::GroupedArgs a{words, scales, tables, x_fp8, x_scales, pairs, act_fp8, act_scales, dims, inter, slots, limit, act_mode, nullptr};
     if (em.b_bits == 2u)      tfq3_direct_fp8::pair_rows_8k<2u, false>(a, em, tl, smem);
     else if (em.b_bits == 3u) tfq3_direct_fp8::pair_rows_8k<3u, false>(a, em, tl, smem);
     else if (em.b_bits == 4u) tfq3_direct_fp8::pair_rows_8k<4u, false>(a, em, tl, smem);
@@ -638,10 +650,39 @@ __global__ __launch_bounds__(512, 1) void tf_dsv41_direct_fp8_gp_down_8k(
     const Tfq3Tile tl = tiles[blockIdx.y];
     const Tfq3ExpertMeta em = metas[tl.expert];
     const uint32_t db = tfq3_down_bits(em);
-    const tfq3_direct_fp8::GroupedArgs a{words, scales, tables, act_fp8, act_scales, pairs, ey, nullptr, inter, dims, slots, 0.0f, 0u};
-    if (db == 2u)      tfq3_direct_fp8::pair_rows_8k<2u, true>(a, em, tl, smem);
-    else if (db == 3u) tfq3_direct_fp8::pair_rows_8k<3u, true>(a, em, tl, smem);
-    else if (db == 4u) tfq3_direct_fp8::pair_rows_8k<4u, true>(a, em, tl, smem);
+    const tfq3_direct_fp8::GroupedArgs a{words, scales, tables, act_fp8, act_scales, pairs, ey, nullptr, inter, dims, slots, 0.0f, 0u, nullptr};
+    if (db == 2u)      tfq3_direct_fp8::pair_rows_8k<2u, true, false>(a, em, tl, smem);
+    else if (db == 3u) tfq3_direct_fp8::pair_rows_8k<3u, true, false>(a, em, tl, smem);
+    else if (db == 4u) tfq3_direct_fp8::pair_rows_8k<4u, true, false>(a, em, tl, smem);
+}
+
+// r33b Hit #1: Direct-FP8 grouped down with weighted FP32 atomicAdd directly into out[row, dims],
+// eliminating the 251.7 MB/visit ey[2048, 6, 5120] DRAM write+read roundtrip (~503 MB/visit saved).
+__global__ __launch_bounds__(512, 1) void tf_dsv41_direct_fp8_gp_down_8k_acc(
+    const uint32_t* __restrict__ words,
+    const __half* __restrict__ scales,
+    const Tfq3ExpertMeta* __restrict__ metas,
+    const DirectFp8Tables* __restrict__ tables,
+    const uint8_t* __restrict__ act_fp8,
+    const float* __restrict__ act_scales,
+    const uint32_t* __restrict__ pairs,
+    const Tfq3Tile* __restrict__ tiles,
+    const uint32_t* __restrict__ n_tiles,
+    float* __restrict__ out,
+    uint32_t dims,
+    uint32_t inter,
+    uint32_t slots,
+    const float* __restrict__ wts
+) {
+    if (blockIdx.y >= *n_tiles) return;
+    extern __shared__ __align__(16) unsigned char smem[];
+    const Tfq3Tile tl = tiles[blockIdx.y];
+    const Tfq3ExpertMeta em = metas[tl.expert];
+    const uint32_t db = tfq3_down_bits(em);
+    const tfq3_direct_fp8::GroupedArgs a{words, scales, tables, act_fp8, act_scales, pairs, out, nullptr, inter, dims, slots, 0.0f, 0u, wts};
+    if (db == 2u)      tfq3_direct_fp8::pair_rows_8k<2u, true, true>(a, em, tl, smem);
+    else if (db == 3u) tfq3_direct_fp8::pair_rows_8k<3u, true, true>(a, em, tl, smem);
+    else if (db == 4u) tfq3_direct_fp8::pair_rows_8k<4u, true, true>(a, em, tl, smem);
 }
 
 __global__ __launch_bounds__(256) void tf_dsv41_direct_fp8_slot_gu(

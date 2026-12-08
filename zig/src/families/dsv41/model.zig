@@ -240,6 +240,7 @@ pub const Model = struct {
     extra_rings: []u64,
     loop_buffers: ?cuda.DeviceBuffer, // per-pass rings, saved pre and optional inherited top-k
     seed_zero_fill: bool, // a newly bound slot can inherit a depth-one prefix
+    extra_rings_dirty: u64, // bit slot: Pass-1..depth-1 sliding-window rings need Pass-0 sync before next active loop round
     loop_aux: ?cuda.Module, // shared-expert epilogues when all loaded layers are EXL3
 
     /// Loads rank o.rank's weights from the lane's rank cache, links the ranks (rank 0 listens on o.port), opens NCCL
@@ -311,6 +312,7 @@ pub const Model = struct {
         m.extra_rings = &.{};
         m.loop_buffers = null;
         m.seed_zero_fill = false;
+        m.extra_rings_dirty = 0;
         m.loop_aux = null;
         m.logit_blend = null;
         const d = ctx.d;
@@ -1620,6 +1622,7 @@ pub const Model = struct {
         for (m.rings, m.ring_view) |r, *v| v.* = r + slot * m.eng.ringBytes();
         m.fill_slot = slot;
         m.seed_zero_fill = true;
+        if (slot < 64) m.extra_rings_dirty &= ~(@as(u64, 1) << @intCast(slot));
     }
 
     /// TF_DS_KV_SHARD: the filling prompt's view (fillBegin's, at `base`) with its borrowed twins (`on`; `local`: this
@@ -1858,6 +1861,19 @@ pub const Model = struct {
         m.seed_zero_fill = false;
     }
 
+    /// Re-syncs Pass-1..depth-1 sliding-window rings from Pass-0 for a slot that ran
+    /// downshifted T=1 rounds (r34 adaptive loop depth) before re-entering T>=2.
+    fn syncExtraRingsSlot(m: *Model, slot: usize, depth: u8) !void {
+        if (m.loop_adapter == null or depth <= 1 or slot >= m.streams) return;
+        const rings = m.loop_state.rings;
+        const rb = m.eng.ringBytes();
+        for (1..depth) |p| for (rings.first..rings.end) |li| {
+            const src = m.rings[li] + slot * rb;
+            const dst = rings.base(m.rings[li], p, li) + slot * rb;
+            try prompt.copy(&m.eng, src, dst, rb);
+        };
+    }
+
     fn fillLayer(m: *Model, comptime adapted: bool, li: usize, ring: u64, shared: *prompt.Shared, taps: bool, floor: usize, kv_done: bool) !void {
         return m.fillLayerRows(adapted, &m.ch, li, ring, shared, taps, floor, kv_done);
     }
@@ -1912,6 +1928,30 @@ pub const Model = struct {
         const e = &m.eng;
         if (m.prof) try m.stream.synchronize(); // (the GPU idle, so the issue time shows whether the host keeps it fed)
         const t0 = m.now();
+        if (m.loop_adapter != null) {
+            if (!p.active()) {
+                if (rows.slots) |sl_slice| {
+                    for (sl_slice) |sl| if (sl >= 0 and sl < 64) {
+                        m.extra_rings_dirty |= @as(u64, 1) << @intCast(sl);
+                    };
+                } else {
+                    m.extra_rings_dirty |= 1;
+                }
+            } else if (m.extra_rings_dirty != 0) {
+                if (rows.slots) |sl_slice| {
+                    for (sl_slice) |sl| if (sl >= 0 and sl < 64) {
+                        const bit = @as(u64, 1) << @intCast(sl);
+                        if ((m.extra_rings_dirty & bit) != 0) {
+                            try m.syncExtraRingsSlot(@intCast(sl), p.depth);
+                            m.extra_rings_dirty &= ~bit;
+                        }
+                    };
+                } else if ((m.extra_rings_dirty & 1) != 0) {
+                    try m.syncExtraRingsSlot(0, p.depth);
+                    m.extra_rings_dirty &= ~@as(u64, 1);
+                }
+            }
+        }
         const graph = if (rows.copy_exact and !m.copy_config.captureWidth(rows.ids.len)) null else if (m.graphs) |*g| g else null;
         try round.forwardLoop(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.request_cap, null, graph, p);
         if (p.logitCd()) m.roundLogitCd(rows, p) catch |err| return m.readoutError(err);

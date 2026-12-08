@@ -19,6 +19,11 @@ pub fn main(init: std.process.Init) !void {
     var module = try ds.tri_attn.Prefill.load(&d, image, 16);
     defer module.module.unload();
 
+    const v2 = std.mem.eql(u8, std.mem.span(std.c.getenv("TF_DS_SPARSE_MLA_V2") orelse "0"), "1");
+    const h32 = std.mem.eql(u8, std.mem.span(std.c.getenv("TF_DS_SPARSE_MLA_H32") orelse "0"), "1");
+    const symbol = try module.module.function(if (v2) "dsv41_sparse_mla_pf_v2" else if (h32) "dsv41_sparse_mla_pf_h32" else "dsv41_sparse_mla_pf");
+    try std.testing.expectEqual(symbol.handle, module.function.handle);
+
     const rows = 256;
     const width = 32 * 512;
     var q = try Buffer.alloc(&d, rows * width * 2);
@@ -67,6 +72,9 @@ pub fn main(init: std.process.Init) !void {
 
     var a = base;
     a.native_prefill = module.function;
+    a.native_prefill_grid_y = module.grid_y;
+    a.native_prefill_block_x = module.block_x;
+    a.native_prefill_shared = module.shared;
     for ([_]usize{ 1, 4, 16, 17, 255 }) |n| {
         a.rows = n;
         const before = log.items.items.len;

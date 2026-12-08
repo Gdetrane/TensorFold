@@ -2,6 +2,7 @@
 // for QK, then eight disjoint 64-column slices for PV. The gathered K tile serves both.
 #include "../qmm_frag.cuh"
 #include <cuda_fp8.h>
+#include <type_traits>
 
 namespace {
 
@@ -71,7 +72,8 @@ __device__ __forceinline__ u32 unpack_pair(uint8_t code, u32 scale) {
     return v; // E2M1 times E4M3 is exactly representable in both half and BF16.
 }
 
-__device__ __forceinline__ void expand8(Tile& s, int row, int col8, uint2 code, u32 scale) {
+template <class KeyTile>
+__device__ __forceinline__ void expand8(KeyTile& s, int row, int col8, uint2 code, u32 scale) {
     u32 lo[4], hi[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -270,14 +272,62 @@ struct TileH32 {
     WgTile wg[2];
 };
 
-__device__ __forceinline__ uint4* vec_h32(TileH32& s, int row, int col8) { return &s.keys[row][col8 ^ (row & 7)]; }
+__device__ __forceinline__ uint4* vec(TileH32& s, int row, int col8) { return &s.keys[row][col8 ^ (row & 7)]; }
 
-extern "C" __global__ __launch_bounds__(512, 1) void dsv41_sparse_mla_pf_h32(
+// Four magnitudes per PRMT. A byte's low and high nibbles belong to
+// columns separated by 256, with independent E4M3 scales for the two halves.
+__device__ __forceinline__ void expand_h32(TileH32& s, int key, int col, uint2 code,
+                                           u32 low_scale, u32 high_scale) {
+    u32 lo[4], hi[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const u32 word = (j < 2 ? code.x : code.y) >> (16 * (j & 1));
+        const u32 select = word & 0x7777;
+        const u32 low_bytes = __byte_perm(0xc0800000, 0xc0804000, select);
+        u32 high_bytes = __byte_perm(0x3f3f3f00, 0x40404040, select);
+        high_bytes |= __byte_perm(word << 4, word, 0x5140) & 0x80808080;
+        u32 x = __byte_perm(low_bytes, high_bytes, 0x6240);
+        u32 y = __byte_perm(low_bytes, high_bytes, 0x7351);
+#if __CUDA_ARCH__ >= 800
+        asm("mul.rn.bf16x2 %0,%0,%1;" : "+r"(x) : "r"(low_scale));
+        asm("mul.rn.bf16x2 %0,%0,%1;" : "+r"(y) : "r"(high_scale));
+#else
+        x = operand(x) | (u32(operand(x >> 16)) << 16);
+        y = operand(y) | (u32(operand(y >> 16)) << 16);
+        asm("mul.rn.f16x2 %0,%0,%1;" : "+r"(x) : "r"(low_scale));
+        asm("mul.rn.f16x2 %0,%0,%1;" : "+r"(y) : "r"(high_scale));
+#endif
+        lo[j] = x;
+        hi[j] = y;
+    }
+    *vec(s, key, col) = make_uint4(lo[0], lo[1], lo[2], lo[3]);
+    *vec(s, key, col + 32) = make_uint4(hi[0], hi[1], hi[2], hi[3]);
+}
+
+struct PackedTile {
+    alignas(16) int64_t indices[picks];
+    uint4 codes[32][16];
+    alignas(16) uint8_t scales[32][32];
+};
+
+template <bool v2>
+__device__ __forceinline__ void prefill_h32(
     const u16* __restrict__ q, const u16* __restrict__ win, const int64_t* wlo,
     const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales, const int64_t* __restrict__ idx,
     const int64_t* pos, const float* sink, u16* __restrict__ out, int ring_size) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     TileH32& s = *reinterpret_cast<TileH32*>(smem_raw);
+    static_assert(sizeof(TileH32) == 65536);
+#if __CUDA_ARCH__ >= 800
+    // Keep Q resident through all twenty tiles. The copy engine stages packed
+    // tile t+1 during tile t's MMA and softmax. Turing uses the same packing
+    // and tile math with a synchronous gather and the 64 KiB query overlay.
+    __shared__ std::conditional_t<v2, PackedTile, char> staging;
+    __shared__ std::conditional_t<v2, decltype(WgTile::softmax)[2], char> scratch;
+    constexpr bool async_stage = v2;
+#else
+    constexpr bool async_stage = false;
+#endif
     qmm_frag::grid_wait();
     qmm_frag::grid_launch();
     const int row = blockIdx.x;
@@ -291,12 +341,19 @@ extern "C" __global__ __launch_bounds__(512, 1) void dsv41_sparse_mla_pf_h32(
     constexpr int win_tiles = window / 32;
 
     WgTile& my = s.wg[wg_id];
+    auto& soft = [&]() -> decltype(WgTile::softmax)& {
+#if __CUDA_ARCH__ >= 800
+        if constexpr (v2) return scratch[wg_id];
+#endif
+        return my.softmax;
+    }();
     uint4 saved[2];
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
         const int h = i * 4 + ltid / 64, col8 = ltid % 64;
         const uint4* src = reinterpret_cast<const uint4*>(q + base) + h * 64 + col8;
         saved[i] = operands(*src);
+        if constexpr (async_stage) my.lower[h][col8 ^ (h & 7)] = saved[i];
         my.upper[h][col8 ^ (h & 7)] = operands(src[8 * 64]);
     }
 
@@ -309,9 +366,35 @@ extern "C" __global__ __launch_bounds__(512, 1) void dsv41_sparse_mla_pf_h32(
     const int sparse_key = 16 * wg_id + warp * 2 + lane / 16;
     const int sparse_group = lane & 15;
 
+    const int64_t* row_indices = idx + int64_t(row) * picks;
+#if __CUDA_ARCH__ >= 800
+    if constexpr (v2) {
+        // Sixteen warps consume the same list. Fetch it once while the four
+        // window tiles execute, before issuing the dependent packed gathers.
+        if (threadIdx.x < picks / 2)
+            qmm_frag::cp16(staging.indices + 2 * threadIdx.x, row_indices + 2 * threadIdx.x);
+        qmm_frag::commit();
+        row_indices = staging.indices;
+    }
+#endif
     auto prefetch_sparse = [&](int sparse_tile) {
-        next_source = idx[int64_t(row) * picks + sparse_tile * 32 + lane];
+        next_source = row_indices[sparse_tile * 32 + lane];
         const int64_t r = __shfl_sync(mask, next_source, sparse_key);
+#if __CUDA_ARCH__ >= 800
+        if constexpr (v2) {
+            // The verification ABI permits null cache pointers when all picks are
+            // masked. Keep even a zero-fill copy's source address in a live buffer.
+            const uint8_t* dummy = reinterpret_cast<const uint8_t*>(q);
+            const uint8_t* code = r >= 0 ? codes + r * (dim / 2) : dummy;
+            qmm_frag::cp16z(&staging.codes[sparse_key][sparse_group], code + 16 * sparse_group, r >= 0);
+            if (sparse_group < 2) {
+                const uint8_t* scale = r >= 0 ? scales + r * (dim / 16) : dummy;
+                qmm_frag::cp16z(&staging.scales[sparse_key][16 * sparse_group], scale + 16 * sparse_group, r >= 0);
+            }
+            qmm_frag::commit();
+            return;
+        }
+#endif
         uint4 v = {};
         u16 sc = 0;
         if (r >= 0) {
@@ -324,11 +407,16 @@ extern "C" __global__ __launch_bounds__(512, 1) void dsv41_sparse_mla_pf_h32(
     };
 
     for (int tile = 0; tile < total_tiles; ++tile) {
-        __syncthreads(); // PV (or initial query load) has released s.keys and my.lower.
+#if __CUDA_ARCH__ >= 800
+        if constexpr (v2) {
+            if (tile >= win_tiles - 1) qmm_frag::wait<0>();
+        }
+#endif
+        __syncthreads(); // Publish staged data and release the preceding key tile.
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
             const int h = i * 4 + ltid / 64;
-            my.lower[h][(ltid % 64) ^ (h & 7)] = saved[i];
+            if constexpr (!async_stage) my.lower[h][(ltid % 64) ^ (h & 7)] = saved[i];
         }
         int64_t source;
         if (tile < win_tiles) {
@@ -339,43 +427,34 @@ extern "C" __global__ __launch_bounds__(512, 1) void dsv41_sparse_mla_pf_h32(
                 const int key = wg_id * 16 + (j / 2) * 8 + warp;
                 const int col = (j % 2) * 32 + lane;
                 const int64_t r = __shfl_sync(mask, source, key);
-                *vec_h32(s, key, col) =
+                *vec(s, key, col) =
                     r < 0 ? uint4{} : operands(reinterpret_cast<const uint4*>(win)[r * 64 + col]);
             }
         } else {
+            if constexpr (v2 && !async_stage) prefetch_sparse(tile - win_tiles);
             source = next_source;
-            u32 pair = scales_pair(next_scale);
-            // Expand this warp-group's 16 keys into s.keys (wg 0: keys 0..15, wg 1: keys 16..31).
-            u32 lo0[4], hi0[4], lo1[4], hi1[4];
-            {
-                const uint2 c0 = make_uint2(next_v.x, next_v.y);
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    u32 word = (j < 2 ? c0.x : c0.y) >> ((j % 2) * 16);
-                    u32 x = unpack_pair(word, pair), y = unpack_pair(word >> 8, pair);
-                    lo0[j] = __byte_perm(x, y, 0x5410);
-                    hi0[j] = __byte_perm(x, y, 0x7632);
-                }
-                *vec_h32(s, sparse_key, sparse_group * 2)      = make_uint4(lo0[0], lo0[1], lo0[2], lo0[3]);
-                *vec_h32(s, sparse_key, sparse_group * 2 + 32) = make_uint4(hi0[0], hi0[1], hi0[2], hi0[3]);
+#if __CUDA_ARCH__ >= 800
+            if constexpr (v2) {
+                next_v = staging.codes[sparse_key][sparse_group];
+                const uint8_t* sc = staging.scales[sparse_key] + sparse_group;
+                next_scale = sc[0] | (u16(sc[16]) << 8);
             }
-            {
-                const uint2 c1 = make_uint2(next_v.z, next_v.w);
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    u32 word = (j < 2 ? c1.x : c1.y) >> ((j % 2) * 16);
-                    u32 x = unpack_pair(word, pair), y = unpack_pair(word >> 8, pair);
-                    lo1[j] = __byte_perm(x, y, 0x5410);
-                    hi1[j] = __byte_perm(x, y, 0x7632);
-                }
-                *vec_h32(s, sparse_key, sparse_group * 2 + 1)  = make_uint4(lo1[0], lo1[1], lo1[2], lo1[3]);
-                *vec_h32(s, sparse_key, sparse_group * 2 + 33) = make_uint4(hi1[0], hi1[1], hi1[2], hi1[3]);
+#endif
+            const u32 pair = scales_pair(next_scale);
+            if constexpr (v2) {
+                const u32 low_scale = __byte_perm(pair, pair, 0x1010);
+                const u32 high_scale = __byte_perm(pair, pair, 0x3232);
+                expand_h32(s, sparse_key, sparse_group * 2, make_uint2(next_v.x, next_v.y), low_scale, high_scale);
+                expand_h32(s, sparse_key, sparse_group * 2 + 1, make_uint2(next_v.z, next_v.w), low_scale, high_scale);
+            } else {
+                expand8(s, sparse_key, sparse_group * 2, make_uint2(next_v.x, next_v.y), pair);
+                expand8(s, sparse_key, sparse_group * 2 + 1, make_uint2(next_v.z, next_v.w), pair);
             }
         }
         __syncthreads();
 
         // Issue next sparse tile's DRAM gather right before QK+Softmax+PV so memory latency overlaps compute.
-        if (tile + 1 >= win_tiles && tile + 1 < total_tiles) {
+        if ((!v2 || async_stage) && tile + 1 >= win_tiles && tile + 1 < total_tiles) {
             prefetch_sparse(tile + 1 - win_tiles);
         }
 
@@ -384,23 +463,23 @@ extern "C" __global__ __launch_bounds__(512, 1) void dsv41_sparse_mla_pf_h32(
         for (int k = 0; k < 16; ++k) {
             u32 b[2];
             qmm_frag::ldmatrix2(b,
-                                vec_h32(s, (warp % 4) * 8 + lane % 8, (warp / 4) * 32 + k * 2 + (lane / 8) % 2));
+                                vec(s, (warp % 4) * 8 + lane % 8, (warp / 4) * 32 + k * 2 + (lane / 8) % 2));
             u32 frag[4];
             const int col8 = (warp / 4) * 32 + k * 2 + lane / 16;
             const auto* query_rows = (lane & 8) ? my.upper : my.lower;
             qmm_frag::ldmatrix4(frag, &query_rows[lane % 8][col8 ^ (lane & 7)]);
             mma(dot, frag, b[0], b[1]);
         }
-        __syncthreads();
+        if constexpr (!async_stage) __syncthreads();
         const int col = (warp % 4) * 8 + 2 * (lane % 4);
-        *reinterpret_cast<float2*>(&my.softmax.dot[warp / 4][g][col]) = make_float2(dot[0], dot[1]);
-        *reinterpret_cast<float2*>(&my.softmax.dot[warp / 4][g + 8][col]) = make_float2(dot[2], dot[3]);
+        *reinterpret_cast<float2*>(&soft.dot[warp / 4][g][col]) = make_float2(dot[0], dot[1]);
+        *reinterpret_cast<float2*>(&soft.dot[warp / 4][g + 8][col]) = make_float2(dot[2], dot[3]);
         __syncthreads();
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
             const int h = 2 * warp + j;
             const float score = source < 0 ? -INFINITY
-                                           : (my.softmax.dot[0][h][lane] + my.softmax.dot[1][h][lane]) *
+                                           : (soft.dot[0][h][lane] + soft.dot[1][h][lane]) *
                                                  __uint_as_float(0x3d3504f3);
             float m = fmaxf(maximum[j], score);
 #pragma unroll
@@ -413,12 +492,12 @@ extern "C" __global__ __launch_bounds__(512, 1) void dsv41_sparse_mla_pf_h32(
                 tile_sum += __shfl_xor_sync(mask, tile_sum, off);
             maximum[j] = m;
             sum[j] = fmaf(sum[j], alpha, tile_sum);
-            my.softmax.prob[h][lane] = operand(bf16(p));
+            soft.prob[h][lane] = operand(bf16(p));
             if (lane == 0) {
-                my.softmax.factor[h] = alpha;
+                soft.factor[h] = alpha;
                 if (tile == total_tiles - 1) {
                     const float den = sum[j] + __expf(sink[head + h] - m);
-                    my.softmax.inverse_sum[h] = 1.f / den;
+                    soft.inverse_sum[h] = 1.f / den;
                 }
             }
         }
@@ -426,15 +505,15 @@ extern "C" __global__ __launch_bounds__(512, 1) void dsv41_sparse_mla_pf_h32(
         u32 p[2][4];
 #pragma unroll
         for (int k = 0; k < 2; ++k)
-            qmm_frag::ldmatrix4(p[k], &my.softmax.prob[lane % 16][k * 16 + (lane / 16) * 8]);
-        const float a0 = my.softmax.factor[g], a1 = my.softmax.factor[g + 8];
+            qmm_frag::ldmatrix4(p[k], &soft.prob[lane % 16][k * 16 + (lane / 16) * 8]);
+        const float a0 = soft.factor[g], a1 = soft.factor[g + 8];
 #pragma unroll
         for (int n = 0; n < 8; n += 2) {
             float pv[2][4] = {};
 #pragma unroll
             for (int k = 0; k < 2; ++k) {
                 u32 v[4];
-                load_trans(v, vec_h32(s, k * 16 + lane % 16, warp * 8 + n + lane / 16));
+                load_trans(v, vec(s, k * 16 + lane % 16, warp * 8 + n + lane / 16));
                 mma(pv[0], p[k], v[0], v[1]);
                 mma(pv[1], p[k], v[2], v[3]);
             }
@@ -451,9 +530,23 @@ extern "C" __global__ __launch_bounds__(512, 1) void dsv41_sparse_mla_pf_h32(
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
             const int h = g + 8 * j;
-            const float inv = my.softmax.inverse_sum[h];
+            const float inv = soft.inverse_sum[h];
             u32 pair = bf16(output[n][2 * j] * inv) | (u32(bf16(output[n][2 * j + 1] * inv)) << 16);
             *reinterpret_cast<u32*>(out + base + h * dim + col) = pair;
         }
     }
+}
+
+extern "C" __global__ __launch_bounds__(512, 1) void dsv41_sparse_mla_pf_h32(
+    const u16* __restrict__ q, const u16* __restrict__ win, const int64_t* wlo,
+    const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales, const int64_t* __restrict__ idx,
+    const int64_t* pos, const float* sink, u16* __restrict__ out, int ring_size) {
+    prefill_h32<false>(q, win, wlo, codes, scales, idx, pos, sink, out, ring_size);
+}
+
+extern "C" __global__ __launch_bounds__(512, 1) void dsv41_sparse_mla_pf_v2(
+    const u16* __restrict__ q, const u16* __restrict__ win, const int64_t* wlo,
+    const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales, const int64_t* __restrict__ idx,
+    const int64_t* pos, const float* sink, u16* __restrict__ out, int ring_size) {
+    prefill_h32<true>(q, win, wlo, codes, scales, idx, pos, sink, out, ring_size);
 }

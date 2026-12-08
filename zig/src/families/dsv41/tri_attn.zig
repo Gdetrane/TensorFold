@@ -44,17 +44,19 @@ pub const Prefill = struct {
         var module = try cuda.Module.load(d, image);
         errdefer module.unload();
         const h32 = if (std.c.getenv("TF_DS_SPARSE_MLA_H32")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
-        const func = try module.function(if (h32) "dsv41_sparse_mla_pf_h32" else "dsv41_sparse_mla_pf");
-        const shared: u32 = if (h32) 65536 else 0;
+        const v2 = if (std.c.getenv("TF_DS_SPARSE_MLA_V2")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+        const all_heads = h32 or v2;
+        const func = try module.function(if (v2) "dsv41_sparse_mla_pf_v2" else if (h32) "dsv41_sparse_mla_pf_h32" else "dsv41_sparse_mla_pf");
+        const shared: u32 = if (all_heads) 65536 else 0;
         if (shared > 48 * 1024) try func.allowDynamicShared(shared);
         const base_agree = (std.hash.Wyhash.hash(gemm_rows, image) | (@as(u64, 1) << 63)) & ~@as(u64, 1);
         return .{
             .module = module,
             .function = func,
-            .grid_y = if (h32) 1 else 2,
-            .block_x = if (h32) 512 else 256,
+            .grid_y = if (all_heads) 1 else 2,
+            .block_x = if (all_heads) 512 else 256,
             .shared = shared,
-            .agreement = if (h32) (base_agree ^ 0x2) else base_agree,
+            .agreement = if (v2) (base_agree ^ 0x4) else if (h32) (base_agree ^ 0x2) else base_agree,
         };
     }
 };

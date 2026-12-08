@@ -27,6 +27,24 @@ void check(CUresult status, const char* call) {
 }
 #define CU(call) check((call), #call)
 
+struct Kernel {
+    CUfunction function;
+    bool all_heads;
+
+    void launch(int rows, void** args) const {
+        CU(cuLaunchKernel(function, rows, all_heads ? 1 : 2, 1, all_heads ? 512 : 256,
+                          1, 1, all_heads ? 65536 : 0, nullptr, args, nullptr));
+    }
+};
+
+Kernel load(CUmodule module, const char* name, bool all_heads) {
+    Kernel k{nullptr, all_heads};
+    CU(cuModuleGetFunction(&k.function, module, name));
+    if (all_heads)
+        CU(cuFuncSetAttribute(k.function, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 65536));
+    return k;
+}
+
 struct Device {
     CUdeviceptr ptr;
     template <class T> explicit Device(const vector<T>& data) {
@@ -119,7 +137,7 @@ struct Cache {
 
 // Run the actual D=512, BLOCK=16, E4M3 Triton writer, then attend to its device bytes.
 // Its leading five parameters and two null scratch pointers are the captured AOT ABI.
-void roundtrip(CUfunction kernel, const char* writer_path) {
+void roundtrip(Kernel kernel, const char* writer_path) {
     constexpr int rows = 126;
     vector<u16> input(rows * D), q(rows * H * D), win(D), output(q.size(), 0x7fc0);
     vector<int64_t> scatter(rows), idx(rows * K), pos(rows), floor{1};
@@ -164,7 +182,7 @@ void roundtrip(CUfunction kernel, const char* writer_path) {
     Device dq(q), dw(win), dl(floor), di(idx), dp(pos), dk(sink), dout(output);
     int ring = 0;
     void* args[] = {&dq.ptr, &dw.ptr, &dl.ptr, &dc.ptr, &ds.ptr, &di.ptr, &dp.ptr, &dk.ptr, &dout.ptr, &ring};
-    CU(cuLaunchKernel(kernel, rows, 2, 1, 256, 1, 1, 0, nullptr, args, nullptr));
+    kernel.launch(rows, args);
     CU(cuMemcpyDtoH(output.data(), dout.ptr, output.size() * sizeof(u16)));
     for (int r = 0; r < rows; ++r)
         for (int h = 0; h < H; ++h)
@@ -237,7 +255,7 @@ Error oracle(const float* qr, const u16* output, const vector<float>& window, co
     return err;
 }
 
-void run(CUfunction kernel, int rows, bool ring, int start, bool bench, int ncache) {
+void run(Kernel kernel, Kernel baseline, int rows, bool ring, int start, bool bench, int ncache) {
     const int ring_size = ring ? 144 : 0;
     // A replay-floor truncation at 51K exercises masking at positive positions.
     const int64_t lo = ring ? 0 : std::max(0, start - (start == 51200 ? 13 : W - 1));
@@ -285,7 +303,7 @@ void run(CUfunction kernel, int rows, bool ring, int start, bool bench, int ncac
     int ring_arg = ring_size;
     void* args[] = {&dq.ptr, &dw.ptr, &dl.ptr, &dc.ptr,   &ds.ptr,
                     &di.ptr, &dp.ptr, &dk.ptr, &dout.ptr, &ring_arg};
-    auto launch = [&] { CU(cuLaunchKernel(kernel, rows, 2, 1, 256, 1, 1, 0, nullptr, args, nullptr)); };
+    auto launch = [&] { kernel.launch(rows, args); };
     launch();
     CU(cuMemcpyDtoH(out.data(), dout.ptr, out.size() * sizeof(u16)));
     if (bench) {
@@ -308,6 +326,15 @@ void run(CUfunction kernel, int rows, bool ring, int start, bool bench, int ncac
         CU(cuEventDestroy(begin));
         CU(cuEventDestroy(end));
         return;
+    }
+    if (kernel.all_heads) {
+        baseline.launch(rows, args);
+        vector<u16> prior(out.size());
+        CU(cuMemcpyDtoH(prior.data(), dout.ptr, prior.size() * sizeof(u16)));
+        if (prior != out) {
+            std::fprintf(stderr, "H32 bit mismatch at M=%d ring=%d\n", rows, int(ring));
+            std::exit(1);
+        }
     }
     std::atomic<int> next{0};
     vector<Error> errors(rows);
@@ -349,30 +376,33 @@ int main(int argc, char** argv) {
     CUdevice dev;
     CUcontext ctx;
     CUmodule module;
-    CUfunction kernel;
     CU(cuDeviceGet(&dev, 0));
     CU(cuDevicePrimaryCtxRetain(&ctx, dev));
     CU(cuCtxSetCurrent(ctx));
     CU(cuModuleLoad(&module, argv[1]));
-    CU(cuModuleGetFunction(&kernel, module, "dsv41_sparse_mla_pf"));
+    const char* flag = std::getenv("TF_DS_SPARSE_MLA_V2");
+    const bool v2 = flag && !std::strcmp(flag, "1");
+    const Kernel kernel = load(module, v2 ? "dsv41_sparse_mla_pf_v2" : "dsv41_sparse_mla_pf", v2);
+    const Kernel baseline = v2 ? load(module, "dsv41_sparse_mla_pf_h32", true) : kernel;
     const bool quick = !std::strcmp(argv[2], "quick"), bench = !std::strcmp(argv[2], "bench");
     if (argc == 4 && !std::strcmp(argv[2], "roundtrip"))
         roundtrip(kernel, argv[3]);
     else if (argc != 3)
         return 2;
     else if (bench) {
-        run(kernel, 2048, false, 51200, true, 25600);
-        run(kernel, 2048, false, 102400, true, 51200);
-        run(kernel, 2048, false, 102400, true, 102400);
+        run(kernel, baseline, 2048, false, 51200, true, 25600);
+        run(kernel, baseline, 2048, false, 102400, true, 51200);
+        run(kernel, baseline, 2048, false, 102400, true, 102400);
     } else {
         if (!quick && std::strcmp(argv[2], "parity"))
             return 2;
         for (bool ring : {false, true}) {
-            if (quick)
-                run(kernel, 5, ring, 0, false, 517);
-            else
+            if (quick) {
+                run(kernel, baseline, 5, ring, 0, false, 517);
+                run(kernel, baseline, 17, ring, 51200, false, 1031);
+            } else
                 for (int rows : {1, 17, 256, 512, 2048})
-                    run(kernel, rows, ring, rows < 18 ? 0 : rows == 512 ? 102400 : 51200, false, 1031);
+                    run(kernel, baseline, rows, ring, rows < 18 ? 0 : rows == 512 ? 102400 : 51200, false, 1031);
         }
     }
     CU(cuModuleUnload(module));

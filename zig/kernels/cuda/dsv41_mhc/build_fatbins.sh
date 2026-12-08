@@ -4,9 +4,15 @@ src=$(dirname "$0")
 out=${1:-build/mhc}
 arch=${2:-sm_121}
 mkdir -p "$out"
-for unit in mhc_cuda mhc_pf mhc_pf_v2 mhc_pf_v3 mhc_pf_v3b; do
+for unit in mhc_cuda mhc_pf mhc_pf_v2 mhc_pf_v3 mhc_pf_v3b mhc_pf_v4; do
     image=$out/dsv41_${unit%_cuda}.fatbin
-    nvcc -O3 -frandom-seed="$unit" --std=c++17 -arch="$arch" --fatbin -Xptxas=-v "$src/$unit.cu" -o "$image" 2>&1 | tee "$image.ptxas"
+    source="$src/$unit.cu"
+    flags=()
+    if [[ $unit == mhc_pf_v4 ]]; then
+        source="$src/mhc_pf_v2.cu"
+        flags=(-DDSV41_MHC_PF_V4)
+    fi
+    nvcc -O3 -frandom-seed="$unit" --std=c++17 -arch="$arch" --fatbin -Xptxas=-v "${flags[@]}" "$source" -o "$image" 2>&1 | tee "$image.ptxas"
     cuobjdump --dump-resource-usage "$image" > "$image.resources"
     cuobjdump --dump-sass "$image" > "$image.sass"
     if grep -Eq '[1-9][0-9]* bytes (stack frame|spill stores|spill loads)' "$image.ptxas" ||

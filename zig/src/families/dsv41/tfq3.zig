@@ -57,6 +57,7 @@ pub const env_join_fatbin = "TF_DS_TFQ3_JOIN_FATBIN";
 pub const join_image_name = "dsv41_tfq3_join.fatbin";
 pub const env_dw_side = "TF_DS_TFQ3_DW_SIDE"; // optional, with DW: "0" runs the shared expert on the caller's stream (default "1": its own)
 pub const env_fp8_dir = "TF_DS_TFQ3_FP8_DIR"; // optional: r33 Direct-E4M3-LUT override directory (pw_fp8_tables.bin + layer_XX.rank{0,1}.fp8.tffpw)
+pub const env_fp8_acc = "TF_DS_TFQ3_FP8_ACC"; // optional: "1" enables r33b zero-ey atomic down accumulate for r >= shared_fast_min_rows
 pub const tables_name = "pw_v3_tables.bin";
 pub const fp8_tables_name = "pw_fp8_tables.bin";
 pub const fp8_tables_bytes: usize = 13328;
@@ -311,7 +312,7 @@ pub const Loaded = struct {
         var hh = l.hasher;
         hh.update(&tables_sha);
         hh.update(std.mem.asBytes(&l.layers));
-        inline for (.{ env_pf_lane_lut, env_pf_r2, env_dw_v8, env_enqueue_opt, env_shared_join }) |flag| {
+        inline for (.{ env_pf_lane_lut, env_pf_r2, env_dw_v8, env_enqueue_opt, env_shared_join, env_fp8_acc }) |flag| {
             if (std.c.getenv(flag)) |v| {
                 if (std.mem.eql(u8, std.mem.span(v), "1")) {
                     hh.update(flag);
@@ -443,6 +444,8 @@ pub const Kernels = struct {
         fwht_x_fp8: cuda.Function,
         gp_gu_8k: cuda.Function,
         gp_down_8k: cuda.Function,
+        gp_down_8k_acc: ?cuda.Function = null,
+        add_shared: ?cuda.Function = null,
         slot_gu: cuda.Function,
         slot_down: cuda.Function,
         dw_prep_v3: ?cuda.Function = null,
@@ -542,6 +545,8 @@ pub const Kernels = struct {
                 .fwht_x_fp8 = fwht_fp8,
                 .gp_gu_8k = try m.function("tf_dsv41_direct_fp8_gp_gu_8k"),
                 .gp_down_8k = try m.function("tf_dsv41_direct_fp8_gp_down_8k"),
+                .gp_down_8k_acc = if (if (std.c.getenv(env_fp8_acc)) |v| std.mem.eql(u8, std.mem.span(v), "1") else false) try optionalFunction(m, "tf_dsv41_direct_fp8_gp_down_8k_acc") else null,
+                .add_shared = try optionalFunction(m, "tf_dsv41_loop_add_shared"),
                 .slot_gu = try m.function("tf_dsv41_direct_fp8_slot_gu"),
                 .slot_down = try m.function("tf_dsv41_direct_fp8_slot_down"),
                 .dw_prep_v3 = try optionalFunction(m, "tf_tfq3d_prep_v3_fp8"),
@@ -1130,7 +1135,13 @@ fn hasM48(t: *const Engine, lay: Layer, r: usize) bool {
 }
 
 fn directDown(t: *const Engine, lay: Layer, r: usize, wts: u64, out: u64) ?Direct {
-    if (lay.is_direct_fp8) return null;
+    if (lay.is_direct_fp8) {
+        if (!t.pf_acc or r < shared_fast_min_rows or perSlot(t, r)) return null;
+        const df = t.k.direct_fp8 orelse return null;
+        const k = df.gp_down_8k_acc orelse return null;
+        if (df.add_shared == null) return null;
+        return .{ .kernel = k, .wts = wts, .out = out };
+    }
     const acc = t.k.acc orelse return null;
     if (!t.pf_acc or r < shared_fast_min_rows or perSlot(t, r)) return null;
     const kernel = if (hasM48(t, lay, r)) acc.m48 else if (t.k.gp_gu_v2 != null) selectGpDown(t.k, lay).acc else null;
@@ -1182,6 +1193,15 @@ fn routedGrouped(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, r: usi
         fa.add(@as(u32, act_mode));
         try launch(df.gp_gu_8k, s, .{ i / 128, mt_fp8 }, 512, direct_fp8_gp_smem, &fa);
         if (timing) |pt| try pt.mark(.gu_end, s);
+        if (direct) |to| {
+            try s.d.check(s.d.api.cuMemsetD8Async(to.out, 0, r * lay.dims * 4, s.handle), "zero direct-fp8 grouped down output");
+            fa = .{};
+            for ([_]u64{ lay.words, lay.scales, lay.metas, t.fp8_tables, fsc.act_fp8, fsc.act_sc, t.sc.pair_src, t.sc.tiles, t.sc.n_tiles, to.out }) |v| fa.add(v);
+            for ([_]usize{ d, i, routed_slots }) |v| fa.add(u(v));
+            fa.add(to.wts);
+            try launch(to.kernel, s, .{ d / 256, mt_fp8 }, 512, direct_fp8_gp_smem, &fa);
+            return;
+        }
         fa = .{};
         for ([_]u64{ lay.words, lay.scales, lay.metas, t.fp8_tables, fsc.act_fp8, fsc.act_sc, t.sc.pair_src, t.sc.tiles, t.sc.n_tiles, t.sc.ey }) |v| fa.add(v);
         for ([_]usize{ d, i, routed_slots }) |v| fa.add(u(v));
@@ -1625,7 +1645,8 @@ fn finishPrefill(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, wts: u
     for ([_]u64{ out, t.sc.shared, wts }) |v| a.add(v);
     a.add(u(lay.dims));
     a.add(u(routed_slots + 1));
-    return launch(t.k.acc.?.add_shared, s, .{ (lay.dims + 255) / 256, r }, 256, 0, &a);
+    const add_fn = if (lay.is_direct_fp8) t.k.direct_fp8.?.add_shared.? else t.k.acc.?.add_shared;
+    return launch(add_fn, s, .{ (lay.dims + 255) / 256, r }, 256, 0, &a);
 }
 
 fn sharedDense(comptime adapted: bool, t: *const Engine, s: cuda.Stream, lay: Layer, r: usize, limit: f32, l: SharedLora) !void {

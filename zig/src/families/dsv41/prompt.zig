@@ -301,6 +301,7 @@ pub const Engine = struct {
     mhc_defer: bool = false,
     copy_exact: bool = false,
     swa_extra: usize = ring_extra,
+    draft_window: usize = 0, // model-lifetime DSpark override; zero uses c.window
     round_rows: usize = 16, // a concurrent round's rows at most (TF_DS_ROUND_ROWS; round.max_rows at most)
     plain_cap: usize = 0, // baseline round capacity for cuBLAS shape selection
     plain_rows: usize = 0, // a mixed pack's plain linear runs over at least these rows (TF_DS_PLAIN_ROWS; model.zig sets it)

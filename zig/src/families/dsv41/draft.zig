@@ -40,11 +40,40 @@ pub const max_rows = max_streams * 5; // every stream of the pool, a five-row bl
 const pick_pad = 16;
 /// dspark.py: ring_size = window + 16.
 pub const ring_extra = 16;
+/// Maximum rows per packed prompt projection, independent of the attention window.
+pub const prompt_absorb_rows = 128;
 /// The stages (DSpark blocks) and a stream's block rows at most.
 pub const max_stages = 4;
 pub const max_block = 8;
 /// absorb_many's rows at most: every drafting stream's verify window (16 rows a round).
 pub const max_absorb = 48; // a round's drafting rows at most (round.max_rows)
+
+/// Zero selects the checkpoint window and its existing sparse AOT kernels.
+pub fn parseWindow(value: ?[]const u8) !usize {
+    const v = value orelse return 0;
+    if (std.mem.eql(u8, v, "0")) return 0;
+    inline for (.{ 128, 256, 512, 1024 }) |w| {
+        if (std.mem.eql(u8, v, std.fmt.comptimePrint("{d}", .{w}))) return w;
+    }
+    return error.BadDraftWindow;
+}
+
+/// Contiguous positions actually projected on this rank. Rejected verify rows
+/// may occupy the high end. The pass reads strictly below its committed q0.
+const Available = struct {
+    lo: usize = 0,
+    end: usize = 0,
+
+    fn write(a: *Available, start: usize, n: usize, ring: usize) void {
+        if (start < a.lo or start > a.end) a.lo = start;
+        a.end = start + n;
+        a.lo = @max(a.lo, a.end -| ring);
+    }
+
+    fn count(a: Available, q: usize, window: usize) usize {
+        return if (q <= a.end) @min(window, q -| a.lo) else 0;
+    }
+};
 
 /// DraftPool: one ring plane a stage, bf16 [slots * ring, head_dim]; slot s's rows [s * ring, (s + 1) * ring). Positions
 /// below `absorbed[s]` are in slot s's rings.
@@ -54,13 +83,14 @@ pub const Pool = struct {
     slots: usize,
     ring: usize,
     hd: usize,
+    available: [max_streams]Available = @splat(.{}),
     absorbed: [max_streams]usize = @splat(0),
 
     /// Zeros (torch.zeros), as the served pool starts.
     pub fn init(e: *const Engine, a: *prompt.Arena, slots: usize) !Pool {
         const ds = e.w.dspark orelse return error.NoDrafter;
         if (ds.blocks.len > max_stages or slots > max_streams) return error.DrafterTooLarge;
-        var p: Pool = .{ .stages = ds.blocks.len, .slots = slots, .ring = e.c.window + e.swa_extra, .hd = e.c.head_dim };
+        var p: Pool = .{ .stages = ds.blocks.len, .slots = slots, .ring = @max(e.c.window, e.draft_window) + e.swa_extra, .hd = e.c.head_dim };
         for (0..p.stages) |j| {
             p.rings[j] = try a.take(p.planeBytes());
             try prompt.fill(e, p.rings[j], 0, p.planeBytes());
@@ -237,6 +267,7 @@ pub const Drafter = struct {
     out: u64, // int64 [max_streams, n + 1]: each stream's last token, then its drafts
     // the confidence head
     conf_kernel: cuda.Function,
+    window_kernel: ?cuda.Function,
     // absorbs: the taps rows (one item's or the items' cat), main_proj's rows, main_x, each stage's wkv rows, the
     // keys' normed rows (kv_norm_rope's out, not read), positions and ring rows
     at: u64,
@@ -358,7 +389,12 @@ pub const Drafter = struct {
         dr.out = try a.take(max_result_bytes); // active token rows immediately followed by active fp32 confidences
         // the confidence head
         dr.conf_kernel = try e.ops.family.function("tf_dspark_conf_kernel");
-        // absorbs
+        dr.window_kernel = if (e.draft_window == 0) null else blk: {
+            if (hd != 512) return error.BadDraftWindow;
+            break :blk try e.ops.family.function("tf_dspark_window_kernel");
+        };
+        // Projection scratch is independent of the retained history. Prompt
+        // absorb uses tiles of at most 128 rows; verify absorbs at most 48.
         const ring = c.window + e.swa_extra;
         dr.at = try a.take(ring * dr.taps_w * 2);
         dr.ay = try a.take(ring * d * 2);
@@ -382,10 +418,10 @@ pub const Drafter = struct {
     pub fn absorb(dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *Pool, slot: usize, taps: u64, n: usize, start: usize) !void {
         if (n == 0 or slot >= pool.slots) return error.BadAbsorb;
         const keep = @min(n, pool.ring);
-        if (keep > 128) return notPorted(@src()); // main_proj's prompt GEMM (the served lane's replay keeps 128 rows)
+        if (keep > prompt_absorb_rows) return error.BadAbsorb; // the caller packs one projection tile
         const first = start + n - keep;
-        var pos: [max_absorb * 9]i64 = undefined;
-        var rows: [max_absorb * 9]i64 = undefined;
+        var pos: [prompt_absorb_rows]i64 = undefined;
+        var rows: [prompt_absorb_rows]i64 = undefined;
         for (0..keep) |r| {
             pos[r] = @intCast(first + r);
             rows[r] = @intCast((first + r) % pool.ring);
@@ -396,12 +432,13 @@ pub const Drafter = struct {
         for (dr.ds.blocks, 0..) |lay, j| {
             try tri_norm.kvNormRope(e.t, dr.ak[j], lay.kv_norm, e.plain.cos, e.plain.sin, dr.apos, pool.view(j, slot), pool.ring, dr.arows, e.c.eps, true, e.c.rope_dim, dr.ao, keep, e.c.head_dim);
         }
+        if (dr.window_kernel != null) pool.available[slot].write(first, keep, pool.ring);
         pool.absorbed[slot] = start + n;
     }
 
     /// Drafter.absorb_many: every item's rows in one pass over the pool's planes (ring row slot * ring + position %
     /// ring); the caller sets each slot's `absorbed` (eager: the kept length, known after sampling).
-    pub fn absorbMany(dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *const Pool, items: []const Item) !void {
+    pub fn absorbMany(dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *Pool, items: []const Item) !void {
         var n: usize = 0;
         for (items) |it| {
             if (it.slot >= pool.slots or it.n > max_absorb - n) return error.BadAbsorb;
@@ -433,8 +470,12 @@ pub const Drafter = struct {
         }
         try dr.copyTaps(e, source, span, at - span);
         try prompt.upload(e, dr.apos, &indices, (row_offset + n) * 8);
-        if (!e.copy_exact) if (dr.graphs) |g| return g.run(dr, e, ch, pool, .{ .absorb = n });
-        try dr.absorbBody(e, ch, pool, n);
+        if (dr.graphs != null and !e.copy_exact) {
+            try dr.graphs.?.run(dr, e, ch, pool, .{ .absorb = n });
+        } else try dr.absorbBody(e, ch, pool, n);
+        if (dr.window_kernel != null) for (items) |it| {
+            if (it.n > 0) pool.available[it.slot].write(it.start, it.n, pool.ring);
+        };
     }
 
     fn copyTaps(dr: *Drafter, e: *const Engine, source: u64, row0: usize, rows: usize) !void {
@@ -486,13 +527,15 @@ pub const Drafter = struct {
         const bw: usize = if (R > tri.decode_rows) pick_pad else n; // the pick list's columns
         for (0..N) |i| {
             if (slots[i] < 0 or slots[i] >= pool.slots) return error.BadSlot;
+            if (q0[i] < 0) return error.BadDraftPass;
+            const count = if (dr.window_kernel != null) pool.available[@intCast(slots[i])].count(@intCast(q0[i]), e.draft_window) else 0;
             for (0..n) |j| {
                 const r = i * n + j;
                 hv[0 * max_rows + r] = if (j == 0) tokens[i] else dr.noise;
                 hv[1 * max_rows + r] = q0[i] + @as(i64, @intCast(j));
                 hv[2 * max_rows + r] = q0[i] - 1;
                 hv[3 * max_rows + r] = slots[i] * @as(i64, @intCast(pool.ring));
-                hv[4 * max_rows + r] = 0;
+                hv[4 * max_rows + r] = @intCast(count); // stock compressed base, or available history
                 hv[5 * max_rows + r] = -1;
                 for (0..n) |k| hb[r * bw + k] = @intCast(i * n + k);
             }
@@ -621,8 +664,16 @@ pub const Drafter = struct {
         // the block rows' keys: normed and roped, stored nowhere (ring row -1)
         const plane_rows = pool.slots * pool.ring;
         try tri_norm.kvNormRope(t, dr.ykv, lay.kv_norm, rope.cos, rope.sin, pos, pool.rings[j], plane_rows, dr.row(5), c.eps, true, rd, dr.kvb, R, hd);
-        // each row sees its stream's 128 newest absorbed positions (to q0 - 1) and every block row of its stream
-        try tri_attn.sparseAttn(t, .{
+        // Stock uses the recorded sparse variants. Wide passes stage history
+        // counts along with positions before graph replay, including after reuse.
+        if (dr.window_kernel) |kernel| {
+            var args: cuda.Args = .{};
+            for ([_]u64{ dr.q, pool.rings[j], dr.kvb, lay.sink, dr.row(2), dr.row(3), dr.row(4), dr.o }) |ptr| args.add(ptr);
+            args.add(@as(i32, @intCast(pool.ring)));
+            args.add(@as(i32, @intCast(dr.n)));
+            args.add(prompt.scale(hd));
+            try cuda.launch.launch(kernel, .{ .grid = .{ .x = @intCast(R), .y = @intCast(hl) }, .block = .{ .x = 256 } }, e.s, &args);
+        } else try tri_attn.sparseAttn(t, .{
             .q = dr.q,
             .out = dr.o,
             .rows = R,
@@ -1190,4 +1241,49 @@ test "capture snapshots slot zero from a batched pass, then follows sampled pref
         const sha = std.fmt.bytesToHex(digest, .lower);
         try std.testing.expectEqualStrings(if (rank == 0) "e8f730cad5a7e9c9c62b0ab100c3a9758993a3da0ba1616496d1edaa203c5296" else "0d80633be3413ad053fa98435f5662f4dd1668a9b3ebe325c523f1c0c963c193", &sha);
     }
+}
+
+test "draft history begins at materialized taps and excludes rejected and previous occupant rows" {
+    try std.testing.expectEqual(0, try parseWindow(null));
+    try std.testing.expectEqual(0, try parseWindow("0"));
+    try std.testing.expectEqual(128, try parseWindow("128"));
+    for ([_][]const u8{ "", "-1", "129", "255", "257", "1025", " 512" }) |bad| try std.testing.expectError(error.BadDraftWindow, parseWindow(bad));
+    inline for (.{ 256, 512, 1024 }) |w| {
+        try std.testing.expectEqual(w, try parseWindow(std.fmt.comptimePrint("{d}", .{w})));
+        for ([_]usize{ 16, 48 }) |slack| {
+            const ring = w + slack;
+            var slots: [1024 + 48]?usize = @splat(null);
+            var history: Available = .{};
+            var start: usize = 3907; // restored prefix, only its decoder tail was run
+            for (0..1000) |i| {
+                const n = if (i == 0) 127 else 1 + i % slack;
+                for (start..start + n) |p| slots[p % ring] = p;
+                history.write(start, n, ring);
+                const q = start + 1 + i % n;
+                const count = history.count(q, w);
+                try std.testing.expectEqual(@min(q - 3907, w), count);
+                for (q - count..q) |p| try std.testing.expectEqual(p, slots[p % ring].?);
+                start = q;
+            }
+            history = .{}; // fillBegin of a reused slot
+            try std.testing.expectEqual(0, history.count(start, w));
+            history.write(4097, 1, ring);
+            try std.testing.expectEqual(1, history.count(4098, w));
+            try std.testing.expectEqual(0, history.count(4100, w));
+        }
+    }
+}
+
+test "pass graph cache is private to one fixed pool and keyed by streams and steps" {
+    var stock = PassGraphs.init(std.testing.allocator);
+    defer stock.map.deinit(std.testing.allocator);
+    var wide = PassGraphs.init(std.testing.allocator);
+    defer wide.map.deinit(std.testing.allocator);
+    const key: PassGraphs.Key = .{ .pass = .{ .streams = 4, .steps = 3 } };
+    try stock.map.put(std.testing.allocator, key, undefined);
+    try std.testing.expect(stock.map.contains(key));
+    try std.testing.expect(!wide.map.contains(key));
+    try std.testing.expect(!stock.map.contains(.{ .pass = .{ .streams = 4, .steps = 5 } }));
+    try std.testing.expect(!stock.map.contains(.{ .pass = .{ .streams = 1, .steps = 3 } }));
+    try std.testing.expect(!stock.map.contains(.{ .absorb = 4 }));
 }

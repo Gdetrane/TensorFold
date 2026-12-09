@@ -43,6 +43,7 @@ pub const env_fatbin = "TF_DS_TFQ3_FATBIN"; // optional kernel image, defaults t
 pub const env_image = "TF_DS_TFQ3_IMAGE"; // legacy image override
 pub const env_dw = "TF_DS_TFQ3_DW"; // optional: "1" runs decode windows through tf_tfq3d_* (default "0": off)
 pub const env_pf_acc = "TF_DS_TFQ3_PF_ACC";
+pub const env_pf_shared_overlap = "TF_DS_TFQ3_PF_SHARED_OVERLAP"; // optional: "1" uses high-priority side stream, pre-forks shared gate|up dequant, and overlaps r >= 128 adaptedMoE (default "0": off)
 pub const env_pf_gu_reuse = "TF_DS_TFQ3_PF_GU_REUSE";
 pub const env_pf_down_reuse = "TF_DS_TFQ3_PF_DOWN_REUSE";
 pub const env_pf_lane_lut = "TF_DS_TFQ3_PF_LANE_LUT";
@@ -80,6 +81,7 @@ pub const gu_smem_v2 = 45568; // tfq3_v2::smem_bytes_v2<4, false>(true): generic
 pub const down_smem_v2 = 29184; // tfq3_v2::smem_bytes_v2<4, false>(false): generic 2/3/4/5b
 const lane_lut_smem = 16 * 1024 + 8192 * @sizeOf(u32) + 1024 * 8; // MMA/epilogue arena, centroid replicas, affine replicas
 pub const shared_fast_min_rows = 256; // r23 Opt 2 dense shared dequant + cublasGemmEx threshold (GB10 crossover between 128 and 512)
+pub const shared_overlap_min_rows = 128; // TF_DS_TFQ3_PF_SHARED_OVERLAP: minimum rows for side-stream adapted shared overlap
 pub const shared_dequant_alpha: f32 = 1.0 / 64.0; // undoes exact 64x denormal-free prescale in tf_tfq3_dequant_f16
 pub const routed_slots = 6; // top_k; slot 6 holds the shared expert
 pub const act_mode = 0; // tfq3_glu: bf16 operands, the clamp at the SwiGLU limit, the product rounded to bf16
@@ -100,6 +102,7 @@ pub const Config = struct {
     image: ?[]const u8 = null,
     dw: bool = false, // TF_DS_TFQ3_DW: decode windows through the decode-window kernels
     pf_acc: bool = true, // release images overlap the ordered combine; experimental images also export atomic down
+    pf_shared_overlap: bool = false, // TF_DS_TFQ3_PF_SHARED_OVERLAP: high-priority side stream + pre-forked dequant + r >= 128 side overlap
     dw_side: bool = true, // TF_DS_TFQ3_DW_SIDE: with dw, the shared expert on a stream of its own (Side)
     fp8_dir: ?[]const u8 = null, // TF_DS_TFQ3_FP8_DIR: opt-in r33 Direct-E4M3-LUT shard/table directory
 
@@ -153,6 +156,7 @@ pub fn fromEnv(n_layers: usize) !?Config {
     }
     if (std.c.getenv(env_dw)) |v| c.dw = try parseDw(std.mem.span(v));
     if (std.c.getenv(env_pf_acc)) |v| c.pf_acc = try parsePfAcc(std.mem.span(v));
+    if (std.c.getenv(env_pf_shared_overlap)) |v| c.pf_shared_overlap = try parsePfSharedOverlap(std.mem.span(v));
     if (std.c.getenv(env_dw_side)) |v| c.dw_side = try parseDwSide(std.mem.span(v));
     if (std.c.getenv(env_fp8_dir)) |v| {
         const s = std.mem.span(v);
@@ -165,6 +169,13 @@ fn parsePfAcc(v: []const u8) !bool {
     if (std.mem.eql(u8, v, "0")) return false;
     if (std.mem.eql(u8, v, "1")) return true;
     return error.BadTfq3PrefillAcc;
+}
+
+/// TF_DS_TFQ3_PF_SHARED_OVERLAP: "1" on, "0" or empty off (default); anything else is refused.
+pub fn parsePfSharedOverlap(v: []const u8) !bool {
+    if (v.len == 0 or std.mem.eql(u8, v, "0")) return false;
+    if (std.mem.eql(u8, v, "1")) return true;
+    return error.BadTfq3PrefillSharedOverlap;
 }
 
 /// TF_DS_TFQ3_DW_SIDE: "0" off, "1" or empty on (the default); anything else is refused.
@@ -315,7 +326,7 @@ pub const Loaded = struct {
         var hh = l.hasher;
         hh.update(&tables_sha);
         hh.update(std.mem.asBytes(&l.layers));
-        inline for (.{ env_pf_lane_lut, env_pf_r2, env_dw_v8, env_enqueue_opt, env_shared_join, env_fp8_acc, env_ey_bf16, env_pf_v4 }) |flag| {
+        inline for (.{ env_pf_lane_lut, env_pf_r2, env_dw_v8, env_enqueue_opt, env_shared_join, env_fp8_acc, env_ey_bf16, env_pf_v4, env_pf_shared_overlap }) |flag| {
             if (std.c.getenv(flag)) |v| {
                 if (std.mem.eql(u8, std.mem.span(v), "1")) {
                     hh.update(flag);
@@ -792,6 +803,7 @@ pub const PrefillSide = struct {
 /// one-slot views of the chunk's EXL3 scratches.
 pub const Engine = struct {
     pf_acc: bool = true,
+    pf_shared_overlap: bool = false,
     prefill_side: ?PrefillSide = null,
     k: *const Kernels,
     tables: u64,
@@ -812,6 +824,7 @@ pub const Side = struct {
     s: cuda.Stream,
     fork: cuda.Event,
     join: cuda.Event,
+    pre_fork: ?cuda.Event = null,
 
     pub fn init(d: *const cuda.Driver) !Side {
         var s = try cuda.Stream.init(d, true);
@@ -822,7 +835,21 @@ pub const Side = struct {
         return .{ .s = s, .fork = f, .join = j };
     }
 
+    /// High-priority non-blocking side stream with an extra ordering event for pre-forking shared gate|up dequant
+    /// before router + FWHT (used strictly when TF_DS_TFQ3_PF_SHARED_OVERLAP=1).
+    pub fn initHighPriority(d: *const cuda.Driver) !Side {
+        var s = try cuda.Stream.initHighPriority(d, true);
+        errdefer s.deinit();
+        var f = try cuda.Event.init(d, false);
+        errdefer f.deinit();
+        var j = try cuda.Event.init(d, false);
+        errdefer j.deinit();
+        const pf = try cuda.Event.init(d, false);
+        return .{ .s = s, .fork = f, .join = j, .pre_fork = pf };
+    }
+
     pub fn deinit(sd: *Side) void {
+        if (sd.pre_fork) |*pf| pf.deinit();
         sd.join.deinit();
         sd.fork.deinit();
         sd.s.deinit();
@@ -1559,10 +1586,69 @@ pub fn sharedTfq3Fast(t: *const Engine, s: cuda.Stream, lay: Layer, r: usize, li
     return sharedDense(false, t, s, lay, r, limit, undefined);
 }
 
+/// Minimum row count for prefill side-stream overlap inside `prefillMoeImpl`.
+pub fn sideOverlapMinRows(t: *const Engine) usize {
+    return if (t.pf_shared_overlap) shared_overlap_min_rows else shared_fast_min_rows;
+}
+
+/// True when `preforkSharedGateUp` can safely pre-dequantize the shared expert's gate|up weights into `p.dense`
+/// (`ch.ga`, dead after `ffnMixes`) on the high-priority side stream before router + FWHT run on `s`.
+/// Guarantees `prefillMoeImpl` will take `on_side == true` with `borrow_ey == false` and consume `p.dense`.
+pub fn canPreforkSharedGateUp(t: *const Engine, lay: Layer, adapted: bool, window: bool, r: usize) bool {
+    if (!t.pf_shared_overlap or !t.pf_acc or !lay.has_fused_shared) return false;
+    if (t.k.dequant_f16 == null or t.k.shared_glu_fwht == null or t.k.shared_down_fwht == null) return false;
+    if (r == 0 or r > t.sc.rows or perSlot(t, r) or lay.dims % 128 != 0 or lay.inter % 128 != 0) return false;
+    const p = t.prefill_side orelse return false;
+    if (p.side.pre_fork == null) return false;
+    if (adapted) {
+        if (canUseDwFusedAdapted(t, lay, window, r)) return false;
+        if (r < shared_overlap_min_rows) return false;
+    } else {
+        if (window or !canUseSharedFast(t, lay, r)) return false;
+        if (lay.is_direct_fp8 and canUseDwFusedFp8(t, lay, window, r)) return false;
+        if (!lay.is_direct_fp8 and useDw(t, window, r)) return false;
+    }
+    if (directDown(t, lay, r, 0, 0) != null) return false;
+    return p.fits(adapted, r, lay.dims, lay.inter);
+}
+
+/// TF_DS_TFQ3_PF_SHARED_OVERLAP=1: launch `tf_tfq3_dequant_f16` for the shared expert's gate|up weights into `p.dense`
+/// on `sd.s` right after `ffnMixes` finishes reading `ch.ga`, before router + `fwhtXFor` execute on `s`.
+/// Does not touch `blas_ws`, `x`, `xrot`, or `act`. Returns true iff dequant was queued on `sd.s`.
+pub fn preforkSharedGateUp(t: *const Engine, s: cuda.Stream, lay: Layer, adapted: bool, window: bool, r: usize) !bool {
+    if (!canPreforkSharedGateUp(t, lay, adapted, window, r)) return false;
+    const p = t.prefill_side.?;
+    const sd = p.side;
+    const pre_fork = sd.pre_fork.?;
+    const dq = t.k.dequant_f16.?;
+    try pre_fork.record(s);
+    try sd.s.wait(pre_fork);
+    errdefer sd.s.synchronize() catch {};
+    var a: cuda.Args = .{};
+    for ([_]u64{ lay.words, lay.scales, lay.metas, t.tables }) |v| a.add(v);
+    a.add(lay.experts);
+    a.add(@as(u32, 0));
+    a.add(p.dense);
+    a.add(u(lay.dims));
+    a.add(u(lay.inter));
+    try launch(dq, sd.s, .{ 2 * @as(usize, lay.inter) / 128, 4 }, 256, 0, &a);
+    return true;
+}
+
+/// Best-effort side-stream drain if an error occurs between `preforkSharedGateUp` and `prefillMoeImpl`.
+pub fn syncPrefillSide(t: *const Engine) void {
+    if (t.prefill_side) |p| p.side.s.synchronize() catch {};
+}
+
 /// Run shared expert 384 while ey still holds temporary dense weight and GEMM buffers.
 /// The six routed slots subsequently reuse ey, consuming the original rotated x.
 pub fn adaptedMoe(t: *const Engine, s: cuda.Stream, lay: Layer, l: SharedLora, x: u64, pick: u64, wts: u64, out: u64, r: usize, limit: f32) !void {
     return prefillMoe(true, t, s, lay, l, x, lay.dims, pick, wts, out, r, limit);
+}
+
+/// Same as `adaptedMoe`, consuming a shared gate|up weight dequant already queued on `prefill_side` when `preforked_gu` is true.
+pub fn adaptedMoePreforked(t: *const Engine, s: cuda.Stream, lay: Layer, l: SharedLora, x: u64, pick: u64, wts: u64, out: u64, r: usize, limit: f32, preforked_gu: bool) !void {
+    _ = try prefillMoeImpl(true, t, s, lay, l, x, lay.dims, pick, wts, out, r, limit, .f32, preforked_gu);
 }
 
 // Eager, opt-in GPU timestamps. Both streams enqueue their work before the
@@ -1613,10 +1699,10 @@ const PrefillTiming = struct {
 };
 
 fn prefillMoe(comptime adapted: bool, t: *const Engine, s: cuda.Stream, lay: Layer, l: SharedLora, x: u64, stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) !void {
-    _ = try prefillMoeImpl(adapted, t, s, lay, l, x, stride, pick, wts, out, r, limit, .f32);
+    _ = try prefillMoeImpl(adapted, t, s, lay, l, x, stride, pick, wts, out, r, limit, .f32, false);
 }
 
-fn prefillMoeImpl(comptime adapted: bool, t: *const Engine, s: cuda.Stream, lay: Layer, l: SharedLora, x: u64, stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32, want_out: mhc.GatherFormat) !mhc.GatherFormat {
+fn prefillMoeImpl(comptime adapted: bool, t: *const Engine, s: cuda.Stream, lay: Layer, l: SharedLora, x: u64, stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32, want_out: mhc.GatherFormat, preforked_gu: bool) !mhc.GatherFormat {
     var profile: ?PrefillTiming = if (t.k.pf_timing and !perSlot(t, r) and try cuda.graph.captureStatus(s) == .none)
         try PrefillTiming.init(s.d)
     else
@@ -1638,13 +1724,14 @@ fn prefillMoeImpl(comptime adapted: bool, t: *const Engine, s: cuda.Stream, lay:
             const ey_bytes = t.sc.rows * routed_slots * lay.dims * 4;
             const need_act = r * lay.inter * @as(usize, if (adapted) 8 else 2);
             const borrow_ey = direct != null and dense_bytes + need_act <= ey_bytes;
-            if (r >= shared_fast_min_rows and (borrow_ey or p.fits(adapted, r, lay.dims, lay.inter))) {
+            if (r >= sideOverlapMinRows(t) and (borrow_ey or p.fits(adapted, r, lay.dims, lay.inter))) {
                 const raw_join = !adapted and !borrow_ey and direct == null and t.k.shared_combine != null and lay.dims % 1024 == 0;
+                const skip_dequant_gu = preforked_gu and !borrow_ey;
                 try sd.fork.record(s);
                 try sd.s.wait(sd.fork);
                 errdefer sd.s.synchronize() catch {};
                 if (timing) |pt| try pt.mark(.shared_start, sd.s);
-                try sharedDenseBuffers(adapted, raw_join, t, sd.s, lay, r, limit, l, p.blas, if (borrow_ey) t.sc.ey else p.dense, if (borrow_ey) t.sc.ey + dense_bytes else p.act);
+                try sharedDenseBuffers(adapted, raw_join, skip_dequant_gu, t, sd.s, lay, r, limit, l, p.blas, if (borrow_ey) t.sc.ey else p.dense, if (borrow_ey) t.sc.ey + dense_bytes else p.act);
                 if (timing) |pt| try pt.mark(.shared_end, sd.s);
                 try sd.join.record(sd.s);
                 if (raw_join) join_raw = p.dense + sc_need.c_off;
@@ -1721,10 +1808,10 @@ fn sharedDense(comptime adapted: bool, t: *const Engine, s: cuda.Stream, lay: La
     const need = sharedFastScratchBytes(r, lay.dims, lay.inter);
     if (4 * t.sc.rows * routed_slots * lay.dims < need.total) return error.Tfq3SharedFastScratchTooSmall;
     const blas = t.blas orelse return error.Tfq3SharedFastUnavailable;
-    return sharedDenseBuffers(adapted, false, t, s, lay, r, limit, l, blas, t.sc.ey, t.sc.act);
+    return sharedDenseBuffers(adapted, false, false, t, s, lay, r, limit, l, blas, t.sc.ey, t.sc.act);
 }
 
-fn sharedDenseBuffers(comptime adapted: bool, skip_down_fwht: bool, t: *const Engine, s: cuda.Stream, lay: Layer, r: usize, limit: f32, l: SharedLora, blas: *const cublas.Blas, w_f16: u64, rotated: u64) !void {
+fn sharedDenseBuffers(comptime adapted: bool, skip_down_fwht: bool, skip_dequant_gu: bool, t: *const Engine, s: cuda.Stream, lay: Layer, r: usize, limit: f32, l: SharedLora, blas: *const cublas.Blas, w_f16: u64, rotated: u64) !void {
     if (!lay.has_fused_shared) return error.Tfq3NoFusedShared;
     const dq = t.k.dequant_f16 orelse return error.Tfq3SharedFastUnavailable;
     const glu_k = t.k.shared_glu_fwht orelse return error.Tfq3SharedFastUnavailable;
@@ -1736,15 +1823,17 @@ fn sharedDenseBuffers(comptime adapted: bool, skip_down_fwht: bool, t: *const En
     const c_buf = w_f16 + sc_need.c_off;
     const row_blks = (r + 7) / 8;
 
-    // 1. Dequant gate|up [2*I, D] fp16 (64x prescaled)
+    // 1. Dequant gate|up [2*I, D] fp16 (64x prescaled) — already queued before router+FWHT when skip_dequant_gu is true.
     var a: cuda.Args = .{};
-    for ([_]u64{ lay.words, lay.scales, lay.metas, t.tables }) |v| a.add(v);
-    a.add(lay.experts);
-    a.add(@as(u32, 0));
-    a.add(w_f16);
-    a.add(u(d));
-    a.add(u(i));
-    try launch(dq, s, .{ 2 * i / 128, 4 }, 256, 0, &a);
+    if (!skip_dequant_gu) {
+        for ([_]u64{ lay.words, lay.scales, lay.metas, t.tables }) |v| a.add(v);
+        a.add(lay.experts);
+        a.add(@as(u32, 0));
+        a.add(w_f16);
+        a.add(u(d));
+        a.add(u(i));
+        try launch(dq, s, .{ 2 * i / 128, 4 }, 256, 0, &a);
+    }
 
     // 2. cuBLAS C_gu[r, 2*I] = (1/64) * X_rot[r, D] @ W_gu[2*I, D]^T
     try blas.gemmF16ToF32(t.sc.xrot, w_f16, c_buf, r, d, 2 * i, shared_dequant_alpha);
@@ -1862,6 +1951,11 @@ pub fn moe(t: *const Engine, caller: Caller, ex: *const exl3_experts.Kernels, s:
 /// Same as `moe`, optionally writing BF16 or 1/16-scaled FP16 directly into `out` when `want_out` is requested and the
 /// matching direct-FP8 shared-combine kernel is loaded. Returns the actual format written to `out`.
 pub fn moeWithOutFormat(t: *const Engine, caller: Caller, ex: *const exl3_experts.Kernels, s: cuda.Stream, lay: Layer, group: weights.Experts, window: bool, xsd: exl3_experts.DecodeScratch, xs: ?exl3_experts.Scratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32, want_out: mhc.GatherFormat) !mhc.GatherFormat {
+    return moeWithOutFormatPreforked(t, caller, ex, s, lay, group, window, xsd, xs, x, x_stride, pick, wts, out, r, limit, want_out, false);
+}
+
+/// Same as `moeWithOutFormat`, optionally consuming a pre-forked shared gate|up dequant queued on `prefill_side`.
+pub fn moeWithOutFormatPreforked(t: *const Engine, caller: Caller, ex: *const exl3_experts.Kernels, s: cuda.Stream, lay: Layer, group: weights.Experts, window: bool, xsd: exl3_experts.DecodeScratch, xs: ?exl3_experts.Scratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32, want_out: mhc.GatherFormat, preforked_gu: bool) !mhc.GatherFormat {
     if (t.trace) |tr| tr.note(caller, lay.index, r, routedPath(t, window, r));
     if (lay.is_direct_fp8 and canUseDwFusedFp8(t, lay, window, r)) {
         try dwFused(t, s, lay, x, x_stride, pick, wts, out, r, limit);
@@ -1897,7 +1991,7 @@ pub fn moeWithOutFormat(t: *const Engine, caller: Caller, ex: *const exl3_expert
         return .f32;
     }
     if (lay.has_fused_shared and !window and canUseSharedFast(t, lay, r)) {
-        return prefillMoeImpl(false, t, s, lay, undefined, x, x_stride, pick, wts, out, r, limit, want_out);
+        return prefillMoeImpl(false, t, s, lay, undefined, x, x_stride, pick, wts, out, r, limit, want_out, preforked_gu);
     }
     try routed(t, s, lay, x, x_stride, pick, r, limit);
     if (lay.has_fused_shared) {
@@ -2262,4 +2356,96 @@ test "prefill accumulation controls and disjoint side scratch" {
     try std.testing.expect(!p.fits(true, 2048, 5120, 1152) and p.fits(false, 2048, 5120, 1152));
     p.dense_bytes -= 1;
     try std.testing.expect(!p.fits(false, 2048, 5120, 1152));
+}
+
+test "prefill shared overlap flag parsing, row thresholds, and prefork eligibility" {
+    const cfg: Config = .{ .dir = ".", .layers = 1 };
+    try std.testing.expect(!cfg.pf_shared_overlap);
+    try std.testing.expect(!try parsePfSharedOverlap(""));
+    try std.testing.expect(!try parsePfSharedOverlap("0"));
+    try std.testing.expect(try parsePfSharedOverlap("1"));
+    for ([_][]const u8{ "2", "true", " 1", "yes" }) |bad|
+        try std.testing.expectError(error.BadTfq3PrefillSharedOverlap, parsePfSharedOverlap(bad));
+
+    const dummy_fn: cuda.Function = .{ .d = undefined, .handle = null };
+    const dummy_blas: cublas.Blas = undefined;
+    var k: Kernels = undefined;
+    k.acc = null;
+    k.dequant_f16 = dummy_fn;
+    k.shared_glu_fwht = dummy_fn;
+    k.shared_down_fwht = dummy_fn;
+    k.direct_fp8 = .{
+        .fwht_x_fp8 = dummy_fn,
+        .gp_gu_8k = dummy_fn,
+        .gp_down_8k = dummy_fn,
+        .gp_down_8k_acc = null,
+        .gp_down_8k_bf16 = dummy_fn,
+        .shared_combine_bf16 = dummy_fn,
+        .add_shared = null,
+        .slot_gu = dummy_fn,
+        .slot_down = dummy_fn,
+    };
+    const lay: Layer = .{
+        .words = 0,
+        .scales = 0,
+        .metas = 0,
+        .experts = 384,
+        .dims = 5120,
+        .inter = 1152,
+        .index = 0,
+        .has_fused_shared = true,
+        .is_direct_fp8 = true,
+    };
+    const side: Side = .{
+        .s = .{ .d = undefined, .handle = null },
+        .fork = .{ .d = undefined, .handle = null },
+        .join = .{ .d = undefined, .handle = null },
+        .pre_fork = .{ .d = undefined, .handle = null },
+    };
+    var eng: Engine = .{
+        .pf_acc = true,
+        .pf_shared_overlap = false,
+        .prefill_side = .{
+            .side = side,
+            .blas = &dummy_blas,
+            .dense = 0x1000,
+            .dense_bytes = 2 * 2048 * 5120 * 4,
+            .act = 0x2000,
+            .act_bytes = 2048 * 32 * 512 * 2,
+        },
+        .k = &k,
+        .tables = 0,
+        .slot_rows = default_slot_rows,
+        .sc = .{
+            .rows = 2048,
+            .xrot = 0,
+            .act = 0,
+            .ey = 0,
+            .shared = 0,
+            .pick1 = 0,
+            .wts1 = 0,
+            .pair_src = 0,
+            .expert_off = 0,
+            .tiles = 0,
+            .n_tiles = 0,
+        },
+        .blas = &dummy_blas,
+    };
+    // Default OFF preserves exact 256-row threshold and disables prefork.
+    try std.testing.expectEqual(@as(usize, shared_fast_min_rows), sideOverlapMinRows(&eng));
+    try std.testing.expect(!canPreforkSharedGateUp(&eng, lay, false, false, 2048));
+    try std.testing.expect(!canPreforkSharedGateUp(&eng, lay, true, false, 128));
+    // Opt-in ON lowers adapted threshold to 128 and enables prefork on 2048-row encoder & 128-row adapted tail.
+    eng.pf_shared_overlap = true;
+    try std.testing.expectEqual(@as(usize, shared_overlap_min_rows), sideOverlapMinRows(&eng));
+    try std.testing.expect(canPreforkSharedGateUp(&eng, lay, false, false, 2048));
+    try std.testing.expect(canPreforkSharedGateUp(&eng, lay, false, false, 1465));
+    try std.testing.expect(!canPreforkSharedGateUp(&eng, lay, false, false, 128));
+    try std.testing.expect(canPreforkSharedGateUp(&eng, lay, true, false, 128));
+    try std.testing.expect(!canPreforkSharedGateUp(&eng, lay, true, false, 64));
+    try std.testing.expect(!canPreforkSharedGateUp(&eng, lay, false, true, 2048));
+    // Direct-down atomic mode must disable prefork so borrow_ey stays valid.
+    k.direct_fp8.?.gp_down_8k_acc = dummy_fn;
+    k.direct_fp8.?.add_shared = dummy_fn;
+    try std.testing.expect(!canPreforkSharedGateUp(&eng, lay, false, false, 2048));
 }

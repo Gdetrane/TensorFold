@@ -642,6 +642,32 @@ const held_wait_ns: u64 = 10 * std.time.ns_per_s;
 /// First tokens a handle names (each prompt's draw, read back right after its prefill).
 const ring = 1024;
 
+const TreePassFrame = struct { steps: u32, token: i64, q0: i64, slot: i64 };
+const TreeCommitPassFrame = struct {
+    n: u8,
+    path: [tree_spec.max_commit]u8 = @splat(0),
+    pass: TreePassFrame,
+};
+
+fn decodeTreePass(r: *Reader) !TreePassFrame {
+    if (r.b.len - r.at != 4 + 3 * 8) return error.BadTreeFrame;
+    const steps = try r.int(u32);
+    const token = try r.int(i64);
+    const q0 = try r.int(i64);
+    const tslot = try r.int(i64);
+    if (tslot < 0 or tslot >= max_streams) return error.BadTreeFrame;
+    return .{ .steps = steps, .token = token, .q0 = q0, .slot = tslot };
+}
+
+fn decodeTreeCommitPass(r: *Reader) !TreeCommitPassFrame {
+    const n = try r.int(u8);
+    if (n == 0 or n > tree_spec.max_commit or r.b.len - r.at != @as(usize, n) + 4 + 3 * 8) return error.BadTreeFrame;
+    var out: TreeCommitPassFrame = .{ .n = n, .pass = undefined };
+    for (0..n) |i| out.path[i] = try r.int(u8);
+    out.pass = try decodeTreePass(r);
+    return out;
+}
+
 const TreeRound = struct {
     slot: usize,
     base: usize,
@@ -2539,7 +2565,7 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
                 }
             },
             .tree_verify => {
-                if (m.tree_config == null) return error.BadTreeFrame;
+                if (m.tree_config == null or pending_tree != null) return error.BadTreeFrame;
                 var w = try readWin(&r, gpa, &win_ids[0], false);
                 w.loop_params = try r.loopParams();
                 if (w.slot >= max_streams or w.ids.len != 1 or w.ids[0] < 0 or w.end < w.base or w.end > m.pool_cap) return error.BadTreeFrame;
@@ -2559,12 +2585,8 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
             },
             .tree_pass => {
                 if (m.tree_config == null) return error.BadTreeFrame;
-                const steps = try r.int(u32);
-                const token = try r.int(i64);
-                const q0 = try r.int(i64);
-                const tslot = try r.int(i64);
-                if (tslot < 0 or tslot >= max_streams) return error.BadTreeFrame;
-                m.passTree(token, q0, tslot, steps) catch |err| {
+                const f = try decodeTreePass(&r);
+                m.passTree(f.token, f.q0, f.slot, f.steps) catch |err| {
                     try roundRefused(err);
                     continue;
                 };
@@ -2572,19 +2594,11 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
             .tree_commit_pass => {
                 if (m.tree_config == null) return error.BadTreeFrame;
                 const tr = pending_tree orelse return error.BadTreeFrame;
-                const n = try r.int(u8);
-                if (n == 0 or n > tree_spec.max_commit or r.rest().len < n) return error.BadTreeFrame;
-                var path_buf: [tree_spec.max_commit]u8 = undefined;
-                for (0..n) |i| path_buf[i] = try r.int(u8);
-                const steps = try r.int(u32);
-                const token = try r.int(i64);
-                const q0 = try r.int(i64);
-                const tslot = try r.int(i64);
-                if (tslot < 0 or tslot >= max_streams) return error.BadTreeFrame;
-                if (spill) |sp| sp.bump(tr.base + tr.start, tr.base + tr.start + n);
-                try tr.commit(m, &seqs[tr.slot], path_buf[0..n]);
+                const f = try decodeTreeCommitPass(&r);
+                if (spill) |sp| sp.bump(tr.base + tr.start, tr.base + tr.start + f.n);
+                try tr.commit(m, &seqs[tr.slot], f.path[0..f.n]);
                 pending_tree = null;
-                m.passTree(token, q0, tslot, steps) catch |err| {
+                m.passTree(f.pass.token, f.pass.q0, f.pass.slot, f.pass.steps) catch |err| {
                     try roundRefused(err);
                     continue;
                 };
@@ -3886,4 +3900,68 @@ test "a looped fill resumes another slot with every pass ring and both raw plane
         try ln.fillOpen(&warm);
         try std.testing.expect(warm.reuse_failed and warm.cached == 0);
     };
+}
+
+test "tree_pass and tree_commit_pass wire frames round-trip and reject malformed lengths" {
+    const gpa = std.testing.allocator;
+    var w: Wire = .{};
+    defer w.deinit(gpa);
+
+    // .tree_pass round-trip
+    try w.int(gpa, u32, 5);
+    try w.int(gpa, i64, 42123);
+    try w.int(gpa, i64, 1024);
+    try w.int(gpa, i64, 0);
+    var r: Reader = .{ .b = w.buf.items };
+    const tp = try decodeTreePass(&r);
+    try std.testing.expectEqual(@as(u32, 5), tp.steps);
+    try std.testing.expectEqual(@as(i64, 42123), tp.token);
+    try std.testing.expectEqual(@as(i64, 1024), tp.q0);
+    try std.testing.expectEqual(@as(i64, 0), tp.slot);
+    try std.testing.expectEqual(r.b.len, r.at);
+
+    // .tree_commit_pass round-trip across all valid path lengths 1..max_commit
+    for (1..tree_spec.max_commit + 1) |plen| {
+        w.buf.clearRetainingCapacity();
+        try w.int(gpa, u8, @intCast(plen));
+        for (0..plen) |i| try w.int(gpa, u8, @intCast(i * 2));
+        try w.int(gpa, u32, 5);
+        try w.int(gpa, i64, 999 + @as(i64, @intCast(plen)));
+        try w.int(gpa, i64, 2048 + @as(i64, @intCast(plen)));
+        try w.int(gpa, i64, 1);
+        var cr: Reader = .{ .b = w.buf.items };
+        const f = try decodeTreeCommitPass(&cr);
+        try std.testing.expectEqual(@as(u8, @intCast(plen)), f.n);
+        for (0..plen) |i| try std.testing.expectEqual(@as(u8, @intCast(i * 2)), f.path[i]);
+        try std.testing.expectEqual(@as(u32, 5), f.pass.steps);
+        try std.testing.expectEqual(@as(i64, 999 + @as(i64, @intCast(plen))), f.pass.token);
+        try std.testing.expectEqual(@as(i64, 2048 + @as(i64, @intCast(plen))), f.pass.q0);
+        try std.testing.expectEqual(@as(i64, 1), f.pass.slot);
+        try std.testing.expectEqual(cr.b.len, cr.at);
+
+        // Truncated or extra trailing byte must fail with BadTreeFrame
+        var short_r: Reader = .{ .b = w.buf.items[0 .. w.buf.items.len - 1] };
+        try std.testing.expectError(error.BadTreeFrame, decodeTreeCommitPass(&short_r));
+        try w.int(gpa, u8, 0);
+        var long_r: Reader = .{ .b = w.buf.items };
+        try std.testing.expectError(error.BadTreeFrame, decodeTreeCommitPass(&long_r));
+    }
+
+    // Invalid n=0, n=max_commit+1, and bad slot must fail with BadTreeFrame
+    w.buf.clearRetainingCapacity();
+    try w.int(gpa, u8, 0);
+    try w.int(gpa, u32, 5);
+    try w.int(gpa, i64, 1);
+    try w.int(gpa, i64, 2);
+    try w.int(gpa, i64, 0);
+    var zero_r: Reader = .{ .b = w.buf.items };
+    try std.testing.expectError(error.BadTreeFrame, decodeTreeCommitPass(&zero_r));
+
+    w.buf.clearRetainingCapacity();
+    try w.int(gpa, u32, 5);
+    try w.int(gpa, i64, 1);
+    try w.int(gpa, i64, 2);
+    try w.int(gpa, i64, @as(i64, max_streams));
+    var bad_slot_r: Reader = .{ .b = w.buf.items };
+    try std.testing.expectError(error.BadTreeFrame, decodeTreePass(&bad_slot_r));
 }

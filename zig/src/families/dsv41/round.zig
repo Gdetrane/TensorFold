@@ -957,7 +957,7 @@ fn attention(comptime adapted: bool, e: *const Engine, rd: *Round, ch: *const Ch
             } else if (ratio == 2) {
                 // rk[rslot] = kv, rs[rslot] = score; the group's two rows back (rk[gi], rs[gi]); the pair's softmax-
                 // weighted sum to bf16 (torch's ops: exact.compress2's bytes), then the RMSNorm (Triton's)
-                if (st) |s| {
+                if (tree_write) |s| {
                     try prompt.copy(e, rd.ckv, writes.raw_kv[li], R * hd * 4);
                     try prompt.copy(e, rd.cgate, writes.raw_score[li], R * hd * 4);
                     try tree_gpu.run(s.k.pairs, e.s, .{ .x = @intCast(R) }, .{ .x = 256 }, .{ cs.raw_kv[li], cs.raw_score[li], rd.ckv, rd.cgate, rd.kvg, rd.sg, s.rowsPtr(), tree_gpu.int(hd), tree_gpu.int(raw_rows), tree_gpu.int(ring_rows) });

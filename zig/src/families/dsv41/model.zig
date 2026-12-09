@@ -188,6 +188,7 @@ pub const Model = struct {
     aio: ?*engram_aio.Aio = null,
     paio: ?*engram_aio.Aio = null, // the prompt chunks' Engram reads, on a ring of their own
     paio2: ?*engram_aio.Aio = null, // TF_DS_ENGRAM_LEAD: the second Engram layer's prompt reads, on a ring of their own
+    engram_async: ?prompt.EngramAsync = null, // TF_DS_ENGRAM_ASYNC_COMM: dedicated comm stream + events
     eh: ?prompt.EngramHost = null,
     host_pos: []i64,
     ids64: []i64,
@@ -447,7 +448,8 @@ pub const Model = struct {
         const idx = loadIndexScore(a, io, d, o);
         m.index_score = idx catch null;
         errdefer if (m.index_score) |*k| k.module.unload();
-        const local_gate = loadEngramGate(a, io, d, o);
+        const pf_gather_bf16 = o.world == 2 and engram_lead.enabled(envOf("TF_DS_PF_GATHER_BF16"));
+        const local_gate = loadEngramGate(a, io, d, o, pf_gather_bf16);
         m.engram_local = local_gate catch null;
         errdefer if (m.engram_local) |*k| k.module.unload();
         const wide = draft.parseWindow(envOf("TF_DS_DRAFT_WINDOW"));
@@ -520,8 +522,10 @@ pub const Model = struct {
         if (mhc_shape and std.mem.eql(u8, envOf("TF_DS_MHC_CUDA") orelse "0", "1"))
             m.mhc_dec = try loadMhc(a, io, d, o.kit_dir, .decode, "TF_DS_MHC_FATBIN", "dsv41_mhc.fatbin");
         errdefer if (m.mhc_dec) |*k| k.module.unload();
-        if (mhc_shape and std.mem.eql(u8, envOf("TF_DS_MHC_PF") orelse "0", "1"))
+        if (mhc_shape and std.mem.eql(u8, envOf("TF_DS_MHC_PF") orelse "0", "1")) {
             m.mhc_pf = try loadMhc(a, io, d, o.kit_dir, .prefill, "TF_DS_MHC_PF_FATBIN", "dsv41_mhc_pf.fatbin");
+            if (ag.pf_gather_bf16 and m.mhc_pf.?.finish != null and !m.mhc_pf.?.supportsBf16Gather()) return error.MissingKernel;
+        }
         errdefer if (m.mhc_pf) |*k| k.module.unload();
         m.lg = try exl3_linear.Kernels.load(d, try readKit(a, io, o.kit_dir, "linear_grouped.cubin"));
         errdefer m.lg.unload();
@@ -600,6 +604,13 @@ pub const Model = struct {
             m.eng.sparse_mla_pf_shared = k.shared;
         }
         m.eng.mhc_pf = if (m.mhc_pf) |*k| k else null;
+        m.eng.pf_gather_bf16 = ag.pf_gather_bf16;
+        m.engram_async = if (ag.engram_async_comm and sp.pair == null) try prompt.EngramAsync.init(d) else null;
+        errdefer if (m.engram_async) |*ea| ea.deinit();
+        m.eng.engram_async = m.engram_async;
+        if (o.rank == 0 and (ag.engram_async_comm or ag.pf_gather_bf16)) {
+            std.log.info("dsv41: prefill comm opt: engram_async_comm={} pf_gather_bf16={}", .{ ag.engram_async_comm, ag.pf_gather_bf16 });
+        }
         if (dense_mode.lanes) {
             m.pf_lanes = m.pf;
             for (dense3.widths) |w| m.pf_lanes.unpack[w][exl3_linear.codebook_mul1] = m.dense.?.unpack[w];
@@ -750,7 +761,10 @@ pub const Model = struct {
             m.epool = try engram_io.Pool.init(gpa, io, 64);
             m.eh = try prompt.EngramHost.init(a, c, engram.Hasher.init(c.*, map, mult), &m.tables.?, m.epool.?, sp.rank, sp.world, chunk_rows);
             m.eh.?.pf_opt = ag.engram_pf_opt;
-            if (m.engram_local) |k| m.eh.?.local_gate = k.function;
+            if (m.engram_local) |k| {
+                m.eh.?.local_gate = k.function;
+                m.eh.?.local_gate_bf16 = k.function_bf16;
+            }
             if (o.engram_aio) {
                 // a round's reads, 2 x 12 x its rows at most: 1,024 slots for each 16 rows of the round-row setting
                 m.aio = try engram_aio.Aio.init(gpa, io, 1024 * ((capacity + 15) / 16));
@@ -819,7 +833,14 @@ pub const Model = struct {
     }
 
     /// What every rank serves once agree has compared them.
-    const Agreed = struct { mode: shard.Mode, pool: usize, window: usize, engram_pf_opt: bool };
+    const Agreed = struct {
+        mode: shard.Mode,
+        pool: usize,
+        window: usize,
+        engram_pf_opt: bool,
+        engram_async_comm: bool,
+        pf_gather_bf16: bool,
+    };
 
     /// Every rank's (mode, pool, window, round rows, prompt window rows, prompt GEMM rows) gathered and compared before any buffer depends on them. A rank
     /// whose shard switch or pool did not parse sends a sentinel (bad_setting) instead of failing before the gather,
@@ -836,12 +857,18 @@ pub const Model = struct {
             .digest = m.loop_digest,
         };
         const engram_pf_opt = o.world == 2 and engram_lead.enabled(envOf("TF_DS_ENGRAM_PF_OPT"));
+        const engram_async_comm = o.world == 2 and engram_lead.enabled(envOf("TF_DS_ENGRAM_ASYNC_COMM"));
+        const pf_gather_bf16 = o.world == 2 and engram_lead.enabled(envOf("TF_DS_PF_GATHER_BF16"));
+        const base4 = engram.PrefillCommFlags.agreement(engram.PrefillHalf.agreement(o.window_rows, engram_pf_opt), .{
+            .engram_async_comm = engram_async_comm,
+            .pf_gather_bf16 = pf_gather_bf16,
+        });
         const mine = [n]u64{
             if (want_mode) |x| @backingInt(x) else |_| bad_setting,
             if (want_pool) |x| x else |_| 0,
             if (want_window) |x| x orelse 0 else |_| bad_setting,
             o.round_rows | (copy_bits << 32) | (@as(u64, draft_window catch 0xffff) << 48),
-            engram.LocalGate.agreement(engram.PrefillHalf.agreement(o.window_rows, engram_pf_opt), local_gate),
+            engram.LocalGate.agreement(base4, local_gate),
             prompt_word catch std.math.maxInt(u64),
             @backingInt(identity.state),
             identity.digest,
@@ -879,6 +906,7 @@ pub const Model = struct {
             if (r[0] == bad_setting or r[1] == 0 or r[2] == bad_setting) return error.KvShardMismatch;
             if (r[0] != all[0][0] or r[1] != all[0][1] or r[3] != all[0][3]) return error.KvShardMismatch;
             try engram.LocalGate.checkAgreement(mine[4], r[4]);
+            try engram.PrefillCommFlags.checkAgreement(mine[4], r[4]);
             try engram.PrefillHalf.checkAgreement(mine[4], r[4]);
             if (r[4] != all[0][4] or r[5] != all[0][5]) return error.PromptRowsMismatch;
             try identity.agree(.{ .state = @fromBackingInt(r[6]), .digest = r[7] });
@@ -886,7 +914,14 @@ pub const Model = struct {
             if (r[2] != 0 and all[0][2] != 0 and r[2] != all[0][2]) return error.KvShardMismatch;
         }
         const window = if (own_window) |w| w else if (all[0][2] != 0) all[0][2] else pool;
-        return .{ .mode = mode, .pool = pool, .window = window, .engram_pf_opt = engram_pf_opt };
+        return .{
+            .mode = mode,
+            .pool = pool,
+            .window = window,
+            .engram_pf_opt = engram_pf_opt,
+            .engram_async_comm = engram_async_comm,
+            .pf_gather_bf16 = pf_gather_bf16,
+        };
     }
 
     /// The start-up's note of what it serves when the pool is not the window or the shard is on: the pool, its parts,
@@ -1049,6 +1084,7 @@ pub const Model = struct {
         if (m.tq_fp8_bufs) |*bs| for (bs) |*b| b.free();
         if (m.tq_dw_bufs) |*bs| for (bs) |*b| b.free();
         if (m.tq_side) |*x| x.deinit();
+        if (m.engram_async) |*ea| ea.deinit();
         if (m.tq_fp8_tables) |*b| b.free();
         if (m.tq_tables) |*b| b.free();
         if (m.tq_k) |*k| k.unload();
@@ -1110,10 +1146,13 @@ pub const Model = struct {
         return readKit(a, io, kit, name);
     }
 
-    fn loadEngramGate(a: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, o: Options) !?engram.LocalGate {
+    fn loadEngramGate(a: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, o: Options, pf_gather_bf16: bool) !?engram.LocalGate {
         if (o.world != 2 or !engram_lead.enabled(envOf("TF_DS_ENGRAM_LOCAL_OPT"))) return null;
         const image = try optionalImage(a, io, o.kit_dir, "TF_DS_ENGRAM_FATBIN", "dsv41_engram_pf.fatbin");
-        return try engram.LocalGate.load(d, image);
+        var gate = try engram.LocalGate.load(d, image);
+        errdefer gate.module.unload();
+        if (pf_gather_bf16 and gate.function_bf16 == null) return error.MissingKernel;
+        return gate;
     }
 
     fn loadIndexScore(a: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, o: Options) !?IndexScore {
@@ -1804,7 +1843,12 @@ pub const Model = struct {
                 }
                 if (pt) |t| try t.mark(m.stream, .engram);
             }
-            try m.fillLayer(false, li, m.ring_view[li], &shared, taps, floor, kv_done != null and kv_done.? == li);
+            const ep: ?EngramPrefetch = if (e.engram_async != null and e.two == null and e.world == 2 and
+                li + 1 < prelude_end and li + 1 != c.layers / 2 and e.w.layers[li + 1].engram_wkv != null)
+                (if (m.eh) |*eh| (if (!eh.pf_opt) .{ .eh = eh, .next_li = li + 1, .seq = seq, .ahead = &ahead } else null) else null)
+            else
+                null;
+            try m.fillLayerRows(false, ch, li, m.ring_view[li], &shared, taps, floor, kv_done != null and kv_done.? == li, ep);
         }
         var ref_selection: prompt.Shared = .{};
         if (recurrent) {
@@ -1891,6 +1935,9 @@ pub const Model = struct {
         row.start += last;
         row.n = 1;
         row.pending = false;
+        row.pending_bf16 = false;
+        row.ga_bf16 = false;
+        row.engram_staged = null;
         if (row.pool != 0) row.pool += last * row.pool_ms;
         row.head_g = m.rd.logits;
         // Keep the 16-byte alignment required by the one-row Triton specializations.
@@ -1906,7 +1953,7 @@ pub const Model = struct {
         var scratch: [@import("config.zig").max_layers]u64 = undefined;
         try round.copyCodaRings(e, m.ring_view, 0, &scratch);
         for (r.rings.end..e.c.layers) |li|
-            try m.fillLayerRows(true, &row, li, scratch[li], &shared, false, floor, false);
+            try m.fillLayerRows(true, &row, li, scratch[li], &shared, false, floor, false, null);
         try prompt.head(e, &row);
         try m.blendLogits(ch.head_g, row.head_g, omega[0]);
     }
@@ -1937,14 +1984,22 @@ pub const Model = struct {
         };
     }
 
+    const EngramPrefetch = struct {
+        eh: *prompt.EngramHost,
+        next_li: usize,
+        seq: []const i32,
+        ahead: *?std.Thread,
+    };
+
     fn fillLayer(m: *Model, comptime adapted: bool, li: usize, ring: u64, shared: *prompt.Shared, taps: bool, floor: usize, kv_done: bool) !void {
-        return m.fillLayerRows(adapted, &m.ch, li, ring, shared, taps, floor, kv_done);
+        return m.fillLayerRows(adapted, &m.ch, li, ring, shared, taps, floor, kv_done, null);
     }
 
-    fn fillLayerRows(m: *Model, comptime adapted: bool, ch: *prompt.Chunk, li: usize, ring: u64, shared: *prompt.Shared, taps: bool, floor: usize, kv_done: bool) !void {
+    fn fillLayerRows(m: *Model, comptime adapted: bool, ch: *prompt.Chunk, li: usize, ring: u64, shared: *prompt.Shared, taps: bool, floor: usize, kv_done: bool, engram_prefetch: ?EngramPrefetch) !void {
         const e = &m.eng;
         const c = e.c;
         const pt = m.ptimer;
+        const bf16_gather = prompt.useBf16Gather(e, ch, adapted);
         // a DSpark tap reads the streams after the layer's Engram (_forward_k's order)
         const tap_index = if (taps) std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li)) else null;
         try prompt.attnMixesTapped(e, ch, li, tap_index);
@@ -1952,13 +2007,43 @@ pub const Model = struct {
             try prompt.beginAttentionProfile(t, m.stream);
             try prompt.attentionImpl(adapted, e, ch, &m.view, shared, li, ring, floor, kv_done, t);
         } else try prompt.attentionImpl(adapted, e, ch, &m.view, shared, li, ring, floor, kv_done, null);
-        try prompt.gather(e, ch, ch.pa, ch.ga);
+        if (bf16_gather) {
+            try prompt.gatherBf16(e, ch, ch.pa, ch.ga);
+            ch.ga_bf16 = true;
+        } else {
+            try prompt.gather(e, ch, ch.pa, ch.ga);
+            ch.ga_bf16 = false;
+        }
         if (pt) |t| try t.mark(m.stream, .gather_a);
+        if (engram_prefetch) |ep| {
+            if (ep.ahead.*) |th| {
+                th.join();
+                ep.ahead.* = null;
+            }
+            if (ep.eh.ahead_err) |err| return err;
+            const next_j = std.mem.indexOfScalar(u16, c.engram_layers.slice(), @intCast(ep.next_li)).?;
+            if (ep.eh.lead_on) try m.lead.before(ep.eh, next_j, ch.start, ch.n);
+            try prompt.engramPrefetch(e, ch, ep.eh, ep.next_li, ep.seq);
+            if (pt) |t| try t.mark(m.stream, .engram);
+        }
+        errdefer if (engram_prefetch != null) prompt.engramAbortStaged(e, ch);
         try prompt.ffnMixes(e, ch, li);
         if (pt) |t| try t.mark(m.stream, .mix_ffn);
-        try prompt.moeImpl(adapted, e, ch, li);
+        const pm_is_bf16 = try prompt.moeImpl(adapted, e, ch, li);
         if (pt) |t| try t.mark(m.stream, .moe);
-        try prompt.gather(e, ch, ch.pm, ch.gm);
+        if (engram_prefetch) |ep| try prompt.engramWaitComm(e, ch, ep.eh);
+        if (bf16_gather) {
+            if (pm_is_bf16) {
+                try prompt.gatherBf16(e, ch, ch.pm, ch.gm);
+            } else {
+                try e.ops.toBf16(e.s, ch.pm, ch.pa, ch.n * c.hidden);
+                try prompt.gatherBf16(e, ch, ch.pa, ch.gm);
+            }
+            ch.pending_bf16 = true;
+        } else {
+            try prompt.gather(e, ch, ch.pm, ch.gm);
+            ch.pending_bf16 = false;
+        }
         if (pt) |t| try t.mark(m.stream, .gather_m);
         prompt.endLayer(ch);
     }

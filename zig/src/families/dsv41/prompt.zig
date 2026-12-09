@@ -270,6 +270,38 @@ fn enabled(comptime name: [:0]const u8) bool {
     return std.mem.eql(u8, std.mem.span(std.c.getenv(name) orelse return false), "1");
 }
 
+/// TF_DS_ENGRAM_ASYNC_COMM=1: dedicated stream + ordering events for overlapping Engram RoCE AllGather with MoE.
+pub const EngramAsync = struct {
+    s: cuda.Stream,
+    start: cuda.Event,
+    done: cuda.Event,
+
+    pub fn init(d: *const cuda.Driver) !EngramAsync {
+        var s = try cuda.Stream.init(d, true);
+        errdefer s.deinit();
+        var start = try cuda.Event.init(d, false);
+        errdefer start.deinit();
+        const done = try cuda.Event.init(d, false);
+        return .{ .s = s, .start = start, .done = done };
+    }
+
+    pub fn deinit(ea: *EngramAsync) void {
+        ea.done.deinit();
+        ea.start.deinit();
+        ea.s.deinit();
+        ea.* = undefined;
+    }
+};
+
+/// State of an Engram layer whose upload + projection + async AllGather were staged during the preceding layer.
+pub const EngramStaged = struct {
+    li: usize,
+    start: usize,
+    n: usize,
+    bf16: bool,
+    waited: bool = false,
+};
+
 /// What a chunk's steps run on: one rank's weights, kernels, stream and gather.
 pub const Engine = struct {
     recurrent: ?*const Recurrent = null,
@@ -311,6 +343,8 @@ pub const Engine = struct {
     ring: ?*rdma.Ring = null, // TP2: the decode-size all-gathers over the RDMA ring (the served lane's), else NCCL
     kv: ?*shard_ops.KvShard = null, // TF_DS_KV_SHARD: the parts, the decode mode, the fetch kernels (null: replicated)
     tq: ?*const tfq3.Engine = null, // arm T (TF_DS_TFQ3_DIR): the TFQ3 layers' kernels and scratch (null: production)
+    engram_async: ?EngramAsync = null, // TF_DS_ENGRAM_ASYNC_COMM=1: overlap L1/L14 Engram AllGather with L0/L13 MoE
+    pf_gather_bf16: bool = false, // TF_DS_PF_GATHER_BF16=1: BF16 partial AllGather for prefill gather_a/gather_m/engram
 
     /// A decode-size all-gather of `count` fp32 a rank into `dst`, rank after rank: the RDMA ring when the engine has
     /// one and the slice fits a slot (whole float4s), else NCCL. The same bytes either way.
@@ -454,6 +488,9 @@ pub const Chunk = struct {
     head_l: u64 = 0, // fp32 [1, this rank's vocabulary columns]: its logits
     head_g: u64 = 0, // fp32 [world, 1, columns]: their gather (the prompt's logits, rank after rank)
     pending: bool = false, // gm holds a MoE gather whose post is not in h yet
+    pending_bf16: bool = false, // true when pending gm holds packed bf16 partials [2, n, D]
+    ga_bf16: bool = false, // true when ga holds packed bf16 partials [2, n, D]
+    engram_staged: ?EngramStaged = null, // async Engram AllGather staged during preceding layer
     // TF_DS_KV_SHARD (useShard): a prompt block's fetched rows (sf_rows of them: codes [sf_rows, head_dim / 2], scales
     // [sf_rows, head_dim / 16]; the owner packs into them and sends, the other rank receives into them) and the block's
     // picks renumbered to them (int64 [cap, index_topk + 16])
@@ -503,6 +540,9 @@ pub const Chunk = struct {
         ch.n = 0;
         ch.start = 0;
         ch.pending = false;
+        ch.pending_bf16 = false;
+        ch.ga_bf16 = false;
+        ch.engram_staged = null;
         ch.ids = try a.take(cap * 8);
         ch.pos0 = try a.take(cap * 8);
         ch.pos1 = try a.take(cap * 8);
@@ -1068,6 +1108,9 @@ pub fn begin(e: *const Engine, ch: *Chunk, ids: []const i64, start: usize, host_
     ch.start = start;
     ch.staged_window = null;
     ch.pending = false;
+    ch.pending_bf16 = false;
+    ch.ga_bf16 = false;
+    ch.engram_staged = null;
     for (host_pos[0..n], 0..) |*p, i| p.* = @intCast(start + i);
     try upload(e, ch.ids, ids.ptr, n * 8);
     ch.pos = ch.pos0;
@@ -1115,11 +1158,23 @@ pub fn prefillMhcKernels(base: mhc.Kernels) !mhc.Kernels {
     return k;
 }
 
-fn fusedMix(e: *const Engine, ch: *Chunk, params: [3]u64, pre: u64, norm_w: u64, pre_out: u64, gathered: ?u64, tap_dst: u64) !bool {
+/// Whether prefill gather_a / gather_m should transmit BF16 partials (TF_DS_PF_GATHER_BF16=1).
+/// Restricted to TP2 non-adapted large prefill chunks (n >= 256); decoder suffix and short chunks stay FP32.
+pub fn useBf16Gather(e: *const Engine, ch: *const Chunk, adapted: bool) bool {
+    return e.pf_gather_bf16 and e.two == null and e.world == 2 and !adapted and ch.n >= 256;
+}
+
+/// Whether prefill Engram exchange should transmit BF16 partials (TF_DS_PF_GATHER_BF16=1).
+pub fn useBf16EngramGather(e: *const Engine, ch: *const Chunk, eh: *const EngramHost) bool {
+    return e.pf_gather_bf16 and e.two == null and e.world == 2 and !eh.pf_opt and ch.n >= 128;
+}
+
+fn fusedMix(e: *const Engine, ch: *Chunk, params: [3]u64, pre: u64, norm_w: u64, pre_out: u64, gathered: ?u64, g_bf16: bool, tap_dst: u64) !bool {
     const kernels = ch.mhc_prefill orelse return false;
     if (!mhc.supported(.prefill, ch.n)) return false;
+    if (g_bf16 and gathered != null and !kernels.supportsBf16Gather()) return false;
     const args = mhc.Args.init(e.c, ch, ch.n, ch.h, ch.h_alt, gathered, params, pre, norm_w, pre_out, tap_dst, e.c.hidden);
-    try kernels.run(e.s, args);
+    try kernels.runWithFormat(e.s, args, g_bf16);
     if (gathered != null) swapStreams(ch, ch.h_alt);
     return true;
 }
@@ -1128,15 +1183,18 @@ pub fn attnMixesTapped(e: *const Engine, ch: *Chunk, li: usize, tap_index: ?usiz
     const lay = e.w.layers[li];
     const c = e.c;
     const tap_dst = if (tap_index) |j| tapRows(e, ch, j) else 0;
-    if (try fusedMix(e, ch, lay.hc_attn, ch.pre, lay.attn_norm, ch.pre_a, if (ch.pending) ch.gm else null, tap_dst)) {
+    if (try fusedMix(e, ch, lay.hc_attn, ch.pre, lay.attn_norm, ch.pre_a, if (ch.pending) ch.gm else null, ch.pending and ch.pending_bf16, tap_dst)) {
         ch.pending = false;
+        ch.pending_bf16 = false;
         return;
     }
+    if (ch.pending and ch.pending_bf16) try materialize(e, ch);
     if (tap_index) |j| try tap(e, ch, j);
     if (ch.pending) {
         const src = try tri_hc.hcPrePf(e.t, ch.h, lay.hc_attn[0], lay.hc_attn[1], lay.hc_attn[2], ch.pre, lay.attn_norm, c.eps, c.hc_eps, c.hc_iters, ch.x, ch.pre_a, ch.post, ch.comb, ch.part, .{ .gathered = ch.gm, .world = e.world, .h_out = ch.h_alt }, ch.n, c.hidden);
         swapStreams(ch, src);
         ch.pending = false;
+        ch.pending_bf16 = false;
     } else {
         try tri_basic.hcPre(e.t, ch.h, lay.hc_attn[0], lay.hc_attn[1], lay.hc_attn[2], ch.pre, lay.attn_norm, c.eps, c.hc_eps, c.hc_iters, ch.x, ch.pre_a, ch.post, ch.comb, ch.part, ch.n, c.hidden);
     }
@@ -1481,7 +1539,7 @@ pub fn attentionImpl(comptime adapted: bool, e: *const Engine, ch: *Chunk, cs: *
         try t.woB(e, ch, lay);
         return attentionMark(pt, e.s, .a_woa);
     }
-    try mm(e, ch, lay.wo_b, ch.u, uw, ch.pa, .fp32, c.hidden);
+    try mm(e, ch, lay.wo_b, ch.u, uw, ch.pa, if (useBf16Gather(e, ch, adapted)) .bf16 else .fp32, c.hidden);
     try attentionMark(pt, e.s, .a_woa);
     if (adapted) {
         try loopWoB(e, li, n, ch.u, ch.pa);
@@ -1780,12 +1838,25 @@ pub fn gather(e: *const Engine, ch: *const Chunk, src: u64, dst: u64) !void {
     try e.comm.allGather(src, dst, ch.n * e.c.hidden, .f32, e.s);
 }
 
+/// TF_DS_PF_GATHER_BF16=1: [world, n, D] bf16 of every rank's partial, in rank order.
+pub fn gatherBf16(e: *const Engine, ch: *const Chunk, src: u64, dst: u64) !void {
+    try e.comm.allGather(src, dst, ch.n * e.c.hidden, .bf16, e.s);
+}
+
 /// Layer `li`'s FFN mixes: hc_pre_pf with the gathered attention partials posted into the streams first; x the MoE's
 /// input rows, pre_f / post / comb the FFN's.
 pub fn ffnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
     const lay = e.w.layers[li];
     const c = e.c;
-    if (try fusedMix(e, ch, lay.hc_ffn, ch.pre_a, lay.ffn_norm, ch.pre_f, ch.ga, 0)) return;
+    const ga_bf16 = ch.ga_bf16;
+    ch.ga_bf16 = false;
+    if (try fusedMix(e, ch, lay.hc_ffn, ch.pre_a, lay.ffn_norm, ch.pre_f, ch.ga, ga_bf16, 0)) return;
+    if (ga_bf16) {
+        try e.ops.hcPostBf16(e.s, ch.ga, ch.h, ch.post, ch.comb, ch.h_alt, ch.n, c.hidden);
+        swapStreams(ch, ch.h_alt);
+        try tri_basic.hcPre(e.t, ch.h, lay.hc_ffn[0], lay.hc_ffn[1], lay.hc_ffn[2], ch.pre_a, lay.ffn_norm, c.eps, c.hc_eps, c.hc_iters, ch.x, ch.pre_f, ch.post, ch.comb, ch.part, ch.n, c.hidden);
+        return;
+    }
     const src = try tri_hc.hcPrePf(e.t, ch.h, lay.hc_ffn[0], lay.hc_ffn[1], lay.hc_ffn[2], ch.pre_a, lay.ffn_norm, c.eps, c.hc_eps, c.hc_iters, ch.x, ch.pre_f, ch.post, ch.comb, ch.part, .{ .gathered = ch.ga, .world = e.world, .h_out = ch.h_alt }, ch.n, c.hidden);
     swapStreams(ch, src);
 }
@@ -1793,10 +1864,11 @@ pub fn ffnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
 /// Model.moe of a prompt chunk: the gate's logits in fp32 (x.float() @ gate_w.float().t(), one cuBLAS GEMM as torch
 /// issues it), the routing (the shared expert in every row's last slot) and the routed experts: the partial pm [n, D].
 pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
-    return moeImpl(false, e, ch, li);
+    _ = try moeImpl(false, e, ch, li);
 }
 
-pub fn moeImpl(comptime adapted: bool, e: *const Engine, ch: *Chunk, li: usize) !void {
+/// Returns true iff `ch.pm` holds BF16 partials directly (TF_DS_PF_GATHER_BF16=1 direct-FP8 TFQ3 path); false: FP32.
+pub fn moeImpl(comptime adapted: bool, e: *const Engine, ch: *Chunk, li: usize) !bool {
     const lay = e.w.layers[li];
     const c = e.c;
     const n = ch.n;
@@ -1828,12 +1900,22 @@ pub fn moeImpl(comptime adapted: bool, e: *const Engine, ch: *Chunk, li: usize) 
         try tri_norm.route(e.t, ch.logits, 0, lay.gate_b, c.top_k, c.routed_scaling, shared_id, ch.pick, ch.wts, n, c.experts, sl);
     }
     try routeSpans(e, ch, lay, shared_id, sl, kc);
-    if (adapted) return loopExperts(e, ch, li, n, ch.x, ch.pick, ch.wts, ch.pm, prompt_rows.moeInWindow(n, e.window_rows));
-    if (e.two) |t| return t.experts(e, ch, lay); // 2D: gate / up here, the intermediate's exchange, down here
-    if (lay.tfq3) |tl| return tfq3.moe(e.tq orelse return error.Tfq3NotReady, .prompt, e.ex, e.s, tl, lay.experts, prompt_rows.moeInWindow(n, e.window_rows), ch.xsd, ch.xs, ch.x, d, ch.pick, ch.wts, ch.pm, n, c.swiglu_limit);
+    if (adapted) {
+        try loopExperts(e, ch, li, n, ch.x, ch.pick, ch.wts, ch.pm, prompt_rows.moeInWindow(n, e.window_rows));
+        return false;
+    }
+    if (e.two) |t| {
+        try t.experts(e, ch, lay); // 2D: gate / up here, the intermediate's exchange, down here
+        return false;
+    }
+    if (lay.tfq3) |tl| return tfq3.moeOutBf16(e.tq orelse return error.Tfq3NotReady, .prompt, e.ex, e.s, tl, lay.experts, prompt_rows.moeInWindow(n, e.window_rows), ch.xsd, ch.xs, ch.x, d, ch.pick, ch.wts, ch.pm, n, c.swiglu_limit, useBf16Gather(e, ch, adapted));
     // routed(): a chunk of fewer than EXACT_ROWS rows (Engine.window_rows) takes the decode window's fused path and scratch
-    if (prompt_rows.moeInWindow(n, e.window_rows)) return exl3_experts.decode(e.ex, e.s, lay.experts, ch.xsd, ch.x, d, ch.pick, ch.wts, ch.pm, n, c.swiglu_limit);
+    if (prompt_rows.moeInWindow(n, e.window_rows)) {
+        try exl3_experts.decode(e.ex, e.s, lay.experts, ch.xsd, ch.x, d, ch.pick, ch.wts, ch.pm, n, c.swiglu_limit);
+        return false;
+    }
     try exl3_experts.prompt(e.ex, e.s, lay.experts, ch.xs, ch.x, d, ch.pick, ch.wts, ch.pm, n, c.swiglu_limit);
+    return false;
 }
 
 /// Bounded row groups share the normal dense decode launcher and split-K counters.
@@ -1927,6 +2009,7 @@ fn routeSpans(e: *const Engine, ch: *Chunk, lay: weights.Layer, shared_id: usize
 pub const EngramHost = struct {
     unique_reads: bool = false,
     local_gate: ?cuda.Function = null,
+    local_gate_bf16: ?cuda.Function = null,
     pf_opt: bool = false, // enabled only after Model.agree on both TP2 ranks
     hasher: engram.Hasher,
     tables: *const engram_io.Tables,
@@ -2153,6 +2236,58 @@ const UniqueRows = struct {
     }
 };
 
+/// TF_DS_ENGRAM_ASYNC_COMM=1: stage layer `li`'s Engram upload + projection on the main stream and launch its
+/// RoCE AllGather on `e.engram_async.s` so it overlaps with the preceding layer's FFN mHC + MoE.
+pub fn engramPrefetch(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, seq: []const i32) !void {
+    const ea = e.engram_async orelse return;
+    if (e.two != null or e.world != 2 or eh.pf_opt) return;
+    const lay = e.w.layers[li];
+    const ew = lay.engram_wkv orelse return;
+    const c = e.c;
+    const n = ch.n;
+    const li32: u16 = @intCast(li);
+    const l = std.mem.indexOfScalar(u16, c.engram_layers.slice(), li32) orelse return error.NotAnEngramLayer;
+    const t = eh.tables.layers.get(@intCast(li)) orelse return error.MissingEngramTable;
+    const k = eh.hi - eh.lo;
+    const m = n * k;
+    const prof = eh.io != null;
+    var tq = if (prof) pstamp(e, eh) else 0;
+    const rows = try engramRows(eh, l, t, seq, ch.start, n);
+    if (m * t.row_w != n * ew.k) return error.EngramShape;
+    if (prof) eh.p_rows += lap(e, eh, &tq);
+    try upload(e, ch.eb, rows.ptr, m * t.row_w * 2);
+    if (prof) eh.p_upload += lap(e, eh, &tq);
+    const bf16_ek = useBf16EngramGather(e, ch, eh);
+    try mm(e, ch, ew, ch.eb, ew.k, ch.ek, if (bf16_ek) .bf16 else .fp32, ew.n);
+    if (prof) eh.p_mm += lap(e, eh, &tq);
+    try ea.start.record(e.s);
+    try ea.s.wait(ea.start);
+    try e.comm.allGather(ch.ek, ch.ekg, n * ew.n, if (bf16_ek) .bf16 else .f32, ea.s);
+    try ea.done.record(ea.s);
+    ch.engram_staged = .{ .li = li, .start = ch.start, .n = n, .bf16 = bf16_ek, .waited = false };
+}
+
+/// Join a staged async Engram AllGather back onto the main stream before the next collective (`gather_m`).
+pub fn engramWaitComm(e: *const Engine, ch: *Chunk, eh: ?*EngramHost) !void {
+    const st = &(ch.engram_staged orelse return);
+    if (st.waited) return;
+    const ea = e.engram_async orelse return;
+    const prof = if (eh) |x| x.io != null else false;
+    var tq = if (prof) pstamp(e, eh.?) else 0;
+    try e.s.wait(ea.done);
+    st.waited = true;
+    if (prof) eh.?.p_x += lap(e, eh.?, &tq);
+}
+
+/// Best-effort cleanup if a step between `engramPrefetch` and `engramWaitComm` fails.
+pub fn engramAbortStaged(e: *const Engine, ch: *Chunk) void {
+    const st = ch.engram_staged orelse return;
+    if (!st.waited) {
+        if (e.engram_async) |ea| e.s.wait(ea.done) catch {};
+    }
+    ch.engram_staged = null;
+}
+
 /// Layer li's Engram on the chunk (engram_apply, no image span), as _forward_k runs it before the attention mixes: a
 /// pending MoE post into the streams first (hc_post), then the rows of each position's n-grams (hashed on the host from
 /// `seq`, the whole sequence's ids so far; read from the tables; decoded to bf16 as Engram._decode does), their
@@ -2163,45 +2298,84 @@ pub fn engramApply(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, seq
     const c = e.c;
     const n = ch.n;
     try materialize(e, ch);
-    const li32: u16 = @intCast(li);
-    const l = std.mem.indexOfScalar(u16, c.engram_layers.slice(), li32) orelse return error.NotAnEngramLayer;
-    const t = eh.tables.layers.get(@intCast(li)) orelse return error.MissingEngramTable;
-    const k = eh.hi - eh.lo;
-    const m = n * k;
     const prof = eh.io != null;
-    var tq = if (prof) pstamp(e, eh) else 0;
-    // the rows read ahead (fillChunk's thread) when they are this chunk's, else read here
-    const rows = try engramRows(eh, l, t, seq, ch.start, n);
-    if (m * t.row_w != n * ew.k) return error.EngramShape;
-    if (prof) eh.p_rows += lap(e, eh, &tq);
-    try upload(e, ch.eb, rows.ptr, m * t.row_w * 2);
-    if (prof) eh.p_upload += lap(e, eh, &tq);
-    try mm(e, ch, ew, ch.eb, ew.k, ch.ek, .fp32, ew.n);
-    if (prof) eh.p_mm += lap(e, eh, &tq);
-    // 2D (model.py esum): this node's columns of its rank's projection; the quarters give both ranks' whole ones
     const en = if (e.two) |two| two.engramWidth() else ew.n;
-    // 2D chunks past the rings: the pair's sum then the pairs' bf16 halves (Two.engramSum), the same bits
-    const psum = if (e.two) |two| two.rings == null or n >= 64 else false;
-    const half = if (eh.pf_opt and e.two == null and e.world == 2)
-        engram.PrefillHalf.plan(n, e.comm.rank, en, c.hc * c.hidden, ch.ek, ch.ekg)
-    else
-        null;
     var gated = false;
-    if (half) |p| {
-        try e.comm.exchange(p.send, p.partial_count, ch.ekg, p.partial_count, .f32, p.peer, e.s);
-        if (prof) eh.p_x += lap(e, eh, &tq);
-        try e.ops.add2Bf16(e.s, p.add[0], p.add[1], ch.kv, p.partial_count);
-    } else if (psum) {
-        try e.two.?.engramSum(e, ch.ek, ch.ekg, ch.kv, n);
-        if (prof) eh.p_x += lap(e, eh, &tq);
+    var half: ?engram.PrefillHalf = null;
+    var tq: u64 = 0;
+
+    const staged: ?EngramStaged = blk: {
+        if (ch.engram_staged) |st| {
+            if (st.li == li and st.start == ch.start and st.n == n) {
+                try engramWaitComm(e, ch, eh);
+                ch.engram_staged = null;
+                break :blk st;
+            }
+            engramAbortStaged(e, ch);
+        }
+        break :blk null;
+    };
+
+    if (staged) |st| {
+        if (prof) tq = pstamp(e, eh);
+        if (e.world != 2) return notPorted(@src());
+        if (st.bf16) {
+            const g1 = ch.ekg + n * en * 2;
+            if (e.two == null and !eh.pf_opt and en == 5 * c.hidden)
+                gated = try engram.LocalGate.run(eh.local_gate_bf16, e.s, ch.ekg, g1, ch.h, lay.engram_qk, ch.h_alt, c.eps, n, c.hidden, c.hc);
+            if (!gated) try e.ops.add2Bf16FromBf16(e.s, ch.ekg, g1, ch.kv, n * en);
+        } else {
+            const g1 = ch.ekg + n * en * 4;
+            if (e.two == null and !eh.pf_opt and en == 5 * c.hidden)
+                gated = try engram.LocalGate.run(eh.local_gate, e.s, ch.ekg, g1, ch.h, lay.engram_qk, ch.h_alt, c.eps, n, c.hidden, c.hc);
+            if (!gated) try e.ops.add2Bf16(e.s, ch.ekg, g1, ch.kv, n * en);
+        }
     } else {
-        if (e.two) |two| try two.quarters(e, ch.ek, ch.ekg, n, two.ew, 4) else try e.comm.allGather(ch.ek, ch.ekg, n * ew.n, .f32, e.s);
-        if (prof) eh.p_x += lap(e, eh, &tq);
-        if (e.world != 2) return notPorted(@src()); // Comm.sum of more ranks: acc += g[r]
-        const g1 = ch.ekg + n * en * 4;
-        if (e.two == null and !eh.pf_opt and en == 5 * c.hidden)
-            gated = try engram.LocalGate.run(eh.local_gate, e.s, ch.ekg, g1, ch.h, lay.engram_qk, ch.h_alt, c.eps, n, c.hidden, c.hc);
-        if (!gated) try e.ops.add2Bf16(e.s, ch.ekg, g1, ch.kv, n * en);
+        const li32: u16 = @intCast(li);
+        const l = std.mem.indexOfScalar(u16, c.engram_layers.slice(), li32) orelse return error.NotAnEngramLayer;
+        const t = eh.tables.layers.get(@intCast(li)) orelse return error.MissingEngramTable;
+        const k = eh.hi - eh.lo;
+        const m = n * k;
+        if (prof) tq = pstamp(e, eh);
+        // the rows read ahead (fillChunk's thread) when they are this chunk's, else read here
+        const rows = try engramRows(eh, l, t, seq, ch.start, n);
+        if (m * t.row_w != n * ew.k) return error.EngramShape;
+        if (prof) eh.p_rows += lap(e, eh, &tq);
+        try upload(e, ch.eb, rows.ptr, m * t.row_w * 2);
+        if (prof) eh.p_upload += lap(e, eh, &tq);
+        const bf16_ek = useBf16EngramGather(e, ch, eh);
+        try mm(e, ch, ew, ch.eb, ew.k, ch.ek, if (bf16_ek) .bf16 else .fp32, ew.n);
+        if (prof) eh.p_mm += lap(e, eh, &tq);
+        // 2D chunks past the rings: the pair's sum then the pairs' bf16 halves (Two.engramSum), the same bits
+        const psum = if (e.two) |two| two.rings == null or n >= 64 else false;
+        half = if (eh.pf_opt and e.two == null and e.world == 2)
+            engram.PrefillHalf.plan(n, e.comm.rank, en, c.hc * c.hidden, ch.ek, ch.ekg)
+        else
+            null;
+        if (half) |p| {
+            try e.comm.exchange(p.send, p.partial_count, ch.ekg, p.partial_count, .f32, p.peer, e.s);
+            if (prof) eh.p_x += lap(e, eh, &tq);
+            try e.ops.add2Bf16(e.s, p.add[0], p.add[1], ch.kv, p.partial_count);
+        } else if (psum) {
+            try e.two.?.engramSum(e, ch.ek, ch.ekg, ch.kv, n);
+            if (prof) eh.p_x += lap(e, eh, &tq);
+        } else if (bf16_ek) {
+            try e.comm.allGather(ch.ek, ch.ekg, n * ew.n, .bf16, e.s);
+            if (prof) eh.p_x += lap(e, eh, &tq);
+            if (e.world != 2) return notPorted(@src());
+            const g1 = ch.ekg + n * en * 2;
+            if (e.two == null and !eh.pf_opt and en == 5 * c.hidden)
+                gated = try engram.LocalGate.run(eh.local_gate_bf16, e.s, ch.ekg, g1, ch.h, lay.engram_qk, ch.h_alt, c.eps, n, c.hidden, c.hc);
+            if (!gated) try e.ops.add2Bf16FromBf16(e.s, ch.ekg, g1, ch.kv, n * en);
+        } else {
+            if (e.two) |two| try two.quarters(e, ch.ek, ch.ekg, n, two.ew, 4) else try e.comm.allGather(ch.ek, ch.ekg, n * ew.n, .f32, e.s);
+            if (prof) eh.p_x += lap(e, eh, &tq);
+            if (e.world != 2) return notPorted(@src()); // Comm.sum of more ranks: acc += g[r]
+            const g1 = ch.ekg + n * en * 4;
+            if (e.two == null and !eh.pf_opt and en == 5 * c.hidden)
+                gated = try engram.LocalGate.run(eh.local_gate, e.s, ch.ekg, g1, ch.h, lay.engram_qk, ch.h_alt, c.eps, n, c.hidden, c.hc);
+            if (!gated) try e.ops.add2Bf16(e.s, ch.ekg, g1, ch.kv, n * en);
+        }
     }
     const offset = if (half) |p| p.stream_offset else 0;
     if (!gated) try tri_basic.engramGate(e.t, ch.h + offset, ch.kv, lay.engram_qk, ch.h_alt + offset, c.eps, if (half) |p| p.rows else n, c.hidden);
@@ -2388,10 +2562,7 @@ test "replay compacts both streams, inherited picks and aligned positions before
 /// then h.to(fp32).mean(1).to(bf16) into tap j's rows.
 pub fn tap(e: *const Engine, ch: *Chunk, j: usize) !void {
     const c = e.c;
-    if (ch.pending) {
-        try tri_basic.hcPost(e.t, ch.gm, ch.h, ch.post, ch.comb, ch.h, e.world, ch.n, c.hidden);
-        ch.pending = false;
-    }
+    try materialize(e, ch);
     try e.exact.hcMean4(e.s, ch.h, ch.taps + j * ch.cap * c.hidden * 2, c.hidden, ch.n, c.hidden);
 }
 
@@ -2402,8 +2573,13 @@ pub fn tapRows(e: *const Engine, ch: *const Chunk, j: usize) u64 {
 
 pub fn materialize(e: *const Engine, ch: *Chunk) !void {
     if (!ch.pending) return;
-    try tri_basic.hcPost(e.t, ch.gm, ch.h, ch.post, ch.comb, ch.h, e.world, ch.n, e.c.hidden);
+    if (ch.pending_bf16) {
+        try e.ops.hcPostBf16(e.s, ch.gm, ch.h, ch.post, ch.comb, ch.h, ch.n, e.c.hidden);
+    } else {
+        try tri_basic.hcPost(e.t, ch.gm, ch.h, ch.post, ch.comb, ch.h, e.world, ch.n, e.c.hidden);
+    }
     ch.pending = false;
+    ch.pending_bf16 = false;
 }
 
 /// The head on the chunk's last row (_forward_k without all_logits): the pending MoE post, collapse_norm of the row with
@@ -2488,4 +2664,35 @@ test "paddedPickCount covers split decode-ring short promptLogitCd picks without
     try std.testing.expectEqual(@as(?usize, 48), paddedPickCount(34, 64, false, 512));
     try std.testing.expectEqual(@as(?usize, 48), paddedPickCount(34, 1, true, 512));
     try std.testing.expectEqual(@as(?usize, null), paddedPickCount(48, 64, false, 512));
+}
+
+test "useBf16Gather and useBf16EngramGather default off and gate TP2 prefill chunk shapes" {
+    var e: Engine = undefined;
+    e.two = null;
+    e.world = 2;
+    e.pf_gather_bf16 = false;
+    var ch: Chunk = undefined;
+    ch.n = 2048;
+    var eh: EngramHost = undefined;
+    eh.pf_opt = false;
+    try std.testing.expect(!useBf16Gather(&e, &ch, false));
+    try std.testing.expect(!useBf16EngramGather(&e, &ch, &eh));
+
+    e.pf_gather_bf16 = true;
+    try std.testing.expect(useBf16Gather(&e, &ch, false));
+    try std.testing.expect(!useBf16Gather(&e, &ch, true)); // decoder adapted suffix stays FP32
+    ch.n = 255;
+    try std.testing.expect(!useBf16Gather(&e, &ch, false));
+    ch.n = 256;
+    try std.testing.expect(useBf16Gather(&e, &ch, false));
+    ch.n = 127;
+    try std.testing.expect(!useBf16EngramGather(&e, &ch, &eh));
+    ch.n = 128;
+    try std.testing.expect(useBf16EngramGather(&e, &ch, &eh));
+    eh.pf_opt = true;
+    try std.testing.expect(!useBf16EngramGather(&e, &ch, &eh));
+    eh.pf_opt = false;
+    e.world = 4;
+    try std.testing.expect(!useBf16Gather(&e, &ch, false));
+    try std.testing.expect(!useBf16EngramGather(&e, &ch, &eh));
 }

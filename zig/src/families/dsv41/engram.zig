@@ -50,19 +50,49 @@ pub const PrefillHalf = struct {
     }
 };
 
+/// Startup Word 4 agreement bits for r38 opt-in prefill comm optimizations.
+/// Both default to 0, leaving Word 4 bit-exact identical when OFF.
+pub const PrefillCommFlags = struct {
+    engram_async_comm: bool = false,
+    pf_gather_bf16: bool = false,
+
+    const async_bit = @as(u64, 1) << 33;
+    const bf16_bit = @as(u64, 1) << 34;
+
+    pub fn agreement(base: u64, flags: PrefillCommFlags) u64 {
+        return base | (if (flags.engram_async_comm) async_bit else 0) | (if (flags.pf_gather_bf16) bf16_bit else 0);
+    }
+
+    pub fn checkAgreement(local: u64, remote: u64) !void {
+        if ((local ^ remote) & async_bit != 0) return error.EngramAsyncCommMismatch;
+        if ((local ^ remote) & bf16_bit != 0) return error.PrefillGatherBf16Mismatch;
+    }
+};
+
 /// A rank-local replacement for the ordered TP2 sum and the four-stream gate.
 pub const LocalGate = struct {
     const cuda = @import("cuda");
     module: cuda.Module,
     function: cuda.Function,
+    function_bf16: ?cuda.Function = null,
     digest: u64,
 
     pub fn load(d: *const cuda.Driver, image: []const u8) !LocalGate {
         var module = try cuda.Module.load(d, image);
         errdefer module.unload();
+        const function = try module.function("dsv41_engram_pf");
+        var bf16_handle: cuda.abi.Function = null;
+        const res = d.api.cuModuleGetFunction(&bf16_handle, module.handle, "dsv41_engram_pf_bf16");
+        const function_bf16: ?cuda.Function = if (res == cuda.abi.error_not_found)
+            null
+        else blk: {
+            try d.check(res, "cuModuleGetFunction");
+            break :blk .{ .d = d, .handle = bf16_handle };
+        };
         return .{
             .module = module,
-            .function = try module.function("dsv41_engram_pf"),
+            .function = function,
+            .function_bf16 = function_bf16,
             .digest = std.hash.Wyhash.hash(0, image),
         };
     }
@@ -106,6 +136,29 @@ test "local gate agrees on the image and the existing prompt settings before ser
     const bad = LocalGate.agreement(base, error.FileNotFound);
     try std.testing.expectError(error.EngramLocalLoadFailed, LocalGate.checkAgreement(on, bad));
     try std.testing.expectError(error.EngramLocalLoadFailed, LocalGate.checkAgreement(bad, bad));
+}
+
+test "r38 prefill comm flags keep Word 4 bit-exact when off and reject any rank mismatch" {
+    const base = PrefillHalf.agreement(2048, false);
+    const off = PrefillCommFlags.agreement(base, .{});
+    try std.testing.expectEqual(base, off);
+    const async_on = PrefillCommFlags.agreement(base, .{ .engram_async_comm = true });
+    const bf16_on = PrefillCommFlags.agreement(base, .{ .pf_gather_bf16 = true });
+    const both_on = PrefillCommFlags.agreement(base, .{ .engram_async_comm = true, .pf_gather_bf16 = true });
+    try PrefillCommFlags.checkAgreement(off, off);
+    try PrefillCommFlags.checkAgreement(async_on, async_on);
+    try PrefillCommFlags.checkAgreement(bf16_on, bf16_on);
+    try PrefillCommFlags.checkAgreement(both_on, both_on);
+    try std.testing.expectError(error.EngramAsyncCommMismatch, PrefillCommFlags.checkAgreement(off, async_on));
+    try std.testing.expectError(error.EngramAsyncCommMismatch, PrefillCommFlags.checkAgreement(bf16_on, both_on));
+    try std.testing.expectError(error.PrefillGatherBf16Mismatch, PrefillCommFlags.checkAgreement(off, bf16_on));
+    try std.testing.expectError(error.PrefillGatherBf16Mismatch, PrefillCommFlags.checkAgreement(async_on, both_on));
+    // With LocalGate enabled, both flags remain hashed into Word 4 and preserve exact OFF compatibility.
+    const gate: LocalGate = .{ .module = undefined, .function = undefined, .digest = 99 };
+    try std.testing.expectEqual(LocalGate.agreement(base, gate), LocalGate.agreement(off, gate));
+    try std.testing.expectError(error.EngramLocalMismatch, LocalGate.checkAgreement(LocalGate.agreement(off, gate), LocalGate.agreement(async_on, gate)));
+    try std.testing.expectError(error.EngramLocalMismatch, LocalGate.checkAgreement(LocalGate.agreement(off, gate), LocalGate.agreement(bf16_on, gate)));
+    try std.testing.expectError(error.EngramLocalMismatch, LocalGate.checkAgreement(LocalGate.agreement(async_on, gate), LocalGate.agreement(both_on, gate)));
 }
 
 /// Miller-Rabin with the bases ops._is_prime uses (deterministic far past the bucket sizes).

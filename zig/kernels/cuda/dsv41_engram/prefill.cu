@@ -19,6 +19,16 @@ __device__ __forceinline__ B8 sum8(const float* rank0, const float* rank1, int c
     return sum;
 }
 
+__device__ __forceinline__ B8 sum8(const __nv_bfloat16* rank0, const __nv_bfloat16* rank1, int col) {
+    const B8 a = *reinterpret_cast<const B8*>(rank0 + col);
+    const B8 b = *reinterpret_cast<const B8*>(rank1 + col);
+    B8 sum;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j)
+        sum.x[j] = __float2bfloat16_rn(__fadd_rn(__bfloat162float(a.x[j]), __bfloat162float(b.x[j])));
+    return sum;
+}
+
 // Each thread owns eight consecutive columns of each stripe. Fold columns in
 // order, then butterfly lanes (16,8,4,2,1) and warps (2,1), as in _engram_gate.
 __device__ __forceinline__ float reduce_warp(const float (&x)[8]) {
@@ -57,11 +67,9 @@ __device__ __forceinline__ float gate(float hh, float kk, float hk, float eps) {
     asm("ex2.approx.f32 %0, %1;" : "=f"(exp) : "f"(x));
     return reciprocal(1.f + exp);
 }
-}
-
-extern "C" __global__ __launch_bounds__(512, 2)
-void dsv41_engram_pf(const float* rank0, const float* rank1, const __nv_bfloat16* h,
-                     const float* qk, __nv_bfloat16* out, float eps) {
+template<class Partial>
+__device__ __forceinline__ void engram_pf_impl(const Partial* rank0, const Partial* rank1, const __nv_bfloat16* h,
+                                               const float* qk, __nv_bfloat16* out, float eps) {
     const int row = blockIdx.x, stream = threadIdx.x / group_threads;
     const int t = threadIdx.x % group_threads;
     const int kv_row = row * (streams + 1) * D;
@@ -119,4 +127,17 @@ void dsv41_engram_pf(const float* rank0, const float* rank1, const __nv_bfloat16
                                                      __bfloat162float(residual.x[j])));
         *reinterpret_cast<B8*>(out + h_row + col) = y;
     }
+}
+}
+
+extern "C" __global__ __launch_bounds__(512, 2)
+void dsv41_engram_pf(const float* rank0, const float* rank1, const __nv_bfloat16* h,
+                     const float* qk, __nv_bfloat16* out, float eps) {
+    engram_pf_impl(rank0, rank1, h, qk, out, eps);
+}
+
+extern "C" __global__ __launch_bounds__(512, 2)
+void dsv41_engram_pf_bf16(const __nv_bfloat16* rank0, const __nv_bfloat16* rank1, const __nv_bfloat16* h,
+                          const float* qk, __nv_bfloat16* out, float eps) {
+    engram_pf_impl(rank0, rank1, h, qk, out, eps);
 }

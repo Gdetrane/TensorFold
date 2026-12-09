@@ -1,16 +1,20 @@
 // One CTA owns eight rows of all four streams for a 512-column stripe. The
 // finish kernel only needs the collapsed row and the 40 ordered dot partials.
 #include "mhc_tail.cuh"
+#include <cuda_fp16.h>
 
 namespace {
 constexpr int rows_per_tile = 8;
 struct alignas(16) Bf16x8 {
     bf16 v[8];
 };
+struct alignas(16) F16x8 {
+    __half v[8];
+};
 struct alignas(8) Bf16x4 {
     bf16 v[4];
 };
-static_assert(sizeof(Bf16x8) == sizeof(uint4) && sizeof(Bf16x4) == sizeof(uint2));
+static_assert(sizeof(Bf16x8) == sizeof(uint4) && sizeof(F16x8) == sizeof(uint4) && sizeof(Bf16x4) == sizeof(uint2));
 
 // Each lane starts with four columns of all eight rows. At each butterfly
 // level, keep only the row subset this half-warp will finish. The eight
@@ -29,16 +33,23 @@ __device__ __forceinline__ float reduce_rows(float (&v)[rows_per_tile], int lane
     return pair_sum(v[0], 2, 1);
 }
 
-template <class Pack, bool GBF16 = false>
+template <class Pack, int GMode = 0>
 __device__ __forceinline__ void post_columns(const Args &a, int r, int d, Pack (&h)[4]) {
     constexpr int width = sizeof(Pack) / sizeof(bf16);
     Pack br;
-    if constexpr (GBF16) {
+    if constexpr (GMode == 1) {
         const Pack *g = reinterpret_cast<const Pack *>(reinterpret_cast<const bf16 *>(a.g) + r * D + d);
         const Pack x = g[0], y = g[a.rows * (D / width)];
 #pragma unroll
         for (int j = 0; j < width; ++j)
             br.v[j] = __float2bfloat16_rn(__fadd_rn(__bfloat162float(x.v[j]), __bfloat162float(y.v[j])));
+    } else if constexpr (GMode == 2) {
+        static_assert(width == 8);
+        const F16x8 *g = reinterpret_cast<const F16x8 *>(reinterpret_cast<const __half *>(a.g) + r * D + d);
+        const F16x8 x = g[0], y = g[a.rows * (D / 8)];
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            br.v[j] = __float2bfloat16_rn(__fmul_rn(__fadd_rn(__half2float(x.v[j]), __half2float(y.v[j])), 16.0f));
     } else {
         const float4 *g = reinterpret_cast<const float4 *>(a.g + r * D + d);
 #pragma unroll
@@ -66,7 +77,7 @@ __device__ __forceinline__ void post_columns(const Args &a, int r, int d, Pack (
     for (int s = 0; s < 4; ++s) h[s] = ys[s];
 }
 
-template <bool GBF16>
+template <int GMode>
 __device__ __forceinline__ void prefill_tile_v2_impl(Args a) {
     __shared__ __align__(16) bf16 vals[4][rows_per_tile][KB];
     __shared__ float sq[4][rows_per_tile][2];
@@ -81,7 +92,7 @@ __device__ __forceinline__ void prefill_tile_v2_impl(Args a) {
 #pragma unroll
             for (int s = 0; s < 4; ++s)
                 h[s] = *reinterpret_cast<const Bf16x8 *>(a.x + (4 * r + s) * D + d);
-            if (a.g) post_columns<Bf16x8, GBF16>(a, r, d, h);
+            if (a.g) post_columns<Bf16x8, GMode>(a, r, d, h);
             const float4 pre = reinterpret_cast<const float4 *>(a.pre)[r];
             Bf16x8 collapsed, tap;
 #pragma unroll
@@ -153,11 +164,15 @@ __device__ __forceinline__ void prefill_tile_v2_impl(Args a) {
 } // namespace
 
 extern "C" __global__ __launch_bounds__(NT) void prefill_tile_v2(Args a) {
-    prefill_tile_v2_impl<false>(a);
+    prefill_tile_v2_impl<0>(a);
 }
 
 extern "C" __global__ __launch_bounds__(NT) void prefill_tile_v2_gbf16(Args a) {
-    prefill_tile_v2_impl<true>(a);
+    prefill_tile_v2_impl<1>(a);
+}
+
+extern "C" __global__ __launch_bounds__(NT) void prefill_tile_v2_gf16(Args a) {
+    prefill_tile_v2_impl<2>(a);
 }
 
 extern "C" __global__ __launch_bounds__(NT) void prefill_finish_v2(Args a) {

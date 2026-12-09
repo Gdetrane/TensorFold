@@ -51,21 +51,24 @@ pub const PrefillHalf = struct {
 };
 
 /// Startup Word 4 agreement bits for r38 opt-in prefill comm optimizations.
-/// Both default to 0, leaving Word 4 bit-exact identical when OFF.
+/// All default to 0, leaving Word 4 bit-exact identical when OFF.
 pub const PrefillCommFlags = struct {
     engram_async_comm: bool = false,
     pf_gather_bf16: bool = false,
+    pf_gather_fp16: bool = false,
 
     const async_bit = @as(u64, 1) << 33;
     const bf16_bit = @as(u64, 1) << 34;
+    const fp16_bit = @as(u64, 1) << 35;
 
     pub fn agreement(base: u64, flags: PrefillCommFlags) u64 {
-        return base | (if (flags.engram_async_comm) async_bit else 0) | (if (flags.pf_gather_bf16) bf16_bit else 0);
+        return base | (if (flags.engram_async_comm) async_bit else 0) | (if (flags.pf_gather_bf16) bf16_bit else 0) | (if (flags.pf_gather_fp16) fp16_bit else 0);
     }
 
     pub fn checkAgreement(local: u64, remote: u64) !void {
         if ((local ^ remote) & async_bit != 0) return error.EngramAsyncCommMismatch;
         if ((local ^ remote) & bf16_bit != 0) return error.PrefillGatherBf16Mismatch;
+        if ((local ^ remote) & fp16_bit != 0) return error.PrefillGatherFp16Mismatch;
     }
 };
 
@@ -75,24 +78,25 @@ pub const LocalGate = struct {
     module: cuda.Module,
     function: cuda.Function,
     function_bf16: ?cuda.Function = null,
+    function_f16: ?cuda.Function = null,
     digest: u64,
+
+    fn optionalFn(d: *const cuda.Driver, module: cuda.Module, name: [:0]const u8) !?cuda.Function {
+        var handle: cuda.abi.Function = null;
+        const res = d.api.cuModuleGetFunction(&handle, module.handle, name);
+        if (res == cuda.abi.error_not_found) return null;
+        try d.check(res, "cuModuleGetFunction");
+        return .{ .d = d, .handle = handle };
+    }
 
     pub fn load(d: *const cuda.Driver, image: []const u8) !LocalGate {
         var module = try cuda.Module.load(d, image);
         errdefer module.unload();
-        const function = try module.function("dsv41_engram_pf");
-        var bf16_handle: cuda.abi.Function = null;
-        const res = d.api.cuModuleGetFunction(&bf16_handle, module.handle, "dsv41_engram_pf_bf16");
-        const function_bf16: ?cuda.Function = if (res == cuda.abi.error_not_found)
-            null
-        else blk: {
-            try d.check(res, "cuModuleGetFunction");
-            break :blk .{ .d = d, .handle = bf16_handle };
-        };
         return .{
             .module = module,
-            .function = function,
-            .function_bf16 = function_bf16,
+            .function = try module.function("dsv41_engram_pf"),
+            .function_bf16 = try optionalFn(d, module, "dsv41_engram_pf_bf16"),
+            .function_f16 = try optionalFn(d, module, "dsv41_engram_pf_f16"),
             .digest = std.hash.Wyhash.hash(0, image),
         };
     }
@@ -144,20 +148,29 @@ test "r38 prefill comm flags keep Word 4 bit-exact when off and reject any rank 
     try std.testing.expectEqual(base, off);
     const async_on = PrefillCommFlags.agreement(base, .{ .engram_async_comm = true });
     const bf16_on = PrefillCommFlags.agreement(base, .{ .pf_gather_bf16 = true });
+    const fp16_on = PrefillCommFlags.agreement(base, .{ .pf_gather_fp16 = true });
     const both_on = PrefillCommFlags.agreement(base, .{ .engram_async_comm = true, .pf_gather_bf16 = true });
+    const async_fp16 = PrefillCommFlags.agreement(base, .{ .engram_async_comm = true, .pf_gather_fp16 = true });
     try PrefillCommFlags.checkAgreement(off, off);
     try PrefillCommFlags.checkAgreement(async_on, async_on);
     try PrefillCommFlags.checkAgreement(bf16_on, bf16_on);
+    try PrefillCommFlags.checkAgreement(fp16_on, fp16_on);
     try PrefillCommFlags.checkAgreement(both_on, both_on);
+    try PrefillCommFlags.checkAgreement(async_fp16, async_fp16);
     try std.testing.expectError(error.EngramAsyncCommMismatch, PrefillCommFlags.checkAgreement(off, async_on));
     try std.testing.expectError(error.EngramAsyncCommMismatch, PrefillCommFlags.checkAgreement(bf16_on, both_on));
+    try std.testing.expectError(error.EngramAsyncCommMismatch, PrefillCommFlags.checkAgreement(fp16_on, async_fp16));
     try std.testing.expectError(error.PrefillGatherBf16Mismatch, PrefillCommFlags.checkAgreement(off, bf16_on));
     try std.testing.expectError(error.PrefillGatherBf16Mismatch, PrefillCommFlags.checkAgreement(async_on, both_on));
-    // With LocalGate enabled, both flags remain hashed into Word 4 and preserve exact OFF compatibility.
+    try std.testing.expectError(error.PrefillGatherFp16Mismatch, PrefillCommFlags.checkAgreement(off, fp16_on));
+    try std.testing.expectError(error.PrefillGatherFp16Mismatch, PrefillCommFlags.checkAgreement(async_on, async_fp16));
+    // With LocalGate enabled, all flags remain hashed into Word 4 and preserve exact OFF compatibility.
     const gate: LocalGate = .{ .module = undefined, .function = undefined, .digest = 99 };
     try std.testing.expectEqual(LocalGate.agreement(base, gate), LocalGate.agreement(off, gate));
     try std.testing.expectError(error.EngramLocalMismatch, LocalGate.checkAgreement(LocalGate.agreement(off, gate), LocalGate.agreement(async_on, gate)));
     try std.testing.expectError(error.EngramLocalMismatch, LocalGate.checkAgreement(LocalGate.agreement(off, gate), LocalGate.agreement(bf16_on, gate)));
+    try std.testing.expectError(error.EngramLocalMismatch, LocalGate.checkAgreement(LocalGate.agreement(off, gate), LocalGate.agreement(fp16_on, gate)));
+    try std.testing.expectError(error.EngramLocalMismatch, LocalGate.checkAgreement(LocalGate.agreement(bf16_on, gate), LocalGate.agreement(fp16_on, gate)));
     try std.testing.expectError(error.EngramLocalMismatch, LocalGate.checkAgreement(LocalGate.agreement(async_on, gate), LocalGate.agreement(both_on, gate)));
 }
 

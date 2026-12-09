@@ -5,7 +5,7 @@
 
 namespace dsv41_pfd {
 
-enum OutType : int { OUT_F16 = 0, OUT_BF16 = 1, OUT_F32 = 2 };
+enum OutType : int { OUT_F16 = 0, OUT_BF16 = 1, OUT_F32 = 2, OUT_F16_S16 = 3 };
 
 struct Args {
     const void* xh;            // [M, K] fp16, the rotated input (upstream rot_in), contiguous

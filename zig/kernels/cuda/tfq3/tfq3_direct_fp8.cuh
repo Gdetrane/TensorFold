@@ -868,6 +868,51 @@ __global__ __launch_bounds__(256) void dsv41_tf_shared_combine_bf16_out_bf16(
     *reinterpret_cast<uint2*>(out + at) = out_packed;
 }
 
+// TF_DS_PF_GATHER_FP16=1: identical FP32 accumulation to dsv41_tf_shared_combine_bf16, storing 1/16-scaled FP16
+// partials directly into out (exact power-of-2 exponent shift; extends FP16 range to +-1,048,064 with 10-bit mantissa).
+__global__ __launch_bounds__(256) void dsv41_tf_shared_combine_bf16_out_f16_s16(
+    const __nv_bfloat16* __restrict__ ey,
+    const float* __restrict__ raw,
+    const float* __restrict__ wts,
+    const int* __restrict__ picks,
+    __half* __restrict__ out,
+    unsigned d,
+    unsigned routed,
+    unsigned stride,
+    unsigned experts
+) {
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned row = blockIdx.y;
+    const unsigned col = blockIdx.x * 1024u + threadIdx.x * 4u;
+    const size_t at = static_cast<size_t>(row) * d + col;
+    const float4 v = *reinterpret_cast<const float4*>(raw + at);
+    float shared[4] = {v.x, v.y, v.z, v.w};
+    tfq3_direct_fp8::shared_fwht_4(shared, lane);
+    float sum[4] = {};
+    for (unsigned q = 0u; q < routed; ++q) {
+        if (static_cast<unsigned>(picks[row * stride + q]) >= experts) continue;
+        const float wt = wts[row * stride + q];
+        const uint2 packed = *reinterpret_cast<const uint2*>(ey + (static_cast<size_t>(row) * routed + q) * d + col);
+        const __nv_bfloat162 b01 = *reinterpret_cast<const __nv_bfloat162*>(&packed.x);
+        const __nv_bfloat162 b23 = *reinterpret_cast<const __nv_bfloat162*>(&packed.y);
+        const float2 y01 = __bfloat1622float2(b01);
+        const float2 y23 = __bfloat1622float2(b23);
+        sum[0] = __fmaf_rn(wt, y01.x, sum[0]);
+        sum[1] = __fmaf_rn(wt, y01.y, sum[1]);
+        sum[2] = __fmaf_rn(wt, y23.x, sum[2]);
+        sum[3] = __fmaf_rn(wt, y23.y, sum[3]);
+    }
+    const float wt = wts[row * stride + routed];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) sum[j] = __fmaf_rn(wt, shared[j] * tfq3_sgn(0x9E3779B9u, col + j), sum[j]);
+    const __half2 o01 = __floats2half2_rn(__fmul_rn(sum[0], 0.0625f), __fmul_rn(sum[1], 0.0625f));
+    const __half2 o23 = __floats2half2_rn(__fmul_rn(sum[2], 0.0625f), __fmul_rn(sum[3], 0.0625f));
+    uint2 out_packed;
+    out_packed.x = *reinterpret_cast<const uint32_t*>(&o01);
+    out_packed.y = *reinterpret_cast<const uint32_t*>(&o23);
+    *reinterpret_cast<uint2*>(out + at) = out_packed;
+}
+
 __global__ __launch_bounds__(256) void dsv41_tf_shared_combine_i8(
     const int8_t* ey, const float* raw, const float* wts, const int* picks, float* out,
     unsigned d, unsigned routed, unsigned stride, unsigned experts, const float* scales

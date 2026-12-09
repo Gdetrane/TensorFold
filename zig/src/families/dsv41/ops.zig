@@ -21,9 +21,12 @@ pub const Ops = struct {
     family: cuda.Module,
     to_f32: cuda.Function,
     f16_to_f32: cuda.Function,
+    f32_to_f16_s16: cuda.Function,
     add2_bf16: cuda.Function,
     add2_bf16_from_bf16: cuda.Function,
+    add2_bf16_from_f16: cuda.Function,
     hc_post_bf16: cuda.Function,
+    hc_post_f16: cuda.Function,
     topk_i64: cuda.Function,
     topk_indices: cuda.Function,
     scatter: cuda.Function,
@@ -54,9 +57,12 @@ pub const Ops = struct {
             .family = fm,
             .to_f32 = try pw.function("tf_bf16_to_f32_kernel"),
             .f16_to_f32 = try fm.function("tf_ds_f16_to_f32_kernel"),
+            .f32_to_f16_s16 = try fm.function("tf_ds_f32_to_f16_s16_kernel"),
             .add2_bf16 = try fm.function("tf_ds_add2_bf16_kernel"),
             .add2_bf16_from_bf16 = try fm.function("tf_ds_add2_bf16_from_bf16_kernel"),
+            .add2_bf16_from_f16 = try fm.function("tf_ds_add2_bf16_from_f16_kernel"),
             .hc_post_bf16 = try fm.function("tf_ds_hc_post_bf16_kernel"),
+            .hc_post_f16 = try fm.function("tf_ds_hc_post_f16_kernel"),
             .topk_i64 = try fm.function("tf_ds_topk_i64_kernel"),
             .topk_indices = try fm.function("tf_ds_topk_indices_kernel"),
             .scatter = try fm.function("tf_ds_scatter_rows_kernel"),
@@ -128,6 +134,27 @@ pub const Ops = struct {
         try go(o.add2_bf16_from_bf16, s, blocks(count, 256), 256, &a);
     }
 
+    /// TF_DS_PF_GATHER_FP16=1: encode fp32 partials as 1/16-scaled fp16 (exact power-of-2 exponent shift).
+    pub fn f32ToF16S16(o: *const Ops, s: cuda.Stream, in: u64, out: u64, count: usize) !void {
+        if (count == 0) return;
+        var a: cuda.Args = .{};
+        a.add(in);
+        a.add(out);
+        a.add(@as(u64, count));
+        try go(o.f32_to_f16_s16, s, blocks(count, 256), 256, &a);
+    }
+
+    /// TF_DS_PF_GATHER_FP16=1: rank-order sum of two ranks' 1/16-scaled fp16 partials (*16 in fp32), rounded to bf16.
+    pub fn add2Bf16FromF16(o: *const Ops, s: cuda.Stream, g0: u64, g1: u64, out: u64, count: usize) !void {
+        if (count == 0) return;
+        var a: cuda.Args = .{};
+        a.add(g0);
+        a.add(g1);
+        a.add(out);
+        a.add(@as(u64, count));
+        try go(o.add2_bf16_from_f16, s, blocks(count, 256), 256, &a);
+    }
+
     /// TF_DS_PF_GATHER_BF16=1: TP2 hc_post consuming packed bf16 partials g [2, rows, d]; in-place safe when out == h.
     pub fn hcPostBf16(o: *const Ops, s: cuda.Stream, g: u64, h: u64, post: u64, comb: u64, out: u64, rows: usize, d: usize) !void {
         if (rows == 0 or d == 0) return;
@@ -141,6 +168,21 @@ pub const Ops = struct {
         a.add(@as(c_int, @intCast(d)));
         const cols4 = (d + 3) / 4;
         try cuda.launch.launch(o.hc_post_bf16, .{ .grid = .{ .x = blocks(cols4, 256), .y = @intCast(rows) }, .block = .{ .x = 256 } }, s, &a);
+    }
+
+    /// TF_DS_PF_GATHER_FP16=1: TP2 hc_post consuming packed 1/16-scaled fp16 partials g [2, rows, d]; in-place safe when out == h.
+    pub fn hcPostF16(o: *const Ops, s: cuda.Stream, g: u64, h: u64, post: u64, comb: u64, out: u64, rows: usize, d: usize) !void {
+        if (rows == 0 or d == 0) return;
+        var a: cuda.Args = .{};
+        a.add(g);
+        a.add(h);
+        a.add(post);
+        a.add(comb);
+        a.add(out);
+        a.add(@as(c_int, @intCast(rows)));
+        a.add(@as(c_int, @intCast(d)));
+        const cols4 = (d + 3) / 4;
+        try cuda.launch.launch(o.hc_post_f16, .{ .grid = .{ .x = blocks(cols4, 256), .y = @intCast(rows) }, .block = .{ .x = 256 } }, s, &a);
     }
 
     /// keys.topk(k, sorted=False).values of unique int64 keys [rows, n] (row stride ks) into top [rows, k], the set in no

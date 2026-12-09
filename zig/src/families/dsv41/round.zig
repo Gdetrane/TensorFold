@@ -73,8 +73,14 @@ pub const Probe = struct {
 /// A round's rows: token ids at positions pos. One stream's (consecutive positions) in pool slot 0 with its extent [base,
 /// end) of positions; or a concurrent round's (MultiDecoder: several streams' windows, each window's rows contiguous):
 /// each row's pool slot and its stream's extent, and each window's first row with its stream's ids through the window.
+const tree_spec = @import("tree_spec.zig");
 const tree_gpu = @import("tree_gpu.zig");
-pub const TreeRows = struct { t: *const @import("tree_spec.zig").Tree, storage: *const tree_gpu.Storage };
+pub const TreeRows = struct {
+    count: usize = 0,
+    trees: [tree_spec.max_tree_streams]*const tree_spec.Tree = undefined,
+    row0s: [tree_spec.max_tree_streams]usize = @splat(0),
+    storage: *const tree_gpu.Storage,
+};
 
 pub const Rows = struct {
     tree: ?TreeRows = null,
@@ -737,8 +743,8 @@ fn setGlue(e: *const Engine, rd: *Round, rows: Rows, leaf_of: ?*const [@import("
         const gi0 = @as(usize, @backingInt(Glue.gi)) * max_rows;
         hg[gi0 + 2 * i] = slot * raw + @mod(groups * 2, raw);
         hg[gi0 + 2 * i + 1] = slot * raw + @mod(groups * 2 + 1, raw);
-        if (rows.tree) |tr| {
-            at(&hg, .wslot, i).* = @intCast(tr.t.wslot[i]);
+        if (rows.tree != null) {
+            at(&hg, .wslot, i).* = @intCast(i);
             at(&hg, .wbase, i).* = @intCast(leaf_of.?[i] * @as(usize, @intCast(rs)));
             at(&hg, .ctarget1, i).* = @intCast(i);
             at(&hg, .ctarget2, i).* = @intCast(i);
@@ -1667,8 +1673,17 @@ pub fn forwardLoop(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Ca
     rd.kk = 0;
     rd.tree_storage = if (rows.tree) |tr| tr.storage else null;
     defer rd.tree_storage = null;
-    var leaf_of: [@import("tree_spec.zig").max_rows]usize = undefined;
-    if (rows.tree) |tr| try tr.storage.stage(e, tr.t, @intCast(rows.slotOf(0)), @intCast(rows.baseOf(0)), &leaf_of);
+    var leaf_of: [tree_spec.max_rows]usize = undefined;
+    if (rows.tree) |tr| {
+        var tslots: [tree_spec.max_tree_streams]usize = undefined;
+        var tbases: [tree_spec.max_tree_streams]usize = undefined;
+        for (0..tr.count) |k| {
+            const r0 = tr.row0s[k];
+            tslots[k] = @intCast(rows.slotOf(r0));
+            tbases[k] = @intCast(rows.baseOf(r0));
+        }
+        try tr.storage.stageMulti(e, tr.trees[0..tr.count], tslots[0..tr.count], tbases[0..tr.count], tr.row0s[0..tr.count], &leaf_of);
+    }
     try setGlue(e, rd, rows, if (rows.tree != null) &leaf_of else null);
     rd.smode = .off;
     rd.sring = false;
@@ -1783,13 +1798,24 @@ pub fn referenceCoda(e: *const Engine, rd: *const Round, ch: *const Chunk, cs: *
         single.tree_storage = tr.storage;
         // The reference Coda reads final-state ancestors and replaces only the query's KV.
         // Its private ring already holds the history preceding q0 in this stream.
-        var ancestor = tr.t.parents[i];
+        var owner_t: ?*const tree_spec.Tree = null;
+        var owner_row0: usize = 0;
+        for (0..tr.count) |k| {
+            const r0 = tr.row0s[k];
+            if (i >= r0 and i < r0 + tr.trees[k].len) {
+                owner_t = tr.trees[k];
+                owner_row0 = r0;
+                break;
+            }
+        }
+        const t_ref = owner_t orelse return error.BadTreeFrame;
+        var ancestor = t_ref.parents[i - owner_row0];
         while (ancestor >= 0) {
             const j: usize = @intCast(ancestor);
             const bytes = c.head_dim * 2;
-            const target = tr.t.pos[j] % (c.window + e.swa_extra);
-            for (first..c.layers) |li| try prompt.copy(e, tr.storage.rings[li] + tr.t.wslot[j] * bytes, scratch[li] + target * bytes, bytes);
-            ancestor = tr.t.parents[j];
+            const target = t_ref.pos[j] % (c.window + e.swa_extra);
+            for (first..c.layers) |li| try prompt.copy(e, tr.storage.rings[li] + (owner_row0 + j) * bytes, scratch[li] + target * bytes, bytes);
+            ancestor = t_ref.parents[j];
         }
     }
     if (r.adapter.is_zero)
@@ -2078,15 +2104,17 @@ fn engramAhead(e: *const Engine, eh: *prompt.EngramHost, seq: []const i32, rows:
     const windows = rows.windows orelse &one;
     if (c.engram_layers.slice().len > 2 or eh.flat.len < 2 * max_rows * k) return error.EngramShape;
     const t0 = stamp(eh);
-    for (windows) |w| {
+    if (rows.tree) |tr| if (windows.len != tr.count) return error.ShortSequence;
+    for (windows, 0..) |w, wk| {
         const start: usize = @intCast(rows.pos[w.row]);
         const per = eh.hasher.layers * cols;
         if (rows.tree) |tr| {
-            if (w.row != 0 or w.n != R or w.seq.len < start) return error.ShortSequence;
-            for (0..R) |r| {
+            if (w.row != tr.row0s[wk] or w.n != tr.trees[wk].len or w.seq.len < start) return error.ShortSequence;
+            const t_w = tr.trees[wk];
+            for (0..w.n) |r| {
                 var history: [engram.max_ngram]i32 = undefined;
-                const suffix = tr.t.suffix(w.seq[0..start], r, history[0..eh.hasher.ngram]);
-                eh.hasher.hashes(suffix, suffix.len - 1, 1, eh.hashes[r * per ..][0..per]);
+                const suffix = t_w.suffix(w.seq[0..start], r, history[0..eh.hasher.ngram]);
+                eh.hasher.hashes(suffix, suffix.len - 1, 1, eh.hashes[(w.row + r) * per ..][0..per]);
             }
             continue;
         }

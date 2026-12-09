@@ -816,7 +816,7 @@ pub const Model = struct {
     fn readTreeConfig() !?tree.Config {
         const master = envOf("TF_DS_TREE_SPEC") orelse return null;
         if (std.mem.eql(u8, master, "0")) return null;
-        return tree.Config.parse(master, envOf("TF_DS_TREE_TAU"), envOf("TF_DS_TREE_MAX_DRAFT"), envOf("TF_DS_TREE_MAX_BRANCH"));
+        return tree.Config.parse(master, envOf("TF_DS_TREE_TAU"), envOf("TF_DS_TREE_MAX_DRAFT"), envOf("TF_DS_TREE_MAX_BRANCH"), envOf("TF_DS_TREE_TEMP_ONLY"));
     }
 
     fn envOf(name: [:0]const u8) ?[]const u8 {

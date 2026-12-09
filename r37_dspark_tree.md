@@ -7,6 +7,7 @@ Opt-in (`TF_DS_TREE_SPEC=1`, **default OFF**) lossless tree speculative decoding
 - `TF_DS_TREE_TAU=0.15`: cumulative Markov softmax probability threshold $P_{\text{cum}}(v) \ge \tau \in (0, 1)$.
 - `TF_DS_TREE_MAX_DRAFT=8`: max draft nodes $B \in [1, 15]$ ($R = 1 + B \le 16$ total verify rows).
 - `TF_DS_TREE_MAX_BRANCH=3`: max children expanded per internal node (root evaluates top-4).
+- `TF_DS_TREE_TEMP_ONLY=1`: optional sampled-only gate (default `0`; when `1`, greedy requests `temperature <= 0` stay on exact stock linear decode while sampled requests `temperature > 0` use the adaptive tree).
 - `TF_DS_TREE_FATBIN=<path>`: optional override path for `dsv41_tree_attn.fatbin` (defaults to `<kit_dir>/dsv41_tree_attn.fatbin`).
 
 ## Root-Cause Audit of `r37` v1's `+14.5–19.4 ms/rd` & v2 Eliminations

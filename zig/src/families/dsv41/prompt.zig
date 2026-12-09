@@ -1265,8 +1265,47 @@ pub var replay_floor = false;
 
 /// TP2 splits prompt_keys row blocks and all-gathers their selections. TF_DS_IDX_SPLIT unset enables this at 65,536
 /// compressed keys; "1" enables every eligible width, other values disable it. Both ranks must agree (model.zig).
+/// TF_DS_IDX_SPLIT_BALANCED=1 (default false) splits eligible keyed chunks 50/50 at 16-row alignment from 1,024 keys
+/// onward and enables `dsv41_prefill_topk512` across widths 512..32,768 (100% bit-exact, rank-agreed).
 pub var idx_split = true;
 pub var idx_split_min_comp: usize = 65536;
+pub var idx_split_balanced = false;
+
+pub const IndexSplitPlan = struct { h0: usize, big: usize };
+
+/// Row-split boundary for TP2 keyed prompt indexing. Pure & host-testable; preserves exact default behavior when
+/// `balanced == false`, and performs 16-row-aligned 50/50 splitting (>= 64 rows/rank for native `dsv41_index_score`)
+/// when `balanced == true`.
+pub fn indexSplitPlan(n: usize, n_comp_end: usize, rb: usize, kk: usize, ke: usize, min_comp: usize, split_enabled: bool, balanced: bool) ?IndexSplitPlan {
+    if (!split_enabled or kk == 0) return null;
+    if (balanced) {
+        if (n < 128 or n_comp_end < 1024) return null;
+        const h0 = (n / 2) & ~@as(usize, 15);
+        if (h0 < 64 or n - h0 < 64) return null;
+        const big = @max(h0, n - h0);
+        if (2 * big * kk > ke) return null;
+        return .{ .h0 = h0, .big = big };
+    }
+    if (n_comp_end < min_comp) return null;
+    const nb = (n + rb - 1) / rb;
+    if (nb < 2) return null;
+    var h0: usize = n;
+    for (1..nb) |s| {
+        if (@max(s * rb, n - s * rb) < @max(h0, n - h0)) h0 = s * rb;
+    }
+    const big = @max(h0, n - h0);
+    if (2 * big * kk > ke) return null;
+    return .{ .h0 = h0, .big = big };
+}
+
+/// Sub-block stride inside one rank's slice of `len` rows. Keeps `step <= rb`, 16-row alignment, and avoids
+/// `< 64`-row tail blocks that would fall back from native `dsv41_index_score` to Triton `_index_score_rows`.
+pub fn indexSubBlockRows(len: usize, rb: usize, balanced: bool) usize {
+    if (!balanced or len <= rb) return rb;
+    const nb_half = (len + rb - 1) / rb;
+    const even_rb = ((len + nb_half - 1) / nb_half + 15) & ~@as(usize, 15);
+    return if (even_rb <= rb and even_rb >= 64) even_rb else rb;
+}
 
 /// attention_k: the partial pa [n, D] fp32 of this rank's heads; the chunk's keys go into the layer's window ring
 /// (bf16 [window + RING_EXTRA, head_dim]). A compressed layer also attends to its kv source's latents the indexer picks
@@ -1781,7 +1820,7 @@ fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usi
     if (rb * n_comp_end > key_elems) return error.ChunkTooLong;
     const keyed = li != c.candidate_source and !(c.candidate_source < li) and kk & (kk - 1) == 0;
     const k: tri_index.IndexK = .{ .fp4 = .{ .codes = cs.idx_codes[src], .scales = cs.idx_scales[src] } };
-    const torch_topk: tri_index.TopK = .{ .top = ch.ktop, .prefill512 = if (n >= 256) e.pf.prefill_topk else null, .ctx = @ptrCast(@constCast(e)), .run = torchTopk };
+    const torch_topk: tri_index.TopK = .{ .top = ch.ktop, .prefill512 = if (n >= 256) e.pf.prefill_topk else null, .all_widths = idx_split_balanced, .ctx = @ptrCast(@constCast(e)), .run = torchTopk };
     if (keyed and tri_index.prunes(n_comp_end, kk) and (rb > pruned_rows or ch.pbufs.cand == 0)) return error.ChunkTooLong;
     // the candidate source and the layers after it: fp32 scores, the pool (_candidates at the source, apply_candidates
     // after it), topk_indices and -1 past vis. While every block of the scores fits in the pool (cand_blocks of them)
@@ -1794,24 +1833,21 @@ fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usi
     const pooled = !keyed and nbk > c.candidate_blocks;
     if (pooled and (ch.pool == 0 or nbk > ch.pool_ms)) return error.ChunkTooLong;
     const pk = @min(c.candidate_blocks, nbk);
-    // TP2 (idx_split): the prompt_keys layers' row blocks split between the ranks at a block boundary, rank 0 the
-    // first blocks (rows [0, h0)), rank 1 the rest (rows [h0, n)), the boundary the one that evens their rows most.
-    // Every block keeps the replicated loop's rows, offsets and launches, so each row's selection has the same bits;
-    // the gather below gives both ranks every row's.
-    const nb = (n + rb - 1) / rb;
-    var h0: usize = n;
-    for (1..@max(nb, 1)) |s| {
-        if (@max(s * rb, n - s * rb) < @max(h0, n - h0)) h0 = s * rb;
-    }
-    const big = @max(h0, n - h0); // the larger part's rows: the gather's rows a rank
+    // TP2 (idx_split / idx_split_balanced): split prompt_keys rows between ranks and all-gather their selections.
+    // Every block keeps the replicated loop's row-independent math and 16-row alignment, so each row's selection has
+    // the exact same bits; the gather below gives both ranks every row's.
     const ke = @min(ch.cap * ch.max_comp, key_elems);
-    const split = idx_split and n_comp_end >= idx_split_min_comp and keyed and e.two == null and e.world == 2 and e.comm.world == 2 and nb >= 2 and 2 * big * kk <= ke;
-    const mine: [2]usize = if (!split) .{ 0, n } else if (e.comm.rank == 0) .{ 0, h0 } else .{ h0, n };
+    const split_plan = if (keyed and e.two == null and e.world == 2 and e.comm.world == 2)
+        indexSplitPlan(n, n_comp_end, rb, kk, ke, idx_split_min_comp, idx_split, idx_split_balanced)
+    else
+        null;
+    const mine: [2]usize = if (split_plan) |sp| (if (e.comm.rank == 0) .{ 0, sp.h0 } else .{ sp.h0, n }) else .{ 0, n };
+    const step_rb = indexSubBlockRows(mine[1] - mine[0], rb, split_plan != null and idx_split_balanced);
     var r0: usize = mine[0];
-    while (r0 < mine[1]) : (r0 += rb) {
+    while (r0 < mine[1]) : (r0 += step_rb) {
         // the block's rows: iq[r0:r1] and wts[r0:r1] as views (their offsets the served pointers'), vis[r0:r1] at a
         // 16-byte-aligned address (visBlock), its selection into cidx[r0:r1]
-        const m = @min(n, r0 + rb) - r0;
+        const m = @min(mine[1], r0 + step_rb) - r0;
         const q = ch.iq4 + r0 * ih * id * 2;
         const wb = ch.iw + r0 * ih * 2;
         const vr = try visBlock(e, ch, r0, m);
@@ -1833,11 +1869,13 @@ fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usi
             try e.ops.topkIndices(e.s, ch.score, n_comp_end, m, n_comp_end, kk, vr, out);
         }
     }
-    if (split) {
+    if (split_plan) |sp| {
         // `big` rows a rank into keys [2, big, kk] (free now: the blocks' launches before it on the stream are done
         // with it): rank 0 the rows [0, big) (its own [0, h0) first), rank 1 the rows [n - big, n) (its own [h0, n)
         // last); the rest of each part is the other rank's rows, dropped. Each rank then copies the other's rows into
         // cidx: int64 ids moved, no arithmetic.
+        const h0 = sp.h0;
+        const big = sp.big;
         std.debug.assert(0 < h0 and h0 < n and big <= n);
         const row = kk * 8;
         const send = if (e.comm.rank == 0) ch.cidx else ch.cidx + (n - big) * row;
@@ -1914,6 +1952,16 @@ pub fn moeImpl(comptime adapted: bool, e: *const Engine, ch: *Chunk, li: usize) 
     const d = c.hidden;
     const sl = e.slots();
     const shared_id = sharedId(e, lay);
+    const window = prompt_rows.moeInWindow(n, e.window_rows);
+    // TF_DS_TFQ3_PF_SHARED_OVERLAP=1: ch.ga is dead after ffnMixes; pre-dequantize shared gate|up weights on
+    // high-priority prefill_side concurrently with router + FWHT (no blas_ws or xrot touch until sd.fork).
+    const preforked = if (e.two == null) blk: {
+        if (lay.tfq3) |tl| if (e.tq) |t| {
+            break :blk try tfq3.preforkSharedGateUp(t, e.s, tl, adapted, window, n);
+        };
+        break :blk false;
+    } else false;
+    errdefer if (preforked) tfq3.syncPrefillSide(e.tq.?);
     var kc: usize = 0;
     if (e.router != null and n <= 16 and ch.spans.len == 0) {
         try e.router.?.run(e.s, .{
@@ -1940,16 +1988,16 @@ pub fn moeImpl(comptime adapted: bool, e: *const Engine, ch: *Chunk, li: usize) 
     }
     try routeSpans(e, ch, lay, shared_id, sl, kc);
     if (adapted) {
-        try loopExperts(e, ch, li, n, ch.x, ch.pick, ch.wts, ch.pm, prompt_rows.moeInWindow(n, e.window_rows));
+        try loopExpertsImpl(e, ch, li, n, ch.x, ch.pick, ch.wts, ch.pm, window, preforked);
         return .f32;
     }
     if (e.two) |t| {
         try t.experts(e, ch, lay); // 2D: gate / up here, the intermediate's exchange, down here
         return .f32;
     }
-    if (lay.tfq3) |tl| return tfq3.moeWithOutFormat(e.tq orelse return error.Tfq3NotReady, .prompt, e.ex, e.s, tl, lay.experts, prompt_rows.moeInWindow(n, e.window_rows), ch.xsd, ch.xs, ch.x, d, ch.pick, ch.wts, ch.pm, n, c.swiglu_limit, gatherFormat(e, ch, adapted));
+    if (lay.tfq3) |tl| return tfq3.moeWithOutFormatPreforked(e.tq orelse return error.Tfq3NotReady, .prompt, e.ex, e.s, tl, lay.experts, window, ch.xsd, ch.xs, ch.x, d, ch.pick, ch.wts, ch.pm, n, c.swiglu_limit, gatherFormat(e, ch, adapted), preforked);
     // routed(): a chunk of fewer than EXACT_ROWS rows (Engine.window_rows) takes the decode window's fused path and scratch
-    if (prompt_rows.moeInWindow(n, e.window_rows)) {
+    if (window) {
         try exl3_experts.decode(e.ex, e.s, lay.experts, ch.xsd, ch.x, d, ch.pick, ch.wts, ch.pm, n, c.swiglu_limit);
         return .f32;
     }
@@ -1969,6 +2017,10 @@ fn sharedLinear(e: *const Engine, ch: *const Chunk, l: weights.Linear, n: usize,
 }
 
 pub fn loopExperts(e: *const Engine, ch: *const Chunk, li: usize, n: usize, x: u64, pick: u64, wts: u64, out: u64, window: bool) !void {
+    return loopExpertsImpl(e, ch, li, n, x, pick, wts, out, window, false);
+}
+
+fn loopExpertsImpl(e: *const Engine, ch: *const Chunk, li: usize, n: usize, x: u64, pick: u64, wts: u64, out: u64, window: bool, preforked_gu: bool) !void {
     const r = e.recurrent.?;
     const lay = e.w.layers[li];
     const l: tfq3.SharedLora = .{ .ad = r.adapter, .sc = r.scratch, .layer = &r.adapter.layers[li], .ep = r.epilogue, .x = x };
@@ -1978,7 +2030,7 @@ pub fn loopExperts(e: *const Engine, ch: *const Chunk, li: usize, n: usize, x: u
         // q is dead after attention and holds 16384 BF16s per TP2 row.
         if (tfq3.canUseDwFusedAdapted(t, tl, window, n))
             return tfq3.dwFusedAdapted(t, e.s, tl, l, ch.q, pick, wts, out, n, limit);
-        return tfq3.adaptedMoe(t, e.s, tl, l, x, pick, wts, out, n, limit);
+        return tfq3.adaptedMoePreforked(t, e.s, tl, l, x, pick, wts, out, n, limit, preforked_gu);
     };
 
     const ls = e.loop_shared[li].?;
@@ -2760,4 +2812,45 @@ test "gatherFormat and engramGatherFormat default to f32 and gate TP2 prefill ch
         try std.testing.expectEqual(GatherFormat.f32, gatherFormat(&e, &ch, false));
         try std.testing.expectEqual(GatherFormat.f32, engramGatherFormat(&e, &ch, &eh));
     }
+}
+
+test "balanced TP2 indexer split partitions 50/50 with 16-row alignment and >= 64-row native sub-blocks" {
+    const ke: usize = key_elems;
+    const kk: usize = 512;
+    // Default (balanced=false, min_comp=65536) does not split below 65,536 compressed keys.
+    try std.testing.expectEqual(@as(?IndexSplitPlan, null), indexSplitPlan(2048, 23260, indexRowBlock(2048, 23260), kk, ke, 65536, true, false));
+    // Balanced=true splits every PF46.5K chunk (n_comp 1024..23260) cleanly 50/50.
+    for ([_]usize{ 1024, 2048, 5120, 9216, 13312, 16640, 17408, 23260, 46520 }) |nc| {
+        const rb = indexRowBlock(2048, nc);
+        const sp = indexSplitPlan(2048, nc, rb, kk, ke, 65536, true, true).?;
+        try std.testing.expectEqual(@as(usize, 1024), sp.h0);
+        try std.testing.expectEqual(@as(usize, 1024), sp.big);
+        const step = indexSubBlockRows(sp.h0, rb, true);
+        try std.testing.expect(step <= rb);
+        try std.testing.expect(step == sp.h0 or step % 16 == 0);
+        var r0: usize = 0;
+        while (r0 < sp.h0) : (r0 += step) {
+            const m = @min(sp.h0, r0 + step) - r0;
+            try std.testing.expect(m >= 64 and m <= rb);
+            try std.testing.expectEqual(@as(usize, 0), r0 % 16);
+        }
+    }
+    // Tail chunk (n=1465, n_comp=23260): 720 / 745 split with all sub-blocks >= 64 rows.
+    const rb_tail = indexRowBlock(1465, 23260);
+    const sp_tail = indexSplitPlan(1465, 23260, rb_tail, kk, ke, 65536, true, true).?;
+    try std.testing.expectEqual(@as(usize, 720), sp_tail.h0);
+    try std.testing.expectEqual(@as(usize, 745), sp_tail.big);
+    try std.testing.expectEqual(@as(usize, 0), sp_tail.h0 % 16);
+    const step_r1 = indexSubBlockRows(1465 - sp_tail.h0, rb_tail, true);
+    try std.testing.expect(step_r1 <= rb_tail and step_r1 % 16 == 0);
+    var r1: usize = sp_tail.h0;
+    while (r1 < 1465) : (r1 += step_r1) {
+        const m = @min(1465, r1 + step_r1) - r1;
+        try std.testing.expect(m >= 64 and m <= rb_tail);
+        try std.testing.expectEqual(@as(usize, 0), r1 % 16);
+    }
+    // Short chunks (< 128 rows) or tiny contexts (< 1024 keys) or split disabled do not split.
+    try std.testing.expectEqual(@as(?IndexSplitPlan, null), indexSplitPlan(127, 8192, 127, kk, ke, 65536, true, true));
+    try std.testing.expectEqual(@as(?IndexSplitPlan, null), indexSplitPlan(2048, 512, 2048, kk, ke, 65536, true, true));
+    try std.testing.expectEqual(@as(?IndexSplitPlan, null), indexSplitPlan(2048, 8192, 2048, kk, ke, 65536, false, true));
 }

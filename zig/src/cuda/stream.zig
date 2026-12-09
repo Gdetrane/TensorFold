@@ -15,6 +15,20 @@ pub const Stream = struct {
         return .{ .d = d, .handle = s };
     }
 
+    /// A non-blocking stream at the device's highest scheduling priority (numerically smallest value from
+    /// cuCtxGetStreamPriorityRange), used so short side-stream pipelines are not starved behind large grids.
+    pub fn initHighPriority(d: *const Driver, non_blocking: bool) Error!Stream {
+        var least: c_int = 0;
+        var greatest: c_int = 0;
+        try d.check(d.api.cuCtxGetStreamPriorityRange(&least, &greatest), "cuCtxGetStreamPriorityRange");
+        var s: abi.Stream = null;
+        try d.check(
+            d.api.cuStreamCreateWithPriority(&s, if (non_blocking) abi.stream_non_blocking else 0, greatest),
+            "cuStreamCreateWithPriority",
+        );
+        return .{ .d = d, .handle = s };
+    }
+
     pub fn deinit(self: *Stream) void {
         _ = self.d.api.cuStreamDestroy_v2(self.handle);
         self.* = undefined;

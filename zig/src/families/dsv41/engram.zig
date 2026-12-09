@@ -50,25 +50,28 @@ pub const PrefillHalf = struct {
     }
 };
 
-/// Startup Word 4 agreement bits for r38 opt-in prefill comm optimizations.
+/// Startup Word 4 agreement bits for r38/r39 opt-in prefill optimizations.
 /// All default to 0, leaving Word 4 bit-exact identical when OFF.
 pub const PrefillCommFlags = struct {
     engram_async_comm: bool = false,
     pf_gather_bf16: bool = false,
     pf_gather_fp16: bool = false,
+    idx_split_balanced: bool = false,
 
     const async_bit = @as(u64, 1) << 33;
     const bf16_bit = @as(u64, 1) << 34;
     const fp16_bit = @as(u64, 1) << 35;
+    const idx_split_bal_bit = @as(u64, 1) << 36;
 
     pub fn agreement(base: u64, flags: PrefillCommFlags) u64 {
-        return base | (if (flags.engram_async_comm) async_bit else 0) | (if (flags.pf_gather_bf16) bf16_bit else 0) | (if (flags.pf_gather_fp16) fp16_bit else 0);
+        return base | (if (flags.engram_async_comm) async_bit else 0) | (if (flags.pf_gather_bf16) bf16_bit else 0) | (if (flags.pf_gather_fp16) fp16_bit else 0) | (if (flags.idx_split_balanced) idx_split_bal_bit else 0);
     }
 
     pub fn checkAgreement(local: u64, remote: u64) !void {
         if ((local ^ remote) & async_bit != 0) return error.EngramAsyncCommMismatch;
         if ((local ^ remote) & bf16_bit != 0) return error.PrefillGatherBf16Mismatch;
         if ((local ^ remote) & fp16_bit != 0) return error.PrefillGatherFp16Mismatch;
+        if ((local ^ remote) & idx_split_bal_bit != 0) return error.IdxSplitBalancedMismatch;
     }
 };
 
@@ -172,6 +175,11 @@ test "r38 prefill comm flags keep Word 4 bit-exact when off and reject any rank 
     try std.testing.expectError(error.EngramLocalMismatch, LocalGate.checkAgreement(LocalGate.agreement(off, gate), LocalGate.agreement(fp16_on, gate)));
     try std.testing.expectError(error.EngramLocalMismatch, LocalGate.checkAgreement(LocalGate.agreement(bf16_on, gate), LocalGate.agreement(fp16_on, gate)));
     try std.testing.expectError(error.EngramLocalMismatch, LocalGate.checkAgreement(LocalGate.agreement(async_on, gate), LocalGate.agreement(both_on, gate)));
+    const idx_bal = PrefillCommFlags.agreement(base, .{ .idx_split_balanced = true });
+    try PrefillCommFlags.checkAgreement(idx_bal, idx_bal);
+    try std.testing.expectError(error.IdxSplitBalancedMismatch, PrefillCommFlags.checkAgreement(off, idx_bal));
+    try std.testing.expectError(error.IdxSplitBalancedMismatch, PrefillCommFlags.checkAgreement(fp16_on, PrefillCommFlags.agreement(base, .{ .pf_gather_fp16 = true, .idx_split_balanced = true })));
+    try std.testing.expectError(error.EngramLocalMismatch, LocalGate.checkAgreement(LocalGate.agreement(off, gate), LocalGate.agreement(idx_bal, gate)));
 }
 
 /// Miller-Rabin with the bases ops._is_prime uses (deterministic far past the bucket sizes).

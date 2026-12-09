@@ -609,14 +609,16 @@ pub const Model = struct {
         }
         m.eng.mhc_pf = if (m.mhc_pf) |*k| k else null;
         m.eng.pf_gather_fmt = ag.pf_gather_fmt;
+        prompt.idx_split_balanced = ag.idx_split_balanced;
         m.engram_async = if (ag.engram_async_comm and sp.pair == null) try prompt.EngramAsync.init(d) else null;
         errdefer if (m.engram_async) |*ea| ea.deinit();
         m.eng.engram_async = m.engram_async;
-        if (o.rank == 0 and (ag.engram_async_comm or ag.pf_gather_fmt != .f32)) {
-            std.log.info("dsv41: prefill comm opt: engram_async_comm={} pf_gather_fmt={s} pfdense_f16_s16={}", .{
+        if (o.rank == 0 and (ag.engram_async_comm or ag.pf_gather_fmt != .f32 or ag.idx_split_balanced)) {
+            std.log.info("dsv41: prefill opt: engram_async_comm={} pf_gather_fmt={s} pfdense_f16_s16={} idx_split_balanced={}", .{
                 ag.engram_async_comm,
                 @tagName(ag.pf_gather_fmt),
                 m.pf.supports_f16_s16,
+                ag.idx_split_balanced,
             });
         }
         if (dense_mode.lanes) {
@@ -654,7 +656,7 @@ pub const Model = struct {
             const sc = try tfq3.allocScratchFor(d, chunk_rows, tl.dims, tl.inter, tl.experts, any_fused, &bufs);
             m.tq_bufs = bufs;
             m.tq_trace = .{ .want = tc.layers };
-            m.tq_eng = .{ .pf_acc = tc.pf_acc, .k = &m.tq_k.?, .tables = m.tq_tables.?.ptr, .slot_rows = tc.slot_rows, .sc = sc, .trace = &m.tq_trace };
+            m.tq_eng = .{ .pf_acc = tc.pf_acc, .pf_shared_overlap = tc.pf_shared_overlap, .k = &m.tq_k.?, .tables = m.tq_tables.?.ptr, .slot_rows = tc.slot_rows, .sc = sc, .trace = &m.tq_trace };
             if (m.tq_fp8_tables) |ft| {
                 var fbufs: [4]cuda.DeviceBuffer = undefined;
                 m.tq_eng.fp8_sc = try tfq3.allocDirectFp8ScratchFor(d, chunk_rows, tl.dims, tl.inter, any_fused, &fbufs);
@@ -669,10 +671,20 @@ pub const Model = struct {
                 m.tq_dw_bufs = dbufs;
             }
             const decode_side = tc.dw and tc.dw_side and !all_fused;
-            prefill_side = tc.pf_acc and (o.side or decode_side) and any_fused;
+            prefill_side = tc.pf_acc and (o.side or decode_side or tc.pf_shared_overlap) and any_fused;
             if (decode_side or prefill_side) {
-                m.tq_side = try tfq3.Side.init(d);
+                m.tq_side = if (tc.pf_shared_overlap and prefill_side)
+                    try tfq3.Side.initHighPriority(d)
+                else
+                    try tfq3.Side.init(d);
                 if (decode_side) m.tq_eng.side = m.tq_side;
+            }
+            if (o.rank == 0 and tc.pf_shared_overlap) {
+                std.log.info("tfq3: pf_shared_overlap=true (prefill_side={} high_priority={} min_rows={d})", .{
+                    prefill_side,
+                    prefill_side,
+                    tfq3.shared_overlap_min_rows,
+                });
             }
             m.eng.tq = &m.tq_eng;
         }
@@ -856,6 +868,7 @@ pub const Model = struct {
         engram_pf_opt: bool,
         engram_async_comm: bool,
         pf_gather_fmt: prompt.GatherFormat,
+        idx_split_balanced: bool,
     };
 
     /// Every rank's (mode, pool, window, round rows, prompt window rows, prompt GEMM rows) gathered and compared before any buffer depends on them. A rank
@@ -876,13 +889,16 @@ pub const Model = struct {
         const engram_async_comm = o.world == 2 and engram_lead.enabled(envOf("TF_DS_ENGRAM_ASYNC_COMM"));
         const pf_gather_bf16 = o.world == 2 and engram_lead.enabled(envOf("TF_DS_PF_GATHER_BF16"));
         const pf_gather_fp16 = o.world == 2 and engram_lead.enabled(envOf("TF_DS_PF_GATHER_FP16"));
+        const idx_split_balanced = o.world == 2 and engram_lead.enabled(envOf("TF_DS_IDX_SPLIT_BALANCED"));
+        const bad_idx_split = idx_split_balanced and !prompt.idx_split;
         const base4 = engram.PrefillCommFlags.agreement(engram.PrefillHalf.agreement(o.window_rows, engram_pf_opt), .{
             .engram_async_comm = engram_async_comm,
             .pf_gather_bf16 = pf_gather_bf16,
             .pf_gather_fp16 = pf_gather_fp16,
+            .idx_split_balanced = idx_split_balanced,
         });
         const mine = [n]u64{
-            if (want_mode) |x| @backingInt(x) else |_| bad_setting,
+            if (bad_idx_split) bad_setting else if (want_mode) |x| @backingInt(x) else |_| bad_setting,
             if (want_pool) |x| x else |_| 0,
             if (want_window) |x| x orelse 0 else |_| bad_setting,
             o.round_rows | (copy_bits << 32) | (@as(u64, draft_window catch 0xffff) << 48),
@@ -911,6 +927,7 @@ pub const Model = struct {
         _ = try tree_config;
         _ = try replay_config;
         _ = try prompt_word;
+        if (bad_idx_split) return error.BadIdxSplitConfig;
         for (all[0..o.world]) |r| {
             if (r[5] == std.math.maxInt(u64)) return error.SparseMlaLoadFailed;
             try IndexScore.checkAgreement(mine[5], r[5]);
@@ -940,6 +957,7 @@ pub const Model = struct {
             .engram_pf_opt = engram_pf_opt,
             .engram_async_comm = engram_async_comm,
             .pf_gather_fmt = if (pf_gather_fp16) .f16_s16 else if (pf_gather_bf16) .bf16 else .f32,
+            .idx_split_balanced = idx_split_balanced,
         };
     }
 

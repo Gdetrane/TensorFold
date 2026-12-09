@@ -177,9 +177,16 @@ pub fn indexKeysCand(t: Tri, q: u64, k: IndexK, w: u64, vis: u64, n: usize, cblk
 pub const TopK = struct {
     top: u64,
     prefill512: ?cuda.Function = null,
+    all_widths: bool = false,
     ctx: ?*anyopaque = null,
     run: *const fn (ctx: ?*anyopaque, t: Tri, keys: u64, ks: usize, rows: usize, n: usize, k: usize, top: u64) anyerror!void,
 };
+
+/// True when `dsv41_prefill_topk512` (register-cached single-pass radix select) handles `(k, n)`.
+pub fn canUsePrefillTopk512(top: TopK, k: usize, n: usize) bool {
+    const min_n: usize = if (top.all_widths) 512 else 16384;
+    return top.prefill512 != null and k == 512 and n >= min_n and n <= 32768;
+}
 
 /// topk_select: keys int64 [R, n] (row stride ks) -> out [R, k] int64, the k largest keys' indices sorted, -1 past vis[r].
 pub fn topkSelect(t: Tri, keys: u64, ks: usize, k: usize, vis: u64, out: u64, top: TopK, rows: usize, n: usize) !void {
@@ -187,7 +194,7 @@ pub fn topkSelect(t: Tri, keys: u64, ks: usize, k: usize, vis: u64, out: u64, to
     if (pow2(n) and pow2(k) and k <= n and n <= topk_fused_max and (ks == n or rows <= 1)) {
         return t.run("_topk_sel", .{ u(rows), 1, 1 }, &.{ p("KEYS", "*i64", keys), p("VIS", "*i64", vis), p("OUT", "*i64", out) }, &.{ ci("N", n), ci("KK", k), t.pdlConst() });
     }
-    if (top.prefill512 != null and k == 512 and n >= 16384 and n <= 32768) {
+    if (canUsePrefillTopk512(top, k, n)) {
         var args: cuda.Args = .{};
         args.add(keys);
         args.add(@as(i64, @intCast(ks)));
@@ -325,4 +332,23 @@ test "score_keys launches _score_keys as recorded" {
             try scoreKeys(t, c.ptr("S"), tmax, c.ptr("OUT"), c.dim("S", 0), c.dim("S", 1));
         }
     }.call);
+}
+
+test "prefill topk512 width gate preserves default range and enables mid-context widths when opt-in" {
+    const dummy_fn: cuda.Function = .{ .d = undefined, .handle = null };
+    const default_top: TopK = .{ .top = 0, .prefill512 = dummy_fn, .run = noTopK };
+    try std.testing.expect(!canUsePrefillTopk512(default_top, 512, 4096));
+    try std.testing.expect(!canUsePrefillTopk512(default_top, 512, 16383));
+    try std.testing.expect(canUsePrefillTopk512(default_top, 512, 16384));
+    try std.testing.expect(canUsePrefillTopk512(default_top, 512, 32768));
+    try std.testing.expect(!canUsePrefillTopk512(default_top, 512, 32769));
+    var all_top = default_top;
+    all_top.all_widths = true;
+    try std.testing.expect(!canUsePrefillTopk512(all_top, 512, 511));
+    try std.testing.expect(canUsePrefillTopk512(all_top, 512, 512));
+    try std.testing.expect(canUsePrefillTopk512(all_top, 512, 3072));
+    try std.testing.expect(canUsePrefillTopk512(all_top, 512, 12288));
+    try std.testing.expect(canUsePrefillTopk512(all_top, 512, 32768));
+    try std.testing.expect(!canUsePrefillTopk512(all_top, 512, 32769));
+    try std.testing.expect(!canUsePrefillTopk512(all_top, 256, 8192));
 }

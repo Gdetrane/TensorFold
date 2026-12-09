@@ -668,6 +668,10 @@ fn decodeTreeCommitPass(r: *Reader) !TreeCommitPassFrame {
     return out;
 }
 
+fn streamSampled(s: *const lanes.Stream) bool {
+    return if (s.sampling) |sm| sm.temperature > 0 else false;
+}
+
 const TreeRound = struct {
     slot: usize,
     base: usize,
@@ -1389,7 +1393,7 @@ pub const Lanes = struct {
         var ids: [max_streams][max_rows]i32 = undefined;
         var wins: [max_streams]Win = undefined;
         try self.roundWins(windows, &ids, &wins);
-        if (tree_spec.eligible(self.m.tree_config, self.streams.count(), windows.len, windows[0].indexed_copy or windows[0].tokens.len != 0) and windows[0].held > 0 and self.m.proposal != null and self.m.retained_base != null and self.capture == null) {
+        if (tree_spec.eligible(self.m.tree_config, self.streams.count(), windows.len, windows[0].indexed_copy or windows[0].tokens.len != 0, streamSampled(windows[0].stream)) and windows[0].held > 0 and self.m.proposal != null and self.m.retained_base != null and self.capture == null) {
             const w = wins[0];
             const retained = self.m.retained_base.?;
             if (self.streams.getPtr(windows[0].stream).?.tree_ready and w.loop_params.depth <= 2 and w.slot == retained.slot and w.start == retained.q0 and windows[0].pending == retained.token and
@@ -1628,6 +1632,7 @@ pub const Lanes = struct {
         var slots: [max_streams]i64 = undefined;
         var depths: [max_streams]usize = undefined;
         var asked: [max_streams]*Lane = undefined;
+        var asked_stream: ?*const lanes.Stream = null;
         var n: usize = 0;
         var steps: usize = 0;
         var commit_n: usize = self.tree_path.len;
@@ -1655,6 +1660,7 @@ pub const Lanes = struct {
             slots[n] = @intCast(l.slot);
             depths[n] = @min(r.depth, block);
             asked[n] = l;
+            if (n == 0) asked_stream = r.stream;
             steps = @max(steps, depths[n]);
             n += 1;
         }
@@ -1662,7 +1668,8 @@ pub const Lanes = struct {
             if (self.pending_tree != null) try self.commitTree(commit_n);
             return;
         }
-        const tree_pass = tree_spec.eligible(m.tree_config, self.streams.count(), n, false) and self.capture == null;
+        const sampled = n == 1 and streamSampled(asked_stream.?);
+        const tree_pass = tree_spec.eligible(m.tree_config, self.streams.count(), n, false, sampled) and self.capture == null;
         const t0 = m.now();
         if (tree_pass) {
             if (self.pending_tree != null) {
@@ -1729,7 +1736,7 @@ pub const Lanes = struct {
             return true;
         }
         const head = @min(out.len, l.nheld);
-        if (l.tree_ready and l.suffix_count == 0 and tree_spec.eligible(self.m.tree_config, self.streams.count(), 1, false) and self.capture == null) {
+        if (l.tree_ready and l.suffix_count == 0 and tree_spec.eligible(self.m.tree_config, self.streams.count(), 1, false, streamSampled(s)) and self.capture == null) {
             for (out[0..head]) |*o| o.* = 1.0;
         } else {
             survivals(l.confs[0..head], out[0..head]);
@@ -2036,6 +2043,10 @@ pub const Lanes = struct {
                 self.pending_tree = null;
                 self.m.proposal = null;
             };
+        };
+        if (self.m.retained_base) |rb| if (rb.slot == @as(i64, @intCast(kv.value.slot))) {
+            self.m.retained_base = null;
+            self.m.proposal = null;
         };
         if (kv.value.deferred_copy) |copy| s.proposer = copy;
         self.used[kv.value.slot] = false;
@@ -3964,4 +3975,108 @@ test "tree_pass and tree_commit_pass wire frames round-trip and reject malformed
     try w.int(gpa, i64, @as(i64, max_streams));
     var bad_slot_r: Reader = .{ .b = w.buf.items };
     try std.testing.expectError(error.BadTreeFrame, decodeTreePass(&bad_slot_r));
+}
+
+test "TF_DS_TREE_TEMP_ONLY gates greedy vs sampled decode and clears slot state across reuse" {
+    const gpa = std.testing.allocator;
+    var m: Model = undefined;
+    m.tree_config = (try tree_spec.Config.parse("1", null, null, null, "1")).?;
+    m.proposal = .{ .len = 2 };
+    m.retained_base = .{ .slot = 0, .q0 = 10, .token = 77 };
+
+    var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null };
+    defer ln.deinit();
+
+    const prompt_ids = [_]u32{ 1, 2, 3, 4 };
+    var s_sampled = try lanes.Stream.init(gpa, .{
+        .id = "sampled-0",
+        .prompt = &prompt_ids,
+        .max_new = 4,
+        .sampling = .{ .seed = 42, .temperature = 0.7, .top_p = 0.95 },
+    });
+    defer s_sampled.deinit(gpa);
+    var s_greedy = try lanes.Stream.init(gpa, .{
+        .id = "greedy-0",
+        .prompt = &prompt_ids,
+        .max_new = 4,
+        .sampling = .{ .seed = 42, .temperature = 0.0 },
+    });
+    defer s_greedy.deinit(gpa);
+    var s_default_greedy = try lanes.Stream.init(gpa, .{
+        .id = "greedy-null",
+        .prompt = &prompt_ids,
+        .max_new = 4,
+    });
+    defer s_default_greedy.deinit(gpa);
+
+    try std.testing.expect(streamSampled(&s_sampled));
+    try std.testing.expect(!streamSampled(&s_greedy));
+    try std.testing.expect(!streamSampled(&s_default_greedy));
+    var s_nan = s_sampled;
+    s_nan.sampling = .{ .seed = 42, .temperature = std.math.nan(f64) };
+    try std.testing.expect(!streamSampled(&s_nan));
+
+    // Place sampled stream on slot 0 with a ready tree + retained proposal before verify.
+    ln.used[0] = true;
+    try ln.streams.put(gpa, &s_sampled, .{
+        .slot = 0,
+        .base = 0,
+        .end = 128,
+        .tree_ready = true,
+        .held = @splat(9),
+        .confs = @splat(0.0),
+        .nheld = 4,
+    });
+    var probs: [4]f64 = undefined;
+    try std.testing.expect(try Lanes.probabilitiesFn(&ln, &s_sampled, &probs));
+    for (probs) |p| try std.testing.expectEqual(@as(f64, 1.0), p);
+    try std.testing.expect(tree_spec.eligible(m.tree_config, ln.streams.count(), 1, false, streamSampled(&s_sampled)));
+
+    // Releasing the sampled stream clears retained_base/proposal and frees slot 0 cleanly.
+    Lanes.releaseFn(&ln, &s_sampled);
+    try std.testing.expect(!ln.used[0]);
+    try std.testing.expectEqual(@as(?tree_spec.Tree, null), m.proposal);
+    try std.testing.expect(m.retained_base == null);
+    try std.testing.expect(ln.pending_tree == null);
+
+    // Reuse slot 0 for a greedy request: tree speculation must stay OFF and probabilitiesFn uses stock sigmoids.
+    ln.used[0] = true;
+    try ln.streams.put(gpa, &s_greedy, .{
+        .slot = 0,
+        .base = 0,
+        .end = 128,
+        .tree_ready = true,
+        .held = @splat(9),
+        .confs = @splat(0.0),
+        .nheld = 4,
+    });
+    try std.testing.expect(!tree_spec.eligible(m.tree_config, ln.streams.count(), 1, false, streamSampled(&s_greedy)));
+    try std.testing.expect(try Lanes.probabilitiesFn(&ln, &s_greedy, &probs));
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), probs[0], 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.25), probs[1], 1e-12);
+    Lanes.releaseFn(&ln, &s_greedy);
+    try std.testing.expect(!ln.used[0]);
+
+    // Reuse slot 0 again for a sampled request (temp=1.0): tree speculation activates cleanly.
+    var s_sampled2 = try lanes.Stream.init(gpa, .{
+        .id = "sampled-1",
+        .prompt = &prompt_ids,
+        .max_new = 4,
+        .sampling = .{ .seed = 43, .temperature = 1.0 },
+    });
+    defer s_sampled2.deinit(gpa);
+    ln.used[0] = true;
+    try ln.streams.put(gpa, &s_sampled2, .{
+        .slot = 0,
+        .base = 0,
+        .end = 128,
+        .tree_ready = true,
+        .held = @splat(9),
+        .confs = @splat(0.0),
+        .nheld = 4,
+    });
+    try std.testing.expect(tree_spec.eligible(m.tree_config, ln.streams.count(), 1, false, streamSampled(&s_sampled2)));
+    try std.testing.expect(try Lanes.probabilitiesFn(&ln, &s_sampled2, &probs));
+    for (probs) |p| try std.testing.expectEqual(@as(f64, 1.0), p);
+    Lanes.releaseFn(&ln, &s_sampled2);
 }

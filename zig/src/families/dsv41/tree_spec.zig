@@ -12,15 +12,22 @@ pub const Config = struct {
     tau: f32 = 0.15,
     max_draft: u8 = 8,
     max_branch: u8 = 3,
+    temp_only: bool = false,
 
-    pub fn parse(master: ?[]const u8, tau: ?[]const u8, budget: ?[]const u8, branch: ?[]const u8) !?Config {
+    pub fn parse(master: ?[]const u8, tau: ?[]const u8, budget: ?[]const u8, branch: ?[]const u8, temp_only: ?[]const u8) !?Config {
         const flag = master orelse return null;
         if (std.mem.eql(u8, flag, "0")) return null;
         if (!std.mem.eql(u8, flag, "1")) return error.BadTreeConfig;
+        const only_temp = if (temp_only) |v| blk: {
+            if (std.mem.eql(u8, v, "0")) break :blk false;
+            if (std.mem.eql(u8, v, "1")) break :blk true;
+            return error.BadTreeConfig;
+        } else false;
         const c: Config = .{
             .tau = if (tau) |v| std.fmt.parseFloat(f32, v) catch return error.BadTreeConfig else 0.15,
             .max_draft = if (budget) |v| std.fmt.parseInt(u8, v, 10) catch return error.BadTreeConfig else 8,
             .max_branch = if (branch) |v| std.fmt.parseInt(u8, v, 10) catch return error.BadTreeConfig else 3,
+            .temp_only = only_temp,
         };
         if (!(c.tau > 0 and c.tau < 1) or c.max_draft < 1 or c.max_draft >= max_rows or
             c.max_branch < 1 or c.max_branch > 4) return error.BadTreeConfig;
@@ -29,6 +36,7 @@ pub const Config = struct {
 
     /// The low two bits of startup word 9 belong to loop replay, including its error sentinel.
     /// Keep the full fp32 threshold, so adjacent representable settings disagree.
+    /// `temp_only` is a rank-0 request-routing policy (rank 1 follows wire frames) and does not alter word 9.
     pub fn agreement(setting: anyerror!?Config) u64 {
         const c = (setting catch return @as(u64, 1) << 63) orelse return 0;
         return @as(u64, @as(u32, @bitCast(c.tau))) << 16 | @as(u64, c.max_draft) << 8 |
@@ -41,8 +49,10 @@ pub const Config = struct {
     }
 };
 
-pub fn eligible(config: ?Config, active_streams: usize, draft_streams: usize, linear_suffix: bool) bool {
-    return config != null and active_streams == 1 and draft_streams == 1 and !linear_suffix;
+pub fn eligible(config: ?Config, active_streams: usize, draft_streams: usize, linear_suffix: bool, sampled: bool) bool {
+    const c = config orelse return false;
+    if (c.temp_only and !sampled) return false;
+    return active_streams == 1 and draft_streams == 1 and !linear_suffix;
 }
 
 const Candidate = struct { score: f64, parent: u8, token: u32, prob: f32, rank: u8 };
@@ -160,16 +170,28 @@ pub fn build(provider: anytype, config: Config, pending: u32, q0: usize, block: 
 
 test "disabled tree preserves agreement bytes and ignores dormant settings" {
     for ([_]?[]const u8{ null, "0" }) |flag| {
-        const disabled = try Config.parse(flag, "nan", "16", "5");
+        const disabled = try Config.parse(flag, "nan", "16", "5", "bogus");
         try std.testing.expectEqual(@as(?Config, null), disabled);
         for (0..3) |word| try std.testing.expectEqual(word, word | Config.agreement(disabled));
     }
-    for ([_][]const u8{ "0", "nan", "inf", "1", "-0.1" }) |tau| try std.testing.expectError(error.BadTreeConfig, Config.parse("1", tau, null, null));
-    const a = Config.agreement(try Config.parse("1", null, null, null));
+    for ([_][]const u8{ "0", "nan", "inf", "1", "-0.1" }) |tau| try std.testing.expectError(error.BadTreeConfig, Config.parse("1", tau, null, null, null));
+    for ([_][]const u8{ "", "2", "true", "yes" }) |bad| try std.testing.expectError(error.BadTreeConfig, Config.parse("1", null, null, null, bad));
+    const a = Config.agreement(try Config.parse("1", null, null, null, null));
+    const a_temp = Config.agreement(try Config.parse("1", null, null, null, "1"));
+    try std.testing.expectEqual(a, a_temp);
     for ([_]u64{ 0, a ^ (1 << 16), a ^ (1 << 4), a ^ (1 << 8) }) |b| try std.testing.expectError(error.TreeConfigMismatch, Config.check(a, b));
     try std.testing.expectError(error.BadTreeConfig, Config.check(a, Config.agreement(error.BadTreeConfig)));
-    try std.testing.expect(eligible(.{}, 1, 1, false));
-    try std.testing.expect(!eligible(.{}, 2, 1, false) and !eligible(.{}, 1, 0, false) and !eligible(.{}, 1, 1, true));
+    try std.testing.expect(eligible(.{}, 1, 1, false, false));
+    try std.testing.expect(eligible(.{}, 1, 1, false, true));
+    try std.testing.expect(!eligible(.{}, 2, 1, false, true) and !eligible(.{}, 1, 0, false, true) and !eligible(.{}, 1, 1, true, true));
+    const temp_only = (try Config.parse("1", null, null, null, "1")).?;
+    try std.testing.expect(temp_only.temp_only);
+    try std.testing.expect(!eligible(temp_only, 1, 1, false, false));
+    try std.testing.expect(eligible(temp_only, 1, 1, false, true));
+    try std.testing.expect(!eligible(temp_only, 2, 1, false, true));
+    const default_off = (try Config.parse("1", null, null, null, "0")).?;
+    try std.testing.expect(!default_off.temp_only);
+    try std.testing.expect(eligible(default_off, 1, 1, false, false));
 }
 
 const Example = struct {

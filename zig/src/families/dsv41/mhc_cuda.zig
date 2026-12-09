@@ -124,6 +124,7 @@ pub fn supported(kind: Kind, rows: usize) bool {
 pub const Kernels = struct {
     module: cuda.Module,
     site: cuda.Function,
+    site_bf16: ?cuda.Function = null,
     coef: ?cuda.Function,
     finish: ?cuda.Function = null,
     full_site: ?FullSite = null,
@@ -144,9 +145,18 @@ pub const Kernels = struct {
                 .v2 => null,
                 .original => unreachable,
             };
+            var bf16_handle: cuda.abi.Function = null;
+            const res = d.api.cuModuleGetFunction(&bf16_handle, m.handle, "prefill_tile_v2_gbf16");
+            const site_bf16: ?cuda.Function = if (res == cuda.abi.error_not_found)
+                null
+            else blk: {
+                try d.check(res, "cuModuleGetFunction");
+                break :blk .{ .d = d, .handle = bf16_handle };
+            };
             return .{
                 .module = m,
                 .site = try m.function("prefill_tile_v2"),
+                .site_bf16 = site_bf16,
                 .finish = try m.function("prefill_finish_v2"),
                 .coef = null,
                 .full_site = full_site,
@@ -159,11 +169,25 @@ pub const Kernels = struct {
         };
     }
 
+    pub fn supportsBf16Gather(k: Kernels) bool {
+        return k.finish != null and k.site_bf16 != null;
+    }
+
     pub fn run(k: Kernels, s: cuda.Stream, args: Args) !void {
+        return k.runWithFormat(s, args, false);
+    }
+
+    pub fn runWithFormat(k: Kernels, s: cuda.Stream, args: Args, g_bf16: bool) !void {
         var a: cuda.Args = .{};
         a.add(args);
         if (k.finish) |finish| {
             const rows: u32 = @intCast(args.rows);
+            if (g_bf16 and args.g != 0) {
+                const site_bf16 = k.site_bf16 orelse return error.MissingKernel;
+                const tiles = std.math.divCeil(u32, rows, prefill_tile_rows) catch unreachable;
+                try cuda.launch.launch(site_bf16, .{ .grid = .{ .x = tiles, .y = 10 }, .block = .{ .x = 256 } }, s, &a);
+                return cuda.launch.launch(finish, .{ .grid = .{ .x = rows }, .block = .{ .x = 256 } }, s, &a);
+            }
             if (k.full_site) |f| {
                 // Keep short chunks and the lighter unposted operation on v2.
                 if (rows >= 2048 and args.g != 0) {
@@ -175,6 +199,7 @@ pub const Kernels = struct {
             try cuda.launch.launch(k.site, .{ .grid = .{ .x = tiles, .y = 10 }, .block = .{ .x = 256 } }, s, &a);
             return cuda.launch.launch(finish, .{ .grid = .{ .x = rows }, .block = .{ .x = 256 } }, s, &a);
         }
+        if (g_bf16 and args.g != 0) return error.MissingKernel;
         const prefill = k.coef == null;
         const bm: u32 = if (prefill) prefill_tile_rows else if (args.rows >= 8) 2 else 1;
         const blocks: u32 = if (prefill) 40 + prefill_tile_rows else 40 + 8 * bm;

@@ -29,18 +29,26 @@ __device__ __forceinline__ float reduce_rows(float (&v)[rows_per_tile], int lane
     return pair_sum(v[0], 2, 1);
 }
 
-template <class Pack>
+template <class Pack, bool GBF16 = false>
 __device__ __forceinline__ void post_columns(const Args &a, int r, int d, Pack (&h)[4]) {
     constexpr int width = sizeof(Pack) / sizeof(bf16);
-    const float4 *g = reinterpret_cast<const float4 *>(a.g + r * D + d);
     Pack br;
+    if constexpr (GBF16) {
+        const Pack *g = reinterpret_cast<const Pack *>(reinterpret_cast<const bf16 *>(a.g) + r * D + d);
+        const Pack x = g[0], y = g[a.rows * (D / width)];
 #pragma unroll
-    for (int j = 0; j < width / 4; ++j) {
-        float4 x = g[j], y = g[a.rows * (D / 4) + j];
-        br.v[4 * j] = bf16(x.x + y.x);
-        br.v[4 * j + 1] = bf16(x.y + y.y);
-        br.v[4 * j + 2] = bf16(x.z + y.z);
-        br.v[4 * j + 3] = bf16(x.w + y.w);
+        for (int j = 0; j < width; ++j)
+            br.v[j] = __float2bfloat16_rn(__fadd_rn(__bfloat162float(x.v[j]), __bfloat162float(y.v[j])));
+    } else {
+        const float4 *g = reinterpret_cast<const float4 *>(a.g + r * D + d);
+#pragma unroll
+        for (int j = 0; j < width / 4; ++j) {
+            float4 x = g[j], y = g[a.rows * (D / 4) + j];
+            br.v[4 * j] = bf16(x.x + y.x);
+            br.v[4 * j + 1] = bf16(x.y + y.y);
+            br.v[4 * j + 2] = bf16(x.z + y.z);
+            br.v[4 * j + 3] = bf16(x.w + y.w);
+        }
     }
     Pack ys[4];
 #pragma unroll
@@ -57,9 +65,9 @@ __device__ __forceinline__ void post_columns(const Args &a, int r, int d, Pack (
 #pragma unroll
     for (int s = 0; s < 4; ++s) h[s] = ys[s];
 }
-} // namespace
 
-extern "C" __global__ __launch_bounds__(NT) void prefill_tile_v2(Args a) {
+template <bool GBF16>
+__device__ __forceinline__ void prefill_tile_v2_impl(Args a) {
     __shared__ __align__(16) bf16 vals[4][rows_per_tile][KB];
     __shared__ float sq[4][rows_per_tile][2];
     const int t = threadIdx.x, warp = t / 32, lane = t % 32;
@@ -73,7 +81,7 @@ extern "C" __global__ __launch_bounds__(NT) void prefill_tile_v2(Args a) {
 #pragma unroll
             for (int s = 0; s < 4; ++s)
                 h[s] = *reinterpret_cast<const Bf16x8 *>(a.x + (4 * r + s) * D + d);
-            if (a.g) post_columns(a, r, d, h);
+            if (a.g) post_columns<Bf16x8, GBF16>(a, r, d, h);
             const float4 pre = reinterpret_cast<const float4 *>(a.pre)[r];
             Bf16x8 collapsed, tap;
 #pragma unroll
@@ -141,6 +149,15 @@ extern "C" __global__ __launch_bounds__(NT) void prefill_tile_v2(Args a) {
         if (r0 + row < a.rows)
             a.part[((r0 + row) * NB + s * (D / KB) + stripe) * 32 + 24] = sq[s][row][0] + sq[s][row][1];
     }
+}
+} // namespace
+
+extern "C" __global__ __launch_bounds__(NT) void prefill_tile_v2(Args a) {
+    prefill_tile_v2_impl<false>(a);
+}
+
+extern "C" __global__ __launch_bounds__(NT) void prefill_tile_v2_gbf16(Args a) {
+    prefill_tile_v2_impl<true>(a);
 }
 
 extern "C" __global__ __launch_bounds__(NT) void prefill_finish_v2(Args a) {

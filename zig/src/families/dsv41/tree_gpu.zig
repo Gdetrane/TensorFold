@@ -206,7 +206,7 @@ pub const Storage = struct {
         if (e.world != 2 or R > rows_max or R > e.swa_extra or cs.shard != null) return error.BadTreeLayout;
         const ring_rows = c.window + e.swa_extra;
         const size = R * c.index_topk;
-        const max_batch = @min(rows_max, budget + 1);
+        const max_batch: usize = @min(rows_max, budget + 1);
         var s: Storage = .{
             .k = k,
             .stage_buf = try a.take(@sizeOf(StageBuf)),

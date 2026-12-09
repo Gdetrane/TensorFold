@@ -707,7 +707,7 @@ pub const Model = struct {
         m.rd = try round.Round.init(&m.eng, &m.arena, a, m.request_cap);
         if (m.kvs != null) try m.rd.useShard(&m.eng, &m.arena, a);
         if (m.tree_config) |cfg| {
-            m.tree_storage = try tree_gpu.Storage.init(&m.eng, &m.arena, tree_kernels.?, &m.caches, m.rings, m.rd.taps, m.request_cap, cfg.max_draft);
+            m.tree_storage = try tree_gpu.Storage.init(&m.eng, &m.arena, tree_kernels.?, &m.caches, m.rings, m.rd.taps, cfg.max_draft);
         }
         m.amax = try m.arena.take(round.max_rows * 4);
         if (o.graphs) m.graphs = round.Graphs.init(gpa, o.graph_cap);
@@ -1979,12 +1979,11 @@ pub const Model = struct {
     pub fn verifyLoop(m: *Model, rows: round.Rows, absorb: []const bool, params: LoopRunParams) !void {
         const p = try m.checkLoop(params);
         if (rows.copy_exact and (rows.windows == null or rows.windows.?.len != 1 or rows.ids.len > m.copy_config.rows)) return error.BadCopyWindow;
-        const exact_rows = rows.copy_exact or rows.tree != null;
-        if (exact_rows) {
+        if (rows.copy_exact) {
             m.eng.copy_exact = true;
             if (m.eng.recurrent != null) m.loop_state.scratch.copy_exact = true;
         }
-        defer if (exact_rows) {
+        defer if (rows.copy_exact) {
             m.eng.copy_exact = false;
             if (m.eng.recurrent != null) m.loop_state.scratch.copy_exact = false;
         };
@@ -2175,15 +2174,17 @@ pub const Model = struct {
         }
     }
 
-    /// The drafter's batched pass for N streams: each one's pending token at position q0 in its slot (its rings hold
-    /// its positions below q0), `steps` drafts each (the drafter's drafts and confidences on the host).
-    pub fn buildTree(m: *Model, token: i64, q0: i64, slot: i64) !void {
-        const source = m.retained_base orelse return error.BadTreeFrame;
-        if (source.q0 != q0 or source.token != token or source.slot != slot) return error.BadTreeFrame;
+    /// Single-stream DSpark pass with zero-sync on-GPU batched tree expansion.
+    /// Produces both the ready `m.proposal` tree and exact linear fallback drafts/confs.
+    pub fn passTree(m: *Model, token: i64, q0: i64, slot: i64, steps: usize) !void {
+        if (m.dr == null) return error.NoDrafter;
+        const cfg = m.tree_config orelse return error.BadTreeFrame;
+        const st = &(m.tree_storage orelse return error.BadTreeFrame);
         const dr = &m.dr.?;
-        var provider = draft.TreeProvider{ .e = &m.eng, .dr = dr, .st = &m.tree_storage.? };
-        m.proposal = try tree.build(&provider, m.tree_config.?, @intCast(token), @intCast(q0), dr.n, m.cfg.window, m.cfg.window + m.eng.swa_extra);
-        m.retained_base = null;
+        const pool = &m.dpool.?;
+        m.proposal = try dr.passTree(&m.eng, &m.ch, pool, st, cfg, token, q0, slot, steps);
+        pool.absorbed[@intCast(slot)] = @intCast(q0);
+        m.retained_base = .{ .slot = slot, .q0 = q0, .token = token };
     }
 
     pub fn pass(m: *Model, tokens: []const i64, q0: []const i64, slots: []const i64, steps: usize) !void {
@@ -2192,7 +2193,8 @@ pub const Model = struct {
         const pool = &m.dpool.?;
         try dr.pass(&m.eng, &m.ch, pool, tokens, q0, slots, steps, null);
         for (q0, slots) |q, s| pool.absorbed[@intCast(s)] = @intCast(q);
-        if (m.tree_config != null) m.retained_base = if (tokens.len == 1) .{ .slot = slots[0], .q0 = q0[0], .token = tokens[0] } else null;
+        m.proposal = null;
+        m.retained_base = null;
     }
 };
 

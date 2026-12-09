@@ -702,7 +702,7 @@ pub const Round = struct {
 };
 
 /// rounds.py _ix's tensors for these rows (each row's slot and extent), made on the host and uploaded in one copy.
-fn setGlue(e: *const Engine, rd: *Round, rows: Rows) !void {
+fn setGlue(e: *const Engine, rd: *Round, rows: Rows, leaf_of: ?*const [@import("tree_spec.zig").max_rows]usize) !void {
     const R = rows.ids.len;
     var hg: [glue_n * max_rows]i64 = @splat(0);
     const rs: i64 = @intCast(e.c.window + e.swa_extra);
@@ -739,7 +739,7 @@ fn setGlue(e: *const Engine, rd: *Round, rows: Rows) !void {
         hg[gi0 + 2 * i + 1] = slot * raw + @mod(groups * 2 + 1, raw);
         if (rows.tree) |tr| {
             at(&hg, .wslot, i).* = @intCast(tr.t.wslot[i]);
-            at(&hg, .wbase, i).* = @intCast(i * e.c.window);
+            at(&hg, .wbase, i).* = @intCast(leaf_of.?[i] * @as(usize, @intCast(rs)));
             at(&hg, .ctarget1, i).* = @intCast(i);
             at(&hg, .ctarget2, i).* = @intCast(i);
         }
@@ -960,7 +960,7 @@ fn attention(comptime adapted: bool, e: *const Engine, rd: *Round, ch: *const Ch
                 if (st) |s| {
                     try prompt.copy(e, rd.ckv, writes.raw_kv[li], R * hd * 4);
                     try prompt.copy(e, rd.cgate, writes.raw_score[li], R * hd * 4);
-                    try tree_gpu.run(s.k.pairs, e.s, .{ .x = @intCast(R) }, .{ .x = 256 }, .{ cs.raw_kv[li], cs.raw_score[li], rd.ckv, rd.cgate, rd.kvg, rd.sg, s.rows, tree_gpu.int(hd), tree_gpu.int(raw_rows), tree_gpu.int(ring_rows) });
+                    try tree_gpu.run(s.k.pairs, e.s, .{ .x = @intCast(R) }, .{ .x = 256 }, .{ cs.raw_kv[li], cs.raw_score[li], rd.ckv, rd.cgate, rd.kvg, rd.sg, s.rowsPtr(), tree_gpu.int(hd), tree_gpu.int(raw_rows), tree_gpu.int(ring_rows) });
                 } else {
                     try e.ops.scatterRows(e.s, rd.ckv, hd * 4, rd.g(.rslot), cs.raw_kv[li], hd * 4, hd * 4, R);
                     try e.ops.scatterRows(e.s, rd.cgate, hd * 4, rd.g(.rslot), cs.raw_score[li], hd * 4, hd * 4, R);
@@ -998,11 +998,9 @@ fn attention(comptime adapted: bool, e: *const Engine, rd: *Round, ch: *const Ch
         } else if (lay.idx_wq_b != null) {
             const ih = c.index_heads;
             const id = c.index_head_dim;
-            if (st) |s| {
-                try s.packedView(e, cs, src, ratio, R, nb, null, rd.tree_read_row orelse 0);
-                cbase = s.index_bases + (ratio - 1) * @import("tree_spec.zig").max_rows * 8;
-            }
-            const k: tri_index.IndexK = .{ .fp4 = .{ .codes = if (st) |s| s.index_codes else cs.idx_codes[src], .scales = if (st) |s| s.index_scales else cs.idx_scales[src] } };
+            const k: tri_index.IndexK = .{ .fp4 = .{ .codes = cs.idx_codes[src], .scales = cs.idx_scales[src] } };
+            const idx_vis = if (st) |s| s.histVisPtr(ratio) else vis;
+            const first_row = rd.tree_read_row orelse 0;
             try tri_norm.ropeHeads(t, rd.iq, rope.cos, rope.sin, pos, rd_dim, false, R, ih, id);
             try tri_attn.fp4QdP2(t, rd.iq, rd.iq4, R * ih * id);
             try tri_norm.rowmmWts(t, rd.x, c.hidden, lay.idx_proj_h, exact.indexScale(c.index_head_dim, c.index_heads), rd.iw, R, c.hidden, ih);
@@ -1014,7 +1012,8 @@ fn attention(comptime adapted: bool, e: *const Engine, rd: *Round, ch: *const Ch
                 // past the pool's width: the pool's blocks scored alone (the same keys there; the -inf keys elsewhere
                 // left out: the same top-k), then the selection
                 const nblk = c.candidate_blocks;
-                try tri_index.indexKeysCand(t, rd.iq4, k, rd.iw, vis, nb, rd.cblk, nblk, nblk, c.candidate_block, cbase, rd.keys, R, ih, id);
+                try tri_index.indexKeysCand(t, rd.iq4, k, rd.iw, idx_vis, nb, rd.cblk, nblk, nblk, c.candidate_block, cbase, rd.keys, R, ih, id);
+                if (st) |s| try s.indexTailCand(e, src, rd.iq4, rd.iw, rd.cblk, nblk, c.candidate_block, rd.keys, R, nb, ratio, first_row);
                 try tri_index.topkSelect(t, rd.keys, nblk * c.candidate_block, kk, vis, rd.cidx, top, R, nblk * c.candidate_block);
             } else if (pow2 and li != c.candidate_source) {
                 // scores -> (the pool's mask) -> top-k keys in one launch, then the selection
@@ -1023,15 +1022,18 @@ fn attention(comptime adapted: bool, e: *const Engine, rd: *Round, ch: *const Ch
                 if (nb > tri_index.topk_fused_max) {
                     // long buckets: each 64-key tile's maximum too; topk_select_pruned (the k best tiles, or torch's
                     // top-k of every key when there are no more tiles than k)
-                    try tri_index.indexKeys(t, rd.iq4, k, rd.iw, vis, nb, cbase, cand, c.candidate_block, rd.tmax, kk, rd.keys, R, ih, id);
+                    try tri_index.indexKeys(t, rd.iq4, k, rd.iw, idx_vis, nb, cbase, cand, c.candidate_block, rd.tmax, kk, rd.keys, R, ih, id);
+                    if (st) |s| try s.indexTail(e, src, rd.iq4, rd.iw, if (cand) |m| m.mask else 0, if (cand) |m| m.stride else 0, c.candidate_block, 0, rd.keys, rd.tmax, R, nb, ratio, true, cand != null, true, tri_index.prunes(nb, kk), first_row);
                     try tri_index.topkSelectPruned(t, rd.keys, nb, rd.tmax, kk, vis, rd.cidx, rd.pbufs, top, R, nb);
                 } else {
-                    try tri_index.indexKeys(t, rd.iq4, k, rd.iw, vis, nb, cbase, cand, c.candidate_block, null, kk, rd.keys, R, ih, id);
+                    try tri_index.indexKeys(t, rd.iq4, k, rd.iw, idx_vis, nb, cbase, cand, c.candidate_block, null, kk, rd.keys, R, ih, id);
+                    if (st) |s| try s.indexTail(e, src, rd.iq4, rd.iw, if (cand) |m| m.mask else 0, if (cand) |m| m.stride else 0, c.candidate_block, 0, rd.keys, 0, R, nb, ratio, true, cand != null, false, false, first_row);
                     try tri_index.topkSelect(t, rd.keys, nb, kk, vis, rd.cidx, top, R, nb);
                 }
             } else if (pow2 and li == c.candidate_source) {
                 // the candidate source: the scores, the pool from them, then their keys' top-k
-                try tri_index.indexScore(t, rd.iq4, k, rd.iw, vis, nb, rd.score, cbase, false, null, false, R, ih, id);
+                try tri_index.indexScore(t, rd.iq4, k, rd.iw, idx_vis, nb, rd.score, cbase, false, null, false, R, ih, id);
+                if (st) |s| try s.indexTail(e, src, rd.iq4, rd.iw, 0, 0, c.candidate_block, rd.score, 0, 0, R, nb, ratio, false, false, false, false, first_row);
                 const cb = c.candidate_block;
                 if (nb > c.candidate_blocks * cb) {
                     // _candidate_blocks: the block maxima (the newest pinned), their candidate_blocks best (ties to the
@@ -1058,15 +1060,13 @@ fn attention(comptime adapted: bool, e: *const Engine, rd: *Round, ch: *const Ch
         }
         comp = .{ .fp4 = .{ .codes = cs.comp_codes[src], .scales = cs.comp_scales[src] } };
         if (st) |s| {
-            if (rd.kk > 0) try s.packedView(e, cs, src, ratio, R, rd.kk, rd.cidx, rd.tree_read_row orelse 0);
-            comp = .{ .fp4 = .{ .codes = s.pick_codes, .scales = s.pick_scales } };
-            cbase = s.zeros;
+            if (rd.kk > 0) try s.filterPicks(e, rd.cidx, R, rd.kk, ratio, rd.tree_read_row orelse 0);
         }
     }
     try rd.mark(e, .a_idx);
     // rot_attn: the merge applies the inverse RoPE and writes wo_a's rotated input rows; wo_ab with its fold
     const gk = lay.wo_a[0].k;
-    if (tree_write) |s| try tree_gpu.run(s.k.window, e.s, .{ .x = @intCast(c.window), .y = @intCast(R) }, .{ .x = 64 }, .{ ring, write_ring, s.ring_view, s.rows, tree_gpu.int(c.window), tree_gpu.int(ring_rows), tree_gpu.int(hd / 8) });
+    if (tree_write) |s| try s.windowLeaves(e, ring, write_ring);
     const attn: tri_attn.Attn = .{
         .q = rd.q,
         .out = rd.o,
@@ -1075,7 +1075,7 @@ fn attention(comptime adapted: bool, e: *const Engine, rd: *Round, ch: *const Ch
         .hd = hd,
         .sink = lay.sink,
         .wsrc = if (tree_write) |s| s.ring_view else ring,
-        .wsrc_rows = if (tree_write != null) R * c.window else ring_rows,
+        .wsrc_rows = if (tree_write != null) R * ring_rows else ring_rows,
         .wlo = rd.zero,
         .ring = true,
         .comp = comp,
@@ -1086,7 +1086,7 @@ fn attention(comptime adapted: bool, e: *const Engine, rd: *Round, ch: *const Ch
         .window = c.window,
         .wbase = rd.g(.wbase),
         .cbase = cbase,
-        .ring_rows = if (tree_write != null) c.window else ring_rows,
+        .ring_rows = ring_rows,
         .rot = .{ .cos = rope.cos, .sin = rope.sin, .rd = rd_dim, .suh = rd.wo_suh[li], .xh = rd.xhwo, .gh = gk / hd },
         .parts = .{ .pm = rd.pm_, .pl = rd.pl_, .po = rd.po_ },
     };
@@ -1095,7 +1095,12 @@ fn attention(comptime adapted: bool, e: *const Engine, rd: *Round, ch: *const Ch
     const mode: shard.Mode = if (e.kv != null and ratio != 0 and attn.n_idx > 0) rd.smode else .off;
     if (q_sent and mode != .owner) return error.ShardRingOrder; // (a sent query no pass takes: the ranks would part)
     switch (mode) {
-        .off => try tri_attn.sparseAttn(t, attn),
+        .off => if (st != null and ratio != 0 and attn.n_idx > 0) {
+            if (!try tri_attn.sparseAttnPart(t, attn)) {
+                try st.?.attnTailComp(e, sh.kv_layer.?, rd.q, rd.pm_, rd.pl_, rd.po_, R, hl, prompt.scale(hd));
+                try tri_attn.sparseAttnMerge(t, attn);
+            }
+        } else try tri_attn.sparseAttn(t, attn),
         .fetch => try fetchDecode(e, rd, attn, ratio),
         .owner => try ownerDecode(adapted, e, rd, attn, ratio, li, q_sent),
         .auto => return error.NoKvShard, // (forward resolves auto a round)
@@ -1662,8 +1667,9 @@ pub fn forwardLoop(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Ca
     rd.kk = 0;
     rd.tree_storage = if (rows.tree) |tr| tr.storage else null;
     defer rd.tree_storage = null;
-    if (rows.tree) |tr| try tr.storage.stage(e, tr.t, @intCast(rows.slotOf(0)), @intCast(rows.baseOf(0)), rd.bucket);
-    try setGlue(e, rd, rows);
+    var leaf_of: [@import("tree_spec.zig").max_rows]usize = undefined;
+    if (rows.tree) |tr| try tr.storage.stage(e, tr.t, @intCast(rows.slotOf(0)), @intCast(rows.baseOf(0)), &leaf_of);
+    try setGlue(e, rd, rows, if (rows.tree != null) &leaf_of else null);
     rd.smode = .off;
     rd.sring = false;
     // a round that fails part way leaves the layer cursor and the early-q flag clean for the next (a ring send still
@@ -1761,7 +1767,7 @@ pub fn referenceCoda(e: *const Engine, rd: *const Round, ch: *const Chunk, cs: *
     const bound = tri.decode_rows;
     tri.decode_rows = e.round_rows;
     defer tri.decode_rows = bound;
-    try setGlue(e, &single, one);
+    try setGlue(e, &single, one, null);
     if (e.kv) |kv| try shardRound(e, &single, one, kv);
     if (single.kk > 0 and e.w.layers[first].idx_wq_b == null)
         try prompt.copy(e, ch.cidx + i * single.kk * 8, single.cidx, single.kk * 8);
@@ -2166,7 +2172,7 @@ test "wide scatter keeps the serial SWA history and compressor pair across wrap 
     const slots: [max_rows]i64 = @splat(1);
     for (&pos, start..) |*p, n| p.* = @intCast(n);
     for (17..max_rows + 1) |width| {
-        try setGlue(&e, &rd, .{ .ids = pos[0..width], .pos = pos[0..width], .slots = slots[0..width], .base = 2048, .end = 4096 });
+        try setGlue(&e, &rd, .{ .ids = pos[0..width], .pos = pos[0..width], .slots = slots[0..width], .base = 2048, .end = 4096 }, null);
         var swa: [2 * ring]usize = @splat(0);
         var raw: [2 * raw_rows]usize = @splat(0);
         for (start - ring..start) |p| {
@@ -2290,7 +2296,7 @@ test "CUDA graph Engram uploads use fresh pinned bytes and positional glue on ev
             slots[r] = @intFromBool(r >= n / 2);
             pos[r] = @intCast(141 + cycle + r % (n / 2));
         }
-        try setGlue(&e, &rd, .{ .ids = ids[0..n], .pos = pos[0..n], .slots = slots[0..n], .end = 2048 });
+        try setGlue(&e, &rd, .{ .ids = ids[0..n], .pos = pos[0..n], .slots = slots[0..n], .end = 2048 }, null);
         for (0..2) |j| {
             const staged = (try graphs.uploadRows(&e, j, width, n)).?;
             const ring_rows: usize = if (j == 0) 144 else raw_rows;

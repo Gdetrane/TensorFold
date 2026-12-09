@@ -140,7 +140,7 @@ pub var decode_logits_sha = false;
 /// shard_xfer/shard_finish, the digest checks). Both on together share one rank_wire Leader (Lanes.rw, rank 0) and
 /// one Follower a follower (PairFollower): one Tracker sees every frame of the pair. (Kind 11, the untracked spill
 /// notes of round 2, is gone: a frame of it is BadFrame.)
-pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, rank_wire = 10, fill_resume = 12, copy_verify = 13, tree_verify = 14, tree_commit = 15 };
+pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, rank_wire = 10, fill_resume = 12, copy_verify = 13, tree_verify = 14, tree_commit = 15, tree_pass = 16, tree_commit_pass = 17 };
 
 comptime {
     std.debug.assert(@backingInt(Kind.rank_wire) == @import("rank_wire.zig").lanes_kind);
@@ -653,8 +653,10 @@ const TreeRound = struct {
     }
     fn forward(tr: TreeRound, m: *Model, gpa: std.mem.Allocator, seq: *std.ArrayList(i32), pending: u32) !void {
         if (m.tree_storage == null or tr.start > seq.items.len or tr.params.depth > 2) return error.BadTreeFrame;
-        try m.buildTree(pending, @intCast(tr.start), @intCast(tr.slot));
-        const t = &m.proposal.?;
+        const source = m.retained_base orelse return error.BadTreeFrame;
+        if (source.q0 != @as(i64, @intCast(tr.start)) or source.token != @as(i64, pending) or source.slot != @as(i64, @intCast(tr.slot))) return error.BadTreeFrame;
+        m.retained_base = null;
+        const t = &(m.proposal orelse return error.BadTreeFrame);
         var ids: [tree_spec.max_rows]i64 = undefined;
         var pos: [tree_spec.max_rows]i64 = undefined;
         var slots: [tree_spec.max_rows]i64 = undefined;
@@ -674,7 +676,7 @@ const TreeRound = struct {
         try s.commit(&m.eng, t, path, tr.slot, tr.base, tr.end, tr.params.depth);
         const dr = &m.dr.?;
         try dr.absorbMany(&m.eng, &m.ch, &m.dpool.?, &.{.{ .slot = tr.slot, .taps = s.taps, .n = path.len, .start = tr.start }});
-        try m.stream.synchronize();
+        // Stream-ordered on m.eng.s: pipelines directly into the next passTree/verify without a host sync bubble.
         seq.items.len = tr.start;
         for (path) |r| seq.appendAssumeCapacity(@intCast(t.tokens[r]));
         m.proposal = null;
@@ -1361,13 +1363,15 @@ pub const Lanes = struct {
         var ids: [max_streams][max_rows]i32 = undefined;
         var wins: [max_streams]Win = undefined;
         try self.roundWins(windows, &ids, &wins);
-        if (tree_spec.eligible(self.m.tree_config, self.streams.count(), windows.len, windows[0].indexed_copy or windows[0].tokens.len != 0) and windows[0].held > 0 and self.m.retained_base != null and self.capture == null) {
+        if (tree_spec.eligible(self.m.tree_config, self.streams.count(), windows.len, windows[0].indexed_copy or windows[0].tokens.len != 0) and windows[0].held > 0 and self.m.proposal != null and self.m.retained_base != null and self.capture == null) {
             const w = wins[0];
             const retained = self.m.retained_base.?;
             if (self.streams.getPtr(windows[0].stream).?.tree_ready and w.loop_params.depth <= 2 and w.slot == retained.slot and w.start == retained.q0 and windows[0].pending == retained.token and
                 self.m.request_cap -| w.start > tree_spec.max_depth and w.end -| w.base -| w.start > tree_spec.max_depth)
                 return self.verifyTree(w, windows[0], &out[0]);
         }
+        self.m.proposal = null;
+        self.m.retained_base = null;
         if (self.loop_max_depth == 1) return self.verifyGroup(.{}, windows, &wins, out);
         try verifyGroups(self, windows, &wins, out);
     }
@@ -1411,8 +1415,20 @@ pub const Lanes = struct {
         l.suffix_count = 0;
     }
 
-    fn commitTree(self: *Lanes, n: usize) !void {
+    fn commitTreeLocal(self: *Lanes, n: usize) !void {
         const tr = self.pending_tree orelse return;
+        if (n == 0 or n > self.tree_path.len) return error.BadVerifyPath;
+        const path = self.tree_path.rows[0..n];
+        if (self.spill) |sp| sp.bump(tr.base + tr.start, tr.base + tr.start + n);
+        for (path[1..]) |r| self.tree_branch_hits += @intFromBool(self.m.proposal.?.ranks[r] != 0);
+        try tr.commit(self.m, &self.seqs[tr.slot], path);
+        self.tree_accepted += n - 1;
+        self.pending_tree = null;
+        if (std.math.isPowerOfTwo(self.tree_rounds)) std.log.info("r37_tree_rounds={d} r37_tree_rows={d} r37_tree_accepted={d} r37_tree_branch_hits={d}", .{ self.tree_rounds, self.tree_rows, self.tree_accepted, self.tree_branch_hits });
+    }
+
+    fn commitTree(self: *Lanes, n: usize) !void {
+        if (self.pending_tree == null) return;
         if (n == 0 or n > self.tree_path.len) return error.BadVerifyPath;
         const path = self.tree_path.rows[0..n];
         if (try self.begin(.tree_commit)) {
@@ -1420,12 +1436,7 @@ pub const Lanes = struct {
             try self.wire.buf.appendSlice(self.gpa, path);
             try self.flush();
         }
-        if (self.spill) |sp| sp.bump(tr.base + tr.start, tr.base + tr.start + n);
-        for (path[1..]) |r| self.tree_branch_hits += @intFromBool(self.m.proposal.?.ranks[r] != 0);
-        try tr.commit(self.m, &self.seqs[tr.slot], path);
-        self.tree_accepted += n - 1;
-        self.pending_tree = null;
-        if (std.math.isPowerOfTwo(self.tree_rounds)) std.log.info("r37_tree_rounds={d} r37_tree_rows={d} r37_tree_accepted={d} r37_tree_branch_hits={d}", .{ self.tree_rounds, self.tree_rows, self.tree_accepted, self.tree_branch_hits });
+        try self.commitTreeLocal(n);
     }
 
     fn verifyGroup(self: *Lanes, params: LoopRunParams, windows: []const be.Window, wins: *[max_streams]Win, out: []be.Verified) !void {
@@ -1593,8 +1604,8 @@ pub const Lanes = struct {
         var asked: [max_streams]*Lane = undefined;
         var n: usize = 0;
         var steps: usize = 0;
+        var commit_n: usize = self.tree_path.len;
         if (self.pending_tree) |tr| {
-            var commit_n = self.tree_path.len;
             for (requests) |r| {
                 const l = self.streams.getPtr(r.stream) orelse continue;
                 if (l.slot == tr.slot) {
@@ -1602,7 +1613,6 @@ pub const Lanes = struct {
                     break;
                 }
             }
-            try self.commitTree(commit_n);
         }
         for (requests) |r| {
             if (r.lanes != null or r.early) return error.TreesNotBuilt;
@@ -1622,21 +1632,49 @@ pub const Lanes = struct {
             steps = @max(steps, depths[n]);
             n += 1;
         }
-        if (n == 0) return;
-        const tree_pass = tree_spec.eligible(m.tree_config, self.streams.count(), n, false) and self.capture == null;
-        if (try self.begin(.pass)) {
-            try self.wire.int(gpa, u32, @intCast(n));
-            try self.wire.int(gpa, u32, @intCast(steps));
-            for (0..n) |i| {
-                try self.wire.int(gpa, i64, tokens[i]);
-                try self.wire.int(gpa, i64, q0[i]);
-                try self.wire.int(gpa, i64, slots[i]);
-            }
-            try self.flush();
+        if (n == 0) {
+            if (self.pending_tree != null) try self.commitTree(commit_n);
+            return;
         }
+        const tree_pass = tree_spec.eligible(m.tree_config, self.streams.count(), n, false) and self.capture == null;
         const t0 = m.now();
-        try m.pass(tokens[0..n], q0[0..n], slots[0..n], steps);
-        if (self.capture) |c| try c.stage(m, self.step - 1, slots[0..n], q0[0..n], tokens[0..n]);
+        if (tree_pass) {
+            if (self.pending_tree != null) {
+                if (commit_n == 0 or commit_n > self.tree_path.len) return error.BadVerifyPath;
+                const path = self.tree_path.rows[0..commit_n];
+                if (try self.begin(.tree_commit_pass)) {
+                    try self.wire.int(gpa, u8, @intCast(commit_n));
+                    try self.wire.buf.appendSlice(gpa, path);
+                    try self.wire.int(gpa, u32, @intCast(steps));
+                    try self.wire.int(gpa, i64, tokens[0]);
+                    try self.wire.int(gpa, i64, q0[0]);
+                    try self.wire.int(gpa, i64, slots[0]);
+                    try self.flush();
+                }
+                try self.commitTreeLocal(commit_n);
+            } else if (try self.begin(.tree_pass)) {
+                try self.wire.int(gpa, u32, @intCast(steps));
+                try self.wire.int(gpa, i64, tokens[0]);
+                try self.wire.int(gpa, i64, q0[0]);
+                try self.wire.int(gpa, i64, slots[0]);
+                try self.flush();
+            }
+            try m.passTree(tokens[0], q0[0], slots[0], steps);
+        } else {
+            if (self.pending_tree != null) try self.commitTree(commit_n);
+            if (try self.begin(.pass)) {
+                try self.wire.int(gpa, u32, @intCast(n));
+                try self.wire.int(gpa, u32, @intCast(steps));
+                for (0..n) |i| {
+                    try self.wire.int(gpa, i64, tokens[i]);
+                    try self.wire.int(gpa, i64, q0[i]);
+                    try self.wire.int(gpa, i64, slots[i]);
+                }
+                try self.flush();
+            }
+            try m.pass(tokens[0..n], q0[0..n], slots[0..n], steps);
+            if (self.capture) |c| try c.stage(m, self.step - 1, slots[0..n], q0[0..n], tokens[0..n]);
+        }
         if (self.prof) |*p| {
             p.pass += m.now() - t0;
             p.passes += 1;
@@ -2409,6 +2447,8 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
             13 => .copy_verify,
             14 => .tree_verify,
             15 => .tree_commit,
+            16 => .tree_pass,
+            17 => .tree_commit_pass,
             else => return error.BadFrame,
         };
         if (try r.int(u64) != step) return error.OutOfStep;
@@ -2470,6 +2510,8 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
                 }
                 const params = try r.loopParams();
                 if (max_depth > 1) try checkVerifyParams(&slot_params, wins[0..nw], params);
+                m.proposal = null;
+                m.retained_base = null;
                 var rows = try built.build(gpa, &seqs, wins[0..nw]);
                 rows.copy_exact = kind == .copy_verify;
                 if (spill) |sd| for (wins[0..nw]) |w| sd.bump(w.base + w.start, w.base + w.start + w.ids.len);
@@ -2514,6 +2556,38 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
                 if (spill) |sp| sp.bump(tr.base + tr.start, tr.base + tr.start + n);
                 try tr.commit(m, &seqs[tr.slot], path);
                 pending_tree = null;
+            },
+            .tree_pass => {
+                if (m.tree_config == null) return error.BadTreeFrame;
+                const steps = try r.int(u32);
+                const token = try r.int(i64);
+                const q0 = try r.int(i64);
+                const tslot = try r.int(i64);
+                if (tslot < 0 or tslot >= max_streams) return error.BadTreeFrame;
+                m.passTree(token, q0, tslot, steps) catch |err| {
+                    try roundRefused(err);
+                    continue;
+                };
+            },
+            .tree_commit_pass => {
+                if (m.tree_config == null) return error.BadTreeFrame;
+                const tr = pending_tree orelse return error.BadTreeFrame;
+                const n = try r.int(u8);
+                if (n == 0 or n > tree_spec.max_commit or r.rest().len < n) return error.BadTreeFrame;
+                var path_buf: [tree_spec.max_commit]u8 = undefined;
+                for (0..n) |i| path_buf[i] = try r.int(u8);
+                const steps = try r.int(u32);
+                const token = try r.int(i64);
+                const q0 = try r.int(i64);
+                const tslot = try r.int(i64);
+                if (tslot < 0 or tslot >= max_streams) return error.BadTreeFrame;
+                if (spill) |sp| sp.bump(tr.base + tr.start, tr.base + tr.start + n);
+                try tr.commit(m, &seqs[tr.slot], path_buf[0..n]);
+                pending_tree = null;
+                m.passTree(token, q0, tslot, steps) catch |err| {
+                    try roundRefused(err);
+                    continue;
+                };
             },
             .pass => {
                 const n = try r.int(u32);

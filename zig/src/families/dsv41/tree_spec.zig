@@ -3,6 +3,7 @@ const std = @import("std");
 
 pub const max_rows = 16;
 pub const max_depth = 5;
+pub const max_tree_streams = 4;
 // Full commit bound: mandatory pending root plus up to max_depth (5) drafted tokens
 // matching lanes.window_rows (6), Path.rows ([6]u8), and CUDA Commit.path ([6]i32).
 pub const max_commit = 1 + max_depth;
@@ -13,8 +14,9 @@ pub const Config = struct {
     max_draft: u8 = 8,
     max_branch: u8 = 3,
     temp_only: bool = false,
+    max_streams: u8 = 1,
 
-    pub fn parse(master: ?[]const u8, tau: ?[]const u8, budget: ?[]const u8, branch: ?[]const u8, temp_only: ?[]const u8) !?Config {
+    pub fn parse(master: ?[]const u8, tau: ?[]const u8, budget: ?[]const u8, branch: ?[]const u8, temp_only: ?[]const u8, max_streams: ?[]const u8) !?Config {
         const flag = master orelse return null;
         if (std.mem.eql(u8, flag, "0")) return null;
         if (!std.mem.eql(u8, flag, "1")) return error.BadTreeConfig;
@@ -28,19 +30,30 @@ pub const Config = struct {
             .max_draft = if (budget) |v| std.fmt.parseInt(u8, v, 10) catch return error.BadTreeConfig else 8,
             .max_branch = if (branch) |v| std.fmt.parseInt(u8, v, 10) catch return error.BadTreeConfig else 3,
             .temp_only = only_temp,
+            .max_streams = if (max_streams) |v| std.fmt.parseInt(u8, v, 10) catch return error.BadTreeConfig else 1,
         };
         if (!(c.tau > 0 and c.tau < 1) or c.max_draft < 1 or c.max_draft >= max_rows or
-            c.max_branch < 1 or c.max_branch > 4) return error.BadTreeConfig;
+            c.max_branch < 1 or c.max_branch > 4 or c.max_streams < 1 or c.max_streams > max_tree_streams) return error.BadTreeConfig;
         return c;
+    }
+
+    /// Per-stream draft budget for `streams` concurrent streams so `streams * (budget + 1) <= max_rows` (16).
+    /// Keeps every multi-stream tree verify batch inside `dense3.smallBand` and every DSpark Markov pass <= 16 rows.
+    pub fn streamBudget(c: Config, streams: usize) u8 {
+        const n = @max(@as(usize, 1), streams);
+        const cap = (max_rows / n) -| 1;
+        if (cap == 0) return 0;
+        return @intCast(@min(@as(usize, c.max_draft), cap));
     }
 
     /// The low two bits of startup word 9 belong to loop replay, including its error sentinel.
     /// Keep the full fp32 threshold, so adjacent representable settings disagree.
+    /// Bits 48..51 encode `max_streams - 1` (0 when default `1`, preserving v2 word 9 verbatim).
     /// `temp_only` is a rank-0 request-routing policy (rank 1 follows wire frames) and does not alter word 9.
     pub fn agreement(setting: anyerror!?Config) u64 {
         const c = (setting catch return @as(u64, 1) << 63) orelse return 0;
-        return @as(u64, @as(u32, @bitCast(c.tau))) << 16 | @as(u64, c.max_draft) << 8 |
-            @as(u64, c.max_branch) << 4 | 4;
+        return @as(u64, c.max_streams - 1) << 48 | @as(u64, @as(u32, @bitCast(c.tau))) << 16 |
+            @as(u64, c.max_draft) << 8 | @as(u64, c.max_branch) << 4 | 4;
     }
 
     pub fn check(local: u64, remote: u64) !void {
@@ -52,7 +65,8 @@ pub const Config = struct {
 pub fn eligible(config: ?Config, active_streams: usize, draft_streams: usize, linear_suffix: bool, sampled: bool) bool {
     const c = config orelse return false;
     if (c.temp_only and !sampled) return false;
-    return active_streams == 1 and draft_streams == 1 and !linear_suffix;
+    return active_streams >= 1 and active_streams <= c.max_streams and
+        draft_streams >= 1 and draft_streams <= c.max_streams and !linear_suffix;
 }
 
 const Candidate = struct { score: f64, parent: u8, token: u32, prob: f32, rank: u8 };
@@ -170,28 +184,50 @@ pub fn build(provider: anytype, config: Config, pending: u32, q0: usize, block: 
 
 test "disabled tree preserves agreement bytes and ignores dormant settings" {
     for ([_]?[]const u8{ null, "0" }) |flag| {
-        const disabled = try Config.parse(flag, "nan", "16", "5", "bogus");
+        const disabled = try Config.parse(flag, "nan", "16", "5", "bogus", "99");
         try std.testing.expectEqual(@as(?Config, null), disabled);
         for (0..3) |word| try std.testing.expectEqual(word, word | Config.agreement(disabled));
     }
-    for ([_][]const u8{ "0", "nan", "inf", "1", "-0.1" }) |tau| try std.testing.expectError(error.BadTreeConfig, Config.parse("1", tau, null, null, null));
-    for ([_][]const u8{ "", "2", "true", "yes" }) |bad| try std.testing.expectError(error.BadTreeConfig, Config.parse("1", null, null, null, bad));
-    const a = Config.agreement(try Config.parse("1", null, null, null, null));
-    const a_temp = Config.agreement(try Config.parse("1", null, null, null, "1"));
+    for ([_][]const u8{ "0", "nan", "inf", "1", "-0.1" }) |tau| try std.testing.expectError(error.BadTreeConfig, Config.parse("1", tau, null, null, null, null));
+    for ([_][]const u8{ "", "2", "true", "yes" }) |bad| try std.testing.expectError(error.BadTreeConfig, Config.parse("1", null, null, null, bad, null));
+    for ([_][]const u8{ "", "0", "5", "abc", "-1" }) |bad| try std.testing.expectError(error.BadTreeConfig, Config.parse("1", null, null, null, null, bad));
+    const a = Config.agreement(try Config.parse("1", null, null, null, null, null));
+    const a1 = Config.agreement(try Config.parse("1", null, null, null, null, "1"));
+    const a_temp = Config.agreement(try Config.parse("1", null, null, null, "1", "1"));
+    try std.testing.expectEqual(a, a1);
     try std.testing.expectEqual(a, a_temp);
-    for ([_]u64{ 0, a ^ (1 << 16), a ^ (1 << 4), a ^ (1 << 8) }) |b| try std.testing.expectError(error.TreeConfigMismatch, Config.check(a, b));
+    try std.testing.expectEqual(@as(u64, 0), a >> 48);
+    const a4 = Config.agreement(try Config.parse("1", null, null, null, null, "4"));
+    try std.testing.expectEqual(@as(u64, 3), a4 >> 48);
+    for ([_]u64{ 0, a ^ (1 << 16), a ^ (1 << 4), a ^ (1 << 8), a4 }) |b| try std.testing.expectError(error.TreeConfigMismatch, Config.check(a, b));
     try std.testing.expectError(error.BadTreeConfig, Config.check(a, Config.agreement(error.BadTreeConfig)));
     try std.testing.expect(eligible(.{}, 1, 1, false, false));
     try std.testing.expect(eligible(.{}, 1, 1, false, true));
     try std.testing.expect(!eligible(.{}, 2, 1, false, true) and !eligible(.{}, 1, 0, false, true) and !eligible(.{}, 1, 1, true, true));
-    const temp_only = (try Config.parse("1", null, null, null, "1")).?;
+    const temp_only = (try Config.parse("1", null, null, null, "1", null)).?;
     try std.testing.expect(temp_only.temp_only);
     try std.testing.expect(!eligible(temp_only, 1, 1, false, false));
     try std.testing.expect(eligible(temp_only, 1, 1, false, true));
     try std.testing.expect(!eligible(temp_only, 2, 1, false, true));
-    const default_off = (try Config.parse("1", null, null, null, "0")).?;
+    const default_off = (try Config.parse("1", null, null, null, "0", null)).?;
     try std.testing.expect(!default_off.temp_only);
     try std.testing.expect(eligible(default_off, 1, 1, false, false));
+    const multi = (try Config.parse("1", null, "6", "2", "1", "4")).?;
+    try std.testing.expectEqual(@as(u8, 4), multi.max_streams);
+    try std.testing.expectEqual(@as(u8, 6), multi.streamBudget(1));
+    try std.testing.expectEqual(@as(u8, 6), multi.streamBudget(2));
+    try std.testing.expectEqual(@as(u8, 4), multi.streamBudget(3));
+    try std.testing.expectEqual(@as(u8, 3), multi.streamBudget(4));
+    const big = (try Config.parse("1", null, "8", "3", "0", "4")).?;
+    try std.testing.expectEqual(@as(u8, 8), big.streamBudget(1));
+    try std.testing.expectEqual(@as(u8, 7), big.streamBudget(2));
+    try std.testing.expectEqual(@as(u8, 4), big.streamBudget(3));
+    try std.testing.expectEqual(@as(u8, 3), big.streamBudget(4));
+    try std.testing.expect(eligible(multi, 4, 4, false, true));
+    try std.testing.expect(eligible(multi, 2, 1, false, true));
+    try std.testing.expect(!eligible(multi, 4, 4, false, false));
+    try std.testing.expect(!eligible(multi, 5, 4, false, true));
+    try std.testing.expect(!eligible(multi, 4, 5, false, true));
 }
 
 const Example = struct {

@@ -5,13 +5,26 @@ const prompt = @import("prompt.zig");
 const spec = @import("tree_spec.zig");
 const E = prompt.Engine;
 const rows_max = spec.max_rows;
+const streams_max = spec.max_tree_streams;
 
-pub const Row = extern struct { pos: i32, mask: i32, slot_base: i32, parent: i32, extent_base: i32 };
-pub const Leaves = extern struct {
-    num_leaves: i32 = 0,
-    q0: i32 = 0,
-    slot_base: i32 = 0,
+pub const Row = extern struct {
+    pos: i32,
+    mask: i32,
+    slot_base: i32,
+    parent: i32,
+    extent_base: i32,
+    q0: i32,
+    row0: i32,
     pad: i32 = 0,
+};
+pub const Leaves = extern struct {
+    num_streams: i32 = 0,
+    pad: [3]i32 = @splat(0),
+    q0: [streams_max]i32 = @splat(0),
+    slot_base: [streams_max]i32 = @splat(0),
+    row0: [streams_max]i32 = @splat(0),
+    leaf_start: [streams_max]i32 = @splat(0),
+    leaf_count: [streams_max]i32 = @splat(0),
     leaf_mask: [rows_max]i32 = @splat(0),
     leaf_depth: [rows_max]i32 = @splat(0),
 };
@@ -23,12 +36,26 @@ pub const StageBuf = extern struct {
 
 const Kind = enum(i32) { ring, raw, comp1, comp2, taps };
 const Plane = extern struct { src: u64, dst: u64, words: i32, kind: Kind };
-const Commit = extern struct { q0: i32, slot: i32, base: i32, end: i32, ring_rows: i32, raw_rows: i32, n: i32, path: [6]i32 };
+const CommitStream = extern struct {
+    q0: i32 = 0,
+    slot: i32 = 0,
+    base: i32 = 0,
+    end: i32 = 0,
+    n: i32 = 0,
+    tap_offset: i32 = 0,
+    path: [6]i32 = @splat(0),
+};
+const Commit = extern struct {
+    ring_rows: i32 = 0,
+    raw_rows: i32 = 0,
+    num_streams: i32 = 0,
+    pad: i32 = 0,
+    streams: [streams_max]CommitStream = @splat(.{}),
+};
 pub const Stats = extern struct { val: [4]f32, id: [4]u32, maximum: f32, mass: f32, pad: [2]u32 };
 
 const PoolNode = extern struct { score: f32, prob: f32, token: u32, meta: i32 };
 pub const BuildState = extern struct {
-    batch_tokens: [rows_max]i64,
     batch_scores: [rows_max]f32,
     batch_pool_idx: [rows_max]i32,
     batch_count: i32,
@@ -38,6 +65,10 @@ pub const BuildState = extern struct {
     pool: [80]PoolNode,
     next_level: [64]PoolNode,
     pool_to_tree: [80]i32,
+};
+pub const BuildWork = extern struct {
+    batch_tokens: [rows_max]i64,
+    states: [streams_max]BuildState,
 };
 
 pub const PackedOut = extern struct {
@@ -71,13 +102,19 @@ pub const PackedOut = extern struct {
 };
 
 comptime {
-    std.debug.assert(@sizeOf(Row) == 20);
-    std.debug.assert(@sizeOf(Leaves) == 144);
-    std.debug.assert(@offsetOf(StageBuf, "hist_vis") == 320);
-    std.debug.assert(@offsetOf(StageBuf, "leaves") == 576);
+    std.debug.assert(@sizeOf(Row) == 32);
+    std.debug.assert(@sizeOf(Leaves) == 224);
+    std.debug.assert(@offsetOf(StageBuf, "hist_vis") == 512);
+    std.debug.assert(@offsetOf(StageBuf, "leaves") == 768);
+    std.debug.assert(@sizeOf(StageBuf) == 992);
     std.debug.assert(@sizeOf(Stats) == 48);
     std.debug.assert(@sizeOf(PoolNode) == 16);
-    std.debug.assert(@offsetOf(BuildState, "batch_tokens") == 0);
+    std.debug.assert(@sizeOf(BuildState) == 2768);
+    std.debug.assert(@offsetOf(BuildWork, "batch_tokens") == 0);
+    std.debug.assert(@offsetOf(BuildWork, "states") == 128);
+    std.debug.assert(@sizeOf(BuildWork) == 11200);
+    std.debug.assert(@sizeOf(CommitStream) == 48);
+    std.debug.assert(@sizeOf(Commit) == 208);
     std.debug.assert(@sizeOf(PackedOut) == 216);
 }
 
@@ -101,40 +138,52 @@ pub fn merge(shards: []const Stats) !spec.Top {
     return top;
 }
 
-/// Partition tree rows into their root-to-leaf paths so window rings are materialized
-/// once per leaf (~1..3) instead of once per node (R=6..12).
-pub fn assignLeaves(t: *const spec.Tree, slot_base: usize, out_leaves: *Leaves, leaf_of: *[rows_max]usize) void {
-    var has_child: [rows_max]bool = @splat(false);
-    for (1..t.len) |r| {
-        const p = t.parents[r];
-        if (p >= 0 and p < rows_max) has_child[@intCast(p)] = true;
-    }
-    var leaves: Leaves = .{
-        .num_leaves = 0,
-        .q0 = int(t.pos[0]),
-        .slot_base = int(slot_base),
-    };
+/// Partition 1..4 concurrent trees into root-to-leaf paths so window rings are materialized
+/// once per leaf instead of once per node, with global packed leaf indices across streams.
+pub fn assignLeavesMulti(
+    trees: []const *const spec.Tree,
+    slot_bases: []const usize,
+    row0s: []const usize,
+    out_leaves: *Leaves,
+    leaf_of: *[rows_max]usize,
+) void {
+    std.debug.assert(trees.len >= 1 and trees.len <= streams_max);
+    std.debug.assert(slot_bases.len == trees.len and row0s.len == trees.len);
+    var leaves: Leaves = .{ .num_streams = int(trees.len) };
     var nl: usize = 0;
-    for (0..t.len) |r| {
-        if (!has_child[r]) {
-            leaves.leaf_mask[nl] = t.mask[r];
-            leaves.leaf_depth[nl] = t.depths[r];
-            nl += 1;
+    for (trees, slot_bases, row0s, 0..) |t, slot_base, row0, si| {
+        var has_child: [rows_max]bool = @splat(false);
+        for (1..t.len) |r| {
+            const p = t.parents[r];
+            if (p >= 0 and p < rows_max) has_child[@intCast(p)] = true;
         }
-    }
-    leaves.num_leaves = int(nl);
-    out_leaves.* = leaves;
-    for (0..t.len) |r| {
-        const bit: i32 = @as(i32, 1) << @intCast(r);
-        var assigned: usize = 0;
-        for (0..nl) |l| {
-            if ((leaves.leaf_mask[l] & bit) != 0) {
-                assigned = l;
-                break;
+        const l0 = nl;
+        leaves.q0[si] = int(t.pos[0]);
+        leaves.slot_base[si] = int(slot_base);
+        leaves.row0[si] = int(row0);
+        leaves.leaf_start[si] = int(l0);
+        for (0..t.len) |r| {
+            if (!has_child[r]) {
+                leaves.leaf_mask[nl] = t.mask[r];
+                leaves.leaf_depth[nl] = t.depths[r];
+                nl += 1;
             }
         }
-        leaf_of[r] = assigned;
+        const lc = nl - l0;
+        leaves.leaf_count[si] = int(lc);
+        for (0..t.len) |r| {
+            const bit: i32 = @as(i32, 1) << @intCast(r);
+            var assigned: usize = l0;
+            for (l0..nl) |l| {
+                if ((leaves.leaf_mask[l] & bit) != 0) {
+                    assigned = l;
+                    break;
+                }
+            }
+            leaf_of[row0 + r] = assigned;
+        }
     }
+    out_leaves.* = leaves;
 }
 
 pub const Kernels = struct {
@@ -183,6 +232,8 @@ pub fn int(x: usize) i32 {
 
 pub const Storage = struct {
     k: Kernels,
+    max_streams: usize,
+    r_cap: usize,
     stage_buf: u64,
     ring_view: u64,
     picks: u64,
@@ -191,8 +242,8 @@ pub const Storage = struct {
     partials: u64,
     local: u64,
     ranks: u64,
-    build_state: u64,
-    tree_out: u64,
+    build_work: u64,
+    tree_outs: u64,
     taps: u64,
     planes: u64,
     counts: [3]usize = @splat(0),
@@ -200,15 +251,19 @@ pub const Storage = struct {
     rings: [64]u64 = @splat(0),
     extra: [64]u64 = @splat(0),
 
-    pub fn init(e: *const E, a: *prompt.Arena, k: Kernels, cs: *const prompt.Caches, rings: []const u64, taps: u64, budget: usize) !Storage {
+    pub fn init(e: *const E, a: *prompt.Arena, k: Kernels, cs: *const prompt.Caches, rings: []const u64, taps: u64, budget: usize, max_streams: usize) !Storage {
         const c = e.c;
-        const R = budget + 1;
+        if (max_streams == 0 or max_streams > streams_max) return error.BadTreeLayout;
+        const R = if (max_streams == 1) budget + 1 else @min(@as(usize, rows_max), max_streams * (budget + 1));
         if (e.world != 2 or R > rows_max or R > e.swa_extra or cs.shard != null) return error.BadTreeLayout;
         const ring_rows = c.window + e.swa_extra;
         const size = R * c.index_topk;
-        const max_batch: usize = @min(rows_max, budget + 1);
+        const max_batch: usize = R;
+        const ring_stage_bytes = R * c.head_dim * 2;
         var s: Storage = .{
             .k = k,
+            .max_streams = max_streams,
+            .r_cap = R,
             .stage_buf = try a.take(@sizeOf(StageBuf)),
             .ring_view = try a.take(R * ring_rows * c.head_dim * 2),
             .picks = try a.take(size * 8),
@@ -217,15 +272,15 @@ pub const Storage = struct {
             .partials = try a.take(max_batch * 256 * @sizeOf(Stats)),
             .local = try a.take(max_batch * @sizeOf(Stats)),
             .ranks = try a.take(2 * max_batch * @sizeOf(Stats)),
-            .build_state = try a.take(@sizeOf(BuildState)),
-            .tree_out = try a.take(@sizeOf(PackedOut)),
+            .build_work = try a.take(@sizeOf(BuildWork)),
+            .tree_outs = try a.take(max_streams * @sizeOf(PackedOut)),
             .taps = try a.take(R * c.dspark_taps.slice().len * c.hidden * 2),
             .planes = 0,
         };
         var planes: [64 * 8 + 1]Plane = undefined;
         var n: usize = 0;
         for (rings, 0..) |live, li| {
-            s.rings[li] = try a.take(e.ringBytes());
+            s.rings[li] = try a.take(ring_stage_bytes);
             add(&planes, &n, s.rings[li], live, c.head_dim * 2, .ring);
             const ratio = c.ratios[li];
             if (cs.comp_codes[li] == 0) continue;
@@ -244,7 +299,7 @@ pub const Storage = struct {
         s.counts[1] = n;
         if (e.recurrent) |re| {
             for (re.rings.first..re.rings.end) |li| {
-                s.extra[li] = try a.take(e.ringBytes());
+                s.extra[li] = try a.take(ring_stage_bytes);
                 add(&planes, &n, s.extra[li], re.rings.base(rings[li], 1, li), c.head_dim * 2, .ring);
             }
         }
@@ -272,25 +327,45 @@ pub const Storage = struct {
         n.* += 1;
     }
 
-    /// Stage all per-round tree metadata (rows, hist_vis[ratio 1/2], leaf views) in one 720-byte upload.
-    /// Populates `leaf_of` on the host so `setGlue` assigns each row's `wbase` to its leaf's ring view.
-    pub fn stage(s: *const Storage, e: *const E, t: *const spec.Tree, slot: usize, base: usize, leaf_of: *[rows_max]usize) !void {
+    /// Stage all per-round multi-stream tree metadata (rows, hist_vis[ratio 1/2], leaf views)
+    /// in a single 992-byte upload and populate `leaf_of` for `setGlue`.
+    pub fn stageMulti(
+        s: *const Storage,
+        e: *const E,
+        trees: []const *const spec.Tree,
+        slots: []const usize,
+        bases: []const usize,
+        row0s: []const usize,
+        leaf_of: *[rows_max]usize,
+    ) !void {
+        if (trees.len == 0 or trees.len > s.max_streams) return error.BadTreeFrame;
         const ring_rows = e.c.window + e.swa_extra;
-        const slot_base = slot * ring_rows;
-        const q0: i64 = @intCast(t.pos[0]);
         var buf: StageBuf = .{};
-        for (0..t.len) |r| {
-            buf.rows[r] = .{
-                .pos = int(t.pos[r]),
-                .mask = t.mask[r],
-                .slot_base = int(slot_base),
-                .parent = t.parents[r],
-                .extent_base = int(base),
-            };
-            buf.hist_vis[0][r] = q0;
-            buf.hist_vis[1][r] = @divFloor(q0, 2);
+        var slot_bases: [streams_max]usize = undefined;
+        var total: usize = 0;
+        for (trees, slots, bases, row0s, 0..) |t, slot, base, row0, si| {
+            if (row0 + t.len > s.r_cap) return error.BadTreeFrame;
+            const slot_base = slot * ring_rows;
+            slot_bases[si] = slot_base;
+            const q0: i64 = @intCast(t.pos[0]);
+            for (0..t.len) |r| {
+                const gr = row0 + r;
+                buf.rows[gr] = .{
+                    .pos = int(t.pos[r]),
+                    .mask = t.mask[r],
+                    .slot_base = int(slot_base),
+                    .parent = if (t.parents[r] < 0) -1 else int(row0 + @as(usize, @intCast(t.parents[r]))),
+                    .extent_base = int(base),
+                    .q0 = int(t.pos[0]),
+                    .row0 = int(row0),
+                };
+                buf.hist_vis[0][gr] = q0;
+                buf.hist_vis[1][gr] = @divFloor(q0, 2);
+            }
+            total += t.len;
         }
-        assignLeaves(t, slot_base, &buf.leaves, leaf_of);
+        if (total > s.r_cap) return error.BadTreeFrame;
+        assignLeavesMulti(trees, slot_bases[0..trees.len], row0s, &buf.leaves, leaf_of);
         try prompt.upload(e, s.stage_buf, &buf, @sizeOf(StageBuf));
     }
 
@@ -298,7 +373,7 @@ pub const Storage = struct {
         const c = e.c;
         const ring_rows = c.window + e.swa_extra;
         const positions = c.window + spec.max_depth + 1;
-        try run(s.k.window_leaves, e.s, .{ .x = @intCast(positions) }, .{ .x = 64 }, .{
+        try run(s.k.window_leaves, e.s, .{ .x = @intCast(positions), .y = @intCast(s.max_streams) }, .{ .x = 64 }, .{
             history, write_ring, s.ring_view, s.leavesPtr(), int(c.window), int(ring_rows), int(c.head_dim / 8),
         });
     }
@@ -391,13 +466,42 @@ pub const Storage = struct {
         });
     }
 
-    pub fn commit(s: *const Storage, e: *const E, t: *const spec.Tree, path: []const u8, slot: usize, base: usize, end: usize, depth: u8) !void {
-        if (depth < 1 or depth > 2 or path.len == 0 or path.len > spec.max_commit or path[0] != 0) return error.BadVerifyPath;
-        var c: Commit = .{ .q0 = int(t.pos[0]), .slot = int(slot), .base = int(base), .end = int(end), .ring_rows = int(e.c.window + e.swa_extra), .raw_rows = prompt.raw_rows, .n = int(path.len), .path = @splat(0) };
-        for (path, 0..) |r, i| {
-            if (r >= t.len or (i > 0 and t.parents[r] != path[i - 1])) return error.BadVerifyPath;
-            c.path[i] = r;
+    pub fn commitMulti(
+        s: *const Storage,
+        e: *const E,
+        trees: []const *const spec.Tree,
+        paths: []const []const u8,
+        slots: []const usize,
+        bases: []const usize,
+        ends: []const usize,
+        row0s: []const usize,
+        depth: u8,
+    ) !void {
+        if (depth < 1 or depth > 2 or trees.len == 0 or trees.len > s.max_streams) return error.BadVerifyPath;
+        var c: Commit = .{
+            .ring_rows = int(e.c.window + e.swa_extra),
+            .raw_rows = prompt.raw_rows,
+            .num_streams = int(trees.len),
+        };
+        var tap_off: usize = 0;
+        for (trees, paths, slots, bases, ends, row0s, 0..) |t, path, slot, base, end, row0, si| {
+            if (path.len == 0 or path.len > spec.max_commit or path[0] != 0) return error.BadVerifyPath;
+            var cs: CommitStream = .{
+                .q0 = int(t.pos[0]),
+                .slot = int(slot),
+                .base = int(base),
+                .end = int(end),
+                .n = int(path.len),
+                .tap_offset = int(tap_off),
+            };
+            for (path, 0..) |r, j| {
+                if (r >= t.len or (j > 0 and t.parents[r] != path[j - 1])) return error.BadVerifyPath;
+                cs.path[j] = int(row0 + r);
+            }
+            c.streams[si] = cs;
+            tap_off += path.len;
         }
+        if (tap_off > s.r_cap) return error.BadVerifyPath;
         try run(s.k.commit, e.s, .{ .x = @intCast(s.counts[depth]) }, .{ .x = 256 }, .{ s.planes, c });
     }
 };
@@ -411,36 +515,56 @@ test "two rank top four and stable partition function include unselected mass" {
     try std.testing.expectApproxEqAbs(@as(f32, @exp(@as(f32, -1)) / 5), t.probabilities[2], 1e-7);
 }
 
-test "assignLeaves deduplicates root-to-leaf paths and unpack restores positions and wrapped slots" {
-    var p: PackedOut = .{ .len = 6 };
-    const parents = [_]i8{ -1, 0, 0, 1, 2, 3 };
-    const depths = [_]u8{ 0, 1, 1, 2, 2, 3 };
-    const masks = [_]u16{ 0x01, 0x03, 0x05, 0x0b, 0x15, 0x2b };
+test "assignLeavesMulti deduplicates multi-stream root-to-leaf paths and unpack restores positions" {
+    var p0: PackedOut = .{ .len = 6 };
+    const parents0 = [_]i8{ -1, 0, 0, 1, 2, 3 };
+    const depths0 = [_]u8{ 0, 1, 1, 2, 2, 3 };
+    const masks0 = [_]u16{ 0x01, 0x03, 0x05, 0x0b, 0x15, 0x2b };
     for (0..6) |r| {
-        p.tokens[r] = @intCast(100 + r);
-        p.parents[r] = parents[r];
-        p.depths[r] = depths[r];
-        p.mask[r] = masks[r];
-        p.p_draft[r] = 0.5;
-        p.ranks[r] = @intCast(r % 2);
+        p0.tokens[r] = @intCast(100 + r);
+        p0.parents[r] = parents0[r];
+        p0.depths[r] = depths0[r];
+        p0.mask[r] = masks0[r];
+        p0.p_draft[r] = 0.5;
+        p0.ranks[r] = @intCast(r % 2);
     }
-    const t = try p.unpack(142, 144);
-    try std.testing.expectEqual(@as(usize, 6), t.len);
-    try std.testing.expectEqual(@as(usize, 145), t.pos[5]);
-    try std.testing.expectEqual(@as(usize, 3), t.wslot[5]);
+    var p1: PackedOut = .{ .len = 4 };
+    const parents1 = [_]i8{ -1, 0, 0, 1 };
+    const depths1 = [_]u8{ 0, 1, 1, 2 };
+    const masks1 = [_]u16{ 0x01, 0x03, 0x05, 0x0b };
+    for (0..4) |r| {
+        p1.tokens[r] = @intCast(200 + r);
+        p1.parents[r] = parents1[r];
+        p1.depths[r] = depths1[r];
+        p1.mask[r] = masks1[r];
+        p1.p_draft[r] = 0.4;
+        p1.ranks[r] = @intCast(r % 2);
+    }
+    const t0 = try p0.unpack(142, 144);
+    const t1 = try p1.unpack(30, 144);
+    try std.testing.expectEqual(@as(usize, 6), t0.len);
+    try std.testing.expectEqual(@as(usize, 145), t0.pos[5]);
+    try std.testing.expectEqual(@as(usize, 3), t0.wslot[5]);
     var leaves: Leaves = .{};
     var leaf_of: [rows_max]usize = @splat(99);
-    assignLeaves(&t, 144, &leaves, &leaf_of);
-    // Leaves are node 4 (mask 0x15, depth 2) and node 5 (mask 0x2b, depth 3): 2 leaves for 6 nodes.
-    try std.testing.expectEqual(@as(i32, 2), leaves.num_leaves);
+    assignLeavesMulti(&.{ &t0, &t1 }, &.{ 0, 144 }, &.{ 0, 6 }, &leaves, &leaf_of);
+    try std.testing.expectEqual(@as(i32, 2), leaves.num_streams);
+    try std.testing.expectEqual(@as(i32, 0), leaves.leaf_start[0]);
+    try std.testing.expectEqual(@as(i32, 2), leaves.leaf_count[0]);
+    try std.testing.expectEqual(@as(i32, 2), leaves.leaf_start[1]);
+    try std.testing.expectEqual(@as(i32, 2), leaves.leaf_count[1]);
     try std.testing.expectEqual(@as(i32, 0x15), leaves.leaf_mask[0]);
-    try std.testing.expectEqual(@as(i32, 2), leaves.leaf_depth[0]);
     try std.testing.expectEqual(@as(i32, 0x2b), leaves.leaf_mask[1]);
-    try std.testing.expectEqual(@as(i32, 3), leaves.leaf_depth[1]);
-    // Every node is assigned to a leaf that contains it as an ancestor.
-    for (0..t.len) |r| {
+    try std.testing.expectEqual(@as(i32, 0x05), leaves.leaf_mask[2]);
+    try std.testing.expectEqual(@as(i32, 0x0b), leaves.leaf_mask[3]);
+    for (0..t0.len) |r| {
         const l = leaf_of[r];
         try std.testing.expect(l < 2);
+        try std.testing.expect((leaves.leaf_mask[l] & (@as(i32, 1) << @intCast(r))) != 0);
+    }
+    for (0..t1.len) |r| {
+        const l = leaf_of[6 + r];
+        try std.testing.expect(l >= 2 and l < 4);
         try std.testing.expect((leaves.leaf_mask[l] & (@as(i32, 1) << @intCast(r))) != 0);
     }
 }

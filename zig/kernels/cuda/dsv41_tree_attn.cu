@@ -1,15 +1,23 @@
-// r37 v2: Zero-sync on-GPU batched Markov tree builder + zero-copy tree indexer/attention kernels.
+// r37 v3: Multi-stream (S=1..4) zero-sync on-GPU batched Markov tree builder + zero-copy tree indexer/attention kernels.
 // All kernels target sm_121 (Blackwell GB10) and sm_75 (RTX 2070 SUPER) with 0 B stack and 0 spills.
 #include <cuda_fp16.h>
 #include <stdint.h>
 #include <math_constants.h>
 
+static constexpr int TREE_MAX_STREAMS = 4;
+
 struct TreeRow {
-    int pos, mask, slot, parent, base;
+    int pos, mask, slot_base, parent, extent_base, q0, row0, pad;
 };
 
 struct TreeLeaves {
-    int num_leaves, q0, slot_base, pad;
+    int num_streams;
+    int pad[3];
+    int q0[TREE_MAX_STREAMS];
+    int slot_base[TREE_MAX_STREAMS];
+    int row0[TREE_MAX_STREAMS];
+    int leaf_start[TREE_MAX_STREAMS];
+    int leaf_count[TREE_MAX_STREAMS];
     int leaf_mask[16];
     int leaf_depth[16];
 };
@@ -29,9 +37,8 @@ struct PoolNode {
     int meta; // (parent_pool + 1) | (depth << 8) | (rank << 16)
 };
 
-// Global device workspace for zero-sync on-GPU level-synchronous tree expansion (~2.9 KB).
+// Per-stream device workspace for zero-sync on-GPU level-synchronous tree expansion (~2.7 KB).
 struct TreeBuildState {
-    long long batch_tokens[16];
     float batch_scores[16];
     int batch_pool_idx[16];
     int batch_count;
@@ -43,7 +50,13 @@ struct TreeBuildState {
     int pool_to_tree[80];
 };
 
-// Compact finished tree returned to host in a single D2H transfer (216 B).
+// Combined multi-stream workspace: batch_tokens[16] sits at offset 0 for direct tri_markov._bias input.
+struct TreeBuildWork {
+    long long batch_tokens[16];
+    TreeBuildState states[TREE_MAX_STREAMS];
+};
+
+// Compact finished tree returned to host in a single D2H transfer (216 B per stream).
 struct TreePackedOut {
     int len;
     int pad;
@@ -62,8 +75,13 @@ struct TreePlane {
 };
 enum { Ring, Raw, Compressed1, Compressed2, Taps };
 
+struct CommitStream {
+    int q0, slot, base, end, n, tap_offset, path[6];
+};
+
 struct Commit {
-    int q0, slot, base, end, ring_rows, raw_rows, n, path[6];
+    int ring_rows, raw_rows, num_streams, pad;
+    CommitStream streams[TREE_MAX_STREAMS];
 };
 
 namespace {
@@ -200,7 +218,6 @@ __device__ __forceinline__ float score_one_index_tail(
         k_buf[64 + tid] = bf16_to_f32(f32_to_bf16_rn(decode_e2m1(cb >> 4) * s_hi));
     }
     __syncthreads();
-    // 128 threads = 32 heads x 4 threads/head (32 dims/thread)
     int h = tid >> 2;
     int sub = tid & 3;
     int d0 = sub * 32;
@@ -226,34 +243,40 @@ __device__ __forceinline__ float score_one_index_tail(
 } // namespace
 
 // ---------------------------------------------------------------------------
-// 1. Leaf-deduplicated window ring view (grid = (window + max_depth + 1, 1, 1), block = 64).
-// Reads each live history row ONCE from L2 and broadcasts to all num_leaves (typically 1..3)
-// 144-row views so stock _sparse_attn_part sees exact ancestor windows without mod-128 aliasing.
+// 1. Multi-stream leaf-deduplicated window ring view.
+// Grid = (window + max_depth + 1, max_streams, 1), block = 64.
+// Each stream s reads its live history row ONCE from L2 and broadcasts to its leaves;
+// staged tree rows live directly at packed row index (row0[s] + local_node) in `tree`.
 // ---------------------------------------------------------------------------
 extern "C" __global__ void tf_tree_window_leaves(
     const uint4* __restrict__ history, const uint4* __restrict__ tree,
     uint4* __restrict__ view, const TreeLeaves* __restrict__ leaves,
     int window, int ring_rows, int vectors) {
-    int q0 = leaves->q0;
+    int s = static_cast<int>(blockIdx.y);
+    if (s >= leaves->num_streams) return;
+    int q0 = leaves->q0[s];
     int pos = q0 - window + 1 + static_cast<int>(blockIdx.x);
     if (pos < 0) return;
     int slot = pos % ring_rows;
-    int n_leaves = leaves->num_leaves;
+    int l0 = leaves->leaf_start[s];
+    int lc = leaves->leaf_count[s];
     if (pos < q0) {
-        const uint4* src = history + static_cast<size_t>(leaves->slot_base + slot) * vectors;
+        const uint4* src = history + static_cast<size_t>(leaves->slot_base[s] + slot) * vectors;
         for (int j = threadIdx.x; j < vectors; j += blockDim.x) {
             uint4 v = src[j];
-            for (int l = 0; l < n_leaves; ++l) {
-                view[static_cast<size_t>(l * ring_rows + slot) * vectors + j] = v;
+            for (int l = 0; l < lc; ++l) {
+                view[static_cast<size_t>((l0 + l) * ring_rows + slot) * vectors + j] = v;
             }
         }
     } else {
         int depth = pos - q0;
-        for (int l = 0; l < n_leaves; ++l) {
-            if (depth <= leaves->leaf_depth[l]) {
-                int node = ancestor_at(static_cast<unsigned>(leaves->leaf_mask[l]), depth);
-                const uint4* src = tree + static_cast<size_t>((q0 + node) % ring_rows) * vectors;
-                uint4* dst = view + static_cast<size_t>(l * ring_rows + slot) * vectors;
+        int row0 = leaves->row0[s];
+        for (int l = 0; l < lc; ++l) {
+            int li = l0 + l;
+            if (depth <= leaves->leaf_depth[li]) {
+                int node = row0 + ancestor_at(static_cast<unsigned>(leaves->leaf_mask[li]), depth);
+                const uint4* src = tree + static_cast<size_t>(node) * vectors;
+                uint4* dst = view + static_cast<size_t>(li * ring_rows + slot) * vectors;
                 for (int j = threadIdx.x; j < vectors; j += blockDim.x) dst[j] = src[j];
             }
         }
@@ -261,12 +284,8 @@ extern "C" __global__ void tf_tree_window_leaves(
 }
 
 // ---------------------------------------------------------------------------
-// 2. Zero-copy indexer tail scoring (grid = (R, 1, 1), block = (128, 1, 1)).
-// Stock _index_score scores live history [0 .. hist_vis - 1] directly in-place;
-// this kernel scores ONLY the <= 6 tree tail groups [hist_vis .. vis[r] - 1].
-// keys_mode == 0: writes FP32 scores into out_f32 (candidate_source).
-// keys_mode == 1: writes int64 keys into out_keys, applies optional cand mask,
-//                 and updates tmax (including DEAD_PAD tile initialization).
+// 2. Zero-copy multi-stream indexer tail scoring (grid = (R, 1, 1), block = (128, 1, 1)).
+// Each row carries its own stream's q0 and row0, so multi-stream packed rows work natively.
 // ---------------------------------------------------------------------------
 extern "C" __global__ void tf_tree_index_tail(
     const uint16_t* __restrict__ q, const uint16_t* __restrict__ w,
@@ -281,15 +300,13 @@ extern "C" __global__ void tf_tree_index_tail(
 
     int r = static_cast<int>(blockIdx.x);
     int tid = threadIdx.x;
-    int q0 = rows[0].pos;
-    int hist_vis = q0 / ratio;
     TreeRow row = rows[first_row + r];
+    int q0 = row.q0;
+    int hist_vis = q0 / ratio;
     int vis_r = (row.pos + 1) / ratio;
     int tail_n = vis_r - hist_vis;
     if (tail_n <= 0) return;
 
-    // When DEAD_PAD is active on stock _index_score, any 64-tile with b*64 >= hist_vis
-    // was skipped (keys uninitialized, tmax = INT64_MIN). Initialize touched tail tiles.
     if (keys_mode && dead_pad) {
         int b0 = hist_vis >> 6;
         int b1 = (vis_r - 1) >> 6;
@@ -313,7 +330,7 @@ extern "C" __global__ void tf_tree_index_tail(
         int t = hist_vis + k;
         if (t >= nb) break;
         int end = (t + 1) * ratio - 1;
-        int node = ancestor_at(static_cast<unsigned>(row.mask), end - q0);
+        int node = row.row0 + ancestor_at(static_cast<unsigned>(row.mask), end - q0);
         float sc = score_one_index_tail(q_row, w_row, tree_codes, tree_scales, node, k_buf, h_sum);
         if (tid == 0) {
             if (keys_mode) {
@@ -336,8 +353,6 @@ extern "C" __global__ void tf_tree_index_tail(
     }
 }
 
-// Zero-copy indexer tail for candidate-block mode (_index_score_cand, nb > 16384).
-// Grid = (R, 1, 1), block = (128, 1, 1).
 extern "C" __global__ void tf_tree_index_tail_cand(
     const uint16_t* __restrict__ q, const uint16_t* __restrict__ w,
     const uint8_t* __restrict__ tree_codes, const uint8_t* __restrict__ tree_scales,
@@ -350,9 +365,9 @@ extern "C" __global__ void tf_tree_index_tail_cand(
 
     int r = static_cast<int>(blockIdx.x);
     int tid = threadIdx.x;
-    int q0 = rows[0].pos;
-    int hist_vis = q0 / ratio;
     TreeRow row = rows[first_row + r];
+    int q0 = row.q0;
+    int hist_vis = q0 / ratio;
     int vis_r = (row.pos + 1) / ratio;
     int tail_n = vis_r - hist_vis;
     if (tail_n <= 0) return;
@@ -363,7 +378,7 @@ extern "C" __global__ void tf_tree_index_tail_cand(
     for (int k = 0; k < tail_n; ++k) {
         int t = hist_vis + k;
         int end = (t + 1) * ratio - 1;
-        int node = ancestor_at(static_cast<unsigned>(row.mask), end - q0);
+        int node = row.row0 + ancestor_at(static_cast<unsigned>(row.mask), end - q0);
         float sc = score_one_index_tail(q_row, w_row, tree_codes, tree_scales, node, k_buf, h_sum);
         if (tid == 0) {
             tail_kv[k] = (t < nb) ? index_key(sc, t) : index_key(-CUDART_INF_F, t);
@@ -389,9 +404,8 @@ extern "C" __global__ void tf_tree_index_tail_cand(
 }
 
 // ---------------------------------------------------------------------------
-// 3. Zero-copy compressed picks filter + tail fold into split 0 of (PM, PL, PO).
+// 3. Zero-copy multi-stream compressed picks filter + tail fold into split 0 of (PM, PL, PO).
 // ---------------------------------------------------------------------------
-// Grid = (R, 1, 1), block = (256, 1, 1).
 extern "C" __global__ void tf_tree_filter_picks(
     const long long* __restrict__ picks, long long* __restrict__ hist_picks,
     int* __restrict__ tail_nodes, int* __restrict__ tail_counts,
@@ -402,8 +416,8 @@ extern "C" __global__ void tf_tree_filter_picks(
     if (tid == 0) count_s = 0;
     __syncthreads();
 
-    int q0 = rows[0].pos;
     TreeRow row = rows[first_row + r];
+    int q0 = row.q0;
     const long long* src = picks + static_cast<size_t>(r) * width;
     long long* dst = hist_picks + static_cast<size_t>(r) * width;
     int* tnodes = tail_nodes + r * 6;
@@ -419,7 +433,7 @@ extern "C" __global__ void tf_tree_filter_picks(
                 dst[j] = -1;
                 int slot = atomicAdd(&count_s, 1);
                 if (slot < 6) {
-                    tnodes[slot] = ancestor_at(static_cast<unsigned>(row.mask), end - q0);
+                    tnodes[slot] = row.row0 + ancestor_at(static_cast<unsigned>(row.mask), end - q0);
                 }
             }
         } else {
@@ -432,8 +446,6 @@ extern "C" __global__ void tf_tree_filter_picks(
     }
 }
 
-// Fold the <= 6 tree tail FP4 (E2M1 + E4M3FN) compressed keys directly into split 0 of (PM, PL, PO).
-// Grid = (R, H / 16, 1), block = (256, 1, 1) (8 warps, 2 heads/warp, HD = 512).
 extern "C" __global__ void tf_tree_attn_tail_comp(
     const uint16_t* __restrict__ q, const uint8_t* __restrict__ tree_codes,
     const uint8_t* __restrict__ tree_scales, const int* __restrict__ tail_nodes,
@@ -464,7 +476,7 @@ extern "C" __global__ void tf_tree_attn_tail_comp(
     }
     __syncthreads();
 
-    int base = (r * groups + hb) * 8; // split 0 of SPLITS=8
+    int base = (r * groups + hb) * 8;
     for (int hi = 0; hi < 2; ++hi) {
         int h_local = warp * 2 + hi;
         int h = hb * 16 + h_local;
@@ -521,73 +533,86 @@ extern "C" __global__ void tf_tree_attn_tail_comp(
 }
 
 // ---------------------------------------------------------------------------
-// 4. Zero-sync on-GPU level-synchronous batched Markov tree builder.
+// 4. Multi-stream (S=1..4) zero-sync on-GPU level-synchronous batched Markov tree builder.
 // ---------------------------------------------------------------------------
-// Grid = (1, 1, 1), block = (32, 1, 1).
+// Grid = (S, 1, 1), block = (32, 1, 1).
 extern "C" __global__ void tf_tree_build_init(
-    const long long* __restrict__ dr_out, TreeBuildState* __restrict__ st,
-    int cached_pad_tok, int max_batch) {
+    const long long* __restrict__ dr_out, TreeBuildWork* __restrict__ work,
+    int ts, int cached_pad_tok, int w_per_next) {
+    int s = static_cast<int>(blockIdx.x);
     int tid = threadIdx.x;
+    TreeBuildState* st = &work->states[s];
     if (tid == 0) {
-        st->batch_tokens[0] = dr_out[0];
+        work->batch_tokens[s] = dr_out[s * ts];
         st->batch_scores[0] = 1.0f;
         st->batch_pool_idx[0] = -1;
         st->batch_count = 1;
         st->primary_batch_slot = 0;
         st->pool_len = 0;
     }
-    if (tid > 0 && tid < max_batch) {
-        st->batch_tokens[tid] = static_cast<long long>(cached_pad_tok);
+    if (tid > 0 && tid < w_per_next) {
         st->batch_scores[tid] = 0.0f;
         st->batch_pool_idx[tid] = -2;
     }
+    if (s == 0 && tid >= static_cast<int>(gridDim.x) && tid < 16) {
+        work->batch_tokens[tid] = static_cast<long long>(cached_pad_tok);
+    }
 }
 
-// Grid = (n_tiles, W), block = (256, 1, 1). Inactive batch slots exit on line 1.
+// Grid = (n_tiles, W_tot, 1), block = (256, 1, 1). W_tot = S * w_per <= 16.
 extern "C" __global__ void tf_tree_markov_tiles_batch(
-    const float* __restrict__ base, const __half* __restrict__ stage,
+    const float* __restrict__ dr_local, const __half* __restrict__ stage,
     const __half* __restrict__ cache, const int* __restrict__ slots,
-    const TreeBuildState* __restrict__ st, int cols, int prefix,
-    TreeStats* __restrict__ out, int n_tiles) {
-    int b = static_cast<int>(blockIdx.y);
-    if (b >= st->batch_count) return;
-    int prev = static_cast<int>(st->batch_tokens[b]);
+    const TreeBuildWork* __restrict__ work, int level, int block_n, int w_per,
+    int cols, int prefix, TreeStats* __restrict__ out, int n_tiles) {
+    int gb = static_cast<int>(blockIdx.y);
+    int s = gb / w_per;
+    int b = gb % w_per;
+    if (b >= work->states[s].batch_count) return;
+    int prev = static_cast<int>(work->batch_tokens[gb]);
     int i = static_cast<int>(blockIdx.x) * 256 + threadIdx.x;
     int slot = slots[prev];
-    const __half* bias = slot < 0 ? (stage + static_cast<size_t>(b) * cols)
+    const float* base = dr_local + static_cast<size_t>(s * block_n + level) * cols;
+    const __half* bias = slot < 0 ? (stage + static_cast<size_t>(gb) * cols)
                                   : (cache + static_cast<size_t>(slot) * cols);
     float score = i < cols ? base[i] + __half2float(bias[i]) : -CUDART_INF_F;
-    block_reduce_stats<false>(nullptr, cols, prefix, score, out + static_cast<size_t>(b) * n_tiles + blockIdx.x);
+    block_reduce_stats<false>(nullptr, cols, prefix, score, out + static_cast<size_t>(gb) * n_tiles + blockIdx.x);
 }
 
-// Grid = (1, W), block = (256, 1, 1). Inactive batch slots exit on line 1.
+// Grid = (1, W_tot, 1), block = (256, 1, 1).
 extern "C" __global__ void tf_tree_markov_rank_batch(
-    const TreeStats* __restrict__ part, const TreeBuildState* __restrict__ st,
-    int n_tiles, TreeStats* __restrict__ out) {
-    int b = static_cast<int>(blockIdx.y);
-    if (b >= st->batch_count) return;
-    block_reduce_stats<true>(part + static_cast<size_t>(b) * n_tiles, n_tiles, 0, 0, out + b);
+    const TreeStats* __restrict__ part, const TreeBuildWork* __restrict__ work,
+    int w_per, int n_tiles, TreeStats* __restrict__ out) {
+    int gb = static_cast<int>(blockIdx.y);
+    int s = gb / w_per;
+    int b = gb % w_per;
+    if (b >= work->states[s].batch_count) return;
+    block_reduce_stats<true>(part + static_cast<size_t>(gb) * n_tiles, n_tiles, 0, 0, out + gb);
 }
 
-// Merge TP2 gathered ranks[2][W], prune/stage next level's batch, write exact primary dr_out[level+1],
-// and on finalize != 0 emit exact best-first TreePackedOut.
-// Grid = (1, 1, 1), block = (32, 1, 1).
+// Grid = (S, 1, 1), block = (32, 1, 1). Each stream builds its own adaptive tree in parallel.
 extern "C" __global__ void tf_tree_build_step(
-    const TreeStats* __restrict__ ranks, TreeBuildState* __restrict__ st,
-    long long* __restrict__ dr_out, TreePackedOut* __restrict__ out,
-    int level, int w_cur, int w_next, float tau, int max_draft, int max_branch,
-    int cached_pad_tok, int finalize) {
+    const TreeStats* __restrict__ ranks, TreeBuildWork* __restrict__ work,
+    long long* __restrict__ dr_out, TreePackedOut* __restrict__ outs,
+    int level, int ts, int w_per_cur, int w_per_next, int w_tot_cur,
+    float tau, int max_draft, int max_branch, int cached_pad_tok, int finalize) {
     if (threadIdx.x != 0) return;
 
+    int s = static_cast<int>(blockIdx.x);
+    TreeBuildState* st = &work->states[s];
+    long long* out_row = dr_out + s * ts;
     int active = st->batch_count;
     int children = (level == 0) ? 4 : max_branch;
     int n_next = 0;
     unsigned prim_tok = 0;
     int prim_next_idx = -1;
 
+    int r0_base = s * w_per_cur;
+    int r1_base = w_tot_cur + r0_base;
+
     for (int b = 0; b < active; ++b) {
-        const TreeStats& s0 = ranks[b];
-        const TreeStats& s1 = ranks[w_cur + b];
+        const TreeStats& s0 = ranks[r0_base + b];
+        const TreeStats& s1 = ranks[r1_base + b];
         float maximum = fmaxf(s0.maximum, s1.maximum);
         float mass = s0.mass * expf(s0.maximum - maximum) + s1.mass * expf(s1.maximum - maximum);
         float inv_mass = (mass > 0.0f) ? (1.0f / mass) : 0.0f;
@@ -610,9 +635,9 @@ extern "C" __global__ void tf_tree_build_step(
             float prob = expf(val - maximum) * inv_mass;
             if (is_primary && j == 0) {
                 prim_tok = tok;
-                dr_out[level + 1] = static_cast<long long>(tok);
+                out_row[level + 1] = static_cast<long long>(tok);
             }
-            if (p_pool == -2) break; // primary-only tracker for dr_out; do not add to tree pool
+            if (p_pool == -2) break;
 
             float c_score = p_score * prob;
             bool forced = (level == 0 && j == 0);
@@ -628,29 +653,29 @@ extern "C" __global__ void tf_tree_build_step(
         }
     }
 
-    // Keep top-min(n_next, max_draft) candidates at depth level + 1 (stable tie-break by index).
     int keep = n_next < max_draft ? n_next : max_draft;
     int next_active = 0;
     int new_prim_slot = -1;
+    int tok_base = s * w_per_next;
 
     for (int k = 0; k < keep; ++k) {
         int best = -1;
         for (int i = 0; i < n_next; ++i) {
-            if (st->next_level[i].meta < 0) continue; // already taken
+            if (st->next_level[i].meta < 0) continue;
             if (best < 0 || st->next_level[i].score > st->next_level[best].score) {
                 best = i;
             }
         }
         if (best < 0) break;
         PoolNode chosen = st->next_level[best];
-        st->next_level[best].meta = -1; // mark taken
+        st->next_level[best].meta = -1;
 
         int pool_idx = st->pool_len;
         if (pool_idx < 80) {
             st->pool[pool_idx] = chosen;
             st->pool_len = pool_idx + 1;
             if (!finalize) {
-                st->batch_tokens[next_active] = static_cast<long long>(chosen.token);
+                work->batch_tokens[tok_base + next_active] = static_cast<long long>(chosen.token);
                 st->batch_scores[next_active] = chosen.score;
                 st->batch_pool_idx[next_active] = pool_idx;
                 if (best == prim_next_idx) new_prim_slot = next_active;
@@ -660,9 +685,8 @@ extern "C" __global__ void tf_tree_build_step(
     }
 
     if (!finalize) {
-        // Always keep the rank-0 primary chain alive in the batch so dr_out[1..steps] is exact.
         if (new_prim_slot < 0) {
-            st->batch_tokens[next_active] = static_cast<long long>(prim_tok);
+            work->batch_tokens[tok_base + next_active] = static_cast<long long>(prim_tok);
             st->batch_scores[next_active] = 0.0f;
             st->batch_pool_idx[next_active] = -2;
             new_prim_slot = next_active;
@@ -670,22 +694,21 @@ extern "C" __global__ void tf_tree_build_step(
         }
         st->primary_batch_slot = new_prim_slot;
         st->batch_count = next_active;
-        for (int i = next_active; i < w_next; ++i) {
-            st->batch_tokens[i] = static_cast<long long>(cached_pad_tok);
+        for (int i = next_active; i < w_per_next; ++i) {
+            work->batch_tokens[tok_base + i] = static_cast<long long>(cached_pad_tok);
             st->batch_scores[i] = 0.0f;
             st->batch_pool_idx[i] = -2;
         }
         return;
     }
 
-    // Finalize: exact greedy best-first selection of up to max_draft nodes from st->pool.
-    // Tie-break (parent_tree_idx ASC, rank ASC) reproduces v1 insertion-order queue identically.
+    TreePackedOut* out = &outs[s];
     int plen = st->pool_len;
     for (int i = 0; i < plen; ++i) st->pool_to_tree[i] = -1;
 
     out->len = 1;
     out->pad = 0;
-    out->tokens[0] = static_cast<unsigned>(dr_out[0]);
+    out->tokens[0] = static_cast<unsigned>(out_row[0]);
     out->parents[0] = -1;
     out->depths[0] = 0;
     out->mask[0] = 1;
@@ -730,17 +753,20 @@ extern "C" __global__ void tf_tree_build_step(
 }
 
 // ---------------------------------------------------------------------------
-// 5. Ratio-2 ancestor pair builder & atomic commit (preserved from v1, 0 B stack / 0 spills).
+// 5. Multi-stream ratio-2 ancestor pair builder & atomic commit.
 // ---------------------------------------------------------------------------
 extern "C" __global__ void tf_tree_pairs(
     const unsigned* __restrict__ old_k, const unsigned* __restrict__ old_s,
     const unsigned* __restrict__ new_k, const unsigned* __restrict__ new_s,
     unsigned* __restrict__ pair_k, unsigned* __restrict__ pair_s,
     const TreeRow* __restrict__ rows, int hd, int raw_rows, int ring_rows) {
-    int r = static_cast<int>(blockIdx.x), p = rows[r].pos, slot = rows[0].slot / ring_rows;
+    int r = static_cast<int>(blockIdx.x);
+    TreeRow row = rows[r];
+    int p = row.pos;
+    int slot = row.slot_base / ring_rows;
     for (int j = threadIdx.x; j < 2 * hd; j += blockDim.x) {
         int wanted = (p & ~1) + j / hd;
-        int node = wanted == p ? r : (wanted < p ? rows[r].parent : -1);
+        int node = wanted == p ? r : (wanted < p ? row.parent : -1);
         int d = j % hd;
         int at = node < 0 ? (slot * raw_rows + wanted % raw_rows) * hd + d : node * hd + d;
         pair_k[2 * r * hd + j] = node < 0 ? old_k[at] : new_k[at];
@@ -750,16 +776,19 @@ extern "C" __global__ void tf_tree_pairs(
 
 extern "C" __global__ void tf_tree_commit(const TreePlane* __restrict__ planes, Commit c) {
     TreePlane p = planes[blockIdx.x];
-    for (int j = 0; j < c.n; ++j) {
-        int node = c.path[j], pos = c.q0 + j, from = node, to = 0;
-        switch (p.kind) {
-            case Ring: from = (c.q0 + node) % c.ring_rows; to = c.slot * c.ring_rows + pos % c.ring_rows; break;
-            case Raw: to = c.slot * c.raw_rows + pos % c.raw_rows; break;
-            case Compressed1: to = c.base + pos; break;
-            case Compressed2: to = (pos & 1) ? (c.base + pos) / 2 : c.end / 2 - 1; break;
-            case Taps: to = j; break;
+    for (int s = 0; s < c.num_streams; ++s) {
+        const CommitStream& cs = c.streams[s];
+        for (int j = 0; j < cs.n; ++j) {
+            int node = cs.path[j], pos = cs.q0 + j, to = 0;
+            switch (p.kind) {
+                case Ring: to = cs.slot * c.ring_rows + pos % c.ring_rows; break;
+                case Raw: to = cs.slot * c.raw_rows + pos % c.raw_rows; break;
+                case Compressed1: to = cs.base + pos; break;
+                case Compressed2: to = (pos & 1) ? (cs.base + pos) / 2 : cs.end / 2 - 1; break;
+                case Taps: to = cs.tap_offset + j; break;
+            }
+            for (int d = threadIdx.x; d < p.words; d += blockDim.x)
+                p.dst[static_cast<size_t>(to) * p.words + d] = p.src[static_cast<size_t>(node) * p.words + d];
         }
-        for (int d = threadIdx.x; d < p.words; d += blockDim.x)
-            p.dst[static_cast<size_t>(to) * p.words + d] = p.src[static_cast<size_t>(from) * p.words + d];
     }
 }

@@ -124,11 +124,13 @@ pub const Options = struct {
     vision_bias: ?[]const u8 = null, // gate_bias_vl.safetensors (null: the kit's vision/): the image-span routing bias
 };
 
+pub const RetainedBase = struct { slot: i64, q0: i64, token: i64 };
+
 pub const Model = struct {
     tree_config: ?tree.Config = null,
     tree_storage: ?tree_gpu.Storage = null,
-    proposal: ?tree.Tree = null,
-    retained_base: ?struct { slot: i64, q0: i64, token: i64 } = null,
+    proposals: [max_streams]?tree.Tree = @splat(null),
+    retained_bases: [max_streams]?RetainedBase = @splat(null),
     loop_replay: LoopReplay = .{},
     copy_config: @import("lanes").copy_index.Config = .{},
     batch_rows: usize = round.default_rows,
@@ -473,8 +475,8 @@ pub const Model = struct {
         const tree_config: anyerror!?tree.Config = if (loaded_tree) |_| parsed_tree else |err| err;
         m.tree_config = tree_config catch null;
         m.tree_storage = null;
-        m.proposal = null;
-        m.retained_base = null;
+        m.proposals = @splat(null);
+        m.retained_bases = @splat(null);
         const ag = agree(m, o, want_mode, want_pool, want_window, loop_error, copy_bits, wide, replay_config, combined, local_gate, tree_config) catch |err| {
             _ = try local_gate;
             _ = try idx;
@@ -724,7 +726,7 @@ pub const Model = struct {
         m.rd = try round.Round.init(&m.eng, &m.arena, a, m.request_cap);
         if (m.kvs != null) try m.rd.useShard(&m.eng, &m.arena, a);
         if (m.tree_config) |cfg| {
-            m.tree_storage = try tree_gpu.Storage.init(&m.eng, &m.arena, tree_kernels.?, &m.caches, m.rings, m.rd.taps, cfg.max_draft);
+            m.tree_storage = try tree_gpu.Storage.init(&m.eng, &m.arena, tree_kernels.?, &m.caches, m.rings, m.rd.taps, cfg.max_draft, cfg.max_streams);
         }
         m.amax = try m.arena.take(round.max_rows * 4);
         if (o.graphs) m.graphs = round.Graphs.init(gpa, o.graph_cap);
@@ -816,7 +818,14 @@ pub const Model = struct {
     fn readTreeConfig() !?tree.Config {
         const master = envOf("TF_DS_TREE_SPEC") orelse return null;
         if (std.mem.eql(u8, master, "0")) return null;
-        return tree.Config.parse(master, envOf("TF_DS_TREE_TAU"), envOf("TF_DS_TREE_MAX_DRAFT"), envOf("TF_DS_TREE_MAX_BRANCH"), envOf("TF_DS_TREE_TEMP_ONLY"));
+        return tree.Config.parse(
+            master,
+            envOf("TF_DS_TREE_TAU"),
+            envOf("TF_DS_TREE_MAX_DRAFT"),
+            envOf("TF_DS_TREE_MAX_BRANCH"),
+            envOf("TF_DS_TREE_TEMP_ONLY"),
+            envOf("TF_DS_TREE_MAX_STREAMS"),
+        );
     }
 
     fn envOf(name: [:0]const u8) ?[]const u8 {
@@ -2288,17 +2297,35 @@ pub const Model = struct {
         }
     }
 
-    /// Single-stream DSpark pass with zero-sync on-GPU batched tree expansion.
-    /// Produces both the ready `m.proposal` tree and exact linear fallback drafts/confs.
-    pub fn passTree(m: *Model, token: i64, q0: i64, slot: i64, steps: usize) !void {
+    pub fn clearTreeState(m: *Model) void {
+        m.proposals = @splat(null);
+        m.retained_bases = @splat(null);
+    }
+
+    pub fn clearTreeSlot(m: *Model, slot: usize) void {
+        if (slot < max_streams) {
+            m.proposals[slot] = null;
+            m.retained_bases[slot] = null;
+        }
+    }
+
+    /// Multi-stream (1..max_streams) DSpark pass with zero-sync on-GPU batched tree expansion.
+    /// Produces both ready `m.proposals[slot]` trees and exact linear fallback drafts/confs.
+    pub fn passTrees(m: *Model, tokens: []const i64, q0: []const i64, slots: []const i64, steps: usize, budget: u8) !void {
         if (m.dr == null) return error.NoDrafter;
         const cfg = m.tree_config orelse return error.BadTreeFrame;
         const st = &(m.tree_storage orelse return error.BadTreeFrame);
         const dr = &m.dr.?;
         const pool = &m.dpool.?;
-        m.proposal = try dr.passTree(&m.eng, &m.ch, pool, st, cfg, token, q0, slot, steps);
-        pool.absorbed[@intCast(slot)] = @intCast(q0);
-        m.retained_base = .{ .slot = slot, .q0 = q0, .token = token };
+        if (tokens.len == 0 or tokens.len > cfg.max_streams or tokens.len > tree.max_tree_streams) return error.BadTreeFrame;
+        var out_trees: [tree.max_tree_streams]tree.Tree = undefined;
+        try dr.passTrees(&m.eng, &m.ch, pool, st, cfg, tokens, q0, slots, steps, budget, out_trees[0..tokens.len]);
+        for (tokens, q0, slots, 0..) |tok, q, sl, i| {
+            const su: usize = @intCast(sl);
+            pool.absorbed[su] = @intCast(q);
+            m.proposals[su] = out_trees[i];
+            m.retained_bases[su] = .{ .slot = sl, .q0 = q, .token = tok };
+        }
     }
 
     pub fn pass(m: *Model, tokens: []const i64, q0: []const i64, slots: []const i64, steps: usize) !void {
@@ -2306,9 +2333,11 @@ pub const Model = struct {
         const dr = &m.dr.?;
         const pool = &m.dpool.?;
         try dr.pass(&m.eng, &m.ch, pool, tokens, q0, slots, steps, null);
-        for (q0, slots) |q, s| pool.absorbed[@intCast(s)] = @intCast(q);
-        m.proposal = null;
-        m.retained_base = null;
+        for (q0, slots) |q, s| {
+            const su: usize = @intCast(s);
+            pool.absorbed[su] = @intCast(q);
+            m.clearTreeSlot(su);
+        }
     }
 };
 

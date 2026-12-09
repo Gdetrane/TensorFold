@@ -151,6 +151,9 @@ __device__ __forceinline__ void store2(const Args& a, long long row, int col, fl
         *reinterpret_cast<float2*>(static_cast<float*>(a.out) + at) = make_float2(v0, v1);
     } else if (a.out_type == OUT_BF16) {
         *reinterpret_cast<__nv_bfloat162*>(static_cast<__nv_bfloat16*>(a.out) + at) = __floats2bfloat162_rn(v0, v1);
+    } else if (a.out_type == OUT_F16_S16) {
+        *reinterpret_cast<half2*>(static_cast<half*>(a.out) + at) =
+            __floats2half2_rn(__fmul_rn(v0, 0.0625f), __fmul_rn(v1, 0.0625f));
     } else {
         *reinterpret_cast<half2*>(static_cast<half*>(a.out) + at) = __floats2half2_rn(v0, v1);
     }
@@ -278,3 +281,6 @@ __device__ __forceinline__ void pfd_kernel(const Args a) {
 }
 
 }  // namespace dsv41_pfd
+
+// ABI marker probed by exl3_prefill.zig to confirm OUT_F16_S16 (1/16-scaled FP16) support before emitting out_type=3.
+extern "C" __global__ void dsv41_pfdense_abi_f16_s16() {}

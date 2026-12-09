@@ -106,6 +106,7 @@ pub const Kernels = struct {
     v4: ?struct { rot_in_fp8: cuda.Function, m64: cuda.Function, m128: cuda.Function } = null,
     packed_fp8: ?struct { prepare: cuda.Function, m64: cuda.Function, m128: cuda.Function } = null,
     direct: ?struct { narrow: FusedFuncs, wide: FusedFuncs } = null,
+    supports_f16_s16: bool = false,
     unpack: [17][3]?cuda.Function = @splat(@splat(null)),
 
     /// linear.cu's cubin (the one with unpack_kernel): kernels found by name, since the anonymous namespace's hash
@@ -182,6 +183,10 @@ pub const Kernels = struct {
                 };
             }
         }
+        var f16_abi: cuda.abi.Function = null;
+        const abi_res = module.d.api.cuModuleGetFunction(&f16_abi, module.handle, "dsv41_pfdense_abi_f16_s16");
+        if (abi_res != cuda.abi.error_not_found) try module.d.check(abi_res, "cuModuleGetFunction");
+        k.supports_f16_s16 = abi_res == 0;
         k.prefill_topk = selector;
         k.fused_lanes = legacy_lanes;
         k.fused = strips;
@@ -266,76 +271,87 @@ pub fn rotInFp8(k: *const Kernels, stream: cuda.Stream, x: u64, x_dtype: DType, 
     }, stream, &args);
 }
 
+/// Shared fused pfdense launcher (out_code: 1 = bf16, 2 = fp32, 3 = 1/16-scaled fp16).
+fn launchFused(k: *const Kernels, t: tri.Tri, ws: Workspace, l: weights.Linear, x: u64, x_dtype: DType, ldx: usize, out: u64, align_ty: tri_markov.OutType, out_code: c_int, os: usize, m: usize) !bool {
+    const table = if (l.lanes) &k.fused_lanes else &k.fused;
+    const funcs = if (table.*) |*f| f else return false;
+    const j = fusedIndex(l, ws.xh, out, align_ty, os) orelse return false;
+    const packed_tile = if (k.packed_fp8 != null) Tile.selectPacked(l, m) else Tile.legacy;
+    const use_packed = packed_tile != .legacy;
+    const v4_tile: Tile = if (use_packed) packed_tile else if (k.v4 != null and l.k <= 8192) Tile.selectV3(l, m) else .legacy;
+    const use_v4 = v4_tile != .legacy;
+    if (use_v4) {
+        try rotInFp8(k, t.stream, x, x_dtype, ldx, l.suh, ws.xh, m, l.k);
+    } else {
+        try rotIn(k, t.stream, x, x_dtype, ldx, l.suh, ws.xh, m, l.k);
+    }
+    const strides = exl3_linear.strides(l);
+    var dense_args = DenseArgs{
+        .xh = ws.xh,
+        .words = l.words,
+        .stride_k = strides[0],
+        .stride_nb = strides[1],
+        .svh = l.svh,
+        .out = out,
+        .os = @intCast(os),
+        .m = @intCast(m),
+        .k = @intCast(l.k),
+        .n = @intCast(l.n),
+        .out_type = out_code,
+    };
+    if (use_packed) {
+        var prep: cuda.Args = .{};
+        prep.add(dense_args);
+        prep.add(ws.w);
+        prep.add(l.k2);
+        try cuda.launch.launch(k.packed_fp8.?.prepare, .{
+            .grid = .{ .x = l.k / 32, .y = l.n / 128 },
+            .block = .{ .x = 256 },
+        }, t.stream, &prep);
+        dense_args.words = ws.w;
+    }
+    var args: cuda.Args = .{};
+    args.add(dense_args);
+    const tile: Tile = if (use_v4)
+        v4_tile
+    else if (k.v3 != null)
+        Tile.selectV3(l, m)
+    else if (l.lanes and k.direct != null)
+        Tile.select(l.k, l.n, m)
+    else
+        .legacy;
+    const func = if (use_packed)
+        (if (tile == .v3_m64) k.packed_fp8.?.m64 else k.packed_fp8.?.m128)
+    else if (use_v4) switch (tile) {
+        .v3_m64 => k.v4.?.m64,
+        .v3_m128 => k.v4.?.m128,
+        else => unreachable,
+    } else switch (tile) {
+        .legacy => funcs[j],
+        .v3_m64 => k.v3.?.m64,
+        .v3_m128 => k.v3.?.m128,
+        .narrow => k.direct.?.narrow[j],
+        .wide => k.direct.?.wide[j],
+    };
+    try cuda.launch.launch(func, .{
+        .grid = .{ .x = @intCast(((m + tile.rows() - 1) / tile.rows()) * (l.n / 128)) },
+        .block = .{ .x = 256 },
+        .shared = tile.shared(l.k2),
+    }, t.stream, &args);
+    return true;
+}
+
+/// TF_DS_PF_GATHER_FP16=1: emit 1/16-scaled FP16 directly when the loaded pfdense fatbin exports OUT_F16_S16.
+/// Returns false when unavailable (caller falls back to FP32 matmul + f32ToF16S16).
+pub fn matmulF16S16(k: *const Kernels, t: tri.Tri, ws: Workspace, l: weights.Linear, x: u64, x_dtype: DType, ldx: usize, out: u64, os: usize, m: usize) !bool {
+    if (!k.supports_f16_s16) return false;
+    return launchFused(k, t, ws, l, x, x_dtype, ldx, out, .bf16, 3, os, m);
+}
+
 /// prefill.matmul without a bias (no DeepSeek-V4.1 linear has one): out [M, N] (row stride os elements) =
 /// x [M, K] (row stride ldx) @ W, the prompt path's arithmetic.
 pub fn matmul(k: *const Kernels, t: tri.Tri, ws: Workspace, l: weights.Linear, x: u64, x_dtype: DType, ldx: usize, out: u64, out_type: tri_markov.OutType, os: usize, m: usize) !void {
-    const table = if (l.lanes) &k.fused_lanes else &k.fused;
-    if (table.*) |*funcs| {
-        if (fusedIndex(l, ws.xh, out, out_type, os)) |j| {
-            const packed_tile = if (k.packed_fp8 != null) Tile.selectPacked(l, m) else Tile.legacy;
-            const use_packed = packed_tile != .legacy;
-            const v4_tile: Tile = if (use_packed) packed_tile else if (k.v4 != null and l.k <= 8192) Tile.selectV3(l, m) else .legacy;
-            const use_v4 = v4_tile != .legacy;
-            if (use_v4) {
-                try rotInFp8(k, t.stream, x, x_dtype, ldx, l.suh, ws.xh, m, l.k);
-            } else {
-                try rotIn(k, t.stream, x, x_dtype, ldx, l.suh, ws.xh, m, l.k);
-            }
-            const strides = exl3_linear.strides(l);
-            var dense_args = DenseArgs{
-                .xh = ws.xh,
-                .words = l.words,
-                .stride_k = strides[0],
-                .stride_nb = strides[1],
-                .svh = l.svh,
-                .out = out,
-                .os = @intCast(os),
-                .m = @intCast(m),
-                .k = @intCast(l.k),
-                .n = @intCast(l.n),
-                .out_type = if (out_type == .bf16) 1 else 2,
-            };
-            if (use_packed) {
-                var prep: cuda.Args = .{};
-                prep.add(dense_args);
-                prep.add(ws.w);
-                prep.add(l.k2);
-                try cuda.launch.launch(k.packed_fp8.?.prepare, .{
-                    .grid = .{ .x = l.k / 32, .y = l.n / 128 },
-                    .block = .{ .x = 256 },
-                }, t.stream, &prep);
-                dense_args.words = ws.w;
-            }
-            var args: cuda.Args = .{};
-            args.add(dense_args);
-            const tile: Tile = if (use_v4)
-                v4_tile
-            else if (k.v3 != null)
-                Tile.selectV3(l, m)
-            else if (l.lanes and k.direct != null)
-                Tile.select(l.k, l.n, m)
-            else
-                .legacy;
-            const func = if (use_packed)
-                (if (tile == .v3_m64) k.packed_fp8.?.m64 else k.packed_fp8.?.m128)
-            else if (use_v4) switch (tile) {
-                .v3_m64 => k.v4.?.m64,
-                .v3_m128 => k.v4.?.m128,
-                else => unreachable,
-            } else switch (tile) {
-                .legacy => funcs[j],
-                .v3_m64 => k.v3.?.m64,
-                .v3_m128 => k.v3.?.m128,
-                .narrow => k.direct.?.narrow[j],
-                .wide => k.direct.?.wide[j],
-            };
-            return cuda.launch.launch(func, .{
-                .grid = .{ .x = @intCast(((m + tile.rows() - 1) / tile.rows()) * (l.n / 128)) },
-                .block = .{ .x = 256 },
-                .shared = tile.shared(l.k2),
-            }, t.stream, &args);
-        }
-    }
+    if (try launchFused(k, t, ws, l, x, x_dtype, ldx, out, out_type, if (out_type == .bf16) 1 else 2, os, m)) return;
     try rotIn(k, t.stream, x, x_dtype, ldx, l.suh, ws.xh, m, l.k);
     try unpack(k, t.stream, l, ws.w);
     try tri_markov.matmul(t, ws.xh, ws.w, ws.h, l.svh, null, out, out_type, os, m, l.k, l.n);

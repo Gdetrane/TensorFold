@@ -1,12 +1,14 @@
 // One TP2 row per CTA. Four groups reproduce the four 128-thread gate reductions
 // of the served kit. The FP32 partials already sit in rank order after allGather.
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 
 namespace {
 constexpr int D = 5120, streams = 4, stripe = 1024, group_threads = 128;
 
 template<class T> struct alignas(16) Eight { T x[8]; };
 using B8 = Eight<__nv_bfloat16>;
+using H8 = Eight<__half>;
 using F8 = Eight<float>;
 
 __device__ __forceinline__ B8 sum8(const float* rank0, const float* rank1, int col) {
@@ -26,6 +28,16 @@ __device__ __forceinline__ B8 sum8(const __nv_bfloat16* rank0, const __nv_bfloat
     #pragma unroll
     for (int j = 0; j < 8; ++j)
         sum.x[j] = __float2bfloat16_rn(__fadd_rn(__bfloat162float(a.x[j]), __bfloat162float(b.x[j])));
+    return sum;
+}
+
+__device__ __forceinline__ B8 sum8(const __half* rank0, const __half* rank1, int col) {
+    const H8 a = *reinterpret_cast<const H8*>(rank0 + col);
+    const H8 b = *reinterpret_cast<const H8*>(rank1 + col);
+    B8 sum;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j)
+        sum.x[j] = __float2bfloat16_rn(__fmul_rn(__fadd_rn(__half2float(a.x[j]), __half2float(b.x[j])), 16.0f));
     return sum;
 }
 
@@ -139,5 +151,11 @@ void dsv41_engram_pf(const float* rank0, const float* rank1, const __nv_bfloat16
 extern "C" __global__ __launch_bounds__(512, 2)
 void dsv41_engram_pf_bf16(const __nv_bfloat16* rank0, const __nv_bfloat16* rank1, const __nv_bfloat16* h,
                           const float* qk, __nv_bfloat16* out, float eps) {
+    engram_pf_impl(rank0, rank1, h, qk, out, eps);
+}
+
+extern "C" __global__ __launch_bounds__(512, 2)
+void dsv41_engram_pf_f16(const __half* rank0, const __half* rank1, const __nv_bfloat16* h,
+                         const float* qk, __nv_bfloat16* out, float eps) {
     engram_pf_impl(rank0, rank1, h, qk, out, eps);
 }

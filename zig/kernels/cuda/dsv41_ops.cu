@@ -30,6 +30,97 @@ extern "C" __global__ void tf_ds_add2_bf16_from_bf16_kernel(const __nv_bfloat16*
     }
 }
 
+// TF_DS_PF_GATHER_FP16=1: encode fp32 partials as 1/16-scaled fp16 (exact power-of-2 exponent shift; +-1,048,064 range).
+extern "C" __global__ void tf_ds_f32_to_f16_s16_kernel(const float* input, __half* output, uint64_t count) {
+    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+         i += uint64_t(gridDim.x) * blockDim.x) {
+        output[i] = __float2half_rn(__fmul_rn(input[i], 0.0625f));
+    }
+}
+
+// TF_DS_PF_GATHER_FP16=1: Comm.sum of two ranks' 1/16-scaled fp16 partials in strict rank order (*16 in fp32, -> bf16).
+extern "C" __global__ void tf_ds_add2_bf16_from_f16_kernel(const __half* g0, const __half* g1, __nv_bfloat16* output,
+                                                           uint64_t count) {
+    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+         i += uint64_t(gridDim.x) * blockDim.x) {
+        output[i] = __float2bfloat16_rn(__fmul_rn(__fadd_rn(__half2float(g0[i]), __half2float(g1[i])), 16.0f));
+    }
+}
+
+// TF_DS_PF_GATHER_FP16=1: TP2 hc_post reading packed 1/16-scaled fp16 partials g[2, rows, d] in strict rank order.
+// In-place safe when out == h (all four stream columns are read into registers before any store).
+extern "C" __global__ void __launch_bounds__(256)
+tf_ds_hc_post_f16_kernel(const __half* g, const __nv_bfloat16* h, const float* post, const float* comb,
+                         __nv_bfloat16* out, int rows, int d) {
+    const int r = blockIdx.y;
+    if (r >= rows) return;
+    const int col0 = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (col0 >= d) return;
+    const size_t rd = (size_t)r * (size_t)d;
+    const size_t r4d = (size_t)r * 4u * (size_t)d;
+    const size_t g_stride = (size_t)rows * (size_t)d;
+    const float4 p = *reinterpret_cast<const float4*>(post + (size_t)r * 4u);
+    const float pv[4] = {p.x, p.y, p.z, p.w};
+    const float* cm = comb + (size_t)r * 16u;
+    if (col0 + 4 <= d && (d & 3) == 0) {
+        const uint2 g0p = *reinterpret_cast<const uint2*>(g + rd + col0);
+        const uint2 g1p = *reinterpret_cast<const uint2*>(g + g_stride + rd + col0);
+        const float2 g0a = __half22float2(*reinterpret_cast<const __half2*>(&g0p.x));
+        const float2 g0b = __half22float2(*reinterpret_cast<const __half2*>(&g0p.y));
+        const float2 g1a = __half22float2(*reinterpret_cast<const __half2*>(&g1p.x));
+        const float2 g1b = __half22float2(*reinterpret_cast<const __half2*>(&g1p.y));
+        const float br0 = __bfloat162float(__float2bfloat16_rn(__fmul_rn(__fadd_rn(g0a.x, g1a.x), 16.0f)));
+        const float br1 = __bfloat162float(__float2bfloat16_rn(__fmul_rn(__fadd_rn(g0a.y, g1a.y), 16.0f)));
+        const float br2 = __bfloat162float(__float2bfloat16_rn(__fmul_rn(__fadd_rn(g0b.x, g1b.x), 16.0f)));
+        const float br3 = __bfloat162float(__float2bfloat16_rn(__fmul_rn(__fadd_rn(g0b.y, g1b.y), 16.0f)));
+
+        const uint2 h0p = *reinterpret_cast<const uint2*>(h + r4d + col0);
+        const uint2 h1p = *reinterpret_cast<const uint2*>(h + r4d + (size_t)d + col0);
+        const uint2 h2p = *reinterpret_cast<const uint2*>(h + r4d + 2u * (size_t)d + col0);
+        const uint2 h3p = *reinterpret_cast<const uint2*>(h + r4d + 3u * (size_t)d + col0);
+        const float2 x0a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&h0p.x));
+        const float2 x0b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&h0p.y));
+        const float2 x1a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&h1p.x));
+        const float2 x1b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&h1p.y));
+        const float2 x2a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&h2p.x));
+        const float2 x2b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&h2p.y));
+        const float2 x3a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&h3p.x));
+        const float2 x3b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&h3p.y));
+
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const float w0 = cm[s], w1 = cm[4 + s], w2 = cm[8 + s], w3 = cm[12 + s];
+            const float ps = pv[s];
+            const float d0 = __fmaf_rn(x3a.x, w3, __fmaf_rn(x2a.x, w2, __fmaf_rn(x0a.x, w0, __fmul_rn(x1a.x, w1))));
+            const float d1 = __fmaf_rn(x3a.y, w3, __fmaf_rn(x2a.y, w2, __fmaf_rn(x0a.y, w0, __fmul_rn(x1a.y, w1))));
+            const float d2 = __fmaf_rn(x3b.x, w3, __fmaf_rn(x2b.x, w2, __fmaf_rn(x0b.x, w0, __fmul_rn(x1b.x, w1))));
+            const float d3 = __fmaf_rn(x3b.y, w3, __fmaf_rn(x2b.y, w2, __fmaf_rn(x0b.y, w0, __fmul_rn(x1b.y, w1))));
+            const __nv_bfloat162 y01 = __floats2bfloat162_rn(__fmaf_rn(ps, br0, d0), __fmaf_rn(ps, br1, d1));
+            const __nv_bfloat162 y23 = __floats2bfloat162_rn(__fmaf_rn(ps, br2, d2), __fmaf_rn(ps, br3, d3));
+            uint2 yp;
+            yp.x = *reinterpret_cast<const uint32_t*>(&y01);
+            yp.y = *reinterpret_cast<const uint32_t*>(&y23);
+            *reinterpret_cast<uint2*>(out + r4d + (size_t)s * (size_t)d + col0) = yp;
+        }
+    } else {
+        for (int j = 0; j < 4 && col0 + j < d; ++j) {
+            const int col = col0 + j;
+            const float br = __bfloat162float(__float2bfloat16_rn(
+                __fmul_rn(__fadd_rn(__half2float(g[rd + col]), __half2float(g[g_stride + rd + col])), 16.0f)));
+            const float x0 = __bfloat162float(h[r4d + col]);
+            const float x1 = __bfloat162float(h[r4d + (size_t)d + col]);
+            const float x2 = __bfloat162float(h[r4d + 2u * (size_t)d + col]);
+            const float x3 = __bfloat162float(h[r4d + 3u * (size_t)d + col]);
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const float dot = __fmaf_rn(x3, cm[12 + s],
+                                            __fmaf_rn(x2, cm[8 + s], __fmaf_rn(x0, cm[s], __fmul_rn(x1, cm[4 + s]))));
+                out[r4d + (size_t)s * (size_t)d + col] = __float2bfloat16_rn(__fmaf_rn(pv[s], br, dot));
+            }
+        }
+    }
+}
+
 // TF_DS_PF_GATHER_BF16=1: TP2 hc_post reading packed bf16 partials g[2, rows, d] in strict rank order.
 // In-place safe when out == h (all four stream columns are read into registers before any store).
 extern "C" __global__ void __launch_bounds__(256)

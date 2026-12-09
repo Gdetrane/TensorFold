@@ -34,6 +34,7 @@ const cublas = @import("cublas.zig");
 const loop = @import("loop.zig");
 const weights = @import("weights.zig");
 const exl3_experts = @import("exl3_experts.zig");
+const mhc = @import("mhc_cuda.zig");
 
 pub const env_dir = "TF_DS_TFQ3_DIR";
 pub const env_layers = "TF_DS_TFQ3_LAYERS"; // optional: "0-17,23-39" (default: every layer with both rank files)
@@ -451,6 +452,7 @@ pub const Kernels = struct {
         gp_down_8k_bf16: ?cuda.Function = null,
         shared_combine_bf16: ?cuda.Function = null,
         shared_combine_bf16_out_bf16: ?cuda.Function = null,
+        shared_combine_bf16_out_f16_s16: ?cuda.Function = null,
         add_shared: ?cuda.Function = null,
         slot_gu: cuda.Function,
         slot_down: cuda.Function,
@@ -559,6 +561,7 @@ pub const Kernels = struct {
                     null,
                 .shared_combine_bf16 = if (if (std.c.getenv(env_ey_bf16)) |v| std.mem.eql(u8, std.mem.span(v), "1") else false) try optionalFunction(m, "dsv41_tf_shared_combine_bf16") else null,
                 .shared_combine_bf16_out_bf16 = if ((if (std.c.getenv(env_ey_bf16)) |v| std.mem.eql(u8, std.mem.span(v), "1") else false) and (if (std.c.getenv("TF_DS_PF_GATHER_BF16")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false)) try optionalFunction(m, "dsv41_tf_shared_combine_bf16_out_bf16") else null,
+                .shared_combine_bf16_out_f16_s16 = if ((if (std.c.getenv(env_ey_bf16)) |v| std.mem.eql(u8, std.mem.span(v), "1") else false) and (if (std.c.getenv("TF_DS_PF_GATHER_FP16")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false)) try optionalFunction(m, "dsv41_tf_shared_combine_bf16_out_f16_s16") else null,
                 .add_shared = try optionalFunction(m, "tf_dsv41_loop_add_shared"),
                 .slot_gu = try m.function("tf_dsv41_direct_fp8_slot_gu"),
                 .slot_down = try m.function("tf_dsv41_direct_fp8_slot_down"),
@@ -1610,10 +1613,10 @@ const PrefillTiming = struct {
 };
 
 fn prefillMoe(comptime adapted: bool, t: *const Engine, s: cuda.Stream, lay: Layer, l: SharedLora, x: u64, stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) !void {
-    _ = try prefillMoeImpl(adapted, t, s, lay, l, x, stride, pick, wts, out, r, limit, false);
+    _ = try prefillMoeImpl(adapted, t, s, lay, l, x, stride, pick, wts, out, r, limit, .f32);
 }
 
-fn prefillMoeImpl(comptime adapted: bool, t: *const Engine, s: cuda.Stream, lay: Layer, l: SharedLora, x: u64, stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32, want_out_bf16: bool) !bool {
+fn prefillMoeImpl(comptime adapted: bool, t: *const Engine, s: cuda.Stream, lay: Layer, l: SharedLora, x: u64, stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32, want_out: mhc.GatherFormat) !mhc.GatherFormat {
     var profile: ?PrefillTiming = if (t.k.pf_timing and !perSlot(t, r) and try cuda.graph.captureStatus(s) == .none)
         try PrefillTiming.init(s.d)
     else
@@ -1666,26 +1669,31 @@ fn prefillMoeImpl(comptime adapted: bool, t: *const Engine, s: cuda.Stream, lay:
     if (timing) |pt| try pt.mark(.down_end, s);
     if (on_side) try s.wait(t.prefill_side.?.side.join);
     if (timing) |pt| try pt.mark(.joined, s);
-    const wrote_bf16 = try finishPrefill(t, s, lay, pick, wts, out, r, direct != null, join_raw, ey, want_out_bf16);
+    const out_fmt = try finishPrefill(t, s, lay, pick, wts, out, r, direct != null, join_raw, ey, want_out);
     if (timing) |pt| {
         try pt.mark(.end, s);
         try pt.report(lay.index, r, on_side);
     }
-    return wrote_bf16;
+    return out_fmt;
 }
 
-fn finishPrefill(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, wts: u64, out: u64, r: usize, direct: bool, join_raw: ?u64, ey: EyFormat, want_out_bf16: bool) !bool {
+fn finishPrefill(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, wts: u64, out: u64, r: usize, direct: bool, join_raw: ?u64, ey: EyFormat, want_out: mhc.GatherFormat) !mhc.GatherFormat {
     if (!direct) {
         if (join_raw) |raw| {
             var a: cuda.Args = .{};
             for ([_]u64{ t.sc.ey, raw, wts, pick, out }) |v| a.add(v);
             for ([_]usize{ lay.dims, routed_slots, routed_slots + 1, lay.experts }) |v| a.add(u(v));
-            if (want_out_bf16 and ey == .bf16) {
-                if (t.k.direct_fp8.?.shared_combine_bf16_out_bf16) |k_bf16| {
+            if (ey == .bf16) switch (want_out) {
+                .bf16 => if (t.k.direct_fp8.?.shared_combine_bf16_out_bf16) |k_bf16| {
                     try launch(k_bf16, s, .{ lay.dims / 1024, r }, 256, 0, &a);
-                    return true;
-                }
-            }
+                    return .bf16;
+                },
+                .f16_s16 => if (t.k.direct_fp8.?.shared_combine_bf16_out_f16_s16) |k_f16| {
+                    try launch(k_f16, s, .{ lay.dims / 1024, r }, 256, 0, &a);
+                    return .f16_s16;
+                },
+                .f32 => {},
+            };
             const combine_k = switch (ey) {
                 .fp32 => t.k.shared_combine.?,
                 .bf16 => t.k.direct_fp8.?.shared_combine_bf16.?,
@@ -1695,10 +1703,10 @@ fn finishPrefill(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, wts: u
                 },
             };
             try launch(combine_k, s, .{ lay.dims / 1024, r }, 256, 0, &a);
-            return false;
+            return .f32;
         }
         try combine(t, s, lay.dims, lay.experts, pick, wts, out, r);
-        return false;
+        return .f32;
     }
     var a: cuda.Args = .{};
     for ([_]u64{ out, t.sc.shared, wts }) |v| a.add(v);
@@ -1706,7 +1714,7 @@ fn finishPrefill(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, wts: u
     a.add(u(routed_slots + 1));
     const add_fn = if (lay.is_direct_fp8) t.k.direct_fp8.?.add_shared.? else t.k.acc.?.add_shared;
     try launch(add_fn, s, .{ (lay.dims + 255) / 256, r }, 256, 0, &a);
-    return false;
+    return .f32;
 }
 
 fn sharedDense(comptime adapted: bool, t: *const Engine, s: cuda.Stream, lay: Layer, r: usize, limit: f32, l: SharedLora) !void {
@@ -1848,21 +1856,21 @@ pub fn sharedTfq3(t: *const Engine, s: cuda.Stream, lay: Layer, pick: u64, r: us
 /// A TFQ3 layer's MoE partial: routed slots, the shared expert (fused 4/5-bit TFQ3 when `lay.has_fused_shared`, else
 /// production's EXL3 decode window or prompt path), and the combine into `out`.
 pub fn moe(t: *const Engine, caller: Caller, ex: *const exl3_experts.Kernels, s: cuda.Stream, lay: Layer, group: weights.Experts, window: bool, xsd: exl3_experts.DecodeScratch, xs: ?exl3_experts.Scratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) !void {
-    _ = try moeOutBf16(t, caller, ex, s, lay, group, window, xsd, xs, x, x_stride, pick, wts, out, r, limit, false);
+    _ = try moeWithOutFormat(t, caller, ex, s, lay, group, window, xsd, xs, x, x_stride, pick, wts, out, r, limit, .f32);
 }
 
-/// Same as `moe`, optionally writing BF16 directly into `out` when `want_out_bf16` is true and the direct-FP8
-/// shared-combine BF16 output kernel is loaded. Returns true iff `out` holds BF16 partials (false: FP32).
-pub fn moeOutBf16(t: *const Engine, caller: Caller, ex: *const exl3_experts.Kernels, s: cuda.Stream, lay: Layer, group: weights.Experts, window: bool, xsd: exl3_experts.DecodeScratch, xs: ?exl3_experts.Scratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32, want_out_bf16: bool) !bool {
+/// Same as `moe`, optionally writing BF16 or 1/16-scaled FP16 directly into `out` when `want_out` is requested and the
+/// matching direct-FP8 shared-combine kernel is loaded. Returns the actual format written to `out`.
+pub fn moeWithOutFormat(t: *const Engine, caller: Caller, ex: *const exl3_experts.Kernels, s: cuda.Stream, lay: Layer, group: weights.Experts, window: bool, xsd: exl3_experts.DecodeScratch, xs: ?exl3_experts.Scratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32, want_out: mhc.GatherFormat) !mhc.GatherFormat {
     if (t.trace) |tr| tr.note(caller, lay.index, r, routedPath(t, window, r));
     if (lay.is_direct_fp8 and canUseDwFusedFp8(t, lay, window, r)) {
         try dwFused(t, s, lay, x, x_stride, pick, wts, out, r, limit);
-        return false;
+        return .f32;
     }
     if (!lay.is_direct_fp8 and useDw(t, window, r)) {
         if (lay.has_fused_shared) {
             try dwFused(t, s, lay, x, x_stride, pick, wts, out, r, limit);
-            return false;
+            return .f32;
         }
         if (t.side) |sd| {
             // round 20: the shared expert on its own stream, forked before prep and joined before down (Side)
@@ -1881,15 +1889,15 @@ pub fn moeOutBf16(t: *const Engine, caller: Caller, ex: *const exl3_experts.Kern
             };
             try s.wait(sd.join);
             try dwDown(t, s, lay, pick, wts, out, r, false);
-            return false;
+            return .f32;
         }
         try dwGateUp(t, s, lay, x, x_stride, pick, r, limit);
         try sharedDecode(t, ex, s, group, xsd, x, x_stride, r, limit);
         try dwDown(t, s, lay, pick, wts, out, r, true);
-        return false;
+        return .f32;
     }
     if (lay.has_fused_shared and !window and canUseSharedFast(t, lay, r)) {
-        return prefillMoeImpl(false, t, s, lay, undefined, x, x_stride, pick, wts, out, r, limit, want_out_bf16);
+        return prefillMoeImpl(false, t, s, lay, undefined, x, x_stride, pick, wts, out, r, limit, want_out);
     }
     try routed(t, s, lay, x, x_stride, pick, r, limit);
     if (lay.has_fused_shared) {
@@ -1900,7 +1908,7 @@ pub fn moeOutBf16(t: *const Engine, caller: Caller, ex: *const exl3_experts.Kern
         try sharedPrompt(t, ex, s, group, xs orelse return error.NoPromptScratch, x, x_stride, r, limit);
     }
     try combine(t, s, lay.dims, lay.experts, pick, wts, out, r);
-    return false;
+    return .f32;
 }
 
 /// Device buffers for a Scratch of `rows` rows, pick1 zeroed and wts1 set to 1.0; the caller frees `bufs`.

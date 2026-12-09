@@ -154,14 +154,22 @@ const PassShape = struct {
     }
 };
 
+const TreePassShape = struct {
+    steps: usize,
+    max_draft: u8,
+    max_branch: u8,
+    tau_bits: u32,
+};
+
 /// One model owns these graphs and their fixed drafter, chunk, pool and host result buffer.
 /// Variable taps, positions and ring slots are staged before replay of an absorb shape.
 pub const PassGraphs = struct {
     gpa: std.mem.Allocator,
     map: std.AutoHashMapUnmanaged(Key, cuda.graph.Exec) = .empty,
     result: ?cuda.HostBuffer = null,
+    tree_result: ?cuda.HostBuffer = null,
 
-    pub const Key = union(enum) { pass: PassShape, absorb: usize };
+    pub const Key = union(enum) { pass: PassShape, absorb: usize, tree_pass: TreePassShape };
 
     pub fn init(gpa: std.mem.Allocator) PassGraphs {
         return .{ .gpa = gpa };
@@ -172,6 +180,7 @@ pub const PassGraphs = struct {
         while (it.next()) |x| x.deinit();
         g.map.deinit(g.gpa);
         if (g.result) |*r| r.free();
+        if (g.tree_result) |*r| r.free();
         g.* = undefined;
     }
 
@@ -184,6 +193,12 @@ pub const PassGraphs = struct {
         return g.result.?.bytes;
     }
 
+    fn hostTreeResult(g: *PassGraphs, d: *const cuda.Driver) ![]align(16) u8 {
+        const bytes = @sizeOf(@import("tree_gpu.zig").PackedOut);
+        if (g.tree_result == null) g.tree_result = try cuda.HostBuffer.alloc(d, bytes);
+        return g.tree_result.?.bytes;
+    }
+
     fn run(g: *PassGraphs, dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *const Pool, key: Key) !void {
         if (g.map.getPtr(key)) |x| return x.launchOn(e.s);
         try g.map.ensureUnusedCapacity(g.gpa, 1);
@@ -191,6 +206,7 @@ pub const PassGraphs = struct {
         const work = switch (key) {
             .pass => |shape| dr.passBody(e, ch, pool, shape, null, g.result.?.bytes),
             .absorb => |rows| dr.absorbBody(e, ch, pool, rows),
+            .tree_pass => unreachable,
         };
         work catch |err| {
             if (cuda.graph.endCapture(e.s)) |got| {
@@ -206,31 +222,34 @@ pub const PassGraphs = struct {
         try exec.launchOn(e.s);
         g.map.putAssumeCapacity(key, exec);
     }
-};
 
-/// Expand a single-stream conditional row from the retained output of the last DSpark pass.
-pub const TreeProvider = struct {
-    e: *const Engine,
-    dr: *Drafter,
-    st: *const @import("tree_gpu.zig").Storage,
-    pub fn expand(self: *TreeProvider, level: u8, prev: u32) !@import("tree_spec.zig").Top {
-        const gpu = @import("tree_gpu.zig");
-        const e = self.e;
-        const dr = self.dr;
-        const mk = dr.mk;
-        const s = self.st;
-        const n = (mk.cols + 255) / 256;
-        if (n > 256 or mk.world != 2 or mk.lg_w != 0) return error.BadTreeLayout;
-        const token: i64 = @intCast(prev);
-        try prompt.upload(e, s.token, &token, 8);
-        try mk.bias(e.t, s.token, 1, mk.slot, dr.msc.stage, mk.cols, 1);
-        try gpu.run(s.k.tiles, e.s, .{ .x = @intCast(n) }, .{ .x = 256 }, .{ dr.local + 4 * @as(usize, level) * mk.cols, dr.msc.stage, mk.cache, mk.slot, @as(i32, @intCast(prev)), gpu.int(mk.cols), gpu.int(mk.seg0 * mk.n_cols), s.partials });
-        try gpu.run(s.k.rank, e.s, .{ .x = 1 }, .{ .x = 256 }, .{ s.partials, gpu.int(n), s.local });
-        try e.gatherF32(s.local, s.ranks, @sizeOf(gpu.Stats) / 4);
-        var both: [2]gpu.Stats = undefined;
-        try e.d.check(e.d.api.cuMemcpyDtoHAsync_v2(&both, s.ranks, @sizeOf(@TypeOf(both)), e.s.handle), "tree Markov ranks");
-        try e.s.synchronize();
-        return gpu.merge(&both);
+    fn runTree(
+        g: *PassGraphs,
+        dr: *Drafter,
+        e: *const Engine,
+        ch: *const Chunk,
+        pool: *const Pool,
+        st: *const @import("tree_gpu.zig").Storage,
+        cfg: @import("tree_spec.zig").Config,
+        shape: TreePassShape,
+    ) !void {
+        const key: Key = .{ .tree_pass = shape };
+        if (g.map.getPtr(key)) |x| return x.launchOn(e.s);
+        try g.map.ensureUnusedCapacity(g.gpa, 1);
+        try cuda.graph.beginCapture(e.s, .thread_local);
+        dr.passTreeBody(e, ch, pool, st, cfg, shape.steps, g.result.?.bytes, g.tree_result.?.bytes) catch |err| {
+            if (cuda.graph.endCapture(e.s)) |got| {
+                var x = got;
+                x.deinit();
+            } else |_| {}
+            return err;
+        };
+        var graph = try cuda.graph.endCapture(e.s);
+        defer graph.deinit();
+        var exec = try graph.instantiate();
+        errdefer exec.deinit();
+        try exec.launchOn(e.s);
+        g.map.putAssumeCapacity(key, exec);
     }
 };
 
@@ -593,11 +612,76 @@ pub const Drafter = struct {
         dr.steps = steps;
     }
 
-    /// The pass's device work for N streams of `steps` drafts, from the rows' embeddings to the confidence head (its
-    /// inputs uploaded: the index rows, the pick lists, the Markov loop's first column): what a pass graph captures.
-    fn passBody(dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *const Pool, shape: PassShape, probe: ?Probe, host: []u8) !void {
-        const N = shape.streams;
-        const steps = shape.steps;
+    /// Single-stream DSpark pass with zero-sync on-GPU batched Markov tree expansion.
+    /// Replaces the 5-step linear Markov loop inside the captured CUDA graph while still
+    /// emitting the exact primary chain and confidences for linear fallback if a second stream arrives.
+    pub fn passTree(
+        dr: *Drafter,
+        e: *const Engine,
+        ch: *const Chunk,
+        pool: *const Pool,
+        st: *const @import("tree_gpu.zig").Storage,
+        cfg: @import("tree_spec.zig").Config,
+        token: i64,
+        q0: i64,
+        slot: i64,
+        steps: usize,
+    ) !@import("tree_spec.zig").Tree {
+        const gpu = @import("tree_gpu.zig");
+        const n = dr.n;
+        if (steps == 0 or steps > n) return error.BadDraftPass;
+        if (slot < 0 or slot >= pool.slots) return error.BadSlot;
+        if (q0 < 0) return error.BadDraftPass;
+        if (dr.mk.world != 2 or dr.mk.lg_w != 0 or (dr.mk.cols + 255) / 256 > 256) return error.BadTreeLayout;
+        var hv: [6 * max_rows]i64 = @splat(0);
+        var hb: [max_rows * pick_pad]i64 = @splat(-1);
+        const bw: usize = if (n > tri.decode_rows) pick_pad else n;
+        const count = if (dr.window_kernel != null) pool.available[@intCast(slot)].count(@intCast(q0), e.draft_window) else 0;
+        for (0..n) |j| {
+            hv[0 * max_rows + j] = if (j == 0) token else dr.noise;
+            hv[1 * max_rows + j] = q0 + @as(i64, @intCast(j));
+            hv[2 * max_rows + j] = q0 - 1;
+            hv[3 * max_rows + j] = slot * @as(i64, @intCast(pool.ring));
+            hv[4 * max_rows + j] = @intCast(count);
+            hv[5 * max_rows + j] = -1;
+            for (0..n) |k| hb[j * bw + k] = @intCast(k);
+        }
+        try prompt.upload(e, dr.rows, &hv, hv.len * 8);
+        try prompt.upload(e, dr.bidx, &hb, n * bw * 8);
+        const ts = steps + 1;
+        var ho: [max_block + 1]i64 = @splat(0);
+        ho[0] = token;
+        try prompt.upload(e, dr.out, &ho, ts * 8);
+
+        const shape: PassShape = .{ .streams = 1, .steps = steps };
+        var eager: [max_result_bytes]u8 align(16) = undefined;
+        var eager_tree: [@sizeOf(gpu.PackedOut)]u8 align(16) = undefined;
+        const host = if (dr.graphs) |g| try g.hostResult(e.d) else &eager;
+        const tree_host = if (dr.graphs) |g| try g.hostTreeResult(e.d) else &eager_tree;
+        if (dr.graphs) |g| {
+            try g.runTree(dr, e, ch, pool, st, cfg, .{
+                .steps = steps,
+                .max_draft = cfg.max_draft,
+                .max_branch = cfg.max_branch,
+                .tau_bits = @bitCast(cfg.tau),
+            });
+        } else {
+            try dr.passTreeBody(e, ch, pool, st, cfg, steps, host, tree_host);
+        }
+        try e.s.synchronize();
+        const ids = std.mem.bytesAsSlice(i64, host[0..shape.tokenBytes()]);
+        const hc = std.mem.bytesAsSlice(f32, host[shape.tokenBytes()..shape.bytes()]);
+        for (0..steps) |j| {
+            dr.drafts[0][j] = ids[1 + j];
+            dr.confs[0][j] = hc[j];
+        }
+        dr.streams = 1;
+        dr.steps = steps;
+        const packed_out: *const gpu.PackedOut = @ptrCast(@alignCast(tree_host.ptr));
+        return packed_out.unpack(@intCast(q0), e.c.window + e.swa_extra);
+    }
+
+    fn passStagesAndHead(dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *const Pool, N: usize, probe: ?Probe) !void {
         const c = e.c;
         const t = e.t;
         const n = dr.n;
@@ -642,10 +726,93 @@ pub const Drafter = struct {
         } else dr.xn;
         try prompt.grouped(e, ch, R, &.{e.w.head}, &.{head_input}, &.{d}, &.{dr.local}, &.{e.w.head.n}, &.{.f32});
         try Probe.check(probe, .local, S, dr.local);
+    }
+
+    fn passTreeBody(
+        dr: *Drafter,
+        e: *const Engine,
+        ch: *const Chunk,
+        pool: *const Pool,
+        st: *const @import("tree_gpu.zig").Storage,
+        cfg: @import("tree_spec.zig").Config,
+        steps: usize,
+        host: []u8,
+        tree_host: []u8,
+    ) !void {
+        const gpu = @import("tree_gpu.zig");
+        const c = e.c;
+        const d = c.hidden;
+        const n = dr.n;
+        const mk = dr.mk;
+        try dr.passStagesAndHead(e, ch, pool, 1, null);
+
+        const n_tiles = (mk.cols + 255) / 256;
+        const w_max: usize = @min(@import("tree_spec.zig").max_rows, @as(usize, cfg.max_draft) + 1);
+        const pad_tok: i32 = @intCast(markov_tokens.cached[0]);
+        try gpu.run(st.k.build_init, e.s, .{ .x = 1 }, .{ .x = 32 }, .{ dr.out, st.build_state, pad_tok, gpu.int(w_max) });
+        for (0..steps) |level| {
+            const w_cur: usize = if (level == 0) 1 else w_max;
+            try mk.bias(e.t, st.build_state, 1, mk.slot, dr.msc.stage, mk.cols, w_cur);
+            try gpu.run(st.k.tiles_batch, e.s, .{ .x = @intCast(n_tiles), .y = @intCast(w_cur) }, .{ .x = 256 }, .{
+                dr.local + 4 * level * mk.cols,
+                dr.msc.stage,
+                mk.cache,
+                mk.slot,
+                st.build_state,
+                gpu.int(mk.cols),
+                gpu.int(mk.seg0 * mk.n_cols),
+                st.partials,
+                gpu.int(n_tiles),
+            });
+            try gpu.run(st.k.rank_batch, e.s, .{ .x = 1, .y = @intCast(w_cur) }, .{ .x = 256 }, .{
+                st.partials,
+                st.build_state,
+                gpu.int(n_tiles),
+                st.local,
+            });
+            try e.gatherF32(st.local, st.ranks, w_cur * @sizeOf(gpu.Stats) / 4);
+            try gpu.run(st.k.build_step, e.s, .{ .x = 1 }, .{ .x = 32 }, .{
+                st.ranks,
+                st.build_state,
+                dr.out,
+                st.tree_out,
+                gpu.int(level),
+                gpu.int(w_cur),
+                gpu.int(w_max),
+                cfg.tau,
+                @as(i32, cfg.max_draft),
+                @as(i32, cfg.max_branch),
+                pad_tok,
+                @as(i32, @intFromBool(level + 1 == steps)),
+            });
+        }
+        const shape: PassShape = .{ .streams = 1, .steps = steps };
+        var args: cuda.Args = .{};
+        for ([_]u64{ dr.xc, dr.ds.markov_embed, dr.out, dr.ds.conf, dr.out + shape.tokenBytes() }) |ptr| args.add(ptr);
+        for ([_]usize{ d, c.markov_rank, c.vocab, n, steps }) |v| args.add(@as(c_int, @intCast(v)));
+        try cuda.launch.launch(dr.conf_kernel, .{
+            .grid = .{ .x = @intCast(steps), .y = 1 },
+            .block = .{ .x = 256 },
+        }, e.s, &args);
+        try e.d.check(e.d.api.cuMemcpyDtoHAsync_v2(host.ptr, dr.out, shape.bytes(), e.s.handle), "cuMemcpyDtoHAsync");
+        try e.d.check(e.d.api.cuMemcpyDtoHAsync_v2(tree_host.ptr, st.tree_out, @sizeOf(gpu.PackedOut), e.s.handle), "tree packed out");
+    }
+
+    /// The pass's device work for N streams of `steps` drafts, from the rows' embeddings to the confidence head (its
+    /// inputs uploaded: the index rows, the pick lists, the Markov loop's first column): what a pass graph captures.
+    fn passBody(dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *const Pool, shape: PassShape, probe: ?Probe, host: []u8) !void {
+        const N = shape.streams;
+        const steps = shape.steps;
+        const c = e.c;
+        const t = e.t;
+        const n = dr.n;
+        const d = c.hidden;
+        try dr.passStagesAndHead(e, ch, pool, N, probe);
         // the Markov loop: out [N, steps + 1], each stream's last token first
         const ts = steps + 1;
         var g: MarkovGather = .{ .e = e, .dst = dr.mg };
         try dr.mk.steps(t, dr.local, dr.out, ts, N, n, steps, dr.msc, .{ .ctx = &g, .run = MarkovGather.run });
+        const S = dr.ds.blocks.len;
         try Probe.check(probe, .markov, S, dr.out);
         var args: cuda.Args = .{};
         for ([_]u64{ dr.xc, dr.ds.markov_embed, dr.out, dr.ds.conf, dr.out + shape.tokenBytes() }) |ptr| args.add(ptr);

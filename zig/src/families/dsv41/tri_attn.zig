@@ -109,6 +109,11 @@ pub const Attn = struct {
 
 /// sparse_attn: q -> out (o [R, H, HD]); window keys from wsrc, compressed keys comp[idx[r, j]].
 pub fn sparseAttn(t: Tri, a: Attn) !void {
+    if (!try sparseAttnPart(t, a)) try sparseAttnMerge(t, a);
+}
+
+/// Split pass (or single-split final pass for prompt chunks). Returns true when final (no merge needed).
+pub fn sparseAttnPart(t: Tri, a: Attn) !bool {
     const hb = 16;
     const bn = 32;
     const has = a.comp != .none and a.n_idx > 0;
@@ -143,7 +148,8 @@ pub fn sparseAttn(t: Tri, a: Attn) !void {
             var args: cuda.Args = .{};
             for ([_]u64{ a.q, a.wsrc, a.wlo, codes, csc, a.idx, a.pos, a.sink, a.out }) |ptr| args.add(ptr);
             args.add(@as(i32, if (a.ring) @intCast(ring_size) else 0));
-            return cuda.launch.launch(f, .{ .grid = .{ .x = u(a.rows), .y = a.native_prefill_grid_y }, .block = .{ .x = a.native_prefill_block_x }, .shared = a.native_prefill_shared, .pdl = t.pdl }, t.stream, &args);
+            try cuda.launch.launch(f, .{ .grid = .{ .x = u(a.rows), .y = a.native_prefill_grid_y }, .block = .{ .x = a.native_prefill_block_x }, .shared = a.native_prefill_shared, .pdl = t.pdl }, t.stream, &args);
+            return true;
         }
     }
     // switch "attn_pf" (on in the served build): a split's window keys into L2 before its PDL wait
@@ -159,7 +165,15 @@ pub fn sparseAttn(t: Tri, a: Attn) !void {
         cb("RING", a.ring), cb("HAS_COMP", has),   cb("PACKED", pack), ci("SPLITS", sp),    ci("NBLK", nblk),
         cb("FINAL", final), cb("HAS_BASE", based), t.pdlConst(),       cb("WPF", wpf),
     });
-    if (final) return;
+    return final;
+}
+
+/// Merge split partials (pm, pl, po) into out (with optional inverse RoPE + wo_a input rotation).
+pub fn sparseAttnMerge(t: Tri, a: Attn) !void {
+    const hb = 16;
+    const sp: usize = attn_splits;
+    const groups = a.h / hb;
+    const pp = a.parts;
     const merged = [_]aot.Arg{ p("PM", "*fp32", pp.pm), p("PL", "*fp32", pp.pl), p("PO", "*fp32", pp.po), p("SINK", "*fp32", a.sink), p("OUT", "*bf16", a.out) };
     if (a.rot) |r| {
         // switch "merge_reg" (on in the served build): the head's row kept in registers when HD is a power of two

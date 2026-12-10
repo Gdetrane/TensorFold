@@ -99,11 +99,14 @@ pub const NativeScore = struct {
     module: cuda.Module,
     function: cuda.Function,
     digest: u64,
+    flags: Flags,
 
-    pub fn load(d: *const cuda.Driver, image: []const u8) !NativeScore {
+    pub const Flags = struct { legacy: bool, r8: bool };
+
+    pub fn load(d: *const cuda.Driver, image: []const u8, flags: Flags) !NativeScore {
         var module = try cuda.Module.load(d, image);
         errdefer module.unload();
-        return .{ .module = module, .function = try module.function("dsv41_index_score"), .digest = std.hash.Wyhash.hash(0, image) };
+        return .{ .module = module, .function = try module.function(if (flags.r8) "dsv41_index_score_r8" else "dsv41_index_score"), .digest = std.hash.Wyhash.hash(0, image), .flags = flags };
     }
 
     const tag: u64 = (@as(u64, 1) << 63) | 1;
@@ -114,7 +117,11 @@ pub const NativeScore = struct {
         const optional = result catch return failed;
         const loaded = optional orelse return word;
         // Sparse MLA uses an even high-bit tag. Clear bit 2 to reserve both failure sentinels.
-        return (std.hash.Wyhash.hash(word, std.mem.asBytes(&loaded.digest)) | tag) & ~@as(u64, 4);
+        const legacy = (std.hash.Wyhash.hash(word, std.mem.asBytes(&loaded.digest)) | tag) & ~@as(u64, 4);
+        // R8 has bit 2 set and bit 3 clear. Both failure sentinels have bit 3 set.
+        if (!loaded.flags.r8) return legacy;
+        // Bit 1 explicitly agrees TF_DS_INDEX_SCORE_CUDA even when R8 takes precedence.
+        return ((legacy | 4) & ~@as(u64, 10)) | (@as(u64, @intFromBool(loaded.flags.legacy)) << 1);
     }
 
     pub fn checkAgreement(mine: u64, peer: u64) !void {
@@ -124,8 +131,11 @@ pub const NativeScore = struct {
 };
 
 /// Only the keyed prompt caller opts in. Round/rowwise, based and FP32 calls use indexScore.
-pub fn prefillKeys(t: Tri, native: ?cuda.Function, q: u64, k: IndexK, w: u64, vis: u64, n: usize, out: u64, tmax: ?u64, rows: usize, ih: usize, id: usize) !void {
-    const fits_grid = rows >= 64 and rows <= 65535 * 16 and n > 0 and n <= std.math.maxInt(i32);
+pub fn prefillKeys(t: Tri, native: ?*const NativeScore, q: u64, k: IndexK, w: u64, vis: u64, n: usize, out: u64, tmax: ?u64, rows: usize, ih: usize, id: usize) !void {
+    const r8 = if (native) |scorer| scorer.flags.r8 else false;
+    const block_rows: usize = if (r8) 8 else 16;
+    const block_keys: usize = if (r8) 128 else tile;
+    const fits_grid = rows >= 64 and rows <= 65535 * block_rows and n > 0 and n <= std.math.maxInt(i32);
     const aligned_keys = k == .fp4 and k.fp4.codes % 8 == 0 and k.fp4.scales % 4 == 0;
     if (native == null or !fits_grid or ih != 32 or id != 128 or !aligned_keys or q % 16 != 0 or w % 4 != 0)
         return indexScore(t, q, k, w, vis, n, out, null, true, tmax, false, rows, ih, id);
@@ -140,7 +150,7 @@ pub fn prefillKeys(t: Tri, native: ?cuda.Function, q: u64, k: IndexK, w: u64, vi
     args.add(tmax orelse @as(u64, 0));
     args.add(@as(c_int, @intCast(rows)));
     args.add(@as(c_int, @intCast(n)));
-    return cuda.launch.launch(native.?, .{ .grid = .{ .x = tri.cdiv(n, tile), .y = tri.cdiv(rows, 16) }, .block = .{ .x = 256 } }, t.stream, &args);
+    return cuda.launch.launch(native.?.function, .{ .grid = .{ .x = tri.cdiv(n, block_keys), .y = tri.cdiv(rows, block_rows) }, .block = .{ .x = 256 } }, t.stream, &args);
 }
 
 /// index_keys: index_score's int64 keys (decode windows), apply_candidates' mask folded in; pruned_k: topk_select_pruned's k.

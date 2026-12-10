@@ -18,6 +18,7 @@ const lanes = @import("lanes");
 const model = @import("model.zig");
 const round = @import("round.zig");
 const draft = @import("draft.zig");
+const hybrid = @import("hybrid_spark.zig");
 const sampling = @import("sampling.zig");
 const link = @import("link.zig");
 const cuda = @import("cuda");
@@ -557,6 +558,7 @@ pub fn parseCalWeight(text: []const u8) !f64 {
 /// A stream's place in the pool and the drafts it holds; TF_DS_KV_SHARD: its planner stream, part and generation
 /// (parts.zig's Live), and whether its first decode round ran (planDecode).
 const Lane = struct {
+    copy_policy: hybrid.Policy = .{},
     loop_params: LoopRunParams = .{},
     slot: usize,
     base: usize,
@@ -981,6 +983,7 @@ pub const Lanes = struct {
     no_copies: bool = false, // TF_DS_NO_COPIES=1: a drafted stream proposes no suffix-lookup copy windows
     suffix_fill: SuffixFill = .{},
     solo_copy: lanes.copy_index.Config = .{},
+    copy_prices: ?hybrid.Prices = null,
     drawn: [ring]u32 = undefined,
     next: u64 = 0,
     snaps: std.ArrayList(*Snap) = .empty, // kept prompt states, oldest first
@@ -1016,6 +1019,11 @@ pub const Lanes = struct {
         };
         // the round costs by rows: ROUND_MS[min(rows, len) - 1] (the served table, or TF_DS_ROUND_MS)
         const t = m.draft_costs.forDepth(@min(ln.loop_max_depth, default_depth), m.loop_verify_ms).verify;
+        if (m.hybrid_spark and ln.solo_copy.rows > 0) {
+            // The r39 presets extrapolate past row six. Keep explicit user tables verbatim.
+            const preset = t.ptr == draft.r23_round_ms[0..].ptr or t.ptr == draft.r28_t2_round_ms[0..].ptr;
+            ln.copy_prices = hybrid.verifyPrices(if (preset) t[0..6] else t);
+        }
         // DSpark emits all proposals in one pass. When calibrated, charge it once
         // for a drafted window; shared costs stay verify-only for the live timer.
         const pass_ms = if (m.drafting()) m.draft_costs.pass_ms orelse 0 else 0;
@@ -1093,7 +1101,13 @@ pub const Lanes = struct {
 
     fn copyRoom(ptr: *anyopaque, s: *lanes.Stream) usize {
         const start: usize = @intCast(s.cache_len);
-        return round.bucketFor(start + 1, of(ptr).m.request_cap) -| start;
+        const self = of(ptr);
+        const room = round.bucketFor(start + 1, self.m.request_cap) -| start;
+        const prices = if (self.copy_prices) |*v| v else return room;
+        const lane = self.streams.getPtr(s) orelse return room;
+        const limit = @min(room, @as(usize, @intCast(@max(0, s.draftRoom()))));
+        // The core calls Matcher.propose directly after this bound and propagates allocation errors.
+        return lane.copy_policy.room(self.gpa, &s.copy_index, self.solo_copy, s.prediction, s.context.items, limit, prices) catch room;
     }
 
     fn of(ptr: *anyopaque) *Lanes {
@@ -1820,6 +1834,7 @@ pub const Lanes = struct {
                     cal.observe(streamSampled(w.stream), l.confs[0..reached], l.held[0..reached], o.sampled);
                 }
             }
+            if (w.indexed_copy and self.copy_prices != null) l.copy_policy.observe(w.tokens, o.sampled);
             if (decode_logits_sha) {
                 // Reachable chain prefixes only. EOS and forced cuts can cause a
                 // position to be revisited; the qualifier keeps its last visit.
@@ -2048,15 +2063,15 @@ pub const Lanes = struct {
             return true;
         }
         const head = @min(out.len, l.nheld);
-        if (self.split_cal) |*cal| {
+        if (l.tree_ready and l.suffix_count == 0 and tree_spec.eligible(self.m.tree_config, self.streams.count(), 1, false, streamSampled(s)) and self.capture == null) {
+            for (out[0..head]) |*o| o.* = 1.0;
+        } else if (self.split_cal) |*cal| {
             const bucket = &cal.buckets[@intFromBool(streamSampled(s))];
             var p: f64 = 1;
             for (out[0..head], 0..) |*o, j| {
                 p *= bucket.chance(j, l.confs[j]);
                 o.* = p;
             }
-        } else if (l.tree_ready and l.suffix_count == 0 and tree_spec.eligible(self.m.tree_config, self.streams.count(), 1, false, streamSampled(s)) and self.capture == null) {
-            for (out[0..head]) |*o| o.* = 1.0;
         } else {
             survivals(l.confs[0..head], out[0..head]);
         }
@@ -3747,6 +3762,7 @@ test "a calibrated DSpark pass is charged once per drafted window" {
     m.world = 1;
     m.streams = 1;
     m.copy_config = .{};
+    m.hybrid_spark = false;
     m.eng.round_rows = 16;
     var dr: draft.Drafter = undefined;
     dr.n = 5;
@@ -3869,6 +3885,77 @@ test "a suffix proposal travels through the lane planner, keyed draws and prefix
     try std.testing.expect(s.proposer == null);
     backend.release(&s);
     try std.testing.expectEqual(lookup.proposer().ptr, s.proposer.?.ptr);
+}
+
+test "Hybrid Spark indexed predictions preserve greedy and keyed sampled targets through a rejected copy" {
+    const Fixture = struct {
+        target: lanes.fake.Fake,
+        backend: Lanes,
+        widths: std.ArrayList(usize) = .empty,
+
+        fn bound(ptr: *anyopaque, stream: *lanes.Stream) usize {
+            const target: *lanes.fake.Fake = @ptrCast(@alignCast(ptr));
+            const fx: *@This() = @fieldParentPtr("target", target);
+            return Lanes.copyRoom(&fx.backend, stream);
+        }
+
+        fn observe(ptr: *anyopaque, _: usize, w: be.Window, o: be.Verified) void {
+            const fx: *@This() = @ptrCast(@alignCast(ptr));
+            if (!w.indexed_copy) return;
+            fx.widths.appendAssumeCapacity(w.rows());
+            if (fx.backend.copy_prices != null) fx.backend.streams.getPtr(w.stream).?.copy_policy.observe(w.tokens, o.sampled);
+        }
+    };
+    const a = std.testing.allocator;
+    var prompt_ids: [80]u32 = undefined;
+    for (&prompt_ids, 0..) |*t, i| t.* = @intCast(i + 100);
+    const draws = 160;
+    for ([_]?lanes.Sampling{ null, .{ .seed = 19, .temperature = 0.8, .top_p = 0.91 } }) |sampler| {
+        var prediction: [prompt_ids.len + draws]u32 = undefined;
+        @memcpy(prediction[0..prompt_ids.len], &prompt_ids);
+        for (prompt_ids.len..prediction.len) |i| prediction[i] = lanes.fake.next(prediction[0..i], sampler, i);
+        const serial = prediction[prompt_ids.len..].*;
+        prediction[prompt_ids.len + 12] += 1000;
+        var stock: [draws]usize = undefined;
+        var stock_n: usize = 0;
+        for (0..3) |variant| { // stock matcher, explicit off, enabled
+            var m: Model = undefined;
+            m.request_cap = 8192;
+            var fx: Fixture = .{ .target = .{ .gpa = a }, .backend = .{ .gpa = a, .m = &m, .peer = null, .solo_copy = .{ .rows = 48, .match = 8 } } };
+            defer fx.target.deinit();
+            defer fx.backend.streams.deinit(a);
+            defer fx.widths.deinit(a);
+            try fx.widths.ensureTotalCapacity(a, draws);
+            if (variant == 2) fx.backend.copy_prices = hybrid.verifyPrices(&.{ 20, 20.25 });
+            fx.target.verify_hook = .{ .ptr = &fx, .call = Fixture.observe };
+            var backend = fx.target.backend();
+            var vt = backend.vtable.*;
+            if (variant != 0) vt.copy_room = Fixture.bound;
+            backend.vtable = &vt;
+            var cfg = try lanes.Config.init(a, .{ .mtp = true, .speculate = true, .drafts = 4, .hidden_rows = true, .batch_rows = 48, .draft_streams = true, .solo_copy = fx.backend.solo_copy }, 16, 15);
+            defer cfg.deinit(a);
+            cfg.pipelined = false;
+            var clock: lanes.fake.FixedClock = .{};
+            var engine = lanes.Engine.init(a, &cfg, backend, clock.clock());
+            defer engine.deinit();
+            var stream = try lanes.Stream.init(a, .{ .id = "copy", .prompt = &prompt_ids, .max_new = draws, .prediction = &prediction, .sampling = sampler });
+            defer stream.deinit(a);
+            try fx.backend.streams.put(a, &stream, .{ .slot = 0, .base = 0, .end = 8192 });
+            try engine.addStream(&stream);
+            while (engine.activeCount() > 0) try engine.step();
+            try std.testing.expectEqualSlices(u32, &serial, stream.emitted());
+            try std.testing.expect(fx.widths.items.len > 0);
+            switch (variant) {
+                0 => {
+                    stock_n = fx.widths.items.len;
+                    @memcpy(stock[0..stock_n], fx.widths.items);
+                    try std.testing.expectEqual(16, stock[0]);
+                },
+                1 => try std.testing.expectEqualSlices(usize, stock[0..stock_n], fx.widths.items),
+                else => try std.testing.expectEqual(48, fx.widths.items[0]),
+            }
+        }
+    }
 }
 
 test "wide TP2 copy frames rebuild identical rows after full, partial and zero accepts" {

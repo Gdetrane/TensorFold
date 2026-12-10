@@ -62,7 +62,9 @@
 //! The spill tier (wojo's GLM 0088/0110 port, spill_tier.zig; off unless the server's --spill-dir and --spill-gib):
 //! rank 0's switches come through the server (api.Spill: --spill-dir, --spill-gib, --spill-min-free-gib,
 //! --spill-min-tokens, --spill-quota, TF_SPILL_TURNS, TF_SPILL_FLUSH_MS), its staging cap from
-//! TF_DS_SPILL_STAGING_MIB (128). Each follower runs its own store on its own disk with its own switches
+//! TF_DS_SPILL_STAGING_MIB (128). TF_DS_SPILL_URING=1 opts this rank into batched block restores
+//! (default 0, pread). Either rank can enable it independently of the spill fingerprint and write gate.
+//! Each follower runs its own store on its own disk with its own switches
 //! (tf-dsv41-lanes --spill-dir/--spill-gib/..., or TF_DS_SPILL_DIR, TF_DS_SPILL_GIB, TF_DS_SPILL_MIN_FREE_GIB,
 //! TF_DS_SPILL_MIN_TOKENS, TF_DS_SPILL_QUOTA, TF_DS_SPILL_STAGING_MIB through ENGINE_ENV); the ranks' fingerprints
 //! (rank_identity.zig, which needs TF_DS_ENGINE_ID, TF_DS_RECIPE_PATCHES and TF_DS_RANK_CACHE_SHA or
@@ -461,6 +463,7 @@ pub fn spillSettings(dir: []const u8, gib: f64, min_free_gib: f64, quota: f64, m
     var s: spill_tier.Settings = .{ .dir = dir, .gib = gib, .min_free_gib = min_free_gib, .quota = quota, .min_tokens = min_tokens, .turns = turns, .flush_ms = flush_ms };
     if (getenv("TF_DS_SPILL_STAGING_MIB")) |v| s.staging_mib = std.fmt.parseInt(u32, std.mem.trim(u8, v, " "), 10) catch return error.BadSpillSetting;
     if (s.staging_mib < spill_tier.min_staging_mib) return error.BadSpillSetting;
+    s.uring_reads = try spill_tier.Settings.uringReads(getenv("TF_DS_SPILL_URING"));
     s.image_cache = spill_tier.Settings.imageCache(getenv("TF_DS_IMAGE_CACHE")); // (pictures' points: the fingerprint's reading)
     return s;
 }
@@ -703,6 +706,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.SpillNeedsTwoRanks => "the spill tier runs on the TP2 pair (TF_TP_WORLD=2)",
         error.SpillFingerprintMismatch => "the ranks' configurations differ (the log names the rank and field): start every rank from the same image, model, kit and TF_DS_* settings, with the spill tier on both (rank 1: TF_DS_SPILL_DIR/TF_DS_SPILL_GIB)",
         error.SpillNotStarted => "rank 0 runs the spill tier (--spill-dir/--spill-gib): start this rank with it too (TF_DS_SPILL_DIR and TF_DS_SPILL_GIB, or tf-dsv41-lanes --spill-dir/--spill-gib)",
+        error.BadSpillUring => "TF_DS_SPILL_URING accepts 0 (pread, default) or 1 (try io_uring)",
         error.BadSpillSetting => "TF_DS_SPILL_STAGING_MIB: the spill staging cap in MiB, at least 16 (default 128)",
         error.StagingTooSmall => "the spill staging cap (TF_DS_SPILL_STAGING_MIB) holds too few slots for this model's blocks and small state: raise it",
         error.BadKvShardSetting => "TF_DS_KV_SHARD_CARRY and TF_DS_KV_SHARD_TWINS: 1 (on, the default) or 0; TF_DS_KV_SHARD_CHECK: decode rounds between the ranks' planner checks (0: at start only); TF_DS_KV_SHARD_STATS_MS: 0 (the default, rank 0's own kv_shard row only) up to 3600000 ms between asks for the followers' rows (only while /health or /metrics read them)",

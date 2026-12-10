@@ -38,6 +38,9 @@ fn ensure(ok: bool, src: std.builtin.SourceLocation) !void {
 
 const Opts = struct {
     tag: []const u8,
+    block_size: usize = block_bytes,
+    readers: u32 = 3,
+    uring_reads: bool = false,
     write_slots: usize = 8,
     read_slots: usize = 8,
     small_slots: usize = 4,
@@ -71,6 +74,8 @@ const Hk = struct {
     flip: bool = false,
     free: ?u64 = null,
     h: *H = undefined,
+    block_checked: std.Io.Event = .unset,
+    resume_reader: std.Io.Event = .unset,
 
     fn crash(ctx: ?*anyopaque, step: fsio.Step, name: []const u8) bool {
         const k: *Hk = @ptrCast(@alignCast(ctx.?));
@@ -88,6 +93,13 @@ const Hk = struct {
             return true;
         };
         return false;
+    }
+
+    fn pauseBlock(ctx: ?*anyopaque, ev: fsio.Event, name: []const u8) void {
+        if (ev != .drop_pages or !std.mem.eql(u8, name, "block")) return;
+        const k: *Hk = @ptrCast(@alignCast(ctx.?));
+        k.block_checked.set(io);
+        k.resume_reader.waitUncancelable(io);
     }
 
     fn event(ctx: ?*anyopaque, ev: fsio.Event, name: []const u8) void {
@@ -154,17 +166,27 @@ const H = struct {
         const dfd = try fsio.freshDir(gpa, r);
         _ = c.close(dfd);
         const counts = [4]usize{ o.write_slots, o.read_slots, o.small_slots, o.restore_slots };
-        const per = [4]usize{ block_bytes, block_bytes, small_max, small_max };
+        const per = [4]usize{ o.block_size, o.block_size, small_max, small_max };
         for (0..4) |i| {
             h.bufs[i] = try gpa.alignedAlloc(u8, .fromByteUnits(slots.alignment), @max(counts[i] * per[i], 0));
             h.lists[i] = .{h.bufs[i]};
         }
         h.cfg = .{
-            .root = h.root, .rank = 0, .compat = @splat(0x5a),
-            .limits = .{ .max_tokens = max_tokens, .block_tokens = block_tokens, .block_bytes = block_bytes, .max_small_bytes = small_max },
-            .cap_bytes = o.cap, .floor_bytes = o.floor, .quota = o.quota, .turns = o.turns, .min_tokens = 16, .backlog_bytes = o.backlog,
+            .root = h.root,
+            .rank = 0,
+            .compat = @splat(0x5a),
+            .limits = .{ .max_tokens = max_tokens, .block_tokens = block_tokens, .block_bytes = o.block_size, .max_small_bytes = small_max },
+            .cap_bytes = o.cap,
+            .floor_bytes = o.floor,
+            .quota = o.quota,
+            .turns = o.turns,
+            .min_tokens = 16,
+            .backlog_bytes = o.backlog,
             .staging = .{ .write = &h.lists[0], .read = &h.lists[1], .small = &h.lists[2], .restore = &h.lists[3] },
-            .readers = 3, .max_reads = o.max_reads, .keep_builds = o.keep_builds,
+            .readers = o.readers,
+            .uring_reads = o.uring_reads,
+            .max_reads = o.max_reads,
+            .keep_builds = o.keep_builds,
             .hooks = .{ .ctx = &h.hk, .crash = Hk.crash, .event = Hk.event, .pwrite = Hk.pwrite, .free = Hk.freeBytes, .no_direct = o.no_direct },
         };
         try h.open();
@@ -197,11 +219,15 @@ const H = struct {
         h.gpa.destroy(h);
     }
 
+    fn rowBytes(h: *H) usize {
+        return @intCast(h.cfg.limits.block_bytes / block_tokens);
+    }
+
     /// Source `id`'s rows on the fake device (deterministic bytes, made on first use).
     fn src(h: *H, id: u64) []u8 {
         const gop = h.rows.getOrPut(h.gpa, id) catch @panic("oom");
         if (!gop.found_existing) {
-            const r = h.gpa.alloc(u8, max_tokens * bpt) catch @panic("oom");
+            const r = h.gpa.alloc(u8, max_tokens * h.rowBytes()) catch @panic("oom");
             var prng = std.Random.DefaultPrng.init(id *% 0x9e3779b97f4a7c15 +% 1);
             prng.random().bytes(r);
             gop.value_ptr.* = r;
@@ -233,16 +259,24 @@ const KO = struct {
 fn keepIds(h: *H, ids: []const u32, o: KO) store.KeepResult {
     const at = ids.len;
     const tail_tokens = at % block_tokens;
+    const row_bytes = h.rowBytes();
     const r = h.s.keep(.{
-        .keyed = ids, .raw = if (o.raw) |r| r[0..ids.len] else null, .media = o.media, .lineage = o.lineage, .shared = o.shared, .group = o.group, .sections = &secs,
-        .tail_bytes = tail_tokens * bpt, .source = .{ .id = o.source, .generation = o.gen },
+        .keyed = ids,
+        .raw = if (o.raw) |r| r[0..ids.len] else null,
+        .media = o.media,
+        .lineage = o.lineage,
+        .shared = o.shared,
+        .group = o.group,
+        .sections = &secs,
+        .tail_bytes = tail_tokens * row_bytes,
+        .source = .{ .id = o.source, .generation = o.gen },
     });
     if (r == .queued) {
         const q = r.queued;
         for (q.sections) |sec| {
             for (0..@intCast(sec.len)) |i| q.small[@intCast(sec.offset + i)] = smallByte(o.source, at, i);
         }
-        if (q.tail) |t| @memcpy(t, h.src(o.source)[(at - tail_tokens) * bpt .. at * bpt]);
+        if (q.tail) |t| @memcpy(t, h.src(o.source)[(at - tail_tokens) * row_bytes .. at * row_bytes]);
         if (o.capture) h.s.captured(q.job, true);
     }
     return r;
@@ -255,7 +289,7 @@ fn pump(h: *H) void {
         const n = h.s.stage(&reqs);
         if (n == 0) return;
         for (reqs[0..n]) |r| {
-            @memcpy(r.dst, h.src(r.source.id)[r.first * bpt ..][0..r.dst.len]);
+            @memcpy(r.dst, h.src(r.source.id)[r.first * h.rowBytes() ..][0..r.dst.len]);
             h.s.staged(r.ticket, true);
         }
     }
@@ -285,20 +319,28 @@ fn write(h: *H, ids: []const u32, o: KO) !Digest {
 
 /// A restore of `key` through the engine's side: rows (at * bpt bytes, gpa-owned) or null when it fails.
 fn restore(h: *H, key: Digest) !?[]u8 {
-    const id = h.s.beginRead(key) catch return null;
     const p = h.s.points.get(key) orelse return null;
-    const at = p.at;
-    const out = try h.gpa.alloc(u8, at * bpt);
-    errdefer h.gpa.free(out);
+    const out = try h.gpa.alloc(u8, p.at * h.rowBytes());
+    if (restoreInto(h, key, out)) return out;
+    h.gpa.free(out);
+    return null;
+}
+
+fn restoreInto(h: *H, key: Digest, out: []u8) bool {
+    const id = h.s.beginRead(key) catch return false;
+    var committed = false;
+    defer if (!committed) {
+        _ = h.s.endRead(id, .abort) catch {};
+    };
     var i: u32 = 0;
-    const total: u32 = @intCast(p.blocks.len);
+    const total: u32 = @intCast(h.s.points.get(key).?.blocks.len);
     while (i < total) {
         if (!h.s.readAwait(id, i, 5 * std.time.ns_per_s, .{})) break;
         var rb: [4]store.ReadyBlock = undefined;
         const got = h.s.readReady(id, null, &rb);
         if (got.status == .failed and got.n == 0) break;
         for (rb[0..got.n]) |b| {
-            @memcpy(out[b.first * bpt ..][0..b.data.len], b.data);
+            @memcpy(out[b.first * h.rowBytes() ..][0..b.data.len], b.data);
             h.s.readRelease(b.slot);
             i += 1;
         }
@@ -312,20 +354,11 @@ fn restore(h: *H, key: Digest) !?[]u8 {
         if (h.s.readFailure(id).err != null) break;
         std.Io.sleep(io, .fromMilliseconds(2), .awake) catch {};
     }
-    if (i < total or !small_ok) {
-        _ = h.s.endRead(id, .abort) catch {};
-        h.gpa.free(out);
-        return null;
-    }
-    var done = (h.s.endRead(id, .commit) catch {
-        h.gpa.free(out);
-        return null;
-    }) orelse {
-        h.gpa.free(out);
-        return null;
-    };
+    if (i < total or !small_ok) return false;
+    var done = (h.s.endRead(id, .commit) catch return false) orelse return false;
     done.lineage.deinit(h.gpa);
-    return out;
+    committed = true;
+    return true;
 }
 
 /// A restore that fails, its failure forgotten the way every rank forgets it: true when it failed.
@@ -1828,4 +1861,239 @@ test "spill store mutants: every authored fix switched back off is caught" {
     }
     try testing.expectEqual(@as(usize, 0), survived);
     try testing.expectEqual(@as(usize, 0), crashes);
+}
+
+fn readsDrained(h: *H) bool {
+    const ct = h.s.counts();
+    return ct.reads == 0 and ct.staging_bytes == 0;
+}
+
+fn checkRestored(h: *H, key: Digest, want: []const u8) !void {
+    const got = (try restore(h, key)) orelse return error.RestoreFailed;
+    defer h.gpa.free(got);
+    try testing.expectEqualSlices(u8, want, got);
+    try testing.expect(readsDrained(h));
+}
+
+test "spill_uring restore parity on the same persisted point and partial final block" {
+    const gpa = testing.allocator;
+    const h = try H.init(gpa, .{ .tag = "uring-parity", .read_slots = 32 });
+    defer h.deinit();
+    if (c.getenv("TF_SPILL_TEST_BENCH")) |value| if (std.mem.eql(u8, std.mem.span(value), "1")) {
+        for ([_]u32{ 1, 4 }) |readers| {
+            for ([_]usize{ 256 << 10, 1 << 20 }) |size| try benchRestore(readers, size);
+        }
+    };
+    const ids = try idsOf(gpa, 31 * block_tokens + 3, 431);
+    defer gpa.free(ids);
+    const key = try write(h, ids, .{ .lineage = lin(43), .source = 431 });
+    const want = h.src(431)[0 .. ids.len * bpt];
+    try checkRestored(h, key, want);
+    try testing.expectEqual(0, h.s.counts().uring_batches);
+
+    // Independently probe the same file and slot layout. A disconnected Store must fail this test on a
+    // ring-capable host, while a host that denies setup or reads still exercises sequential parity.
+    const uring = @import("../spill_uring.zig");
+    const ring_works = blk: {
+        const first = h.s.points.get(key).?.blocks[0];
+        var nb: [80]u8 = undefined;
+        const name = try std.fmt.bufPrintSentinel(&nb, "{s}.blk", .{format.hex(&first.name)}, 0);
+        var file = try fsio.openRead(h.dir(.blocks), name, true);
+        defer file.close();
+        var probe = uring.Reader.init(gpa, h.s.slots.mem[@backingInt(slots.Pool.read)], true);
+        defer probe.deinit();
+        var blocks = [_]uring.Block{.{ .file = file, .slot = 0, .len = @intCast(first.bytes) }};
+        probe.read(&blocks);
+        try testing.expect(blocks[0].err == null);
+        break :blk probe.completed != 0;
+    };
+    h.cfg.uring_reads = true;
+    try h.reopen();
+    try checkRestored(h, key, want);
+    const ct = h.s.counts();
+    try testing.expectEqual(ring_works, ct.uring_batches > 0);
+    if (ring_works) {
+        try testing.expect(ct.uring_batches >= 3 and ct.uring_batches < 32);
+        try testing.expectEqual(32, ct.uring_blocks);
+    }
+}
+
+test "spill_uring missing, truncated, wrong CRC and open I/O errors return every slot" {
+    const gpa = testing.allocator;
+    const Fault = enum { missing, truncated, crc, io };
+    for ([_]bool{ false, true }) |on| {
+        for (std.enums.values(Fault)) |fault| {
+            const h = try H.init(gpa, .{ .tag = "uring-errors", .uring_reads = on, .readers = 1, .read_slots = 16 });
+            defer h.deinit();
+            const ids = try idsOf(gpa, 16 * block_tokens, 432);
+            defer gpa.free(ids);
+            const key = try write(h, ids, .{ .lineage = lin(43), .source = 432 });
+            const bad = h.s.points.get(key).?.blocks[4].name;
+            const dir = h.dir(.blocks);
+            var nb: [80]u8 = undefined;
+            const name = try std.fmt.bufPrintSentinel(&nb, "{s}.blk", .{format.hex(&bad)}, 0);
+            switch (fault) {
+                .missing, .io => {
+                    try testing.expectEqual(@as(c_int, 0), c.unlinkat(dir, name, 0));
+                    // A symlink loop makes openat fail with ELOOP even when running as root.
+                    if (fault == .io) try testing.expectEqual(@as(c_int, 0), c.symlinkat(name, dir, name));
+                },
+                .crc, .truncated => {
+                    const fd = c.openat(dir, name, .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, @as(c.mode_t, 0));
+                    try testing.expect(fd >= 0);
+                    defer _ = c.close(fd);
+                    if (fault == .crc) {
+                        const byte = [_]u8{h.src(432)[4 * block_bytes] ^ 1};
+                        try testing.expectEqual(@as(isize, 1), c.pwrite(fd, &byte, 1, 0));
+                    } else try testing.expectEqual(@as(c_int, 0), c.ftruncate(fd, block_bytes - 1));
+                },
+            }
+            const id = try h.s.beginRead(key);
+            try testing.expect(!h.s.readAwait(id, 4, 5 * std.time.ns_per_s, .{}));
+            const failure = h.s.readFailure(id);
+            const expected: store.ReadError = switch (fault) {
+                .io => .io,
+                .missing => .missing,
+                .crc, .truncated => .damaged,
+            };
+            try testing.expectEqual(expected, failure.err.?);
+            try testing.expectEqualSlices(Digest, if (expected == .damaged) &.{bad} else &.{}, failure.bad);
+            try testing.expectEqualSlices(Digest, if (expected == .missing) &.{bad} else &.{}, failure.lost);
+            _ = try h.s.endRead(id, .abort);
+            try testing.expect(waitUntil(readsDrained, h, 3000));
+        }
+    }
+}
+
+test "spill_uring cancel after disk I/O before publishing the batch" {
+    const gpa = testing.allocator;
+    const h = try H.init(gpa, .{ .tag = "uring-cancel", .readers = 1, .read_slots = 16, .uring_reads = true, .no_direct = true });
+    defer h.deinit();
+    const ids = try idsOf(gpa, 32 * block_tokens, 433);
+    defer gpa.free(ids);
+    const key = try write(h, ids, .{ .lineage = lin(43), .source = 433 });
+    h.cfg.hooks.event = Hk.pauseBlock;
+    try h.reopen();
+    defer h.hk.resume_reader.set(io);
+    const id = try h.s.beginRead(key);
+    try h.hk.block_checked.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+    _ = try h.s.endRead(id, .cancel);
+    try testing.expectEqual(1, h.s.counts().reads);
+    h.hk.resume_reader.set(io);
+    try testing.expect(waitUntil(readsDrained, h, 3000));
+    // Reuse every slot and the same point after cancellation.
+    try checkRestored(h, key, h.src(433)[0 .. ids.len * bpt]);
+}
+
+test "spill_uring interleaves two restores sharing fewer slots than either point" {
+    const gpa = testing.allocator;
+    const h = try H.init(gpa, .{ .tag = "uring-interleave", .uring_reads = true, .read_slots = 6, .readers = 4 });
+    defer h.deinit();
+    const n = 20;
+    var jobs: [2]store.ReadId = undefined;
+    for (&jobs, 0..) |*job, j| {
+        const ids = try idsOf(gpa, n * block_tokens, 434 + j);
+        defer gpa.free(ids);
+        const key = try write(h, ids, .{ .lineage = lin(@intCast(43 + j)), .source = 434 + j });
+        job.* = try h.s.beginRead(key);
+    }
+    for (0..n) |i| for (jobs, 0..) |id, j| {
+        try testing.expect(h.s.readAwait(id, @intCast(i), 5 * std.time.ns_per_s, .{}));
+        var one: [1]store.ReadyBlock = undefined;
+        try testing.expectEqual(1, h.s.readReady(id, null, &one).n);
+        try testing.expectEqual(i, one[0].index);
+        try testing.expectEqualSlices(u8, h.src(434 + j)[i * block_bytes ..][0..block_bytes], one[0].data);
+        h.s.readRelease(one[0].slot);
+    };
+    for (jobs) |id| {
+        var done = (try h.s.endRead(id, .commit)).?;
+        done.lineage.deinit(gpa);
+    }
+    try testing.expect(readsDrained(h));
+}
+
+// Install a test-only seccomp rule on a short-lived thread. Only its Store workers inherit the denial.
+test "spill_uring denied setup, registration and submission fall back to stock pread" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const Denial = struct { call: linux.SYS, errno: linux.E };
+    const Denied = struct {
+        fn run(denial: Denial) !void {
+            const bpf = linux.BPF;
+            const Filter = extern struct { code: u16, jt: u8 = 0, jf: u8 = 0, k: u32 };
+            const Prog = extern struct { len: u16, filter: [*]const Filter };
+            const instructions = [_]Filter{
+                .{ .code = bpf.LD | bpf.W | bpf.ABS, .k = @offsetOf(linux.SECCOMP.data, "nr") },
+                .{ .code = bpf.JMP | bpf.JEQ | bpf.K, .k = @intCast(@backingInt(denial.call)), .jf = 1 },
+                .{ .code = bpf.RET | bpf.K, .k = linux.SECCOMP.RET.ERRNO | @as(u32, @intCast(@backingInt(denial.errno))) },
+                .{ .code = bpf.RET | bpf.K, .k = linux.SECCOMP.RET.ALLOW },
+            };
+            const prog: Prog = .{ .filter = &instructions, .len = instructions.len };
+            if (linux.prctl(@backingInt(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0) != 0 or
+                linux.seccomp(linux.SECCOMP.SET_MODE_FILTER, 0, &prog) != 0) return error.SkipZigTest;
+            const gpa = testing.allocator;
+            const h = try H.init(gpa, .{ .tag = "uring-denied", .uring_reads = true });
+            defer h.deinit();
+            const ids = try idsOf(gpa, 16 * block_tokens, 436);
+            defer gpa.free(ids);
+            const key = try write(h, ids, .{ .lineage = lin(43), .source = 436 });
+            try checkRestored(h, key, h.src(436)[0 .. ids.len * bpt]);
+            try testing.expectEqual(0, h.s.counts().uring_blocks);
+        }
+        fn worker(denial: Denial, result: *anyerror!void) void {
+            result.* = run(denial);
+        }
+    };
+    for ([_]Denial{
+        .{ .call = .io_uring_setup, .errno = .PERM },
+        .{ .call = .io_uring_register, .errno = .NOSYS },
+        .{ .call = .io_uring_enter, .errno = .OPNOTSUPP },
+    }) |denial| {
+        var result: anyerror!void = undefined;
+        const thread = try std.Thread.spawn(.{}, Denied.worker, .{ denial, &result });
+        thread.join();
+        try result;
+    }
+}
+
+// TF_SPILL_TEST_BENCH=1 with TF_SPILL_TEST_DIR on NVMe. Time beginRead through endRead,
+// including CRC and the copy into a resident destination. Compare bytes after stopping the clock.
+fn benchRestore(readers: u32, size: usize) !void {
+    const gpa = testing.allocator;
+    const h = try H.init(gpa, .{ .tag = "uring-bench", .readers = readers, .read_slots = 32, .block_size = size, .cap = 128 << 20 });
+    defer h.deinit();
+    const ids = try idsOf(gpa, 32 * block_tokens, 437);
+    defer gpa.free(ids);
+    const key = try write(h, ids, .{ .lineage = lin(43), .source = 437 });
+    const want = h.src(437)[0 .. 32 * size];
+    const out = try gpa.alloc(u8, want.len);
+    defer gpa.free(out);
+    @memset(out, 0);
+    var nb: [80]u8 = undefined;
+    const name = try std.fmt.bufPrintSentinel(&nb, "{s}.blk", .{format.hex(&h.s.points.get(key).?.blocks[0].name)}, 0);
+    var file = try fsio.openRead(h.dir(.blocks), name, true);
+    const direct = file.direct;
+    file.close();
+    for (0..5) |round| {
+        for (0..2) |arm| {
+            const on = (round + arm) % 2 == 1;
+            h.cfg.uring_reads = on;
+            try h.reopen();
+            try testing.expect(restoreInto(h, key, out)); // worker startup, slot and destination page faults
+            try testing.expectEqualSlices(u8, want, out);
+            const before = h.s.counts();
+            const t0 = std.Io.Clock.awake.now(io);
+            try testing.expect(restoreInto(h, key, out));
+            const elapsed = t0.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds();
+            try testing.expectEqualSlices(u8, want, out);
+            const after = h.s.counts();
+            const blocks = after.uring_blocks - before.uring_blocks;
+            const fixed = after.uring_fixed_blocks - before.uring_fixed_blocks;
+            const mode: []const u8 = if (blocks == 0) "sequential" else if (fixed == blocks) "fixed" else if (fixed == 0) "unregistered" else "mixed";
+            const ms = @as(f64, @floatFromInt(elapsed)) / 1e6;
+            std.debug.print("store_bench round={d} readers={d} KiB={d} direct={} enabled={} mode={s} batches={d} blocks={d} ms={d:.3} MB/s={d:.2}\n", .{
+                round, readers, size >> 10, direct, on, mode, after.uring_batches - before.uring_batches, blocks, ms, @as(f64, @floatFromInt(out.len)) / (ms * 1000),
+            });
+        }
+    }
 }

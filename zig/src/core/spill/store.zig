@@ -32,6 +32,7 @@ const format = @import("format.zig");
 const fsio = @import("fsio.zig");
 const slots_mod = @import("slots.zig");
 const direct_io = @import("../direct_io.zig");
+const spill_uring = direct_io.spill_uring;
 const mutants = @import("mutants.zig");
 const mut = mutants.on;
 const Allocator = std.mem.Allocator;
@@ -81,6 +82,7 @@ pub const Config = struct {
     /// The caller's staging buffers (block slots of `limits.block_bytes`, small slots of `limits.max_small_bytes`).
     staging: Staging,
     readers: u32 = 4,
+    uring_reads: bool = false,
     /// Restores at once (each holds a restore slot for its small state).
     max_reads: u32 = 4,
     direct: bool = true,
@@ -222,6 +224,10 @@ pub const Counters = struct {
     disk_lookups: u64 = 0,
     disk_hits: u64 = 0,
     read_deferred: u64 = 0,
+    /// Batches with a successful ring CQE, full block CQEs, and the subset using registered buffers.
+    uring_batches: u64 = 0,
+    uring_blocks: u64 = 0,
+    uring_fixed_blocks: u64 = 0,
     loaded: u64 = 0,
     loaded_tokens: u64 = 0,
     loaded_bytes: u64 = 0,
@@ -2507,64 +2513,68 @@ pub const Store = struct {
         r.held -= 1;
     }
 
+    fn popRead(s: *Store) RTask {
+        const t = s.rtasks.items[s.rtask_head];
+        s.rtask_head += 1;
+        if (s.rtask_head == s.rtasks.items.len) {
+            s.rtasks.clearRetainingCapacity();
+            s.rtask_head = 0;
+        }
+        return t;
+    }
+
+    fn skipRead(s: *Store, t: RTask) bool {
+        const r = t.job;
+        if (!r.ended and (r.err == null or t.index == null)) return false;
+        if (t.index) |i| {
+            s.giveRead(r, t.slot);
+            r.state[i] = .failed;
+        } else s.slots.give(t.slot);
+        r.disk -= 1;
+        s.maybeFreeRead(r);
+        s.assign();
+        s.done.broadcast(s.io);
+        return true;
+    }
+
     fn readerLoop(s: *Store) void {
+        // Slot descriptors are immutable until stopThreads joins every reader. Only this worker touches its ring.
+        var reader = spill_uring.Reader.init(s.gpa, s.slots.mem[@backingInt(slots_mod.Pool.read)], s.cfg.uring_reads);
+        defer reader.deinit();
+        if (s.cfg.uring_reads) std.log.info("spill_uring rank={d} mode={t}", .{ s.cfg.rank, reader.mode });
         s.lockS();
         defer s.unlockS();
         while (true) {
             while (s.rtask_head >= s.rtasks.items.len and !s.stopping) s.rwork.waitUncancelable(s.io, &s.mutex);
             if (s.stopping) break;
-            const t = s.rtasks.items[s.rtask_head];
-            s.rtask_head += 1;
-            if (s.rtask_head == s.rtasks.items.len) {
-                s.rtasks.clearRetainingCapacity();
-                s.rtask_head = 0;
-            }
+            const t = s.popRead();
+            if (s.skipRead(t)) continue;
             const r = t.job;
-            if (r.ended or (r.err != null and t.index != null)) {
-                if (t.index) |i| {
-                    s.giveRead(r, t.slot);
-                    r.state[i] = .failed;
-                } else if (r.ended) s.slots.give(t.slot); // the small slot: its reader gives it back once ended
-                r.disk -= 1;
-                s.maybeFreeRead(r);
-                s.assign();
-                continue;
-            }
+            const buf = s.slots.bytes(t.slot);
             if (t.index) |i| {
-                const b = r.point.blocks[i];
-                const buf = s.slots.bytes(t.slot);
-                s.unlockS();
-                const got = s.readBlock(b, buf);
-                s.lockS();
-                r.disk -= 1;
-                if (r.ended) {
-                    s.giveRead(r, t.slot);
-                    r.state[i] = .failed;
-                } else if (got) |_| {
-                    r.state[i] = .ready;
-                } else |e| {
-                    r.state[i] = .failed;
-                    s.giveRead(r, t.slot); // (never handed: its slot comes back now, or the job could never end)
-                    s.readFailed(r, b.name, e);
+                if (reader.mode != .sequential) {
+                    s.batchRead(&reader, t);
+                } else {
+                    const b = r.point.blocks[i];
+                    s.unlockS();
+                    const got = s.readBlock(b, buf);
+                    s.lockS();
+                    s.finishBlock(t, got);
                 }
             } else {
-                const buf = s.slots.bytes(t.slot);
-                const p = r.point;
                 s.unlockS();
-                const ok = s.readSmall(p, buf);
+                const ok = s.readSmall(r.point, buf);
                 s.lockS();
                 r.disk -= 1;
                 if (r.ended) {
                     s.slots.give(t.slot);
+                    s.maybeFreeRead(r);
+                    s.assign();
                 } else if (ok) r.small = .ready else {
                     r.small = .failed;
                     if (r.err == null) r.err = .small;
                     s.counters.crc_errors += 1;
                 }
-            }
-            if (r.ended) {
-                s.maybeFreeRead(r);
-                s.assign();
             }
             s.done.broadcast(s.io);
         }
@@ -2572,19 +2582,107 @@ pub const Store = struct {
 
     const BlockReadError = error{ Missing, Damaged, Io };
 
-    /// A reader: block `b` into `buf` (O_DIRECT where it works), its size and CRC-32 checked. Missing: its name is
-    /// gone (links to its bytes are not in question). Damaged: wrong size, short, or CRC mismatch.
-    fn readBlock(s: *Store, b: format.BlockRef, buf: slots_mod.Buffer) BlockReadError!void {
+    fn finishBlock(s: *Store, t: RTask, result: BlockReadError!void) void {
+        const r = t.job;
+        const i = t.index.?;
+        r.disk -= 1;
+        if (r.ended) {
+            s.giveRead(r, t.slot);
+            r.state[i] = .failed;
+            s.maybeFreeRead(r);
+            s.assign();
+        } else if (result) |_| {
+            r.state[i] = .ready;
+        } else |e| {
+            r.state[i] = .failed;
+            s.giveRead(r, t.slot);
+            s.readFailed(r, r.point.blocks[i].name, e);
+        }
+    }
+
+    /// Starts and returns locked. Stop at a small-state task so it keeps its place in the FIFO.
+    fn batchRead(s: *Store, reader: *spill_uring.Reader, first: RTask) void {
+        var tasks: [spill_uring.depth]RTask = undefined;
+        tasks[0] = first;
+        var n: usize = 1;
+        // Each reader also checks its blocks' CRCs. Share a window of ready slots across workers
+        // so one submission cannot serialize every checksum and leave the other readers idle.
+        const readers = @max(1, s.cfg.readers);
+        const per_reader = std.math.divCeil(usize, reader.buffers.len, readers) catch unreachable;
+        // Long checksum runs also delay the first ready block. With several workers, hand off
+        // roughly 2 MiB at a time (at least a pair of blocks) while the other workers keep reading.
+        const window = if (readers == 1) tasks.len else @min(per_reader, (2 << 20) / s.block_slot);
+        const limit = @min(tasks.len, @max(2, window));
+        while (n < limit and s.rtask_head < s.rtasks.items.len) {
+            if (s.rtasks.items[s.rtask_head].index == null) break;
+            const t = s.popRead();
+            if (s.skipRead(t)) continue;
+            tasks[n] = t;
+            n += 1;
+        }
+        s.unlockS();
+
+        var results: [spill_uring.depth]BlockReadError!void = undefined;
+        var blocks: [spill_uring.depth]spill_uring.Block = undefined;
+        var indices: [spill_uring.depth]usize = undefined;
+        var k: usize = 0;
+        const mode = reader.mode;
+        {
+            defer for (blocks[0..k]) |*b| b.file.close();
+            for (tasks[0..n], 0..) |t, i| {
+                const b = t.job.point.blocks[t.index.?];
+                const f = s.openBlock(b) catch |err| {
+                    results[i] = err;
+                    continue;
+                };
+                // assign takes a distinct read slot per task; disk and held keep it pinned through completion.
+                for (blocks[0..k]) |pending| std.debug.assert(pending.slot != t.slot.index);
+                indices[k] = i;
+                blocks[k] = .{ .file = f, .slot = t.slot.index, .len = @intCast(b.bytes) };
+                k += 1;
+            }
+            reader.read(blocks[0..k]);
+            for (blocks[0..k], indices[0..k]) |block, i| {
+                const t = tasks[i];
+                results[i] = if (block.err) |e| readError(e) else s.checkBlock(block.file, t.job.point.blocks[t.index.?], reader.buffers[block.slot]);
+            }
+        }
+
+        if (reader.mode != mode) std.log.info("spill_uring rank={d} mode={t} (read fallback)", .{ s.cfg.rank, reader.mode });
+        s.lockS();
+        if (reader.completed > 0) {
+            if (s.counters.uring_batches == 0) std.log.info("spill_uring rank={d} first completion mode={t} blocks={d}", .{ s.cfg.rank, mode, reader.completed });
+            s.counters.uring_blocks += reader.completed;
+            if (mode == .fixed) s.counters.uring_fixed_blocks += reader.completed;
+            s.counters.uring_batches += 1;
+        }
+        for (tasks[0..n], results[0..n]) |t, result| s.finishBlock(t, result);
+        if (s.slots.available(.read) > 0) s.assign();
+    }
+
+    fn openBlock(s: *Store, b: format.BlockRef) BlockReadError!direct_io.File {
         var nb: [80]u8 = undefined;
         var f = fsio.openRead(s.blocks_fd, blockName(&nb, &b.name), s.cfg.direct and !s.hooks.no_direct) catch |e| return if (e == error.Missing) error.Missing else error.Io;
-        defer f.close();
+        errdefer f.close();
         const st = fsio.statFd(f.fd) catch return error.Io;
         if (st.size != b.bytes) return error.Damaged;
-        const len: usize = @intCast(b.bytes);
-        const got = f.read(buf, 0, len) catch |e| return if (e == error.EndOfFile) error.Damaged else error.Io;
-        std.debug.assert(got.ptr == buf.ptr);
+        return f;
+    }
+
+    fn readError(e: anyerror) BlockReadError {
+        return if (e == error.EndOfFile) error.Damaged else error.Io;
+    }
+
+    fn checkBlock(s: *Store, f: direct_io.File, b: format.BlockRef, buf: slots_mod.Buffer) BlockReadError!void {
         if (!f.direct) fsio.dropPages(&s.hooks, f.fd, "block");
-        if (format.crc32(buf[0..len]) != b.crc) return error.Damaged;
+        if (format.crc32(buf[0..@intCast(b.bytes)]) != b.crc) return error.Damaged;
+    }
+
+    fn readBlock(s: *Store, b: format.BlockRef, buf: slots_mod.Buffer) BlockReadError!void {
+        var f = try s.openBlock(b);
+        defer f.close();
+        _ = f.read(buf, 0, @intCast(b.bytes)) catch |e| return readError(e);
+        try s.checkBlock(f, b, buf);
     }
 
     fn readSmall(s: *Store, p: *const Point, buf: slots_mod.Buffer) bool {
@@ -2602,16 +2700,23 @@ pub const Store = struct {
         return true;
     }
 
+    fn recordFailedName(s: *Store, r: *ReadJob, names: *std.ArrayList(Digest), name: Digest) void {
+        // readFailure lends these names until endRead. Once a job fails only its already-held slots can
+        // report more failures; allocate that bound once so later workers cannot invalidate a lent slice.
+        if (names.capacity == 0) names.ensureTotalCapacity(s.gpa, @min(r.total, s.slots.count(.read))) catch return;
+        names.appendAssumeCapacity(name);
+    }
+
     fn readFailed(s: *Store, r: *ReadJob, name: Digest, e0: BlockReadError) void {
         const e = if (mut(.lost_is_damage) and e0 == error.Missing) error.Damaged else e0;
         switch (e) {
             error.Missing => {
-                r.lost.append(s.gpa, name) catch {};
+                s.recordFailedName(r, &r.lost, name);
                 s.counters.missing_errors += 1;
                 if (r.err == null) r.err = .missing;
             },
             error.Damaged => {
-                r.bad.append(s.gpa, name) catch {};
+                s.recordFailedName(r, &r.bad, name);
                 s.counters.crc_errors += 1;
                 if (r.err == null) r.err = .damaged;
             },

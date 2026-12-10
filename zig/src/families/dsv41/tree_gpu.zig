@@ -197,10 +197,12 @@ pub const Kernels = struct {
     tiles_batch: cuda.Function,
     rank_batch: cuda.Function,
     build_step: cuda.Function,
+    mvt_init: ?cuda.Function,
+    mvt_step: ?cuda.Function,
     pairs: cuda.Function,
     commit: cuda.Function,
 
-    pub fn load(d: *const cuda.Driver, image: []const u8) !Kernels {
+    pub fn load(d: *const cuda.Driver, image: []const u8, mvt: bool) !Kernels {
         var m = try cuda.Module.load(d, image);
         errdefer m.unload();
         return .{
@@ -214,6 +216,8 @@ pub const Kernels = struct {
             .tiles_batch = try m.function("tf_tree_markov_tiles_batch"),
             .rank_batch = try m.function("tf_tree_markov_rank_batch"),
             .build_step = try m.function("tf_tree_build_step"),
+            .mvt_init = if (mvt) try m.function("tf_tree_mvt_init") else null,
+            .mvt_step = if (mvt) try m.function("tf_tree_mvt_step") else null,
             .pairs = try m.function("tf_tree_pairs"),
             .commit = try m.function("tf_tree_commit"),
         };

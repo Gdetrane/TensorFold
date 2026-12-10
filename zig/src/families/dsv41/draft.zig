@@ -160,6 +160,7 @@ const TreePassShape = struct {
     max_draft: u8,
     max_branch: u8,
     tau_bits: u32,
+    mvt_delta: u10,
 };
 
 /// One model owns these graphs and their fixed drafter, chunk, pool and host result buffer.
@@ -628,6 +629,7 @@ pub const Drafter = struct {
         slots: []const i64,
         steps: usize,
         budget: u8,
+        depth_limits: u16,
         out_trees: []@import("tree_spec.zig").Tree,
     ) !void {
         const gpu = @import("tree_gpu.zig");
@@ -637,7 +639,9 @@ pub const Drafter = struct {
         const R = N * n;
         if (N == 0 or N > st.max_streams or N > tspec.max_tree_streams or q0.len != N or slots.len != N or out_trees.len != N) return error.BadDraftPass;
         if (steps == 0 or steps > n or R > max_rows) return error.BadDraftPass;
-        if (budget == 0 or N * (@as(usize, budget) + 1) > st.r_cap) return error.BadTreeLayout;
+        if (cfg.mvt_delta != 0 and steps > tspec.max_depth) return error.BadDraftPass;
+        const max_budget = if (cfg.mvt_delta != 0) cfg.streamBudget(N) else st.r_cap / N -| 1;
+        if (budget == 0 or budget > max_budget) return error.BadTreeLayout;
         if (dr.mk.world != 2 or dr.mk.lg_w != 0 or (dr.mk.cols + 255) / 256 > 256) return error.BadTreeLayout;
         var hv: [6 * max_rows]i64 = @splat(0);
         var hb: [max_rows * pick_pad]i64 = @splat(-1);
@@ -661,7 +665,11 @@ pub const Drafter = struct {
         try prompt.upload(e, dr.bidx, &hb, R * bw * 8);
         const ts = steps + 1;
         var ho: [tspec.max_tree_streams * (max_block + 1)]i64 = @splat(0);
-        for (0..N) |i| ho[i * ts] = tokens[i];
+        for (0..N) |i| {
+            ho[i * ts] = tokens[i];
+            // Consumed by mvt_init before the first primary token overwrites this column.
+            if (cfg.mvt_delta != 0) ho[i * ts + 1] = (depth_limits >> @intCast(4 * i)) & 15;
+        }
         try prompt.upload(e, dr.out, &ho, N * ts * 8);
 
         const shape: PassShape = .{ .streams = N, .steps = steps };
@@ -671,6 +679,7 @@ pub const Drafter = struct {
             .max_draft = budget,
             .max_branch = cfg.max_branch,
             .tau_bits = @bitCast(cfg.tau),
+            .mvt_delta = cfg.mvt_delta,
         };
         var eager: [max_result_bytes]u8 align(16) = undefined;
         var eager_tree: [tspec.max_tree_streams * @sizeOf(gpu.PackedOut)]u8 align(16) = undefined;
@@ -767,13 +776,17 @@ pub const Drafter = struct {
 
         const n_tiles = (mk.cols + 255) / 256;
         const w_per_next: usize = @min(@as(usize, @import("tree_spec.zig").max_rows) / N, @as(usize, budget) + 1);
+        const mvt = tshape.mvt_delta != 0;
+        const pooled_width = @min(st.r_cap, N * (@as(usize, budget) + 1));
         const pad_tok: i32 = @intCast(markov_tokens.cached[0]);
-        try gpu.run(st.k.build_init, e.s, .{ .x = @intCast(N) }, .{ .x = 32 }, .{
+        try gpu.run(if (mvt) st.k.mvt_init.? else st.k.build_init, e.s, .{ .x = @intCast(N) }, .{ .x = 32 }, .{
             dr.out, st.build_work, gpu.int(ts), pad_tok, gpu.int(w_per_next),
         });
         for (0..steps) |level| {
             const w_per_cur: usize = if (level == 0) 1 else w_per_next;
-            const w_tot_cur: usize = N * w_per_cur;
+            const w_tot_cur: usize = if (mvt and level != 0) pooled_width else N * w_per_cur;
+            // A zero stride selects the MVT workspace's row-to-stream lookup.
+            const stride = if (mvt) 0 else gpu.int(w_per_cur);
             try mk.bias(e.t, st.build_work, 1, mk.slot, dr.msc.stage, mk.cols, w_tot_cur);
             try gpu.run(st.k.tiles_batch, e.s, .{ .x = @intCast(n_tiles), .y = @intCast(w_tot_cur) }, .{ .x = 256 }, .{
                 dr.local,
@@ -783,7 +796,7 @@ pub const Drafter = struct {
                 st.build_work,
                 gpu.int(level),
                 gpu.int(n),
-                gpu.int(w_per_cur),
+                stride,
                 gpu.int(mk.cols),
                 gpu.int(mk.seg0 * mk.n_cols),
                 st.partials,
@@ -792,12 +805,19 @@ pub const Drafter = struct {
             try gpu.run(st.k.rank_batch, e.s, .{ .x = 1, .y = @intCast(w_tot_cur) }, .{ .x = 256 }, .{
                 st.partials,
                 st.build_work,
-                gpu.int(w_per_cur),
+                stride,
                 gpu.int(n_tiles),
                 st.local,
             });
             try e.gatherF32(st.local, st.ranks, w_tot_cur * @sizeOf(gpu.Stats) / 4);
-            try gpu.run(st.k.build_step, e.s, .{ .x = @intCast(N) }, .{ .x = 32 }, .{
+            if (mvt) {
+                try gpu.run(st.k.mvt_step.?, e.s, .{ .x = 1 }, .{ .x = 32 }, .{
+                    st.ranks,                   st.build_work,                              dr.out,                   st.tree_outs,
+                    gpu.int(level),             gpu.int(ts),                                gpu.int(N),               gpu.int(w_tot_cur),
+                    cfg.tau,                    @as(i32, budget),                           @as(i32, cfg.max_branch), pad_tok,
+                    @as(i32, tshape.mvt_delta), @as(i32, @intFromBool(level + 1 == steps)),
+                });
+            } else try gpu.run(st.k.build_step, e.s, .{ .x = @intCast(N) }, .{ .x = 32 }, .{
                 st.ranks,
                 st.build_work,
                 dr.out,

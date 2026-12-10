@@ -15,6 +15,22 @@ pub const Config = struct {
     max_branch: u8 = 3,
     temp_only: bool = false,
     max_streams: u8 = 1,
+    // Zero retains the uniform v3 policy. Positive values are the marginal row cost in 10 us.
+    mvt_delta: u10 = 0,
+
+    pub fn withMvt(c: Config, flag: ?[]const u8, costs: ?[]const u8) !Config {
+        const mode = flag orelse return c;
+        if (std.mem.eql(u8, mode, "0")) return c;
+        if (!std.mem.eql(u8, mode, "1")) return error.BadTreeConfig;
+        const us = if (costs) |v| blk: {
+            for (v) |ch| if (!std.ascii.isDigit(ch)) return error.BadTreeConfig;
+            break :blk std.fmt.parseInt(u16, v, 10) catch return error.BadTreeConfig;
+        } else 3130;
+        if (us < 10 or us > 10230 or us % 10 != 0) return error.BadTreeConfig;
+        var cfg = c;
+        cfg.mvt_delta = @intCast(us / 10);
+        return cfg;
+    }
 
     pub fn parse(master: ?[]const u8, tau: ?[]const u8, budget: ?[]const u8, branch: ?[]const u8, temp_only: ?[]const u8, max_streams: ?[]const u8) !?Config {
         const flag = master orelse return null;
@@ -37,11 +53,10 @@ pub const Config = struct {
         return c;
     }
 
-    /// Per-stream draft budget for `streams` concurrent streams so `streams * (budget + 1) <= max_rows` (16).
-    /// Keeps every multi-stream tree verify batch inside `dense3.smallBand` and every DSpark Markov pass <= 16 rows.
+    /// V3 partitions rows evenly. MVT reserves all roots and lets a stream use the remaining rows.
     pub fn streamBudget(c: Config, streams: usize) u8 {
         const n = @max(@as(usize, 1), streams);
-        const cap = (max_rows / n) -| 1;
+        const cap = if (c.mvt_delta != 0) max_rows -| n else (max_rows / n) -| 1;
         if (cap == 0) return 0;
         return @intCast(@min(@as(usize, c.max_draft), cap));
     }
@@ -49,10 +64,11 @@ pub const Config = struct {
     /// The low two bits of startup word 9 belong to loop replay, including its error sentinel.
     /// Keep the full fp32 threshold, so adjacent representable settings disagree.
     /// Bits 48..51 encode `max_streams - 1` (0 when default `1`, preserving v2 word 9 verbatim).
+    /// Bits 52..61 carry the MVT cost in 10 us units (zero selects v3).
     /// `temp_only` is a rank-0 request-routing policy (rank 1 follows wire frames) and does not alter word 9.
     pub fn agreement(setting: anyerror!?Config) u64 {
         const c = (setting catch return @as(u64, 1) << 63) orelse return 0;
-        return @as(u64, c.max_streams - 1) << 48 | @as(u64, @as(u32, @bitCast(c.tau))) << 16 |
+        return @as(u64, c.mvt_delta) << 52 | @as(u64, c.max_streams - 1) << 48 | @as(u64, @as(u32, @bitCast(c.tau))) << 16 |
             @as(u64, c.max_draft) << 8 | @as(u64, c.max_branch) << 4 | 4;
     }
 
@@ -307,4 +323,81 @@ test "greedy and stochastic walks reproduce serial keyed targets including resid
     var tv: f64 = 0;
     for (counts, logits[3]) |n, v| tv += @abs(@as(f64, @floatFromInt(n)) / trials - @exp(@as(f64, v) / 0.7) / mass);
     try std.testing.expect(tv / 2 < 0.015);
+}
+
+test "MVT wire agreement preserves every v3 bit and rejects differing calibration" {
+    const base: Config = .{ .max_streams = 4 };
+    const legacy = (@as(u64, 3) << 48) | (@as(u64, @as(u32, @bitCast(base.tau))) << 16) | 0x834;
+    try std.testing.expectEqual(legacy, Config.agreement(try base.withMvt("0", "ignored")));
+    const mvt = try base.withMvt("1", null);
+    try std.testing.expectEqual(@as(u10, 313), mvt.mvt_delta);
+    const word = Config.agreement(mvt);
+    try std.testing.expectEqual(legacy | (@as(u64, 313) << 52), word);
+    try std.testing.expectError(error.TreeConfigMismatch, Config.check(legacy, word));
+    try std.testing.expectError(error.TreeConfigMismatch, Config.check(word, Config.agreement(try base.withMvt("1", "3120"))));
+    try std.testing.expectError(error.BadTreeConfig, base.withMvt("yes", null));
+    for ([_][]const u8{ "", "0", "11", "-1", "10240", "NaN" }) |bad| {
+        try std.testing.expectError(error.BadTreeConfig, base.withMvt("1", bad));
+    }
+}
+
+// Independent rational reference for merging already probability-ordered stream prefixes.
+fn mvtLengths(cfg: Config, scores: []const []const f32) [max_tree_streams]usize {
+    var lengths: [max_tree_streams]usize = @splat(1);
+    var expected: f64 = @floatFromInt(scores.len);
+    const delta: f64 = @floatFromInt(cfg.mvt_delta);
+    for (scores.len..max_rows) |rows| {
+        var p: f64 = 0;
+        var winner: usize = 0;
+        for (scores, 0..) |stream, s| {
+            const j = lengths[s] - 1;
+            if (j < stream.len and j < cfg.streamBudget(scores.len) and stream[j] > p) {
+                winner = s;
+                p = stream[j];
+            }
+        }
+        const cost = 3434 + @as(f64, @floatFromInt(rows - 1)) * delta;
+        if (p < cfg.tau or p * cost <= expected * delta) break;
+        lengths[winner] += 1;
+        expected += p;
+    }
+    return lengths;
+}
+
+test "MVT pooled budgets allow eight drafts or just a root at S=1..4" {
+    const cfg = try (Config{}).withMvt("1", null);
+    const scores = [_][]const f32{ &.{0.01}, &.{0.01}, &.{0.01}, &.{ 0.95, 0.90, 0.8, 0.7, 0.6, 0.5, 0.45, 0.44 } };
+    for (1..5) |n| {
+        const lens = mvtLengths(cfg, scores[4 - n ..]);
+        try std.testing.expectEqual(@as(usize, 9), lens[n - 1]);
+        for (lens[0 .. n - 1]) |len| try std.testing.expectEqual(@as(usize, 1), len);
+    }
+    // For an exact dyadic tie use delta=202: C(2)=3636=18*202. E=1.125 after a 1/8 gain,
+    // hence the next threshold is exactly 1/16.
+    const eqcfg: Config = .{ .mvt_delta = 202, .tau = 0.001 };
+    const eq = mvtLengths(eqcfg, &.{&.{ 0.125, 0.0625 }});
+    const up = mvtLengths(eqcfg, &.{&.{ 0.125, 0.06250001 }});
+    try std.testing.expectEqual(@as(usize, 2), eq[0]);
+    try std.testing.expectEqual(@as(usize, 3), up[0]);
+}
+
+test "heterogeneous packed masks and Engram suffixes are local to each stream" {
+    var row0: usize = 0;
+    for ([_]usize{ 1, 1, 6, 8 }, 0..) |len, stream| {
+        var t = try build(Example{}, .{ .max_draft = 15, .tau = 0.001 }, @intCast(stream), 100 + stream, 5, 128, 144);
+        t.len = len;
+        const prefix = [_]i32{ -100, @as(i32, @intCast(stream)) - 10 };
+        for (0..len) |r| {
+            const packed_mask = @as(u32, t.mask[r]) << @intCast(row0);
+            const allowed = ((@as(u32, 1) << @intCast(len)) - 1) << @intCast(row0);
+            try std.testing.expectEqual(@as(u32, 0), packed_mask & ~allowed);
+            var buf: [8]i32 = undefined;
+            const suffix = t.suffix(&prefix, r, &buf);
+            try std.testing.expectEqualSlices(i32, &prefix, suffix[0..2]);
+            try std.testing.expectEqual(@as(i32, @intCast(stream)), suffix[2]);
+            try std.testing.expectEqual(@as(i32, @intCast(t.tokens[r])), suffix[suffix.len - 1]);
+        }
+        row0 += len;
+    }
+    try std.testing.expectEqual(@as(usize, max_rows), row0);
 }

@@ -56,6 +56,17 @@ struct TreeBuildWork {
     TreeBuildState states[TREE_MAX_STREAMS];
 };
 
+// MVT reuses the v3 allocation and the bias kernel's token vector at byte zero.
+// Pool indices are permanent for a round. A primary-only lane has parent -2.
+struct MvtWork {
+    long long batch_tokens[16];
+    int owner[16], parent[16], count, depth_limit[4];
+    PoolNode pool[5 * 15];
+    int local_row[5 * 15];
+};
+static_assert(sizeof(MvtWork) <= sizeof(TreeBuildWork));
+static_assert(offsetof(MvtWork, batch_tokens) == 0);
+
 // Compact finished tree returned to host in a single D2H transfer (216 B per stream).
 struct TreePackedOut {
     int len;
@@ -559,6 +570,24 @@ extern "C" __global__ void tf_tree_build_init(
     }
 }
 
+extern "C" __global__ void tf_tree_mvt_init(
+    const long long* dr_out, MvtWork* work, int ts, int pad_tok, int /*unused*/) {
+    int lane = threadIdx.x;
+    if (blockIdx.x || lane >= 16) return;
+    int streams = gridDim.x;
+    work->owner[lane] = lane < streams ? lane : -1;
+    work->parent[lane] = -1;
+    work->batch_tokens[lane] = lane < streams ? dr_out[lane * ts] : pad_tok;
+    if (lane < streams) work->depth_limit[lane] = dr_out[lane * ts + 1];
+    if (!lane) work->count = 0;
+}
+
+__device__ __forceinline__ int batch_owner(const TreeBuildWork* work, int row, int stride) {
+    if (!stride) return reinterpret_cast<const MvtWork*>(work)->owner[row];
+    int stream = row / stride;
+    return row % stride < work->states[stream].batch_count ? stream : -1;
+}
+
 // Grid = (n_tiles, W_tot, 1), block = (256, 1, 1). W_tot = S * w_per <= 16.
 extern "C" __global__ void tf_tree_markov_tiles_batch(
     const float* __restrict__ dr_local, const __half* __restrict__ stage,
@@ -566,9 +595,8 @@ extern "C" __global__ void tf_tree_markov_tiles_batch(
     const TreeBuildWork* __restrict__ work, int level, int block_n, int w_per,
     int cols, int prefix, TreeStats* __restrict__ out, int n_tiles) {
     int gb = static_cast<int>(blockIdx.y);
-    int s = gb / w_per;
-    int b = gb % w_per;
-    if (b >= work->states[s].batch_count) return;
+    int s = batch_owner(work, gb, w_per);
+    if (s < 0) return;
     int prev = static_cast<int>(work->batch_tokens[gb]);
     int i = static_cast<int>(blockIdx.x) * 256 + threadIdx.x;
     int slot = slots[prev];
@@ -584,9 +612,8 @@ extern "C" __global__ void tf_tree_markov_rank_batch(
     const TreeStats* __restrict__ part, const TreeBuildWork* __restrict__ work,
     int w_per, int n_tiles, TreeStats* __restrict__ out) {
     int gb = static_cast<int>(blockIdx.y);
-    int s = gb / w_per;
-    int b = gb % w_per;
-    if (b >= work->states[s].batch_count) return;
+    int s = batch_owner(work, gb, w_per);
+    if (s < 0) return;
     block_reduce_stats<true>(part + static_cast<size_t>(gb) * n_tiles, n_tiles, 0, 0, out + gb);
 }
 
@@ -749,6 +776,122 @@ extern "C" __global__ void tf_tree_build_step(
         out->p_draft[r] = v.prob;
         out->ranks[r] = static_cast<unsigned char>(best_rank);
         out->len = r + 1;
+    }
+}
+
+// One warp pools the depth frontier. Keep at most K=16-S nodes at each depth,
+// subject to each stream's cap. A pruned node already has K higher-priority
+// competitors (or a full stream) at this depth. Its descendants cannot outrank
+// it. Defer the MVT decision until all depths are visible.
+extern "C" __global__ void tf_tree_mvt_step(
+    const TreeStats* ranks, MvtWork* work, long long* dr_out, TreePackedOut* outs,
+    int level, int ts, int streams, int width, float tau, int cap, int branch,
+    int pad_tok, int delta, int finalize) {
+    int lane = threadIdx.x;
+    int s = lane < width ? work->owner[lane] : -1;
+    int parent = s >= 0 && level < work->depth_limit[s] ? work->parent[lane] : -2;
+    float path = parent >= 0 ? work->pool[parent].score : 1.0f;
+    int count = work->count;
+    int children = branch;
+    __shared__ PoolNode candidates[16][4];
+    unsigned primary = 0;
+    if (s >= 0) {
+        const TreeStats& a = ranks[lane];
+        const TreeStats& b = ranks[width + lane];
+        float m = fmaxf(a.maximum, b.maximum);
+        float mass = a.mass * expf(a.maximum - m) + b.mass * expf(b.maximum - m);
+        float inv = mass > 0 ? 1.0f / mass : 0.0f;
+        int ia = 0, ib = 0;
+        for (int j = 0; j < children; ++j) {
+            bool second = b.val[ib] > a.val[ia] || (a.val[ia] == b.val[ib] && b.id[ib] < a.id[ia]);
+            unsigned token = second ? b.id[ib] : a.id[ia];
+            float logit = second ? b.val[ib++] : a.val[ia++];
+            float prob = inv > 0 ? fminf(1.0f, expf(logit - m) * inv) : 0.0f;
+            candidates[lane][j] = {path * prob, prob, token, pack_meta(parent, level + 1, j) | (s << 24)};
+            if (!j) primary = token;
+        }
+    }
+    __syncwarp();
+    if (lane < 16) {
+        work->owner[lane] = lane < streams ? lane : -1;
+        work->parent[lane] = -2;
+        work->batch_tokens[lane] = lane < streams ? primary : pad_tok;
+        if (lane < streams) dr_out[lane * ts + level + 1] = primary;
+    }
+    int next = streams, rank = 0, taken = 0;
+    for (int k = 0; k < 16 - streams; ++k) {
+        unsigned long long key = 0;
+        if (parent != -2 && rank < children && taken < cap) {
+            float score = candidates[lane][rank].score;
+            unsigned tie = (s << 16) | ((parent + 1) << 8) | (rank << 5) | lane;
+            if (score >= tau) key = rank_key(score, tie);
+        }
+        auto best = warp_best(key);
+        if (!best) break;
+        unsigned tie = ~static_cast<unsigned>(best);
+        int winner = tie & 31, owner = tie >> 16;
+        bool is_primary = winner < streams && ((tie >> 5) & 3) == 0;
+        int dst = is_primary ? winner : next++;
+        __syncwarp();
+        if (lane == winner) {
+            PoolNode node = candidates[lane][rank++];
+            work->pool[count] = node;
+            work->local_row[count] = -1;
+            work->owner[dst] = s;
+            work->parent[dst] = count;
+            work->batch_tokens[dst] = node.token;
+        }
+        taken += owner == s;
+        ++count;
+    }
+    if (!lane) work->count = count;
+    if (!finalize) return;
+    if (lane < streams) {
+        TreePackedOut& out = outs[lane];
+        out.len = 1;
+        out.pad = 0;
+        out.tokens[0] = dr_out[lane * ts];
+        out.p_draft[0] = 1;
+        out.mask[0] = 1;
+        out.parents[0] = -1;
+        out.depths[0] = out.ranks[0] = 0;
+    }
+
+    // The admitted binary32 scores are exactly representable in Q35. Even at
+    // the cheapest allowed row, E*dC/C >= 1/(3434+15) > 2^-12. Integer
+    // cross-products preserve strict equality without FP64 or division.
+    unsigned long long expected = static_cast<unsigned long long>(streams) << 35;
+    for (int rows = streams; rows < 16; ++rows) {
+        __syncwarp();
+        unsigned long long key = 0;
+        for (int i = lane; i < count; i += 32) {
+            PoolNode v = work->pool[i];
+            int owner = v.meta >> 24, pp = meta_parent(v.meta);
+            if (outs[owner].len > cap || work->local_row[i] >= 0 ||
+                (pp >= 0 && work->local_row[pp] < 0)) continue;
+            key = max(key, rank_key(v.score, i));
+        }
+        auto best = warp_best(key);
+        if (!best) break;
+        float p = rank_value(best);
+        if (p < 0x1p-12f) break;
+        auto gain = __float2ull_rn(p * 0x1p35f);
+        if (gain * (3434 + (rows - 1) * delta) <= expected * delta) break;
+        expected += gain;
+        if (!lane) {
+            int idx = ~static_cast<unsigned>(best);
+            PoolNode node = work->pool[idx];
+            TreePackedOut& out = outs[node.meta >> 24];
+            int r = out.len++, pp = meta_parent(node.meta);
+            int pt = pp < 0 ? 0 : work->local_row[pp];
+            work->local_row[idx] = r;
+            out.tokens[r] = node.token;
+            out.parents[r] = pt;
+            out.mask[r] = out.mask[pt] | (1u << r);
+            out.depths[r] = meta_depth(node.meta);
+            out.ranks[r] = meta_rank(node.meta);
+            out.p_draft[r] = node.prob;
+        }
     }
 }
 

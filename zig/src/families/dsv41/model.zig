@@ -600,7 +600,7 @@ pub const Model = struct {
         m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream }, .blas = undefined, .comm = &m.comm, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .router = if (m.router) |*r| r else null, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (m.two) |*t| t else null };
         m.eng.mhc_defer = std.mem.eql(u8, envOf("TF_DS_MHC_DEFER") orelse "0", "1");
         m.eng.mhc_dec = if (m.mhc_dec) |*k| k else null;
-        if (m.index_score) |k| m.eng.index_score = k.function;
+        if (m.index_score) |*k| m.eng.index_score = k;
         if (m.sparse_mla) |k| {
             m.eng.sparse_mla_pf = k.function;
             m.eng.sparse_mla_pf_grid_y = k.grid_y;
@@ -1197,9 +1197,14 @@ pub const Model = struct {
     }
 
     fn loadIndexScore(a: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, o: Options) !?IndexScore {
-        if (!try dense3.flag(envOf("TF_DS_INDEX_SCORE_CUDA"))) return null;
-        const image = try optionalImage(a, io, o.kit_dir, "TF_DS_INDEX_SCORE_FATBIN", "dsv41_index_score.fatbin");
-        return try IndexScore.load(d, image);
+        const native = try dense3.flag(envOf("TF_DS_INDEX_SCORE_CUDA"));
+        const r8 = try dense3.flag(envOf("TF_DS_INDEX_SCORE_R8"));
+        if (!native and !r8) return null;
+        const image = if (r8)
+            try optionalImage(a, io, o.kit_dir, "TF_DS_INDEX_SCORE_R8_FATBIN", "dsv41_index_score_r8.fatbin")
+        else
+            try optionalImage(a, io, o.kit_dir, "TF_DS_INDEX_SCORE_FATBIN", "dsv41_index_score.fatbin");
+        return try IndexScore.load(d, image, .{ .legacy = native, .r8 = r8 });
     }
 
     fn loadSparseMla(a: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, o: Options) !?SparseMla {

@@ -133,6 +133,14 @@ pub fn build(b: *std.Build) void {
     const tree_image = tree_compile.addOutputFileArg("dsv41_tree_attn.fatbin");
     tree_compile.addFileArg(b.path("zig/kernels/cuda/dsv41_tree_attn.cu"));
     b.step("dsv41-tree-fatbin", "Build the optional DSpark tree image").dependOn(&b.addInstallFile(tree_image, "fatbin/dsv41_tree_attn.fatbin").step);
+    const r8_nvcc = b.option([]const u8, "index-r8-nvcc", "CUDA compiler for the optional R8 index scorer") orelse "nvcc";
+    const r8_compile = b.addSystemCommand(&.{ r8_nvcc, "-O3", "-std=c++17", "-arch=sm_121", "--fatbin", "-Xptxas=-v", "-o" });
+    const r8_image = r8_compile.addOutputFileArg("dsv41_index_score_r8.fatbin");
+    r8_compile.addFileArg(b.path("zig/kernels/cuda/dsv41_index_score/score_r8.cu"));
+    r8_compile.addFileInput(b.path("zig/kernels/cuda/dsv41_index_score/score_frag.cuh"));
+    r8_compile.addFileInput(b.path("zig/kernels/cuda/qmm_frag.cuh"));
+    b.step("dsv41-index-r8-fatbin", "Build the optional 8-row packed index scorer").dependOn(&b.addInstallFile(r8_image, "fatbin/dsv41_index_score_r8.fatbin").step);
+
     const test_step = b.step("test", "Host-side unit tests (no GPU work)");
     switch (target.result.os.tag) {
         .macos => metalTargets(b, target, optimize, draft_ids, build_options, test_step),

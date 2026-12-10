@@ -7,7 +7,8 @@ const Buffer = cuda.DeviceBuffer;
 const expect = std.testing.expectEqual;
 
 pub fn main(init: std.process.Init) !void {
-    const path = std.c.getenv("TF_DS_INDEX_SCORE_FATBIN") orelse return error.MissingTestFatbin;
+    const r8 = std.mem.eql(u8, std.mem.span(std.c.getenv("TF_DS_INDEX_SCORE_R8") orelse "0"), "1");
+    const path = (if (r8) std.c.getenv("TF_DS_INDEX_SCORE_R8_FATBIN") else std.c.getenv("TF_DS_INDEX_SCORE_FATBIN")) orelse return error.MissingTestFatbin;
     const image = try std.Io.Dir.cwd().readFileAllocOptions(init.io, std.mem.span(path), init.gpa, .limited(1 << 26), .@"16", null);
     defer init.gpa.free(image);
     var d = try cuda.Driver.open();
@@ -16,7 +17,7 @@ pub fn main(init: std.process.Init) !void {
     defer ctx.deinit();
     var stream = try cuda.Stream.init(&d, true);
     defer stream.deinit();
-    var module = try idx.NativeScore.load(&d, image);
+    var module = try idx.NativeScore.load(&d, image, .{ .legacy = !r8, .r8 = r8 });
     defer module.module.unload();
 
     // Plain prompt rows and an existing sparse MLA tag both survive opt-out byte-for-byte.
@@ -26,6 +27,17 @@ pub fn main(init: std.process.Init) !void {
         try idx.NativeScore.checkAgreement(active, active);
         try std.testing.expectError(error.IndexScoreConfigMismatch, idx.NativeScore.checkAgreement(old, active));
         var different = module;
+        different.flags.r8 = !module.flags.r8;
+        try std.testing.expectError(error.IndexScoreConfigMismatch, idx.NativeScore.checkAgreement(active, try idx.NativeScore.promptAgreement(old, different)));
+        different.flags.r8 = module.flags.r8;
+        if (r8) {
+            different.flags.legacy = !module.flags.legacy;
+            try std.testing.expectError(error.IndexScoreConfigMismatch, idx.NativeScore.checkAgreement(active, try idx.NativeScore.promptAgreement(old, different)));
+            different.flags.legacy = module.flags.legacy;
+        } else {
+            const tagged = std.hash.Wyhash.hash(old, std.mem.asBytes(&module.digest)) | (@as(u64, 1) << 63) | 1;
+            try expect(tagged & ~@as(u64, 4), active);
+        }
         different.digest ^= 1;
         try std.testing.expectError(error.IndexScoreConfigMismatch, idx.NativeScore.checkAgreement(active, try idx.NativeScore.promptAgreement(old, different)));
         try std.testing.expectError(error.IndexScoreConfigMismatch, idx.NativeScore.checkAgreement(active, try idx.NativeScore.promptAgreement(old + 2, module)));
@@ -33,9 +45,9 @@ pub fn main(init: std.process.Init) !void {
         try std.testing.expectError(error.IndexScoreLoadFailed, idx.NativeScore.checkAgreement(active, failed));
         try std.testing.expectError(error.IndexScoreLoadFailed, idx.NativeScore.checkAgreement(failed, old));
     }
-    const rows = 67;
-    const n = 129;
-    const nt = 3;
+    const rows = 131;
+    const n = 1025;
+    const nt = (n + 63) / 64;
     var q = try Buffer.alloc(&d, rows * 32 * 128 * 2);
     defer q.free();
     try q.fill32(0x3f803f80, stream.handle);
@@ -49,7 +61,7 @@ pub fn main(init: std.process.Init) !void {
     defer scales.free();
     try scales.fill8(127, stream.handle);
     var visible: [rows]i64 = undefined;
-    for (&visible, 0..) |*x, r| x.* = @intCast(2 * r);
+    for (&visible, 0..) |*x, r| x.* = @intCast(10 * r);
     var vis = try Buffer.fromHost(&d, std.mem.asBytes(&visible));
     defer vis.free();
     var out = try Buffer.alloc(&d, rows * n * 8);
@@ -69,7 +81,7 @@ pub fn main(init: std.process.Init) !void {
     };
     for (fallbacks, 0..) |case, i| {
         const cache: idx.IndexK = if (case.bf16) .{ .bf16 = 0 } else .{ .fp4 = .{ .codes = codes.ptr + case.codes_offset, .scales = scales.ptr + case.scales_offset } };
-        try idx.prefillKeys(t, if (case.off) null else module.function, q.ptr + case.q_offset, cache, w.ptr + case.w_offset, vis.ptr, n, out.ptr, null, case.rows, case.ih, case.id);
+        try idx.prefillKeys(t, if (case.off) null else &module, q.ptr + case.q_offset, cache, w.ptr + case.w_offset, vis.ptr, n, out.ptr, null, case.rows, case.ih, case.id);
         try expect(i + 1, log.items.items.len);
         try std.testing.expectEqualStrings(if (case.rows <= 16) "_index_score" else "_index_score_rows", log.items.items[i].name);
     }
@@ -82,7 +94,13 @@ pub fn main(init: std.process.Init) !void {
     for ([_]bool{ false, true }) |with_max| {
         try out.fill8(0xa5, stream.handle);
         try tm.fill8(0xa5, stream.handle);
-        try idx.prefillKeys(t, module.function, q.ptr, k, w.ptr, vis.ptr, n, out.ptr, if (with_max) tm.ptr else null, rows, 32, 128);
+        // The two views of a real balanced plan (64 + 67) run consecutively on
+        // this GPU. Both start row indices at zero and keep the 64-key tmax stride.
+        const split = ds.prompt.indexSplitPlan(rows, n, rows, 512, 1 << 24, 65536, true, true).?;
+        for ([_][2]usize{ .{ 0, split.h0 }, .{ split.h0, rows } }) |range| {
+            const start = range[0];
+            try idx.prefillKeys(t, &module, q.ptr + start * 32 * 128 * 2, k, w.ptr + start * 32 * 2, vis.ptr + start * 8, n, out.ptr + start * n * 8, if (with_max) tm.ptr + start * nt * 8 else null, range[1] - start, 32, 128);
+        }
         try stream.synchronize();
         try expect(fallbacks.len + 2, log.items.items.len);
         var keys: [rows][n]i64 = undefined;

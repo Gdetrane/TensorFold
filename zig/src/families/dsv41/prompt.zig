@@ -318,7 +318,7 @@ pub const Engine = struct {
     sparse_mla_pf_grid_y: u32 = 2,
     sparse_mla_pf_block_x: u32 = 256,
     sparse_mla_pf_shared: u32 = 0,
-    index_score: ?cuda.Function = null,
+    index_score: ?*const tri_index.NativeScore = null,
     pf_lanes: ?*const exl3_prefill.Kernels = null, // same rot_in; only the unpack table differs
     lin: *const exl3_linear.Kernels,
     ex: *const exl3_experts.Kernels,

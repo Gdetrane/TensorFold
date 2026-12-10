@@ -269,8 +269,11 @@ pub const Spec = struct {
 /// Decode rounds for the other live streams between two prompt chunks (Stream.between).
 pub const Between = struct {
     ptr: *anyopaque,
-    /// Whether any other stream would take a round now (false: the pass keeps going, nothing joined or waited on).
+    /// Whether decode or parked service needs the boundary after a chunk.
     wanted: *const fn (ptr: *anyopaque) bool,
+    /// Before a chunk, whether an interleaved decode round could advance a peer.
+    /// Null for service-only hooks and hosts that use fixed chunks.
+    decode_wanted: ?*const fn (ptr: *anyopaque) bool = null,
     run: *const fn (ptr: *anyopaque) anyerror!void,
 };
 
@@ -296,7 +299,7 @@ pub const Stream = struct {
     chunks: []const u32,
     reuse: Reuse = .{},
     images: []const Image = &.{},
-    /// Prefill interleave (TF_PREFILL_INTERLEAVE_MS): the host's decode rounds for the OTHER live streams, which a
+    /// Prefill interleave (TF_DS_PREFILL_INTERLEAVE_MS): the host's decode rounds for the OTHER live streams, which a
     /// backend may call between two of this stream's prompt chunks; null: the pass runs whole, as before.
     between: ?Between = null,
     /// A cut-in's bound (Engine.cut_in; 0: none): its pass, which runs whole between another's pieces, computes at

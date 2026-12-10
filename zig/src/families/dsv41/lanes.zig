@@ -238,6 +238,16 @@ pub const Reader = struct {
         return p;
     }
 
+    fn fillChunkFields(r: *Reader, len: usize, slot_params: LoopRunParams) !struct { start: usize, n: usize, replay: usize } {
+        const start: usize = @intCast(try r.int(u64));
+        const n: usize = try r.int(u32);
+        const replay: usize = @intCast(try r.int(u64));
+        if (!std.meta.eql(slot_params, try r.loopParams())) return error.LoopParamsMismatch;
+        if (n == 0 or n > model.chunk_rows or start > len or n > len - start or
+            start % 2 != 0 or (n % 2 != 0 and n != len - start)) return error.BadChunk;
+        return .{ .start = start, .n = n, .replay = replay };
+    }
+
     /// The frame's bytes after those read.
     pub fn rest(r: *Reader) []const u8 {
         const b = r.b[r.at..];
@@ -616,6 +626,16 @@ fn noteStale(sn: *const Snap, why: []const u8) void {
     if (sn.at >= note_rows) std.log.info("dsv41: the kept state of {d} tokens at {d} goes stale: {s}", .{ sn.at, sn.base, why });
 }
 
+// Ratio-2 KV sources consume complete pairs at intermediate boundaries. The last
+// chunk can still have an odd tail because another prefill chunk never starts there.
+fn parseInterleaveChunk(value: ?[]const u8) !usize {
+    const raw = value orelse return 0;
+    for (raw) |c| if (!std.ascii.isDigit(c)) return error.BadInterleaveChunk;
+    const rows = std.fmt.parseUnsigned(usize, raw, 10) catch return error.BadInterleaveChunk;
+    if (rows > model.chunk_rows or rows % 2 != 0) return error.BadInterleaveChunk;
+    return rows;
+}
+
 /// A prompt pass between its pieces: the chunk it runs next and what its chunk loop reads.
 const Fill = struct {
     all_chunk_ends: bool = false,
@@ -631,9 +651,17 @@ const Fill = struct {
     restored: bool = false,
     part: ?u64 = null,
 
-    fn shouldKeep(f: *const Fill, marks: []const u32) bool {
-        return f.start < f.len and f.start <= f.replay and
-            (f.all_chunk_ends or f.start == f.last_end or markEnds(marks, f.start));
+    fn keepAt(f: *const Fill, marks: []const u32, at: usize) bool {
+        return at % model.chunk_rows == 0 and at < f.len and at <= f.replay and
+            (f.all_chunk_ends or at == f.last_end or markEnds(marks, at));
+    }
+
+    // A sub-chunk can leave the pass off the cache grid. At most one stock grid
+    // point lies inside the next slice. Land on it if the cache needs that cut.
+    fn rowsToCheckpoint(f: *const Fill, rows: usize) usize {
+        const to_grid = model.chunk_rows - f.start % model.chunk_rows;
+        if (to_grid < rows and f.s.reuse.hook != null and f.keepAt(f.s.reuse.marks, f.start + to_grid)) return to_grid;
+        return rows;
     }
 };
 
@@ -976,6 +1004,7 @@ pub const Lanes = struct {
     built: Built = .{},
     prof: ?Profile = null,
     fix_k: ?usize = null, // a measurement (tf-dsv41-lanes --fix-k): K drafts a stream, chances 1 to K and 0 past it
+    interleave_chunk: usize = 0, // rank 0 only, TF_DS_PREFILL_INTERLEAVE_CHUNK
     solo_overhead: bool = false, // TF_DS_SOLO_OVERHEAD=1: a lone drafted stream's head windows cost the fixed draft allowance
     split_cal: ?SplitCal = null,
     draft_cal: f64 = 0.0, // TF_DS_T25_DRAFT_CAL: the weight of a round in each stream's draft-survival calibration (0: off)
@@ -1011,6 +1040,10 @@ pub const Lanes = struct {
         if (ln.loop_max_depth > 1 and (ln.loop_think_only or ln.loop_min_think_tokens > 0)) {
             std.log.info("dsv41: adaptive loop depth enabled: think_only={} min_think_tokens={d}", .{ ln.loop_think_only, ln.loop_min_think_tokens });
         }
+        ln.interleave_chunk = parseInterleaveChunk(getenv("TF_DS_PREFILL_INTERLEAVE_CHUNK")) catch blk: {
+            std.log.warn("invalid TF_DS_PREFILL_INTERLEAVE_CHUNK (expected 0 or an even decimal integer from 2 through {d}); chunk capping disabled", .{model.chunk_rows});
+            break :blk 0;
+        };
         ln.capture = m.capture;
         ln.solo_copy = m.copy_config;
         ln.suffix_fill = SuffixFill.parse(getenv("TF_DS_FILL_LANES"), getenv("TF_DS_FILL_MATCH")) catch blk: {
@@ -1340,8 +1373,7 @@ pub const Lanes = struct {
 
     // -- the vtable ---------------------------------------------------------------------------------------------
 
-    /// The lowest free slot, the first extent that fits, the prompt in chunks of the served size (at multiples of it:
-    /// the chunks the gates checked; the host's chunk plan is not followed), the head's draw of the first token.
+    /// The lowest free slot, the first extent that fits, the prompt in chunks of at most the served size, the head's draw of the first token.
     fn prefillFn(ptr: *anyopaque, s: *lanes.Stream) anyerror!void {
         if (!try of(ptr).prefillPart(s, std.math.maxInt(usize))) return error.FillUnfinished;
     }
@@ -1379,38 +1411,7 @@ pub const Lanes = struct {
             m.joinAhead();
             m.fill_seq = &.{};
         }
-        var ran: usize = 0;
-        while (f.start < f.len and ran < chunks) : (ran += 1) {
-            const start = f.start;
-            const len = f.len;
-            if (start > 0 and s.isCancelled()) return error.Cancelled;
-            const n = @min(model.chunk_rows, len - start);
-            if (try self.begin(.fill_chunk)) {
-                try self.wire.int(self.gpa, u64, start);
-                try self.wire.int(self.gpa, u32, @intCast(n));
-                try self.wire.int(self.gpa, u64, f.replay);
-                try self.wire.loopParams(self.gpa, f.loop_params);
-                try self.flush();
-            }
-            if (self.spill) |t| t.bump(f.base + start, f.base + start + n);
-            f.head = blk: {
-                // TF_DS_KV_SHARD: the stream's twins pinned while its chunk runs (parts.zig setPartial), not between
-                if (f.part) |id| self.kv.?.planner.setPartial(id, true);
-                defer if (f.part) |id| self.kv.?.planner.setPartial(id, false);
-                break :blk try fillChunk(m, seq, start, n, f.replay, f.loop_params);
-            };
-            f.start += n;
-            if (s.reuse.hook) |k| if (f.shouldKeep(s.reuse.marks)) k.at(k.ptr, s, @intCast(f.start));
-            // the host's work between this pass's chunks (Stream.between: the prefill interleave's rounds, parked work's
-            // service): the read-ahead joined and the prompt's ids gone first, as at a piece's end and on rank 1, which
-            // reads ahead again at the next chunk
-            if (f.start < len and s.images.len == 0) if (s.between) |b| if (b.wanted(b.ptr)) {
-                m.joinAhead();
-                m.fill_seq = &.{};
-                try b.run(b.ptr);
-                m.fill_seq = seq;
-            };
-        }
+        try self.fillChunks(s, chunks, fillChunk);
         if (f.start < f.len) return false;
         const done = f.*;
         self.fill = null;
@@ -1427,6 +1428,66 @@ pub const Lanes = struct {
         const token = try draw(logits, done.len, s.sampling);
         self.streams.getPtr(s).?.first = self.take(token);
         return true;
+    }
+
+    fn fillChunks(self: *Lanes, s: *lanes.Stream, chunks: usize, comptime forward: anytype) !void {
+        if (self.interleave_chunk != 0 and s.images.len == 0 and s.between != null and s.between.?.decode_wanted != null) {
+            try self.runFillChunks(s, chunks, true, forward);
+        } else {
+            try self.runFillChunks(s, chunks, false, forward);
+        }
+    }
+
+    fn runFillChunks(self: *Lanes, s: *lanes.Stream, chunks: usize, comptime adaptive: bool, comptime forward: anytype) !void {
+        const m = self.m;
+        const f = &self.fill.?;
+        const seq = self.seqs[f.slot].items;
+        var contended_chunks: usize = 0;
+        var capped: usize = 0;
+        var full_idle: usize = 0;
+        var ran: usize = 0;
+        while (f.start < f.len and ran < chunks) : (ran += 1) {
+            const start = f.start;
+            const len = f.len;
+            if (start > 0 and s.isCancelled()) return error.Cancelled;
+            const stock = @min(model.chunk_rows, len - start);
+            const n = if (adaptive) blk: {
+                const b = s.between.?;
+                const contended = b.decode_wanted.?(b.ptr);
+                const limit = if (contended) @min(self.interleave_chunk, stock) else stock;
+                const rows = f.rowsToCheckpoint(limit);
+                contended_chunks += @intFromBool(contended);
+                capped += @intFromBool(limit < stock and rows == limit);
+                full_idle += @intFromBool(!contended and rows == model.chunk_rows);
+                break :blk rows;
+            } else stock;
+            if (try self.begin(.fill_chunk)) {
+                try self.wire.int(self.gpa, u64, start);
+                try self.wire.int(self.gpa, u32, @intCast(n));
+                try self.wire.int(self.gpa, u64, f.replay);
+                try self.wire.loopParams(self.gpa, f.loop_params);
+                try self.flush();
+            }
+            if (self.spill) |t| t.bump(f.base + start, f.base + start + n);
+            f.head = blk: {
+                // TF_DS_KV_SHARD: the stream's twins pinned while its chunk runs (parts.zig setPartial), not between
+                if (f.part) |id| self.kv.?.planner.setPartial(id, true);
+                defer if (f.part) |id| self.kv.?.planner.setPartial(id, false);
+                break :blk try forward(m, seq, start, n, f.replay, f.loop_params);
+            };
+            f.start += n;
+            if (s.reuse.hook) |k| if (f.keepAt(s.reuse.marks, f.start)) k.at(k.ptr, s, @intCast(f.start));
+            // the host's work between this pass's chunks (Stream.between: the prefill interleave's rounds, parked work's
+            // service): the read-ahead joined and the prompt's ids gone first, as at a piece's end and on rank 1, which
+            // reads ahead again at the next chunk
+            if (f.start < len and s.images.len == 0) if (s.between) |b| if (b.wanted(b.ptr)) {
+                m.joinAhead();
+                m.fill_seq = &.{};
+                try b.run(b.ptr);
+                m.fill_seq = seq;
+            };
+        }
+        if (adaptive) std.log.info("dsv41: prefill_interleave_chunk={d} chunks={d} contended={d} capped={d} uncontended_full={d}", .{ self.interleave_chunk, ran, contended_chunks, capped, full_idle });
     }
 
     /// A paused pass resumes: both ranks' model views back on its slot and extent, whose rows, rings and ids it kept.
@@ -2863,16 +2924,11 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
                 m.fill_seq = seqs[slot].items;
             },
             .fill_chunk => {
-                const start: usize = @intCast(try r.int(u64));
-                const n: usize = try r.int(u32);
-                const replay: usize = @intCast(try r.int(u64));
-                const params = try r.loopParams();
-                if (!std.meta.eql(slot_params[slot], params)) return error.LoopParamsMismatch;
-                if (start + n > seqs[slot].items.len) return error.BadChunk;
+                const chunk = try r.fillChunkFields(seqs[slot].items.len, slot_params[slot]);
                 if (m.fill_seq.len == 0) m.fill_seq = seqs[slot].items; // a piece after a round: the read-ahead again
-                if (spill) |sd| sd.bump(fill_base + start, fill_base + start + n);
+                if (spill) |sd| sd.bump(fill_base + chunk.start, fill_base + chunk.start + chunk.n);
                 // an error that parts the ranks (an Engram read this rank could not make) ends the follower; rank 0 ends the pair
-                if (fillChunk(m, seqs[slot].items, start, n, replay, params)) |_| {} else |err| try roundRefused(err);
+                if (fillChunk(m, seqs[slot].items, chunk.start, chunk.n, chunk.replay, slot_params[slot])) |_| {} else |err| try roundRefused(err);
             },
             .verify, .copy_verify => {
                 const nw = try r.int(u32);
@@ -3081,6 +3137,198 @@ test "extents take the first chunk-aligned gap" {
     try std.testing.expectEqual(@as(?usize, 8192), place(&used, 4096, 1 << 20));
     try std.testing.expectEqual(@as(?usize, 0), place(&.{}, 2048, 2048));
     try std.testing.expectEqual(@as(?usize, null), place(&used, 4096, 10240));
+}
+
+test "prefill interleave chunk accepts only supported decimal row counts" {
+    try std.testing.expectEqual(0, try parseInterleaveChunk(null));
+    try std.testing.expectEqual(0, try parseInterleaveChunk("0"));
+    for ([_][]const u8{ "2", "256", "384", "512", "768", "2048" }) |v|
+        try std.testing.expectEqual(try std.fmt.parseUnsigned(usize, v, 10), try parseInterleaveChunk(v));
+    for ([_][]const u8{ "", "1", "3", "511", "2049", "2050", "-2", "+2", "0x20", "2_0", " 2", "2 ", "1.5", "18446744073709551616" }) |v|
+        try std.testing.expectError(error.BadInterleaveChunk, parseInterleaveChunk(v));
+}
+
+test "prefill interleave chunk follower rejects invalid lengths and incomplete intermediate pairs" {
+    const gpa = std.testing.allocator;
+    var w: Wire = .{};
+    defer w.deinit(gpa);
+    const len = 4097;
+    for ([_][2]usize{ .{ 0, 0 }, .{ 0, 2049 }, .{ 0, 511 }, .{ 1, 512 }, .{ 4096, 2 }, .{ std.math.maxInt(usize), 2 } }) |range| {
+        w.buf.clearRetainingCapacity();
+        try w.int(gpa, u64, range[0]);
+        try w.int(gpa, u32, @intCast(range[1]));
+        try w.int(gpa, u64, 0);
+        var r: Reader = .{ .b = w.buf.items };
+        try std.testing.expectError(error.BadChunk, r.fillChunkFields(len, .{}));
+    }
+}
+
+// Exercise the production chunk loop, snapshot and service callbacks, leader send and
+// follower parser. Only the GPU forward is replaced with a position-dependent KV ring.
+const ChunkProbe = struct {
+    const Case = struct {
+        cap: usize,
+        sizes: []const usize,
+        yields: []const usize = &.{},
+        resume_at: usize = 0,
+        arrives_at: usize = 0,
+        finishes_at: usize = std.math.maxInt(usize),
+        marks: []const u32 = &.{},
+        keeps: []const u32 = &.{},
+        all_chunk_ends: bool = false,
+        service_only: bool = false,
+        image: bool = false,
+    };
+
+    const Kv = struct {
+        ring: [128]u32 = @splat(0),
+        at: usize = 0,
+
+        fn append(k: *Kv, ids: []const i32) void {
+            for (ids) |id| {
+                const prev = k.ring[(k.at + k.ring.len - 1) % k.ring.len];
+                k.ring[k.at % k.ring.len] = prev *% 31 +% @as(u32, @intCast(id));
+                k.at += 1;
+            }
+        }
+
+        fn first(k: *const Kv) !u32 {
+            var logits: [128]f32 = undefined;
+            for (k.ring, &logits) |row, *score| score.* = @floatFromInt(row);
+            return draw(&logits, k.at, null);
+        }
+    };
+
+    m: Model = undefined,
+    follower: link.Link,
+    case: Case,
+    local: Kv = .{},
+    remote: Kv = .{},
+    steps: usize = 0,
+    rounds: usize = 0,
+    saved: usize = 0,
+    polls: usize = 0,
+    finished: bool = false,
+
+    fn wanted(ptr: *anyopaque) bool {
+        const p: *ChunkProbe = @ptrCast(@alignCast(ptr));
+        return p.local.at >= p.case.arrives_at and !p.finished;
+    }
+
+    fn decodeWanted(ptr: *anyopaque) bool {
+        const p: *ChunkProbe = @ptrCast(@alignCast(ptr));
+        p.polls += 1;
+        return wanted(ptr);
+    }
+
+    fn between(ptr: *anyopaque) !void {
+        const p: *ChunkProbe = @ptrCast(@alignCast(ptr));
+        try std.testing.expectEqual(0, p.m.fill_seq.len); // Engram is fenced before decode
+        try std.testing.expect(p.rounds < p.case.yields.len);
+        try std.testing.expectEqual(p.case.yields[p.rounds], p.local.at);
+        p.rounds += 1;
+        p.finished = p.local.at >= p.case.finishes_at;
+    }
+
+    fn kept(ptr: *anyopaque, _: *lanes.Stream, at: u32) void {
+        const p: *ChunkProbe = @ptrCast(@alignCast(ptr));
+        std.debug.assert(p.saved < p.case.keeps.len and p.case.keeps[p.saved] == at);
+        p.saved += 1;
+    }
+
+    fn forward(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize, params: LoopRunParams) !bool {
+        const p: *ChunkProbe = @fieldParentPtr("m", m);
+        var buf: [128]u8 = undefined;
+        var r: Reader = .{ .b = try p.follower.recvWithin(&buf, std.time.ns_per_s) };
+        try std.testing.expectEqual(@backingInt(Kind.fill_chunk), try r.int(u8));
+        try std.testing.expectEqual(p.steps, try r.int(u64));
+        const chunk = try r.fillChunkFields(seq.len, params);
+        try std.testing.expectEqual(start, chunk.start);
+        try std.testing.expectEqual(n, chunk.n);
+        try std.testing.expectEqual(replay, chunk.replay);
+        try std.testing.expect(p.steps < p.case.sizes.len);
+        try std.testing.expectEqual(p.case.sizes[p.steps], n);
+        try std.testing.expectEqual(p.local.at, start);
+        try std.testing.expectEqual(p.remote.at, chunk.start);
+        p.local.append(seq[start..][0..n]);
+        p.remote.append(seq[chunk.start..][0..chunk.n]);
+        p.steps += 1;
+        return p.local.at > replay;
+    }
+
+    fn run(case: Case) !void {
+        const gpa = std.testing.allocator;
+        var pair: [2]std.c.fd_t = undefined;
+        if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &pair) != 0) return error.SocketPair;
+        var leader: link.Link = .{ .fd = pair[0] };
+        defer leader.close();
+        var p: ChunkProbe = .{ .follower = .{ .fd = pair[1] }, .case = case };
+        defer p.follower.close();
+        p.m.world = 2;
+        p.m.fan = .{ .links = .{ leader, null, null } };
+        p.m.ahead = null;
+        p.m.lead = .{};
+        var ln: Lanes = .{ .gpa = gpa, .m = &p.m, .peer = leader, .interleave_chunk = case.cap };
+        defer ln.wire.deinit(gpa);
+        var len = case.resume_at;
+        for (case.sizes) |rows| len += rows;
+        const seq = &ln.seqs[0];
+        try seq.resize(gpa, len);
+        defer seq.deinit(gpa);
+        for (seq.items, 0..) |*id, i| id.* = @intCast(i % 7537 + i / 11);
+        p.m.fill_seq = seq.items;
+        var s = try lanes.Stream.init(gpa, .{ .id = "probe", .prompt = @ptrCast(seq.items), .max_new = 1 });
+        defer s.deinit(gpa);
+        if (case.image) s.images = &.{.{ .at = 0, .tokens = 1, .bytes = "" }};
+        s.between = .{ .ptr = &p, .wanted = wanted, .decode_wanted = if (case.service_only) null else decodeWanted, .run = between };
+        if (case.keeps.len > 0) s.reuse = .{ .marks = case.marks, .hook = .{ .ptr = &p, .at = kept } };
+        const replay = len -| 128;
+        ln.fill = .{ .s = &s, .slot = 0, .start = case.resume_at, .len = len, .replay = replay, .last_end = replay / model.chunk_rows * model.chunk_rows, .all_chunk_ends = case.all_chunk_ends };
+        p.local.append(seq.items[0..case.resume_at]);
+        p.remote = p.local;
+        try ln.fillChunks(&s, std.math.maxInt(usize), forward);
+        try std.testing.expect(ln.fill.?.head);
+        try std.testing.expectEqual(len, ln.fill.?.start);
+        try std.testing.expectEqual(case.yields.len, p.rounds);
+        try std.testing.expectEqual(case.sizes.len, p.steps);
+        try std.testing.expectEqual(case.keeps.len, p.saved);
+        try std.testing.expectEqual(if (case.cap == 0 or case.service_only or case.image) @as(usize, 0) else p.steps, p.polls);
+        var reference: Kv = .{};
+        reference.append(seq.items);
+        try std.testing.expectEqualDeep(reference, p.local);
+        try std.testing.expectEqualDeep(reference, p.remote);
+        try std.testing.expectEqual(try reference.first(), try p.local.first());
+    }
+};
+
+test "prefill interleave chunk keeps stock widths when off, uncontended or servicing spill alone" {
+    try ChunkProbe.run(.{ .cap = 0, .sizes = &.{ 2048, 2048, 3 }, .yields = &.{ 2048, 4096 } });
+    try ChunkProbe.run(.{ .cap = 512, .sizes = &.{ 2048, 2048, 3 }, .arrives_at = std.math.maxInt(usize) });
+    try ChunkProbe.run(.{ .cap = 512, .sizes = &.{ 2048, 2048, 3 }, .yields = &.{ 2048, 4096 }, .service_only = true });
+    try ChunkProbe.run(.{ .cap = 512, .sizes = &.{ 2048, 2048, 3 }, .image = true });
+}
+
+test "prefill interleave chunk serves a waiting peer at every interior boundary of a 2048-token prompt" {
+    try ChunkProbe.run(.{ .cap = 512, .sizes = &.{ 512, 512, 512, 512 }, .yields = &.{ 512, 1024, 1536 } });
+}
+
+test "prefill interleave chunk follows changes in runnable peers on both ranks" {
+    try ChunkProbe.run(.{ .cap = 512, .sizes = &.{ 2048, 512, 512, 2048, 1537 }, .yields = &.{ 2048, 2560, 3072 }, .arrives_at = 2048, .finishes_at = 3072 });
+}
+
+test "prefill interleave chunk preserves resumed cache cuts and arbitrary prompt tails on both ranks" {
+    for ([_]bool{ false, true }) |all| {
+        try ChunkProbe.run(.{
+            .cap = 768,
+            .resume_at = 2048,
+            .sizes = &.{ 768, 768, 512, 768, 768, 512, 257 },
+            .yields = &.{ 2816, 3584, 4096, 4864, 5632, 6144 },
+            .marks = &.{4177},
+            .keeps = &.{ 4096, 6144 },
+            .all_chunk_ends = all,
+        });
+    }
+    try ChunkProbe.run(.{ .cap = 2, .sizes = &.{ 2, 2, 1 }, .yields = &.{ 2, 4 } });
 }
 
 test "a frame's fields read back as written" {
@@ -4290,7 +4538,7 @@ test "a looped fill resumes another slot with every pass ring and both raw plane
         for (&checkpoints, 0..) |*checkpoint, k| {
             const cut = (k + 1) * c;
             ln.fill.?.start = cut;
-            try std.testing.expect(ln.fill.?.shouldKeep(&.{}));
+            try std.testing.expect(ln.fill.?.keepAt(&.{}, ln.fill.?.start));
             const plane_bias = bias + @as(u8, @intCast(k));
             for (rings, 0..) |*bank, i| @memset(&bank[0], plane_bias + @as(u8, @intCast(i)));
             @memset(&raw[0][0], plane_bias + 76);
@@ -4298,9 +4546,9 @@ test "a looped fill resumes another slot with every pass ring and both raw plane
             checkpoint.* = @ptrCast(@alignCast(try Lanes.snapSaveFn(&ln, &cold, @intCast(cut))));
         }
         ln.fill.?.start = ln.fill.?.replay + 1;
-        try std.testing.expect(!ln.fill.?.shouldKeep(&.{@intCast(ln.fill.?.start)}));
+        try std.testing.expect(!ln.fill.?.keepAt(&.{@intCast(ln.fill.?.start)}, ln.fill.?.start));
         ln.fill.?.start = ids.len;
-        try std.testing.expect(!ln.fill.?.shouldKeep(&.{}));
+        try std.testing.expect(!ln.fill.?.keepAt(&.{}, ln.fill.?.start));
         for (checkpoints, 0..) |sn, k| {
             try std.testing.expect(ln.usable(sn, sn.at + replay_window, 2));
             try std.testing.expect(!ln.usable(sn, sn.at + replay_window - 1, 2));

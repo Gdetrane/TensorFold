@@ -680,7 +680,7 @@ pub const LaneHost = struct {
         if (h.loneFits(job)) return h.runLone(job, began);
         // between two prompt chunks: the other streams' rounds (interleave), and parked work's service, which runs
         // with the interleave off too
-        if (r.images.len == 0 and (h.interleaving() or h.servicing())) job.stream.between = .{ .ptr = h, .wanted = betweenWanted, .run = between };
+        if (r.images.len == 0) job.stream.between = h.betweenHook();
         h.passing = job;
         defer h.passing = null;
         h.busyEnter();
@@ -721,13 +721,29 @@ pub const LaneHost = struct {
         return h.interleave_ns > 0 and h.core.fill_chunks == 0;
     }
 
+    fn betweenHook(h: *LaneHost) ?lanes.stream.Between {
+        const interleave = h.interleaving();
+        if (!interleave and !h.servicing()) return null;
+        return .{
+            .ptr = h,
+            .wanted = betweenWanted,
+            .run = between,
+            .decode_wanted = if (interleave and h.core.log == null) decodeWanted else null,
+        };
+    }
+
+    fn decodeWanted(ptr: *anyopaque) bool {
+        const h: *LaneHost = @ptrCast(@alignCast(ptr));
+        return h.core.runnableCount() > 0;
+    }
+
     fn betweenWanted(ptr: *anyopaque) bool {
         const h: *LaneHost = @ptrCast(@alignCast(ptr));
         if (h.core.log != null) return false;
-        return (h.interleaving() and h.core.runnableCount() > 0) or h.pending();
+        return (h.interleaving() and decodeWanted(h)) or h.pending();
     }
 
-    /// Stream.between: decode rounds for the other live streams, interleave_ns at most, between two of the filling
+    /// Stream.between: start whole decode rounds until the deadline, between two of the filling
     /// job's prompt chunks; their tokens go out as they land. Then parked work's service. Engine thread only (inside
     /// the filling job's addStream).
     fn between(ptr: *anyopaque) anyerror!void {
@@ -1763,6 +1779,42 @@ test "a lane host serves the core's own tokens, in order, and cancels between ro
     try std.testing.expectEqualSlices(u32, &.{ 90, 91, 92, 40, 41, 42, 96 }, escaped.tokens.items[320..]);
 }
 
+test "prefill chunk contention requires eligible decode, independently of parked service" {
+    const gpa = std.testing.allocator;
+    var cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
+    defer cfg.deinit(gpa);
+    var target: lanes.fake.Fake = .{ .gpa = gpa };
+    defer target.deinit();
+    var clock: lanes.fake.FixedClock = .{};
+    var core = lanes.Engine.init(gpa, &cfg, target.backend(), clock.clock());
+    defer core.deinit();
+    var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 2 });
+    var peer = try lanes.Stream.init(gpa, .{ .id = "peer", .prompt = &.{1}, .max_new = 8 });
+    defer peer.deinit(gpa);
+    host.interleave_ns = 0;
+    try core.addStream(&peer);
+    try std.testing.expect(host.betweenHook() == null);
+    host.interleave_ns = std.time.ns_per_ms;
+    core.fill_chunks = 1;
+    try std.testing.expect(host.betweenHook() == null);
+    core.fill_chunks = 0;
+    const b = host.betweenHook().?;
+    try std.testing.expect(b.decode_wanted.?(b.ptr));
+    peer.paused = true;
+    try std.testing.expect(!b.decode_wanted.?(b.ptr) and !b.wanted(b.ptr));
+    var parked: LaneHost.Job = undefined;
+    try host.ready.append(gpa, &parked);
+    defer host.ready.deinit(gpa);
+    try std.testing.expect(!b.decode_wanted.?(b.ptr) and b.wanted(b.ptr));
+    peer.paused = false;
+    peer.finished = true;
+    try std.testing.expect(!b.decode_wanted.?(b.ptr));
+    var log: lanes.events.Log = undefined;
+    core.log = &log;
+    try std.testing.expect(host.betweenHook().?.decode_wanted == null);
+    try std.testing.expect(!b.wanted(b.ptr));
+}
+
 test "prefill interleave: a decoding stream keeps getting tokens and its cancel lands during another's prompt pass" {
     const gpa = std.testing.allocator;
     var cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
@@ -1815,10 +1867,15 @@ test "prefill interleave: a decoding stream keeps getting tokens and its cancel 
         a: *Box,
         seen: [6]usize = @splat(0),
         done_at_5: ?Reason = null,
-        fn call(ctx: *anyopaque, _: *lanes.Stream, chunk: usize) void {
+        contended: [6]bool = @splat(false),
+        fn call(ctx: *anyopaque, s: *lanes.Stream, chunk: usize) void {
             const w: *@This() = @ptrCast(@alignCast(ctx));
             const r = w.a.read();
-            if (chunk < w.seen.len) w.seen[chunk] = r.tokens;
+            const b = s.between.?;
+            if (chunk < w.seen.len) {
+                w.seen[chunk] = r.tokens;
+                w.contended[chunk] = b.decode_wanted.?(b.ptr);
+            }
             if (chunk == 3) w.engine.cancel(1);
             if (chunk == 5) w.done_at_5 = r.done;
         }
@@ -1833,6 +1890,7 @@ test "prefill interleave: a decoding stream keeps getting tokens and its cancel 
     try e.submit(2, &req_b, .{ .ctx = &b, .event = Box.event });
     try std.testing.expectEqual(Reason.length, b.wait());
     // A decoded during B's pass (no interleave: seen[0] == seen[2]), and its cancel ended it before B's last chunk
+    try std.testing.expect(watch.contended[0] and !watch.contended[5]);
     try std.testing.expect(watch.seen[2] > watch.seen[0]);
     try std.testing.expectEqual(@as(?Reason, Reason.cancelled), watch.done_at_5);
     try std.testing.expectEqual(Reason.cancelled, a.wait());

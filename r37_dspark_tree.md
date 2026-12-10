@@ -1,6 +1,57 @@
-# `r37` v3 Multi-Stream Zero-Sync Adaptive-Width DSpark Markov Tree Speculation (`dsv41`)
+# DSpark multi-stream tree speculation (`dsv41`, r37 v3 and v4)
 
 Opt-in (`TF_DS_TREE_SPEC=1`, **default OFF**) lossless single- and multi-stream (`conc=1..4`) tree speculative decoding for DeepSeek-V4.1-Flash (`T=1` & `T=2` looped core), reusing DSpark's single parallel block-diffusion forward pass (`base[0..S*5-1, V/2]`) with zero extra drafter forward passes, zero retraining, zero extra host syncs, and zero full-context KV copies.
+
+## v4 joint MVT scheduler
+
+Enable `TF_DS_TREE_SPEC=1 TF_DS_TREE_MVT=1 TF_DS_TREE_MAX_STREAMS=4` on both TP2 ranks. The default `TF_DS_TREE_MVT=0` preserves v3 word 9, wire frames, uniform budgets and the existing fatbin interface. A v4 run needs the matching `dsv41_tree_attn.fatbin`. Bits 52–61 of word 9 encode the marginal cost in units of 10 µs. Zero selects v3. Rank 0 still owns the `TF_DS_TREE_TEMP_ONLY` routing policy.
+
+The optional `TF_DS_TREE_MVT_COSTS` takes one decimal integer, the incremental cost in **microseconds per verify row**, from 10 through 10230 in multiples of 10. Both ranks reject invalid active settings or a mode/cost mismatch. The default 3130 uses the measured low-row slope. The affine calibration is **C(R) = 34.34 + 3.13 (R − 1) ms**. Its intercept at one row comprises 30.14 ms of verify time, 3.50 ms of drafting, and 0.70 ms of tree overhead. Replay evaluation below uses the individual measured times.
+
+One warp selects across streams. The graph retains up to `16 − S` candidates at each depth, subject to each stream's draft cap. A discarded node already has enough higher-priority competitors at that depth to fill its cap or the shared budget. Its descendants have no higher path probability. The first S query lanes compute the primary chains, including for streams whose tree has already stopped. The other lanes carry globally selected parents and their stream IDs. Padding uses a cached token. Query width is at most 16. The rank exchange and end-of-pass readback run at the same points as v3.
+
+After the final depth, the warp merges the retained candidates in descending cumulative binary32 Markov probability. Equal scores prefer shallower nodes, then stream, parent selection order and child rank. Starting with S mandatory roots, it admits a candidate only while its parent is present, its stream has capacity, and `p × C(R) > E(R) × ΔC`. The branch limit also applies to the root. A stream may keep only its root. With the default cap another stream may keep eight drafts. Each stream's requested depth travels in the MVT pass frame and through the existing graph input upload. The maximum tree depth is five. The primary-chain fallback still produces every requested token.
+
+The cross-products use unsigned integers. Every binary32 probability that can pass the supported cost range is at least 2⁻¹² and has an exact Q35 representation. Smaller probabilities fail the rate test for every allowed calibration. The sum and both products fit in 64 bits, so an exact tie stops. The staged wireproof refinement checks this comparison, its overflow bound, the descendant score bound and the constant-cost stopping inequality in addition to the five original claims.
+
+Verification rows remain packed by prefix sum of the actual lengths. Each stream supplies its own Engram history, positions, attention ancestry mask and KV extent. Global packed indices address speculative staging. Commit scatters only the selected ancestry path and packs its taps by committed length. The keyed categorical or greedy target draw and membership walk are shared with v3.
+
+### Full-frame replay
+
+The trained head and embedding matched both SHA-256 digests in the replay manifest. Of 2,400 captured frames, 655 training and 76 validation frames have all five slots. At each S, 731 batches rotate a seeded permutation within each split, giving each frame equal weight at each stream position. Both compiled CUDA builders were compared against independent best-first trees for lengths, tokens, parents, depths, ranks, masks and probabilities. Admission and tree structure agreed in all 5,848 batch-policy cases. The probability tolerance was 2 × 10⁻⁶.
+
+Rates below divide committed tokens by the measured forward-time LUT plus 4.20 ms per batch. For R from 1 through 16 the forward times in ms are `30.14, 33.27, 37.56, 42.41, 43.65, 46.92, 51.40, 55.89, 57.75, 61.48, 65.35, 65.22, 70.40, 71.70, 75.41, 78.08`. Greedy uses the recorded teacher path. At T=0.7 the interval bounds full-softmax expected commits using the captured top-64 logits and T=1 normalizer along that path. An unobserved branch can commit between its root and its longest remaining path. The intervals quantify uncertainty from missing target conditionals under a fixed timing model.
+
+| S | Mean rows v3 → MVT | Greedy tok/s v3 → MVT | Greedy gain | T=0.7 gain interval |
+|---:|---:|---:|---:|---:|
+| 1 | 6.64 → 6.03 | 103.88 → 106.74 | +2.76% | +2.05% to +3.46% |
+| 2 | 13.05 → 10.56 | 151.92 → 154.70 | +1.83% | +3.03% to +3.77% |
+| 3 | 14.93 → 14.43 | 183.40 → 183.54 | +0.07% | +2.66% to +2.80% |
+| 4 | 15.98 → 15.76 | 191.57 → 192.42 | +0.45% | +3.57% to +3.62% |
+
+The discovery checker prints fixed gains of 16.73%, 27.23%, 15.65% and 12.25%. At S=4 this replay's v3 greedy baseline is 191.57 tok/s. Even perfect target agreement is bounded by `max_R min(R, 6S) / C_measured(R)`, or 194.46 tok/s, a maximum gain of 1.51%. The full-frame filter conditions on unusually long successful drafts. A live mixed-workload comparison is needed to evaluate recovery of the original concurrency-four regression.
+
+### Local reproduction
+
+Use Zig 0.17.0, nvcc, the existing CUDA test environment with PyTorch and Triton, and the stock offline Python kernel module. The replay weights directory is read-only. `OUT` is a local scratch directory. `UV_PY` selects the installed GPU test interpreter.
+
+```bash
+CUDA_VISIBLE_DEVICES="" zig build test --summary all
+zig fmt --check zig/src/families/dsv41/{tree_spec,tree_gpu,draft,model,lanes,round}.zig
+for arch in 75 121; do
+  nvcc -O3 -arch=sm_"$arch" -Xptxas=-v -cubin zig/kernels/cuda/dsv41_tree_attn.cu -o "$OUT/tree$arch.cubin"
+done
+cuobjdump -sass "$OUT/tree121.cubin" > "$OUT/tree121.sass"
+suite=(zig/src/families/dsv41/tree_cuda_test.py "$OUT/tree75.cubin" "$STOCK_KERNELS")
+uv run --offline --no-project --python "$UV_PY" python -B "${suite[@]}"
+uv run --offline --no-project --python "$UV_PY" python -B "${suite[@]}" --replay "$REPLAY" --weights "$MODEL"
+uv run --offline --no-project --python "$UV_PY" compute-sanitizer --error-exitcode 86 --tool memcheck "$UV_PY" -B "${suite[@]}"
+uv run --offline --no-project --python "$UV_PY" compute-sanitizer --error-exitcode 86 --tool racecheck --kernel-name kns=tf_tree_ --kernel-name kns=_index_score --kernel-name kns=_sparse_attn "$UV_PY" -B "${suite[@]}"
+zig build -Dtarget=aarch64-linux-gnu.2.39 -Doptimize=ReleaseFast -Dnvcc=/opt/cuda/bin/nvcc -Dsm=121 --prefix "$OUT/stage"
+zig build dsv41-tree-fatbin -Dtarget=aarch64-linux-gnu.2.39 -Doptimize=ReleaseFast -Dtree-nvcc=/opt/cuda/bin/nvcc --prefix "$OUT/stage"
+```
+
+All 13 sm_121 entry points use zero stack and zero spill loads/stores. SASS contains zero local loads/stores and zero FP64 arithmetic. The new `mvt_init` and `mvt_step` use 16 and 38 registers, respectively. The step uses 1 KiB of shared memory and launches a single warp for the whole batch. CUDA SDK static occupancy for a saturated grid of this block shape is 24 resident warps/SM (50%). The staged compiler and occupancy reports cover each kernel.
 
 ## Feature Flags (All Default OFF -> 100% Invariant When Unset/`0`)
 - `TF_DS_TREE_SPEC=1`: master enable (default `0`; disabled handshake words are 100% identical to `1dd47715f`).

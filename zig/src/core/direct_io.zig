@@ -2,6 +2,11 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+pub const spill_uring = @import("spill_uring.zig");
+
+test {
+    _ = spill_uring;
+}
 
 /// Offset, length and buffer alignment a direct read needs (the logical block size of every NVMe we run on).
 pub const alignment = 4096;

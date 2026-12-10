@@ -127,6 +127,8 @@ pub const Options = struct {
 pub const RetainedBase = struct { slot: i64, q0: i64, token: i64 };
 
 pub const Model = struct {
+    proposal: draft.Proposal = .{},
+    tree_module: ?cuda.Module = null,
     tree_config: ?tree.Config = null,
     tree_storage: ?tree_gpu.Storage = null,
     proposals: [max_streams]?tree.Tree = @splat(null),
@@ -459,16 +461,30 @@ pub const Model = struct {
         const wide = draft.parseWindow(envOf("TF_DS_DRAFT_WINDOW"));
         const combined = IndexScore.promptAgreement(prompt_word, idx);
         const parsed_tree = readTreeConfig();
+        const proposal = draft.Proposal.parse(envOf("TF_DS_DRAFT_TEMP_SCALE"), envOf("TF_DS_MARKOV_TOPK"));
+        m.proposal = proposal catch .{};
+        m.tree_module = null;
+        var proposal_kernels: ?tree_gpu.ProposalKernels = null;
         const loaded_tree: anyerror!?tree_gpu.Kernels = blk: {
             const cfg = parsed_tree catch |err| break :blk err;
-            if (cfg == null) break :blk null;
+            const policy = proposal catch |err| break :blk err;
+            if (o.rank == 0) {
+                const v = envOf("TF_DS_SAMPLED_CAL") orelse "0";
+                if (!std.mem.eql(u8, v, "0") and !std.mem.eql(u8, v, "1")) break :blk error.BadSampledCal;
+            }
+            if (cfg == null and !policy.active()) break :blk null;
             if (o.world != 2 or !o.drafts) break :blk error.BadTreeLayout;
-            if ((want_mode catch |err| break :blk err) != .off) break :blk null;
+            if ((want_mode catch |err| break :blk err) != .off and !policy.active()) break :blk null;
             const image = if (envOf("TF_DS_TREE_FATBIN")) |p|
                 std.Io.Dir.cwd().readFileAllocOptions(io, p, a, .limited(1 << 26), .@"16", null) catch |err| break :blk err
             else
                 readKit(a, io, o.kit_dir, "dsv41_tree_attn.fatbin") catch |err| break :blk err;
-            break :blk tree_gpu.Kernels.load(d, image) catch |err| break :blk err;
+            var kernels = tree_gpu.Kernels.load(d, image) catch |err| break :blk err;
+            if (policy.active()) proposal_kernels = tree_gpu.ProposalKernels.load(kernels.module) catch |err| {
+                kernels.module.unload();
+                break :blk err;
+            };
+            break :blk kernels;
         };
         var tree_kernels = loaded_tree catch null;
         errdefer if (tree_kernels) |*k| k.module.unload();
@@ -477,11 +493,12 @@ pub const Model = struct {
         m.tree_storage = null;
         m.proposals = @splat(null);
         m.retained_bases = @splat(null);
-        const ag = agree(m, o, want_mode, want_pool, want_window, loop_error, copy_bits, wide, replay_config, combined, local_gate, tree_config) catch |err| {
+        const ag = agree(m, o, want_mode, want_pool, want_window, loop_error, copy_bits, wide, replay_config, combined, local_gate, tree_config, proposal) catch |err| {
             _ = try local_gate;
             _ = try idx;
             return err;
         };
+        if (tree_kernels) |k| m.tree_module = k.module;
         const mode = ag.mode;
         if (mode != .off) m.tree_config = null; // owner-sharded compressed planes use the linear lane
         const pool = ag.pool;
@@ -747,6 +764,7 @@ pub const Model = struct {
         if (o.drafts) {
             m.dpool = try draft.Pool.init(&m.eng, &m.arena, m.streams);
             m.dr = try draft.Drafter.init(&m.eng, &m.arena, sp);
+            if (proposal_kernels) |k| m.dr.?.proposal = try draft.ProposalPass.init(&m.arena, k, m.proposal, m.dr.?.mk.cols);
             if (m.rank == 0 and m.eng.draft_window != 0) {
                 const p = &m.dpool.?;
                 std.log.info("dsv41: DSpark window={d} ring={d} bytes/rank={d}", .{ m.eng.draft_window, p.ring, p.stages * p.planeBytes() });
@@ -878,7 +896,7 @@ pub const Model = struct {
     /// (KvShardMismatch, on both at once), a window given on both must match, and a rank without one takes rank 0's
     /// (the follower lane has no --context). Ranks on different prompt rows refuse too (PromptRowsMismatch): they would
     /// launch different kernels for one chunk and sum wrong partials.
-    fn agree(m: *Model, o: Options, want_mode: anyerror!shard.Mode, want_pool: anyerror!usize, want_window: anyerror!?usize, loop_error: ?anyerror, copy_bits: u64, draft_window: anyerror!usize, replay_config: anyerror!LoopReplay, prompt_word: anyerror!u64, local_gate: anyerror!?engram.LocalGate, tree_config: anyerror!?tree.Config) !Agreed {
+    fn agree(m: *Model, o: Options, want_mode: anyerror!shard.Mode, want_pool: anyerror!usize, want_window: anyerror!?usize, loop_error: ?anyerror, copy_bits: u64, draft_window: anyerror!usize, replay_config: anyerror!LoopReplay, prompt_word: anyerror!u64, local_gate: anyerror!?engram.LocalGate, tree_config: anyerror!?tree.Config, proposal: anyerror!draft.Proposal) !Agreed {
         const n: usize = 11;
         const bad_setting: u64 = 0xff;
         const identity: LoopIdentity = .{
@@ -898,7 +916,7 @@ pub const Model = struct {
             .idx_split_balanced = idx_split_balanced,
         });
         const mine = [n]u64{
-            if (bad_idx_split) bad_setting else if (want_mode) |x| @backingInt(x) else |_| bad_setting,
+            (if (bad_idx_split) bad_setting else if (want_mode) |x| @as(u64, @backingInt(x)) else |_| bad_setting) | draft.Proposal.agreement(proposal),
             if (want_pool) |x| x else |_| 0,
             if (want_window) |x| x orelse 0 else |_| bad_setting,
             o.round_rows | (copy_bits << 32) | (@as(u64, draft_window catch 0xffff) << 48),
@@ -932,13 +950,14 @@ pub const Model = struct {
             if (r[5] == std.math.maxInt(u64)) return error.SparseMlaLoadFailed;
             try IndexScore.checkAgreement(mine[5], r[5]);
             if (r[5] != mine[5] and (r[5] | mine[5]) >> 63 != 0) return error.SparseMlaConfigMismatch;
+            try draft.Proposal.check(mine[0], r[0]);
             try tree.Config.check(mine[9], r[9]);
             if (r[9] != mine[9] or r[10] != mine[10]) return error.LoopReplayMismatch;
             if (r[3] >> 48 == 0xffff) return error.BadDraftWindow;
             if (r[3] >> 48 != draft_width) return error.DraftWindowMismatch;
             if ((r[3] >> 32) & 0xffff == 0xffff) return error.BadCopyConfig;
             if ((r[3] >> 32) & 0xffff != copy_bits) return error.CopyConfigMismatch;
-            if (r[0] == bad_setting or r[1] == 0 or r[2] == bad_setting) return error.KvShardMismatch;
+            if (r[0] & 0xff == bad_setting or r[1] == 0 or r[2] == bad_setting) return error.KvShardMismatch;
             if (r[0] != all[0][0] or r[1] != all[0][1] or r[3] != all[0][3]) return error.KvShardMismatch;
             try engram.LocalGate.checkAgreement(mine[4], r[4]);
             try engram.PrefillCommFlags.checkAgreement(mine[4], r[4]);
@@ -1087,7 +1106,7 @@ pub const Model = struct {
         if (m.capture) |c| c.file.close(m.io);
         m.joinAhead();
         m.stream.synchronize() catch {};
-        if (m.tree_storage) |*st| st.k.module.unload();
+        if (m.tree_module) |*module| module.unload();
         if (m.img_buf) |*b| b.free();
         m.spans.deinit(m.gpa);
         if (m.graphs) |*g| g.deinit();

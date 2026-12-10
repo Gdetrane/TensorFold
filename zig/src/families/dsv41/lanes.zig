@@ -728,6 +728,99 @@ fn decodeTreeCommitPass(r: *Reader, expected_commit_streams: usize, max_streams_
     return .{ .commit = commit, .pass = pass };
 }
 
+const SplitCal = struct {
+    const Bucket = struct {
+        kept: [draft.max_block]f64 = @splat(0),
+        predicted: [draft.max_block]f64 = @splat(0),
+
+        fn chance(b: *const Bucket, j: usize, logit: f32) f64 {
+            const factor = std.math.clamp((b.kept[j] + 2) / (b.predicted[j] + 2), 0.2, 3.0);
+            return @min(0.995, sigmoid(logit) * factor);
+        }
+    };
+    buckets: [2]Bucket = @splat(.{}),
+
+    fn sigmoid(logit: f32) f64 {
+        return 1 / (1 + exp(-@as(f64, logit)));
+    }
+
+    fn observe(c: *SplitCal, sampled: bool, conf: []const f32, held: []const u32, picks: []const u32) void {
+        const b = &c.buckets[@intFromBool(sampled)];
+        for (0..@min(conf.len, held.len, picks.len)) |j| {
+            const hit = held[j] == picks[j];
+            b.kept[j] = b.kept[j] * 0.97 + @as(f64, @floatFromInt(@intFromBool(hit)));
+            b.predicted[j] = b.predicted[j] * 0.97 + sigmoid(conf[j]);
+            if (!hit) break;
+        }
+    }
+};
+
+test "SplitCal isolates request regimes and stops at the first rejection" {
+    var c: SplitCal = .{};
+    for (0..32) |_| {
+        c.observe(false, &.{ 0, 0 }, &.{ 1, 2 }, &.{ 1, 2 });
+        c.observe(true, &.{ 0, 0 }, &.{ 1, 2 }, &.{ 2, 2 });
+    }
+    try std.testing.expect(c.buckets[0].chance(0, 0) > 0.8);
+    try std.testing.expect(c.buckets[1].chance(0, 0) < 0.2);
+    try std.testing.expectEqual(@as(f64, 0.5), c.buckets[1].chance(1, 0));
+}
+
+fn writeProposalRows(w: *Wire, gpa: std.mem.Allocator, rows: []const draft.ProposalRow) !void {
+    try w.int(gpa, u8, @intCast(rows.len));
+    try w.buf.appendSlice(gpa, std.mem.sliceAsBytes(rows));
+}
+
+fn readProposalRows(r: *Reader, rows: []draft.ProposalRow) !usize {
+    const n = try r.int(u8);
+    const bytes = n * @as(usize, @sizeOf(draft.ProposalRow));
+    if (n == 0 or n > rows.len or bytes > r.b.len - r.at) return error.BadFrame;
+    @memcpy(std.mem.sliceAsBytes(rows[0..n]), r.b[r.at..][0..bytes]);
+    r.at += bytes;
+    return n;
+}
+
+test "mixed request parameters survive fused tree frames and reject truncation" {
+    const a = std.testing.allocator;
+    var w: Wire = .{};
+    defer w.buf.deinit(a);
+    const rows = [_]draft.ProposalRow{ .{}, draft.ProposalRow.of(.{ .seed = 42, .temperature = 2 }, 300, 0.7) };
+    try writeProposalRows(&w, a, &rows);
+    try writeTreeCommit(&w, a, &.{&.{0}});
+    try writeTreePass(&w, a, 7, 5, &.{ 1, 2 }, &.{ 300, 301 }, &.{ 0, 1 });
+    var out: [2]draft.ProposalRow = undefined;
+    var short: Reader = .{ .b = w.buf.items[0..64] };
+    try std.testing.expectError(error.BadFrame, readProposalRows(&short, &out));
+    var r: Reader = .{ .b = w.buf.items };
+    try std.testing.expectEqual(@as(usize, 2), try readProposalRows(&r, &out));
+    try std.testing.expectEqualDeep(rows, out);
+    const f = try decodeTreeCommitPass(&r, 1, 2);
+    try std.testing.expectEqual(@as(usize, 2), f.pass.n);
+}
+
+test "changing draft support preserves every keyed target pick including the rejection bonus" {
+    const logits = [_]f32{ 2, 1.5, 1.1, 0, -0.5 };
+    for (0..256) |seed| {
+        const sm: lanes.Sampling = .{ .seed = seed, .temperature = 2, .top_k = 4, .top_p = 0.93 };
+        const expected = try draw(&logits, 301, sm);
+        for ([_]f32{ 1, 0.7, 0.5, 0 }) |scale| {
+            const row = draft.ProposalRow.of(sm, 300, scale);
+            var ds = sm;
+            ds.temperature = row.temperature;
+            const candidate = try draw(&logits, 301, ds);
+            var t: tree_spec.Tree = .{};
+            t.len = 2;
+            t.tokens[0..2].* = .{ 99, candidate };
+            t.parents[0..2].* = .{ -1, 0 };
+            t.ranks[0..2].* = .{ 0, 0 };
+            const picks = [_]u32{ try draw(&logits, 301, sm), try draw(&logits, 302, sm) };
+            const path = t.walk(&picks, 2);
+            const first = if (path.len == 2) t.tokens[path.rows[1]] else path.bonus;
+            try std.testing.expectEqual(expected, first);
+        }
+    }
+}
+
 fn streamSampled(s: *const lanes.Stream) bool {
     return if (s.sampling) |sm| sm.temperature > 0 else false;
 }
@@ -882,6 +975,7 @@ pub const Lanes = struct {
     prof: ?Profile = null,
     fix_k: ?usize = null, // a measurement (tf-dsv41-lanes --fix-k): K drafts a stream, chances 1 to K and 0 past it
     solo_overhead: bool = false, // TF_DS_SOLO_OVERHEAD=1: a lone drafted stream's head windows cost the fixed draft allowance
+    split_cal: ?SplitCal = null,
     draft_cal: f64 = 0.0, // TF_DS_T25_DRAFT_CAL: the weight of a round in each stream's draft-survival calibration (0: off)
     cal_log: u32 = 0, // TF_DS_T25_CAL_LOG: every n-th calibrated verify of a stream prints to stderr (0: off)
     no_copies: bool = false, // TF_DS_NO_COPIES=1: a drafted stream proposes no suffix-lookup copy windows
@@ -908,6 +1002,7 @@ pub const Lanes = struct {
 
     pub fn initDepth(gpa: std.mem.Allocator, m: *Model, default_depth: u8) Lanes {
         var ln: Lanes = .{ .gpa = gpa, .m = m, .loop_max_depth = loopMaxDepth(m), .peer = if (m.world > 1) m.peer() else null };
+        if (std.mem.eql(u8, getenv("TF_DS_SAMPLED_CAL") orelse "0", "1")) ln.split_cal = .{};
         ln.loop_think_only = if (getenv("TF_DS_LOOP_THINK_ONLY")) |v| (std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "true")) else false;
         ln.loop_min_think_tokens = if (getenv("TF_DS_LOOP_MIN_THINK_TOKENS")) |v| std.fmt.parseInt(u32, v, 10) catch 0 else 0;
         if (ln.loop_max_depth > 1 and (ln.loop_think_only or ln.loop_min_think_tokens > 0)) {
@@ -1613,6 +1708,7 @@ pub const Lanes = struct {
             if (path.len < window.rows()) o.drafts[path.len - 1] = (path.bonus + 1) % @as(u32, @intCast(m.vocab));
             self.tree_paths[k] = path;
             const l = self.streams.getPtr(window.stream).?;
+            if (self.split_cal) |*cal| cal.observe(streamSampled(window.stream), l.confs[0..l.nheld], l.held[0..l.nheld], o.sampled[0..path.len]);
             l.tree_ready = false;
             l.nheld = 0;
             l.suffix_count = 0;
@@ -1718,6 +1814,12 @@ pub const Lanes = struct {
             const l = self.streams.getPtr(w.stream).?;
             @memcpy(o.drafts[0..w.held], l.held[0..w.held]);
             @memcpy(o.drafts[w.held..][0..w.tokens.len], w.tokens);
+            if (self.split_cal) |*cal| {
+                if (!w.indexed_copy and w.parents == null) {
+                    const reached = @min(l.nheld, w.held + @intFromBool(w.tokens.len == 0));
+                    cal.observe(streamSampled(w.stream), l.confs[0..reached], l.held[0..reached], o.sampled);
+                }
+            }
             if (decode_logits_sha) {
                 // Reachable chain prefixes only. EOS and forced cuts can cause a
                 // position to be revisited; the qualifier keeps its last visit.
@@ -1829,6 +1931,7 @@ pub const Lanes = struct {
         const gpa = self.gpa;
         if (m.dr == null) return error.NoDraftHead;
         const block = m.dr.?.n;
+        var samplers: [max_streams]?lanes.Sampling = undefined;
         var tokens: [max_streams]i64 = undefined;
         var q0: [max_streams]i64 = undefined;
         var slots: [max_streams]i64 = undefined;
@@ -1865,6 +1968,7 @@ pub const Lanes = struct {
             slots[n] = @intCast(l.slot);
             depths[n] = @min(r.depth, block);
             asked[n] = l;
+            if (m.proposal.active()) samplers[n] = r.stream.sampling;
             if (!streamSampled(r.stream)) all_sampled = false;
             steps = @max(steps, depths[n]);
             n += 1;
@@ -1874,6 +1978,9 @@ pub const Lanes = struct {
             return;
         }
         const tree_pass = tree_spec.eligible(m.tree_config, self.streams.count(), n, false, all_sampled) and self.capture == null;
+        if (m.proposal.active()) for (samplers[0..n], q0[0..n], m.dr.?.sampling_rows[0..n]) |sm, q, *dst| {
+            dst.* = draft.ProposalRow.forPass(sm, @intCast(q), m.proposal.scale, tree_pass);
+        };
         const t0 = m.now();
         if (tree_pass) {
             const cfg = m.tree_config.?;
@@ -1885,12 +1992,14 @@ pub const Lanes = struct {
                     cpaths[k] = self.tree_paths[k].rows[0..commit_lens[k]];
                 }
                 if (try self.begin(.tree_commit_pass)) {
+                    if (m.proposal.active()) try writeProposalRows(&self.wire, gpa, m.dr.?.sampling_rows[0..n]);
                     try writeTreeCommit(&self.wire, gpa, cpaths[0..pending_n]);
                     try writeTreePass(&self.wire, gpa, budget, steps, tokens[0..n], q0[0..n], slots[0..n]);
                     try self.flush();
                 }
                 try self.commitTreesLocal(commit_lens[0..pending_n]);
             } else if (try self.begin(.tree_pass)) {
+                if (m.proposal.active()) try writeProposalRows(&self.wire, gpa, m.dr.?.sampling_rows[0..n]);
                 try writeTreePass(&self.wire, gpa, budget, steps, tokens[0..n], q0[0..n], slots[0..n]);
                 try self.flush();
             }
@@ -1898,6 +2007,7 @@ pub const Lanes = struct {
         } else {
             if (pending_n > 0) try self.commitTrees(commit_lens[0..pending_n]);
             if (try self.begin(.pass)) {
+                if (m.proposal.active()) try writeProposalRows(&self.wire, gpa, m.dr.?.sampling_rows[0..n]);
                 try self.wire.int(gpa, u32, @intCast(n));
                 try self.wire.int(gpa, u32, @intCast(steps));
                 for (0..n) |i| {
@@ -1938,7 +2048,14 @@ pub const Lanes = struct {
             return true;
         }
         const head = @min(out.len, l.nheld);
-        if (l.tree_ready and l.suffix_count == 0 and tree_spec.eligible(self.m.tree_config, self.streams.count(), 1, false, streamSampled(s)) and self.capture == null) {
+        if (self.split_cal) |*cal| {
+            const bucket = &cal.buckets[@intFromBool(streamSampled(s))];
+            var p: f64 = 1;
+            for (out[0..head], 0..) |*o, j| {
+                p *= bucket.chance(j, l.confs[j]);
+                o.* = p;
+            }
+        } else if (l.tree_ready and l.suffix_count == 0 and tree_spec.eligible(self.m.tree_config, self.streams.count(), 1, false, streamSampled(s)) and self.capture == null) {
             for (out[0..head]) |*o| o.* = 1.0;
         } else {
             survivals(l.confs[0..head], out[0..head]);
@@ -2813,7 +2930,9 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
             },
             .tree_pass => {
                 const cfg = m.tree_config orelse return error.BadTreeFrame;
+                const pn = if (m.proposal.active()) try readProposalRows(&r, &m.dr.?.sampling_rows) else null;
                 const f = try decodeTreePass(&r, cfg.max_streams);
+                if (pn != null and pn.? != f.n) return error.BadTreeFrame;
                 m.passTrees(f.tokens[0..f.n], f.q0[0..f.n], f.slots[0..f.n], f.steps, f.budget) catch |err| {
                     try roundRefused(err);
                     continue;
@@ -2822,7 +2941,9 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
             .tree_commit_pass => {
                 const cfg = m.tree_config orelse return error.BadTreeFrame;
                 if (pending_trees.count == 0) return error.BadTreeFrame;
+                const pn = if (m.proposal.active()) try readProposalRows(&r, &m.dr.?.sampling_rows) else null;
                 const f = try decodeTreeCommitPass(&r, pending_trees.count, cfg.max_streams);
+                if (pn != null and pn.? != f.pass.n) return error.BadTreeFrame;
                 var cpaths: [tree_spec.max_tree_streams][]const u8 = undefined;
                 for (0..f.commit.n) |k| {
                     cpaths[k] = f.commit.paths[k][0..f.commit.lens[k]];
@@ -2837,7 +2958,9 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
                 };
             },
             .pass => {
+                const pn = if (m.proposal.active()) try readProposalRows(&r, &m.dr.?.sampling_rows) else null;
                 const n = try r.int(u32);
+                if (pn != null and pn.? != n) return error.BadFrame;
                 const steps = try r.int(u32);
                 if (n == 0 or n > max_streams) return error.BadFrame;
                 var tokens: [max_streams]i64 = undefined;

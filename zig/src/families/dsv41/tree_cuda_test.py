@@ -734,6 +734,154 @@ def topology_multi(driver, kernels, stream_specs, ratio, pass_no):
     return error, quantization_floor
 
 
+def proposal_keys(driver, shards, k, previous=None, slots=None, caches=None, stages=None):
+    """Run the same tile reduction and rank-major TP2 merge as ProposalPass.select."""
+    rows, cols = shards[0].shape
+    parts = []
+    null = P()
+    for rank, src in enumerate(shards):
+        width = cols
+        mode = int(previous is not None)
+        while True:
+            tiles = (width + 1023) // 1024
+            part = torch.empty((rows, tiles * k), dtype=torch.long, device=D)
+            driver.run("draft_select", (tiles, rows, 1), (256, 1, 1), src, part,
+                       width, src.stride(0), rank * cols, k, mode,
+                       previous if previous is not None else null, 1,
+                       slots if slots is not None else null,
+                       caches[rank] if caches is not None else null,
+                       stages[rank] if stages is not None else null)
+            if tiles == 1:
+                parts.append(part)
+                break
+            src, width, mode = part, tiles * k, 2
+    ranks = torch.stack(parts)
+    result = torch.empty_like(parts[0])
+    driver.run("draft_merge", (rows, 1, 1), (256, 1, 1), ranks, result, k)
+    return result
+
+
+def decode_keys(keys):
+    ids = (~keys) & 0xffffffff
+    high = (keys >> 32) & 0xffffffff
+    bits = high ^ torch.where(high >> 31 != 0, 0x80000000, 0xffffffff)
+    return ids, bits.to(torch.int32).view(torch.float32)
+
+
+def proposal_params(rows):
+    b = b"".join(struct.pack("<QQfIff", *row) for row in rows)
+    return torch.tensor(list(b), dtype=torch.uint8, device=D)
+
+
+def test_draft_policies(driver):
+    cols, rows, dim = 3221, 2, 64
+    torch.manual_seed(42)
+    # Deliberate ties at the cut, in multiple tiles and across ranks.
+    base = torch.randint(-96, 96, (rows, 2 * cols), device=D).float() / 16
+    shards = [x.contiguous() for x in base.chunk(2, dim=1)]
+    prev = torch.tensor([1, 4], device=D)
+    emb = torch.randint(-8, 8, (2 * cols, dim), device=D).bfloat16() / 16
+    head = torch.randint(-8, 8, (2 * cols, dim), device=D).half() / 16
+    bias = (emb[prev].half() @ head.T).half().float()
+    order = base.argsort(descending=True, stable=True)
+    params = proposal_params([(11, 80, 0., 20, .95, 0.), (7, 12, 1.4, 20, .95, .01)])
+    slots = torch.full((2 * cols,), -1, device=D, dtype=torch.int32)
+    slots[1] = 0
+    caches = [b[:1].half().contiguous() for b in bias.chunk(2, dim=1)]
+    stages = [b.half().contiguous() for b in bias.chunk(2, dim=1)]
+    for k in (1, 7, 64, 256):
+        keys = proposal_keys(driver, shards, k)
+        ids, vals = decode_keys(keys)
+        assert torch.equal(ids, order[:, :k]) and torch.equal(vals, base.gather(1, ids))
+        scores = torch.empty_like(keys)
+        driver.run("draft_bias", ((k + 7) // 8, rows, 1), (256, 1, 1),
+                   keys, prev, 1, 1, 1, 0, k, emb, head, dim, scores)
+        ids2, z = decode_keys(scores)
+        assert torch.equal(ids, ids2) and torch.equal(z, (base + bias).gather(1, ids))
+        out = torch.empty((rows, 2), dtype=torch.long, device=D)
+        driver.run("draft_choose", (rows, 1, 1), (256, 1, 1),
+                   scores, k, params, 0, 1, out, 2, P())
+        # Stable score then global token id, followed by the request's keyed race.
+        def mix(x):
+            mask = (1 << 64) - 1
+            x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & mask
+            x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & mask
+            return x ^ (x >> 31)
+        def ordered(i):
+            return sorted(zip(z[i].tolist(), ids[i].tolist()), key=lambda pair: (-pair[0], pair[1]))
+        assert out[0, 1].item() == ordered(0)[0][1]
+        ranked = ordered(1)
+        cand = ranked[:20]
+        ws = [math.exp((v - cand[0][0]) / 1.4) for v, _ in cand]
+        seed = mix(mix(7 + 0x9E3779B97F4A7C15) ^ ((12 * 0xD1B54A32D192ED03) & ((1 << 64) - 1)))
+        race = [(math.log(w) - math.log(-math.log(((mix(seed ^ token) >> 41) + .5) / 2**23)), token)
+                for i, ((_, token), w) in enumerate(zip(cand, ws))
+                if w >= .01 and sum(ws[:i]) < .95 * sum(ws)]
+        assert out[1, 1].item() == max(race)[1]
+        stats = torch.empty((2, rows, 12), dtype=torch.int32, device=D)
+        driver.run("draft_choose", (rows, 1, 1), (256, 1, 1),
+                   scores, k, params, 0, 1, out, 2, stats)
+        assert stats[0, 0, 4].item() == out[0, 1].item()
+        assert stats[0, 0, 9].view(torch.float32).item() == 1.
+        assert torch.equal(stats[0, 1, 4:4+min(k,4)].long(),
+                           torch.tensor([t for _, t in ranked[:4]], device=D))
+        assert abs(stats[0, 1, 9].view(torch.float32).item() - sum(math.exp((v-ranked[0][0])/1.4) for v,_ in ranked)) < 0.0002
+    dense = proposal_keys(driver, shards, 64, prev, slots, caches, stages)
+    assert torch.equal(decode_keys(dense)[0], (base + bias).argsort(descending=True, stable=True)[:, :64])
+    # Full-vocabulary tree weights and the exact point mass for a greedy sibling stream.
+    work = torch.zeros(11200 // 4, dtype=torch.int32, device=D)
+    driver.run("build_init", (rows,1,1), (32,1,1), prev, work, 1, 0, 1)
+    ntiles = (cols + 255) // 256
+    ranks = torch.empty((2,rows,12), dtype=torch.int32, device=D)
+    for r in range(2):
+        part = torch.empty((rows,ntiles,12), dtype=torch.int32, device=D)
+        driver.run("draft_scaled_tiles", (ntiles,rows,1), (256,1,1), shards[r], stages[r], caches[r],
+                   slots, work, 0, 1, 1, cols, r*cols, part, ntiles, params)
+        driver.run("markov_rank_batch", (1,rows,1), (256,1,1), part, work, 1, ntiles, ranks[r])
+    driver.run("draft_point", (rows,1,1), (32,1,1), ranks, params, work, 1)
+    assert ranks[0,0,4].item() == (base+bias)[0].argmax().item()
+    assert ranks[:,0,9].view(torch.float32).sum().item() == 1.
+    stats = ranks.view(torch.float32)[:,1]
+    lse = torch.logsumexp(stats[:,8].double() + stats[:,9].double().log(), 0)
+    assert abs(float(lse - torch.logsumexp((base+bias)[1].double()/1.4, 0))) < 2e-6
+    # Reuse a captured two-stream tree at the same shape. Positions, anchors
+    # and sampler temperatures are request data, including after slot reuse.
+    steps, width, budget, w_next = 3, 64, 7, 8
+    frontier = torch.empty((16, width), device=D, dtype=torch.long)
+    rank_stats = torch.empty((32,12), device=D, dtype=torch.int32)
+    tree_out = torch.empty((rows,ct.sizeof(PackedOut)), device=D, dtype=torch.uint8)
+    anchors = torch.zeros((rows,steps+1), device=D, dtype=torch.long)
+    anchors[:,0] = prev
+    base_rows = base.repeat_interleave(steps, dim=0)
+    cands = proposal_keys(driver, [x.contiguous() for x in base_rows.chunk(2,dim=1)], width)
+    def build():
+        driver.run("build_init", (rows,1,1), (32,1,1), anchors, work, steps+1, 0, w_next)
+        for level in range(steps):
+            w = w_next if level else 1
+            count = rows*w
+            driver.run("draft_bias", (8,count,1), (256,1,1), cands, work, 1, w, steps,
+                       level, width, emb, head, dim, frontier)
+            driver.run("draft_choose", (count,1,1), (256,1,1), frontier,width,params,level,w,anchors,steps+1,rank_stats)
+            driver.run("build_step", (rows,1,1), (32,1,1), rank_stats,work,anchors,tree_out,
+                       level,steps+1,w,w_next,count,0.15,budget,3,0,int(level+1==steps))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        build()
+    for greedy in (0, 1, 0):
+        temps = [1.4,1.4]
+        temps[greedy] = 0.
+        params.copy_(proposal_params([(17,12,t,20,.95,0.) for t in temps]))
+        anchors[:,0] = prev if greedy == 0 else prev.flip(0)
+        graph.replay()
+        trees = [PackedOut.from_buffer_copy(x.numpy().tobytes()) for x in tree_out.cpu()]
+        assert trees[greedy].len == steps+1
+        assert list(trees[greedy].parents[:steps+1]) == [-1,0,1,2]
+        assert list(trees[greedy].p_draft[:steps+1]) == [1.]*(steps+1)
+        assert trees[1-greedy].p_draft[1] < 1.
+        assert [x.tokens[0] for x in trees] == anchors[:,0].tolist()
+    print("Draft GPU parity: K=1,7,64,256, dense/cached and sparse bias, keyed proposals, greedy and sampled trees", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("cubin", type=Path)
@@ -747,6 +895,7 @@ def main():
     assert torch.cuda.get_device_capability() == (7, 5)
     torch.manual_seed(37)
     driver = Driver(args.cubin)
+    test_draft_policies(driver)
     n_build, lse_err = test_gpu_tree_builder(driver)
     torch.cuda.empty_cache()
     n_idx, idx_err = test_zero_copy_indexer(driver, kernels)

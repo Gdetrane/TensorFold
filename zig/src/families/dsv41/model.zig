@@ -126,12 +126,32 @@ pub const Options = struct {
 
 pub const RetainedBase = struct { slot: i64, q0: i64, token: i64 };
 
+const hybrid_word_bit = @as(u64, 1) << 52; // free above tree.Config.max_streams
+
+fn hybridAgreement(value: ?[]const u8) u64 {
+    const v = value orelse return 0;
+    if (std.mem.eql(u8, v, "0")) return 0;
+    if (std.mem.eql(u8, v, "1")) return hybrid_word_bit;
+    return @as(u64, 1) << 63; // existing startup error sentinel, checked by both ranks
+}
+
+test "Hybrid Spark preserves stock startup words and fails closed on mixed ranks" {
+    const t = tree.Config.agreement(@as(?tree.Config, .{})) | 1;
+    for ([_]?[]const u8{ null, "0" }) |off| try std.testing.expectEqual(t, t | hybridAgreement(off));
+    const on = t | hybridAgreement("1");
+    try tree.Config.check(on, on);
+    try std.testing.expectError(error.TreeConfigMismatch, tree.Config.check(t, on));
+    try std.testing.expectError(error.TreeConfigMismatch, tree.Config.check(on, t));
+    try std.testing.expectError(error.BadTreeConfig, tree.Config.check(t, t | hybridAgreement("true")));
+}
+
 pub const Model = struct {
     tree_config: ?tree.Config = null,
     tree_storage: ?tree_gpu.Storage = null,
     proposals: [max_streams]?tree.Tree = @splat(null),
     retained_bases: [max_streams]?RetainedBase = @splat(null),
     loop_replay: LoopReplay = .{},
+    hybrid_spark: bool = false,
     copy_config: @import("lanes").copy_index.Config = .{},
     batch_rows: usize = round.default_rows,
     gpa: std.mem.Allocator,
@@ -439,6 +459,8 @@ pub const Model = struct {
         if (m.loop_adapter) |*ad| m.loop_digest = ad.digest;
         const copying = @import("lanes").copy_index.Config.parse(envOf("TF_DS_COPY_ROWS"), envOf("TF_DS_COPY_MATCH"));
         m.copy_config = copying catch .{};
+        const hybrid_word = hybridAgreement(envOf("TF_DS_HYBRID_SPARK"));
+        m.hybrid_spark = hybrid_word == hybrid_word_bit;
         m.batch_rows = o.round_rows;
         const copy_bits: u64 = if (copying) |cfg| (if (cfg.rows == 0) 0 else @as(u64, cfg.rows) | (@as(u64, cfg.match) << 8)) else |_| 0xffff;
         const replay_config: anyerror!LoopReplay = if (o.loop_replay) |v| v else LoopReplay.parse(envOf("TF_DS_LOOP_REPLAY_CUT"), envOf("TF_DS_LOOP_REPLAY_WINDOW"));
@@ -477,7 +499,7 @@ pub const Model = struct {
         m.tree_storage = null;
         m.proposals = @splat(null);
         m.retained_bases = @splat(null);
-        const ag = agree(m, o, want_mode, want_pool, want_window, loop_error, copy_bits, wide, replay_config, combined, local_gate, tree_config) catch |err| {
+        const ag = agree(m, o, want_mode, want_pool, want_window, loop_error, copy_bits, wide, replay_config, combined, local_gate, tree_config, hybrid_word) catch |err| {
             _ = try local_gate;
             _ = try idx;
             return err;
@@ -878,7 +900,7 @@ pub const Model = struct {
     /// (KvShardMismatch, on both at once), a window given on both must match, and a rank without one takes rank 0's
     /// (the follower lane has no --context). Ranks on different prompt rows refuse too (PromptRowsMismatch): they would
     /// launch different kernels for one chunk and sum wrong partials.
-    fn agree(m: *Model, o: Options, want_mode: anyerror!shard.Mode, want_pool: anyerror!usize, want_window: anyerror!?usize, loop_error: ?anyerror, copy_bits: u64, draft_window: anyerror!usize, replay_config: anyerror!LoopReplay, prompt_word: anyerror!u64, local_gate: anyerror!?engram.LocalGate, tree_config: anyerror!?tree.Config) !Agreed {
+    fn agree(m: *Model, o: Options, want_mode: anyerror!shard.Mode, want_pool: anyerror!usize, want_window: anyerror!?usize, loop_error: ?anyerror, copy_bits: u64, draft_window: anyerror!usize, replay_config: anyerror!LoopReplay, prompt_word: anyerror!u64, local_gate: anyerror!?engram.LocalGate, tree_config: anyerror!?tree.Config, hybrid_word: u64) !Agreed {
         const n: usize = 11;
         const bad_setting: u64 = 0xff;
         const identity: LoopIdentity = .{
@@ -907,7 +929,7 @@ pub const Model = struct {
             @backingInt(identity.state),
             identity.digest,
             m.tq_digest, // arm T: the TFQ3 layers, their files' shared headers and the codebook (0: off)
-            (if (replay_config) |r| @as(u64, @intFromBool(r.cut)) else |_| @as(u64, 2)) | tree.Config.agreement(tree_config),
+            (if (replay_config) |r| @as(u64, @intFromBool(r.cut)) else |_| @as(u64, 2)) | tree.Config.agreement(tree_config) | hybrid_word,
             m.loop_replay.window,
         };
         var dev = try cuda.DeviceBuffer.alloc(m.ctx.d, (1 + o.world) * n * 8);

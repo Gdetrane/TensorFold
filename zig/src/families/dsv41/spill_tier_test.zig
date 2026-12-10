@@ -654,10 +654,15 @@ test "follower settings: flags over the environment, off without a directory or 
         fn tuned(n: [:0]const u8) ?[]const u8 {
             if (std.mem.eql(u8, n, "TF_DS_SPILL_MIN_TOKENS")) return "2048";
             if (std.mem.eql(u8, n, "TF_DS_SPILL_GATE_MIN_REUSE_HITS")) return "3";
+            if (std.mem.eql(u8, n, "TF_DS_SPILL_URING")) return "1";
             return on(n) orelse env(n);
         }
     };
     const s = (try tier.Settings.follower(Env.flagSome, Env.env)).?;
+    try testing.expect(!s.uring_reads);
+    try testing.expect(!try tier.Settings.uringReads("0"));
+    try testing.expectError(error.BadSpillUring, tier.Settings.uringReads("2"));
+    try testing.expect((try tier.Settings.follower(Env.flagNone, Env.tuned)).?.uring_reads);
     try testing.expectEqualStrings("/nvme/spill", s.dir);
     try testing.expectEqual(@as(f64, 8), s.gib);
     try testing.expectEqual(@as(u32, 4096), s.min_tokens);
@@ -1797,6 +1802,7 @@ fn keepBothPics(w: *Rank0Wire, t: pc.Tier, sim: *Sim, id: u64, base: usize, at: 
 test "spill gate: two successful RAM resumes promote a short point across TP slots, byte exact on both ranks" {
     const pr = try Pair.startScan("gate-reuse", 0, 97, try testLayout(), .{ .min_tokens = 4 * bt });
     defer pr.deinit();
+    pr.r0.settings.uring_reads = true; // exercise the gate with rank 0 batched and the follower on pread
     const sim = pr.r0.sim;
     var fam: Fam0 = .{ .sim = sim };
     defer fam.deinit();

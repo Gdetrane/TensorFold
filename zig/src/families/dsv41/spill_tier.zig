@@ -93,6 +93,7 @@ pub const Settings = struct {
     restores: u32 = 2,
     readers: u32 = 4,
     direct: bool = true,
+    uring_reads: bool = false,
     /// Pictures' points kept and found (TF_DS_IMAGE_CACHE, on unless "0"; the fingerprint's features carry it, so
     /// every rank agrees). Off: a prompt with pictures keeps nothing on disk and finds nothing there.
     image_cache: bool = true,
@@ -128,11 +129,20 @@ pub const Settings = struct {
         s.quota = try num(f64, flag("--spill-quota") orelse env("TF_DS_SPILL_QUOTA"), s.quota);
         s.staging_mib = try num(u32, flag("--spill-staging-mib") orelse env("TF_DS_SPILL_STAGING_MIB"), s.staging_mib);
         s.turns = try num(u32, env("TF_SPILL_TURNS"), s.turns);
+        s.uring_reads = try uringReads(env("TF_DS_SPILL_URING"));
         s.image_cache = imageCache(env("TF_DS_IMAGE_CACHE"));
         s.flush_ms = try num(u32, env("TF_SPILL_FLUSH_MS"), s.flush_ms);
         if (!std.math.isFinite(s.gib) or !std.math.isFinite(s.quota) or s.quota < 0 or s.quota > 1) return error.BadSpillSetting;
         if (s.staging_mib < min_staging_mib) return error.BadSpillSetting;
         return s;
+    }
+
+    /// Local disk transport on either rank. It changes neither persisted bytes nor rank identity.
+    pub fn uringReads(value: ?[]const u8) error{BadSpillUring}!bool {
+        const v = std.mem.trim(u8, value orelse return false, " ");
+        if (std.mem.eql(u8, v, "0")) return false;
+        if (std.mem.eql(u8, v, "1")) return true;
+        return error.BadSpillUring;
     }
 
     /// TF_DS_IMAGE_CACHE's value: on unless "0" (the server's and the fingerprint's reading).
@@ -433,6 +443,7 @@ pub fn Side(comptime Dev: type) type {
                 .readers = s.readers,
                 .max_reads = s.restores,
                 .direct = s.direct,
+                .uring_reads = s.uring_reads,
                 .hooks = hooks,
             });
             self.refresh();
@@ -468,7 +479,7 @@ pub fn Side(comptime Dev: type) type {
 
         /// The event of the slot a store-given slice starts in (small and restore slots: Queued.small, SmallView).
         fn addrEvent(self: *const Self, pool: spill.slots.Pool, bytes: []const u8) u32 {
-            const region = self.regions[@intFromEnum(pool)];
+            const region = self.regions[@backingInt(pool)];
             const per = if (pool == .write or pool == .read) self.plan.block_slot else self.plan.small_slot;
             const i = (@intFromPtr(bytes.ptr) - @intFromPtr(region.ptr)) / per;
             return self.slotEvent(.{ .pool = pool, .index = @intCast(i) });

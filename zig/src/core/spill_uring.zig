@@ -20,6 +20,8 @@ pub const Reader = struct {
     buffers: []const dio.Buffer,
     ring: ?linux.IoUring = null,
     mode: Mode = .sequential,
+    /// Full ring completions in the last read. A pread retry never increments this count.
+    completed: usize = 0,
 
     pub fn init(gpa: std.mem.Allocator, buffers: []const dio.Buffer, enabled: bool) Reader {
         var reader: Reader = .{ .buffers = buffers };
@@ -34,11 +36,13 @@ pub const Reader = struct {
         const iovs = gpa.alloc(std.posix.iovec, r.buffers.len) catch return;
         defer gpa.free(iovs);
         for (iovs, r.buffers) |*v, b| v.* = .{ .base = b.ptr, .len = b.len };
-        r.ring.?.register_buffers(iovs) catch |err| switch (err) {
-            error.SystemResources => return, // constrained RLIMIT_MEMLOCK: ordinary ring reads still work
+        // The std wrapper traces ENOSYS/EPERM as unexpected in debug builds. Here a container denying
+        // registration is an expected fallback; a memlock limit still permits ordinary ring reads.
+        switch (linux.errno(linux.io_uring_register(r.ring.?.fd, .REGISTER_BUFFERS, iovs.ptr, @intCast(iovs.len)))) {
+            .SUCCESS => r.mode = .fixed,
+            .NOMEM => {},
             else => return error.RingDisabled,
-        };
-        r.mode = .fixed;
+        }
     }
 
     pub fn deinit(r: *Reader) void {
@@ -59,6 +63,7 @@ pub const Reader = struct {
 
     pub fn read(r: *Reader, blocks: []Block) void {
         std.debug.assert(blocks.len <= depth);
+        r.completed = 0;
         for (blocks) |*b| {
             std.debug.assert(b.slot < r.buffers.len and b.offset % dio.alignment == 0);
             b.err = null;
@@ -119,7 +124,9 @@ pub const Reader = struct {
             };
             for (cqes[0..n]) |cq| {
                 const b = &blocks[@intCast(cq.user_data)];
-                if (cq.res < 0 or @as(usize, @intCast(cq.res)) < b.len) b.err = error.ReadFailed;
+                if (cq.res < 0 or @as(usize, @intCast(cq.res)) < b.len) {
+                    b.err = error.ReadFailed;
+                } else r.completed += 1;
                 if (cq.res == -@as(i32, @backingInt(linux.E.PERM)) or cq.res == -@as(i32, @backingInt(linux.E.NOSYS)) or
                     cq.res == -@as(i32, @backingInt(linux.E.OPNOTSUPP))) disabled = true;
             }

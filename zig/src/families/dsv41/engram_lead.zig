@@ -289,6 +289,24 @@ test "TF_DS_ENGRAM_LEAD: each layer's rows of the next chunk are read while this
     ld.reset(&eh);
     try std.testing.expectEqual(@as(usize, 6), try Pass.run(a, &ld, &eh, &c, tabs, &p2, 2, 5, null));
     try std.testing.expectEqual(@as(u64, 8), eh.lead_late);
+    // A round changes the predicted width, first shrinking and then expanding the
+    // chunk. The position still matches the prediction. Both layers must read
+    // the actual span, including the n-grams that start before its first row.
+    ld.reset(&eh);
+    var start: usize = 0;
+    for ([_]usize{ cap, 2, cap, 4 }) |n| {
+        const end = start + n;
+        const nn = @min(n, p1.len - end);
+        ld.begin(&eh, &c, p1[0..end], start, n);
+        for (0..2) |j| {
+            try ld.before(&eh, j, start, n);
+            const got = try prompt.engramRows(&eh, j, tabs[j], p1[0..end], start, n);
+            try std.testing.expectEqualSlices(u16, try leadWant(a, &eh, tabs[j], j, p1[0..end], start, n), got[0 .. n * k * 32]);
+            ld.after(&eh, &c, p1[0..end], start, n, j, p1[0 .. end + nn], nn);
+        }
+        ld.joinAll();
+        start = end;
+    }
 }
 
 test "an Engram read this rank could not make ends the pair at the layer, on every path" {

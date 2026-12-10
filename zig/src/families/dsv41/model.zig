@@ -1873,9 +1873,10 @@ pub const Model = struct {
                 ahead.?.join();
                 ahead = null;
             }
-            // rows read ahead that ended before a round or a piece's end are this chunk's when they cover it, both layers
+            if (ahead != null) break :ref; // the matching reader joins at the layer
+            // A reader joined before a round can still cover this entire chunk.
             const whole = eh.ahead_start == start and eh.ahead_n == n and eh.ahead_err == null and eh.ahead_ready[0] and (c.engram_layers.slice().len < 2 or eh.ahead_ready[1]);
-            if (ahead == null and !whole) {
+            if (!whole) {
                 eh.ahead_start = start;
                 eh.ahead_n = n;
                 eh.ahead_ready = .{ false, false };
@@ -1884,7 +1885,10 @@ pub const Model = struct {
             }
         }
         const bounded_loop = recurrent and m.loop_replay.bounded(params.depth, decoder_floor);
-        ch.strict_replay_floor = bounded_loop;
+        // A newly subdivided decoder window can be short enough to use ring attention
+        // before it has rebuilt a whole window. Exclude stale rows below the replay cut.
+        const subdivided = start % chunk_rows != 0 or (n < chunk_rows and seq.len < m.fill_seq.len);
+        ch.strict_replay_floor = bounded_loop or subdivided;
         const prelude_end = if (recurrent) m.loop_state.rings.first else c.layers;
         for (0..prelude_end) |li| {
             if (li == c.layers / 2 and (!recurrent or bounded_loop or m.loop_state.adapter.is_zero)) {
@@ -1914,14 +1918,15 @@ pub const Model = struct {
                 if (eh.lead_on) {
                     // this layer's rows of the next chunk from now, a whole chunk ahead of their layer
                     const more = m.fill_seq.len > start + n and m.fill_seq.ptr == seq.ptr;
-                    const nn = if (more) @min(chunk_rows, m.fill_seq.len - start - n) else 0;
+                    const nn = if (more) @min(n, m.fill_seq.len - start - n) else 0;
                     m.lead.after(eh, c, seq, start, n, j, if (more) m.fill_seq[0 .. start + n + nn] else null, nn);
                 } else if (j + 1 < ne) {
                     if (!eh.ahead_ready[j + 1])
                         ahead = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, c, seq, start, n, j + 1 }) catch null;
                 } else if (m.fill_seq.len > start + n and m.fill_seq.ptr == seq.ptr) {
-                    // the next chunk's rows while this one's layers run
-                    const nn = @min(chunk_rows, m.fill_seq.len - start - n);
+                    // Predict the current width. Both readers match (start, n) again on entry
+                    // if the leader changes the width after the next decode round.
+                    const nn = @min(n, m.fill_seq.len - start - n);
                     eh.ahead_start = start + n;
                     eh.ahead_n = nn;
                     eh.ahead_ready = .{ false, false };

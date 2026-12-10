@@ -25,6 +25,84 @@ const exl3_experts = @import("exl3_experts.zig");
 const markov_tokens = @import("markov_tokens.zig");
 const draft2d = @import("draft2d.zig");
 
+const gpu = @import("tree_gpu.zig");
+
+pub const Proposal = struct {
+    scale: f32 = 1,
+    topk: u16 = 0,
+
+    pub fn parse(scale: ?[]const u8, topk: ?[]const u8) !Proposal {
+        const s = if (scale) |v| std.fmt.parseFloat(f64, v) catch return error.BadDraftScale else 1;
+        if (!(s >= 0 and s <= 1)) return error.BadDraftScale;
+        if (topk) |v| for (v) |digit| {
+            if (!std.ascii.isDigit(digit)) return error.BadMarkovTopK;
+        };
+        const k = if (topk) |v| std.fmt.parseInt(u16, v, 10) catch return error.BadMarkovTopK else 0;
+        if (k > 256) return error.BadMarkovTopK;
+        return .{ .scale = if (s == 0) 0 else @floatCast(s), .topk = k };
+    }
+
+    pub fn active(p: Proposal) bool {
+        return p.scale != 1 or p.topk != 0;
+    }
+
+    // Word 0's low byte is the original KV-shard mode or its error sentinel.
+    pub fn agreement(setting: anyerror!Proposal) u64 {
+        const p = setting catch return 1 << 30;
+        const bits: u32 = @bitCast(p.scale);
+        return (@as(u64, bits ^ 0x3f800000) << 32) | (@as(u64, p.topk) << 8);
+    }
+
+    pub fn check(a: u64, b: u64) !void {
+        if ((a | b) & (1 << 30) != 0 or a >> 8 != b >> 8) return error.TreeConfigMismatch;
+    }
+};
+
+// Uploaded before graph launch. Every stream owns its temperature and random key.
+pub const ProposalRow = extern struct {
+    seed: u64 = 0,
+    position: u64 = 0,
+    temperature: f32 = 0,
+    top_k: u32 = 1,
+    top_p: f32 = 1,
+    min_p: f32 = 0,
+
+    // At identity, top-K alone changes support. r39 uses argmax for its linear
+    // chain and unit-temperature softmax masses for best-first tree expansion.
+    pub fn forPass(s: ?@import("lanes").Sampling, q0: u64, scale: f32, tree: bool) ProposalRow {
+        if (scale == 1) return .{ .temperature = if (tree) 1 else 0 };
+        return of(s, q0, scale);
+    }
+
+    pub fn of(s: ?@import("lanes").Sampling, q0: u64, scale: f32) ProposalRow {
+        const sm = s orelse return .{};
+        if (!(sm.temperature > 0) or scale == 0) return .{};
+        return .{ .seed = sm.seed, .position = q0 + 1, .temperature = @floatCast(@max(1e-6, sm.temperature * scale)), .top_k = sm.top_k, .top_p = @floatCast(sm.top_p), .min_p = @floatCast(sm.min_p) };
+    }
+};
+
+test "draft settings validate, agree at TP2 startup and leave target temperature alone" {
+    const off = try Proposal.parse(null, null);
+    try std.testing.expectEqual(@as(u64, 0), Proposal.agreement(off));
+    try std.testing.expectEqual(@as(u64, 0), Proposal.agreement(try Proposal.parse("1.0", "0")));
+    for ([_][]const u8{ "-0.1", "nan", "inf", "1.01", "" }) |v| try std.testing.expectError(error.BadDraftScale, Proposal.parse(v, null));
+    for ([_][]const u8{ "-1", "257", "6_4", "+64", "" }) |v| try std.testing.expectError(error.BadMarkovTopK, Proposal.parse(null, v));
+    for ([_][]const u8{ "1", "64", "256" }) |v| try std.testing.expectError(error.TreeConfigMismatch, Proposal.check(0, Proposal.agreement(try Proposal.parse(null, v))));
+    try std.testing.expectError(error.TreeConfigMismatch, Proposal.check(0, Proposal.agreement(try Proposal.parse("0", null))));
+    try std.testing.expectError(error.TreeConfigMismatch, Proposal.check(0, Proposal.agreement(error.BadDraftScale)));
+    const combined = Proposal.agreement(try Proposal.parse("0.5", "64"));
+    try Proposal.check(combined | 1, combined | 1);
+    try std.testing.expectError(error.TreeConfigMismatch, Proposal.check(combined, Proposal.agreement(try Proposal.parse("0.50000006", "64"))));
+    try std.testing.expectError(error.TreeConfigMismatch, Proposal.check(combined, Proposal.agreement(try Proposal.parse("0.5", "63"))));
+    const sm: @import("lanes").Sampling = .{ .seed = 7, .temperature = 2 };
+    try std.testing.expectEqual(@as(f32, 1), ProposalRow.of(sm, 15, 0.5).temperature);
+    try std.testing.expectEqual(@as(u64, 16), ProposalRow.of(sm, 15, 0.5).position);
+    try std.testing.expectEqual(@as(f32, 0), ProposalRow.of(sm, 15, 0).temperature);
+    try std.testing.expectEqual(@as(f32, 0), ProposalRow.forPass(sm, 15, 1, false).temperature);
+    try std.testing.expectEqual(@as(f32, 1), ProposalRow.forPass(sm, 15, 1, true).temperature);
+    try std.testing.expectEqual(@as(f64, 2), sm.temperature);
+}
+
 const Engine = prompt.Engine;
 const Chunk = prompt.Chunk;
 
@@ -254,7 +332,95 @@ pub const PassGraphs = struct {
     }
 };
 
+// The TP2 collective ships packed (score, token) keys. Both ranks then have the
+// same shortlist and complete Markov tables, including across captured replays.
+pub const ProposalPass = struct {
+    k: gpu.ProposalKernels,
+    width: usize,
+    stock_linear: bool,
+    params: u64,
+    partials: [2]u64,
+    ranks: u64,
+    candidates: u64,
+    scores: u64,
+
+    pub fn init(a: *prompt.Arena, kernels: gpu.ProposalKernels, policy: Proposal, cols: usize) !ProposalPass {
+        const width: usize = @min(policy.topk, 2 * cols);
+        const k = if (width > 0) width else @as(usize, @import("sampling.zig").max_candidates);
+        const rows: usize = if (width > 0) max_rows else max_streams;
+        const tiles = (cols + 1023) / 1024;
+        const partials = rows * tiles * k * 8;
+        return .{
+            .k = kernels,
+            .width = width,
+            .stock_linear = policy.scale == 0 and width == 0,
+            .params = try a.take(max_streams * @sizeOf(ProposalRow)),
+            .partials = .{ try a.take(partials), try a.take(partials) },
+            .ranks = try a.take(2 * rows * k * 8),
+            .candidates = try a.take(rows * k * 8),
+            .scores = try a.take(max_streams * k * 8),
+        };
+    }
+
+    fn select(p: ProposalPass, dr: *const Drafter, e: *const Engine, rows: usize, level: usize, ts: usize, conditional: bool) !void {
+        const mk = dr.mk;
+        const k = if (conditional) @as(usize, @import("sampling.zig").max_candidates) else p.width;
+        var width = mk.cols;
+        var src = dr.local + level * width * 4;
+        var stride = if (conditional) dr.n * width else width;
+        var mode: i32 = @intFromBool(conditional);
+        var buf: usize = 0;
+        while (true) {
+            const tiles = (width + 1023) / 1024;
+            try gpu.run(p.k.select, e.s, .{ .x = @intCast(tiles), .y = @intCast(rows) }, .{ .x = 256 }, .{
+                src,                p.partials[buf], gpu.int(width), gpu.int(stride), gpu.int(mk.seg0 * mk.n_cols), gpu.int(k), mode,
+                dr.out + level * 8, gpu.int(ts),     mk.slot,        mk.cache,        dr.msc.stage,
+            });
+            src = p.partials[buf];
+            if (tiles == 1) break;
+            width = tiles * k;
+            stride = width;
+            buf ^= 1;
+            mode = 2;
+        }
+        try e.gatherF32(src, p.ranks, rows * k * 2);
+        try gpu.run(p.k.merge, e.s, .{ .x = @intCast(rows) }, .{ .x = 256 }, .{ p.ranks, p.candidates, gpu.int(k) });
+    }
+
+    fn bias(p: ProposalPass, dr: *const Drafter, e: *const Engine, previous: u64, ts: usize, parents: usize, w_per: usize, level: usize) !void {
+        try gpu.run(p.k.bias, e.s, .{ .x = @intCast((p.width + 7) / 8), .y = @intCast(parents) }, .{ .x = 256 }, .{
+            p.candidates, previous,   gpu.int(ts),             gpu.int(w_per), gpu.int(dr.n), gpu.int(level), gpu.int(p.width),
+            dr.mk.emb,    dr.mk.head, gpu.int(dr.mk.rank_dim), p.scores,
+        });
+    }
+
+    fn choose(p: ProposalPass, dr: *const Drafter, e: *const Engine, parents: usize, w_per: usize, level: usize, ts: usize, stats: u64) !void {
+        const k = if (p.width > 0) p.width else @as(usize, @import("sampling.zig").max_candidates);
+        try gpu.run(p.k.choose, e.s, .{ .x = @intCast(parents) }, .{ .x = 256 }, .{
+            if (p.width > 0) p.scores else p.candidates, gpu.int(k), p.params, gpu.int(level), gpu.int(w_per), dr.out, gpu.int(ts), stats,
+        });
+    }
+
+    fn linear(p: ProposalPass, dr: *const Drafter, e: *const Engine, shape: PassShape) !void {
+        const N = shape.streams;
+        const ts = shape.steps + 1;
+        if (p.width > 0) try p.select(dr, e, N * dr.n, 0, ts, false);
+        for (0..shape.steps) |level| {
+            const previous = dr.out + level * 8;
+            if (p.width > 0) {
+                try p.bias(dr, e, previous, ts, N, 1, level);
+            } else {
+                try dr.mk.bias(e.t, previous, ts, dr.mk.slot, dr.msc.stage, dr.mk.cols, N);
+                try p.select(dr, e, N, level, ts, true);
+            }
+            try p.choose(dr, e, N, 1, level, ts, 0);
+        }
+    }
+};
+
 pub const Drafter = struct {
+    proposal: ?ProposalPass = null,
+    sampling_rows: [max_streams]ProposalRow = @splat(.{}),
     ds: weights.DSpark,
     n: usize, // a stream's block rows: [token, noise x (n - 1)]
     noise: i64,
@@ -344,6 +510,8 @@ pub const Drafter = struct {
         const b0 = ds.blocks[0];
         const hl = b0.wq_b.n / hd; // the blocks' heads (TP2's on a 2D node too: TP2 inside the pair)
         var dr: Drafter = undefined;
+        dr.proposal = null;
+        dr.sampling_rows = @splat(.{});
         dr.ds = ds;
         dr.n = c.dspark_block;
         dr.noise = c.dspark_noise;
@@ -586,6 +754,7 @@ pub const Drafter = struct {
                 for (0..n) |k| hb[r * bw + k] = @intCast(i * n + k);
             }
         }
+        if (dr.proposal) |p| try prompt.upload(e, p.params, &dr.sampling_rows, N * @sizeOf(ProposalRow));
         try prompt.upload(e, dr.rows, &hv, hv.len * 8);
         try prompt.upload(e, dr.bidx, &hb, R * bw * 8);
         // the Markov loop's out [N, steps + 1]: each stream's last token first
@@ -630,7 +799,6 @@ pub const Drafter = struct {
         budget: u8,
         out_trees: []@import("tree_spec.zig").Tree,
     ) !void {
-        const gpu = @import("tree_gpu.zig");
         const tspec = @import("tree_spec.zig");
         const N = tokens.len;
         const n = dr.n;
@@ -657,6 +825,7 @@ pub const Drafter = struct {
                 for (0..n) |k| hb[r * bw + k] = @intCast(i * n + k);
             }
         }
+        if (dr.proposal) |p| try prompt.upload(e, p.params, &dr.sampling_rows, N * @sizeOf(ProposalRow));
         try prompt.upload(e, dr.rows, &hv, hv.len * 8);
         try prompt.upload(e, dr.bidx, &hb, R * bw * 8);
         const ts = steps + 1;
@@ -754,7 +923,6 @@ pub const Drafter = struct {
         host: []u8,
         tree_host: []u8,
     ) !void {
-        const gpu = @import("tree_gpu.zig");
         const N: usize = tshape.streams;
         const steps = tshape.steps;
         const budget = tshape.max_draft;
@@ -765,6 +933,7 @@ pub const Drafter = struct {
         const ts = steps + 1;
         try dr.passStagesAndHead(e, ch, pool, N, null);
 
+        if (dr.proposal) |p| if (p.width > 0) try p.select(dr, e, N * n, 0, ts, false);
         const n_tiles = (mk.cols + 255) / 256;
         const w_per_next: usize = @min(@as(usize, @import("tree_spec.zig").max_rows) / N, @as(usize, budget) + 1);
         const pad_tok: i32 = @intCast(markov_tokens.cached[0]);
@@ -774,29 +943,40 @@ pub const Drafter = struct {
         for (0..steps) |level| {
             const w_per_cur: usize = if (level == 0) 1 else w_per_next;
             const w_tot_cur: usize = N * w_per_cur;
-            try mk.bias(e.t, st.build_work, 1, mk.slot, dr.msc.stage, mk.cols, w_tot_cur);
-            try gpu.run(st.k.tiles_batch, e.s, .{ .x = @intCast(n_tiles), .y = @intCast(w_tot_cur) }, .{ .x = 256 }, .{
-                dr.local,
-                dr.msc.stage,
-                mk.cache,
-                mk.slot,
-                st.build_work,
-                gpu.int(level),
-                gpu.int(n),
-                gpu.int(w_per_cur),
-                gpu.int(mk.cols),
-                gpu.int(mk.seg0 * mk.n_cols),
-                st.partials,
-                gpu.int(n_tiles),
-            });
-            try gpu.run(st.k.rank_batch, e.s, .{ .x = 1, .y = @intCast(w_tot_cur) }, .{ .x = 256 }, .{
-                st.partials,
-                st.build_work,
-                gpu.int(w_per_cur),
-                gpu.int(n_tiles),
-                st.local,
-            });
-            try e.gatherF32(st.local, st.ranks, w_tot_cur * @sizeOf(gpu.Stats) / 4);
+            if (dr.proposal != null and dr.proposal.?.width > 0) {
+                const p = dr.proposal.?;
+                try p.bias(dr, e, st.build_work, 1, w_tot_cur, w_per_cur, level);
+                try p.choose(dr, e, w_tot_cur, w_per_cur, level, ts, st.ranks);
+            } else {
+                try mk.bias(e.t, st.build_work, 1, mk.slot, dr.msc.stage, mk.cols, w_tot_cur);
+                const tiles_args = .{
+                    dr.local,
+                    dr.msc.stage,
+                    mk.cache,
+                    mk.slot,
+                    st.build_work,
+                    gpu.int(level),
+                    gpu.int(n),
+                    gpu.int(w_per_cur),
+                    gpu.int(mk.cols),
+                    gpu.int(mk.seg0 * mk.n_cols),
+                    st.partials,
+                    gpu.int(n_tiles),
+                };
+                const grid: cuda.launch.Dim3 = .{ .x = @intCast(n_tiles), .y = @intCast(w_tot_cur) };
+                if (dr.proposal) |p| {
+                    try gpu.run(p.k.scaled_tiles, e.s, grid, .{ .x = 256 }, tiles_args ++ .{p.params});
+                } else try gpu.run(st.k.tiles_batch, e.s, grid, .{ .x = 256 }, tiles_args);
+                try gpu.run(st.k.rank_batch, e.s, .{ .x = 1, .y = @intCast(w_tot_cur) }, .{ .x = 256 }, .{
+                    st.partials,
+                    st.build_work,
+                    gpu.int(w_per_cur),
+                    gpu.int(n_tiles),
+                    st.local,
+                });
+                try e.gatherF32(st.local, st.ranks, w_tot_cur * @sizeOf(gpu.Stats) / 4);
+                if (dr.proposal) |p| try gpu.run(p.k.point, e.s, .{ .x = @intCast(w_tot_cur) }, .{ .x = 32 }, .{ st.ranks, p.params, st.build_work, gpu.int(w_per_cur) });
+            }
             try gpu.run(st.k.build_step, e.s, .{ .x = @intCast(N) }, .{ .x = 32 }, .{
                 st.ranks,
                 st.build_work,
@@ -839,7 +1019,8 @@ pub const Drafter = struct {
         // the Markov loop: out [N, steps + 1], each stream's last token first
         const ts = steps + 1;
         var g: MarkovGather = .{ .e = e, .dst = dr.mg };
-        try dr.mk.steps(t, dr.local, dr.out, ts, N, n, steps, dr.msc, .{ .ctx = &g, .run = MarkovGather.run });
+        // A zero scale is exactly stock argmax on the full vocabulary.
+        if (dr.proposal != null and !dr.proposal.?.stock_linear) try dr.proposal.?.linear(dr, e, shape) else try dr.mk.steps(t, dr.local, dr.out, ts, N, n, steps, dr.msc, .{ .ctx = &g, .run = MarkovGather.run });
         const S = dr.ds.blocks.len;
         try Probe.check(probe, .markov, S, dr.out);
         var args: cuda.Args = .{};

@@ -23,7 +23,7 @@ pub const Reader = struct {
 
     pub fn init(gpa: std.mem.Allocator, buffers: []const dio.Buffer, enabled: bool) Reader {
         var reader: Reader = .{ .buffers = buffers };
-        if (enabled and builtin.os.tag == .linux and buffers.len > 0) reader.open(gpa) catch {};
+        if (enabled and builtin.os.tag == .linux and buffers.len > 0) reader.open(gpa) catch reader.deinit();
         return reader;
     }
 
@@ -34,7 +34,10 @@ pub const Reader = struct {
         const iovs = gpa.alloc(std.posix.iovec, r.buffers.len) catch return;
         defer gpa.free(iovs);
         for (iovs, r.buffers) |*v, b| v.* = .{ .base = b.ptr, .len = b.len };
-        r.ring.?.register_buffers(iovs) catch return; // constrained RLIMIT_MEMLOCK
+        r.ring.?.register_buffers(iovs) catch |err| switch (err) {
+            error.SystemResources => return, // constrained RLIMIT_MEMLOCK: ordinary ring reads still work
+            else => return error.RingDisabled,
+        };
         r.mode = .fixed;
     }
 

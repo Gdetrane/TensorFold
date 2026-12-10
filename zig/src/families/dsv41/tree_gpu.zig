@@ -186,6 +186,26 @@ pub fn assignLeavesMulti(
     out_leaves.* = leaves;
 }
 
+pub const ProposalKernels = struct {
+    select: cuda.Function,
+    merge: cuda.Function,
+    bias: cuda.Function,
+    choose: cuda.Function,
+    scaled_tiles: cuda.Function,
+    point: cuda.Function,
+
+    pub fn load(module: cuda.Module) !ProposalKernels {
+        return .{
+            .select = try module.function("tf_tree_draft_select"),
+            .merge = try module.function("tf_tree_draft_merge"),
+            .bias = try module.function("tf_tree_draft_bias"),
+            .choose = try module.function("tf_tree_draft_choose"),
+            .scaled_tiles = try module.function("tf_tree_draft_scaled_tiles"),
+            .point = try module.function("tf_tree_draft_point"),
+        };
+    }
+};
+
 pub const Kernels = struct {
     module: cuda.Module,
     window_leaves: cuda.Function,

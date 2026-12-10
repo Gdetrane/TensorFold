@@ -1,5 +1,6 @@
 // r37 v3: Multi-stream (S=1..4) zero-sync on-GPU batched Markov tree builder + zero-copy tree indexer/attention kernels.
 // All kernels target sm_121 (Blackwell GB10) and sm_75 (RTX 2070 SUPER) with 0 B stack and 0 spills.
+#include <cub/block/block_radix_sort.cuh>
 #include <cuda_fp16.h>
 #include <stdint.h>
 #include <math_constants.h>
@@ -577,6 +578,169 @@ extern "C" __global__ void tf_tree_markov_tiles_batch(
                                   : (cache + static_cast<size_t>(slot) * cols);
     float score = i < cols ? base[i] + __half2float(bias[i]) : -CUDART_INF_F;
     block_reduce_stats<false>(nullptr, cols, prefix, score, out + static_cast<size_t>(gb) * n_tiles + blockIdx.x);
+}
+
+// Proposal parameters are copied before graph replay. The target verifier owns its separate RNG.
+struct DraftRow {
+    unsigned long long seed, position;
+    float temperature;
+    unsigned top_k;
+    float top_p, min_p;
+};
+static_assert(sizeof(DraftRow) == 32);
+using Key = unsigned long long;
+
+// Exact local top K by (value, smaller global token). Each tile emits K sorted keys.
+// Successive reductions use the same kernel on the packed keys.
+extern "C" __global__ void tf_tree_draft_select(
+    const void* src, Key* dst, int width, int stride, int prefix, int k, int mode,
+    const long long* previous, int ts, const int* slots, const __half* cache, const __half* stage) {
+    using Sort = cub::BlockRadixSort<Key, 256, 4>;
+    __shared__ typename Sort::TempStorage tmp;
+    Key keys[4];
+    int row = blockIdx.y;
+    const __half* bias = nullptr;
+    if (mode == 1) {
+        int slot = slots[previous[row * ts]];
+        bias = slot < 0 ? stage + row * width : cache + slot * width;
+    }
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        int i = blockIdx.x * 1024 + j * 256 + threadIdx.x;
+        Key v = 0;
+        if (i < width) {
+            if (mode == 2) v = static_cast<const Key*>(src)[row * stride + i];
+            else {
+                float x = static_cast<const float*>(src)[row * stride + i];
+                if (bias) x += __half2float(bias[i]);
+                v = rank_key(x, prefix + i);
+            }
+        }
+        keys[j] = v;
+    }
+    Sort(tmp).SortDescendingBlockedToStriped(keys);
+    if (threadIdx.x < k) dst[(row * gridDim.x + blockIdx.x) * k + threadIdx.x] = keys[0];
+}
+
+// Merge the sorted rank-local shortlists in rank-major collective layout.
+extern "C" __global__ void tf_tree_draft_merge(const Key* ranks, Key* out, int k) {
+    int j = threadIdx.x, row = blockIdx.x, rows = gridDim.x;
+    if (j >= k) return;
+    for (int r = 0; r < 2; ++r) {
+        const Key key = ranks[(r * rows + row) * k + j];
+        const Key* other = ranks + ((1 - r) * rows + row) * k;
+        int lo = 0, hi = k;
+        while (lo < hi) {
+            int mid = (lo + hi) / 2;
+            if (other[mid] > key) lo = mid + 1; else hi = mid;
+        }
+        if (lo + j < k) out[row * k + lo + j] = key;
+    }
+}
+
+// One warp per shortlisted token. Both ranks have the complete Markov tables.
+// Reading only K head rows avoids materializing a new vocabulary-sized bias per parent.
+extern "C" __global__ void tf_tree_draft_bias(
+    const Key* candidates, const long long* previous, int ts, int w_per, int block_n,
+    int level, int k, const uint16_t* embed, const __half* head, int dim, Key* scores) {
+    int g = blockIdx.y, j = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (j >= k) return;
+    Key base = candidates[((g / w_per) * block_n + level) * k + j];
+    unsigned id = ~static_cast<unsigned>(base);
+    const uint16_t* x = embed + previous[g * ts] * dim;
+    const __half* h = head + size_t(id) * dim;
+    float dot = 0;
+    for (int i = lane; i < dim; i += 32)
+        dot = fmaf(__half2float(__float2half_rn(bf16_to_f32(x[i]))), __half2float(h[i]), dot);
+    dot = warp_sum(dot);
+    if (!lane) scores[g * k + j] = rank_key(rank_value(base) + __half2float(__float2half_rn(dot)), id);
+}
+
+__device__ __forceinline__ Key draft_mix(Key x) {
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    return x ^ (x >> 31);
+}
+
+// Report a complete row as two shard summaries for the existing tree builder.
+__device__ __forceinline__ void draft_empty(TreeStats* s, float maxval) {
+    s->maximum = maxval;
+    s->mass = 0;
+    for (int i = 0; i < 4; ++i) { s->val[i] = -CUDART_INF_F; s->id[i] = ~0u; }
+    s->pad[0] = s->pad[1] = 0;
+}
+
+extern "C" __global__ void tf_tree_draft_choose(
+    const Key* scores, int k, const DraftRow* params, int level, int w_per,
+    long long* tokens, int ts, TreeStats* stats) {
+    using Sort = cub::BlockRadixSort<Key, 256, 1>;
+    __shared__ typename Sort::TempStorage tmp;
+    __shared__ Key sorted[256];
+    int g = blockIdx.x, j = threadIdx.x;
+    Key keys[1] = {j < k ? scores[g * k + j] : 0ull};
+    Sort(tmp).SortDescending(keys);
+    sorted[j] = keys[0];
+    __syncthreads();
+    if (j) return;
+    const DraftRow p = params[g / w_per];
+    float maximum = rank_value(sorted[0]);
+    unsigned first = ~static_cast<unsigned>(sorted[0]);
+    if (stats) {
+        TreeStats* s = stats + g;
+        draft_empty(s, 0);
+        draft_empty(s + gridDim.x, 0);
+        int n = p.temperature > 0 ? k : 1;
+        for (int i = 0; i < n; ++i) {
+            float z = p.temperature > 0 ? (rank_value(sorted[i]) - maximum) / p.temperature : 0;
+            s->mass += expf(z);
+            if (i < 4) { s->val[i] = z; s->id[i] = ~static_cast<unsigned>(sorted[i]); }
+        }
+        return;
+    }
+    unsigned pick = first;
+    if (p.temperature > 0) {
+        int n = p.top_k ? min(static_cast<unsigned>(k), p.top_k) : k;
+        float mass = 0, accum = 0, best = -CUDART_INF_F;
+        for (int i = 0; i < n; ++i)
+            mass += expf((rank_value(sorted[i]) - maximum) / p.temperature);
+        Key seed = draft_mix(p.seed + 0x9E3779B97F4A7C15ull);
+        seed = draft_mix(seed ^ ((p.position + level) * 0xD1B54A32D192ED03ull));
+        for (int i = 0; i < n; ++i) {
+            float z = (rank_value(sorted[i]) - maximum) / p.temperature;
+            float weight = expf(z);
+            if (weight < p.min_p || (i && p.top_p > 0 && p.top_p < 1 && accum >= mass * p.top_p)) break;
+            accum += weight;
+            unsigned id = ~static_cast<unsigned>(sorted[i]);
+            float u = (float(draft_mix(seed ^ id) >> 41) + 0.5f) * 0x1p-23f;
+            float race = z - logf(-logf(u));
+            if (race > best) { best = race; pick = id; }
+        }
+    }
+    tokens[g * ts + level + 1] = pick;
+}
+
+extern "C" __global__ void tf_tree_draft_scaled_tiles(
+    const float* local, const __half* stage, const __half* cache, const int* slots,
+    const TreeBuildWork* work, int level, int block_n, int w_per, int cols, int prefix,
+    TreeStats* out, int n_tiles, const DraftRow* params) {
+    int g = blockIdx.y, s = g / w_per;
+    if (g % w_per >= work->states[s].batch_count) return;
+    int slot = slots[work->batch_tokens[g]];
+    const __half* bias = slot < 0 ? stage + g * cols : cache + slot * cols;
+    int i = blockIdx.x * 256 + threadIdx.x;
+    float t = params[s].temperature;
+    float z = i < cols ? local[(s * block_n + level) * cols + i] + __half2float(bias[i]) : -CUDART_INF_F;
+    block_reduce_stats<false>(nullptr, cols, prefix, t > 0 ? z / t : z, out + g * n_tiles + blockIdx.x);
+}
+
+extern "C" __global__ void tf_tree_draft_point(TreeStats* ranks, const DraftRow* params, const TreeBuildWork* work, int w_per) {
+    int g = blockIdx.x;
+    if (threadIdx.x || params[g / w_per].temperature > 0 || g % w_per >= work->states[g / w_per].batch_count) return;
+    TreeStats* a = ranks + g;
+    TreeStats* b = a + gridDim.x;
+    unsigned id = rank_key(a->val[0], a->id[0]) >= rank_key(b->val[0], b->id[0]) ? a->id[0] : b->id[0];
+    draft_empty(a, 0); draft_empty(b, 0);
+    a->id[0] = id; a->val[0] = 0; a->mass = 1;
 }
 
 // Grid = (1, W_tot, 1), block = (256, 1, 1).

@@ -110,6 +110,49 @@ pub fn configuredLoop(args: cli.Args, environ: ?*const std.process.Environ.Map, 
     return cfg;
 }
 
+const GovernorEnv = struct {
+    map: ?*const std.process.Environ.Map,
+    key: []const u8 = "",
+
+    fn enabled(e: *GovernorEnv, key: []const u8) !bool {
+        const value = env(e.map, key) orelse return false;
+        e.key = key;
+        if (std.mem.eql(u8, value, "1")) return true;
+        if (std.mem.eql(u8, value, "0")) return false;
+        return error.ExpectedZeroOrOne;
+    }
+
+    fn number(e: *GovernorEnv, key: []const u8, default: u32, min: u32, max: u32) !u32 {
+        const raw = env(e.map, key) orelse return default;
+        e.key = key;
+        if (raw.len == 0) return error.ExpectedDecimalInteger;
+        for (raw) |digit| if (!std.ascii.isDigit(digit)) return error.ExpectedDecimalInteger;
+        const value = try std.fmt.parseInt(u32, raw, 10);
+        if (value < min or value > max) return error.OutOfRange;
+        return value;
+    }
+
+    fn parse(e: *GovernorEnv) !server_mod.Governor {
+        var cfg: server_mod.Governor = .{};
+        if (try e.enabled("TF_DS_THINK_BUDGET_GUARD")) {
+            var r: api.governor.Reserve = .{};
+            r.min_tokens = try e.number("TF_DS_THINK_RESERVE_MIN", r.min_tokens, 1, std.math.maxInt(u32));
+            r.frac_bps = try e.number("TF_DS_THINK_RESERVE_FRAC_BPS", r.frac_bps, 0, 10000);
+            r.min_max_tokens = try e.number("TF_DS_THINK_MIN_MAX_TOKENS", r.min_max_tokens, 2, std.math.maxInt(u32));
+            cfg.reserve = r;
+        }
+        if (try e.enabled("TF_DS_STALL_EXCISION")) {
+            const Stall = api.governor.Stall;
+            var s: Stall = .{};
+            s.min_think_tokens = try e.number("TF_DS_STALL_MIN_THINK_TOKENS", s.min_think_tokens, 1, std.math.maxInt(u32));
+            s.window = @intCast(try e.number("TF_DS_STALL_WINDOW", s.window, Stall.min_window, Stall.max_window));
+            s.thresh_pct = @intCast(try e.number("TF_DS_STALL_THRESH_PCT", s.thresh_pct, 1, 100));
+            cfg.stall = s;
+        }
+        return cfg;
+    }
+};
+
 /// Serves until a stop signal; the process exit status.
 pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
     var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -143,7 +186,13 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
         return 2;
     };
     if (prediction) log.line("OpenAI predicted outputs enabled (65536 tokens maximum)", .{});
+    var governor_env: GovernorEnv = .{ .map = s.environ };
+    const governor = governor_env.parse() catch |err| {
+        std.debug.print("tensorfold: invalid {s} ({s})\n", .{ governor_env.key, @errorName(err) });
+        return 2;
+    };
     const config: server_mod.Config = .{
+        .governor = governor,
         .copy_prediction = prediction,
         .served_name = s.served,
         .model_ids = ids.items,
@@ -279,4 +328,50 @@ test "TENSORFOLD_TOOL_STREAM: unset is live, hold is hold, another value stops t
     try std.testing.expectEqual(tool_streaming.Mode.hold, toolStream(&m).?);
     try m.put("TENSORFOLD_TOOL_STREAM", "fast");
     try std.testing.expect(toolStream(&m) == null);
+}
+
+test "thinking governor parses strict opt-in controls at startup" {
+    var map: std.process.Environ.Map = .init(std.testing.allocator);
+    defer map.deinit();
+    var e = GovernorEnv{ .map = &map };
+    try std.testing.expectEqualDeep(server_mod.Governor{}, try e.parse());
+    for ([_][]const u8{ "TF_DS_THINK_BUDGET_GUARD", "TF_DS_STALL_EXCISION" }) |key| {
+        try map.put(key, "true");
+        try std.testing.expectError(error.ExpectedZeroOrOne, e.parse());
+        try map.put(key, "0");
+    }
+    try std.testing.expectEqualDeep(server_mod.Governor{}, try e.parse());
+    try map.put("TF_DS_THINK_BUDGET_GUARD", "1");
+    try map.put("TF_DS_STALL_EXCISION", "1");
+    try std.testing.expectEqualDeep(server_mod.Governor{ .reserve = .{}, .stall = .{} }, try e.parse());
+    for ([_][2][]const u8{
+        .{ "TF_DS_STALL_WINDOW", "2049" },
+        .{ "TF_DS_STALL_WINDOW", "15" },
+        .{ "TF_DS_STALL_MIN_THINK_TOKENS", "0" },
+        .{ "TF_DS_STALL_THRESH_PCT", "101" },
+        .{ "TF_DS_STALL_THRESH_PCT", "0" },
+        .{ "TF_DS_THINK_MIN_MAX_TOKENS", "1" },
+        .{ "TF_DS_THINK_RESERVE_MIN", "0" },
+        .{ "TF_DS_THINK_RESERVE_FRAC_BPS", "10001" },
+    }) |pair| {
+        try map.put(pair[0], pair[1]);
+        try std.testing.expectError(error.OutOfRange, e.parse());
+        try std.testing.expectEqualStrings(pair[0], e.key);
+        try map.put(pair[0], "32");
+    }
+    for ([_][]const u8{ "", "-1", "+1", "1_0", "50%", " 1" }) |raw| {
+        try map.put("TF_DS_STALL_THRESH_PCT", raw);
+        try std.testing.expectError(error.ExpectedDecimalInteger, e.parse());
+    }
+    try map.put("TF_DS_STALL_THRESH_PCT", "4294967296");
+    try std.testing.expectError(error.Overflow, e.parse());
+    try map.put("TF_DS_STALL_THRESH_PCT", "83");
+    try map.put("TF_DS_STALL_WINDOW", "128");
+    try map.put("TF_DS_STALL_MIN_THINK_TOKENS", "300");
+    try map.put("TF_DS_THINK_RESERVE_MIN", "64");
+    try map.put("TF_DS_THINK_RESERVE_FRAC_BPS", "1250");
+    try map.put("TF_DS_THINK_MIN_MAX_TOKENS", "512");
+    const cfg = try e.parse();
+    try std.testing.expectEqual(1750, cfg.reserve.?.deadline(2001).?);
+    try std.testing.expectEqualDeep(api.governor.Stall{ .min_think_tokens = 300, .window = 128, .thresh_pct = 83 }, cfg.stall.?);
 }

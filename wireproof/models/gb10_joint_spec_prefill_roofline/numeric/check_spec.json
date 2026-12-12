@@ -1,6 +1,6 @@
 {
   "id": "joint_tp2",
-  "composition_digest": "e2ce9055cd47d9da32e5b5fc64f028f415ca71245af3a353c3da99f629f27792",
+  "composition_digest": "88a291496625222fe6ff47b8c208ce373bc070c8f4352e0e65e12902e7ed38a4",
   "command": ["uv", "run", "--offline", "--no-project", "--no-cache", "python", "-ISB", "check.py"],
   "stage_files": ["check.py"],
   "timeout_secs": 30,
@@ -9,6 +9,9 @@
     {"metric": "policy_errors", "min_bound": 0, "max_bound": 0},
     {"metric": "receipt_errors", "min_bound": 0, "max_bound": 0},
     {"metric": "layout_errors", "min_bound": 0, "max_bound": 0},
-    {"metric": "overlap_residual", "min_bound": 0, "max_bound": 0}
+    {"metric": "overlap_residual", "min_bound": 0, "max_bound": 0},
+    {"metric": "depth_cases", "min_bound": 1458, "max_bound": 1458},
+    {"metric": "depth_errors", "min_bound": 0, "max_bound": 0},
+    {"metric": "strict_crossings", "min_bound": 486, "max_bound": 486}
   ]
 }

@@ -1,15 +1,31 @@
 {
   "format_version": 1,
   "composition_id": "gb10_joint_spec_prefill_roofline",
-  "composition_digest": "e2ce9055cd47d9da32e5b5fc64f028f415ca71245af3a353c3da99f629f27792",
+  "composition_digest": "88a291496625222fe6ff47b8c208ce373bc070c8f4352e0e65e12902e7ed38a4",
   "theorems": {
     "Wireproof.gb10_joint_spec_prefill_roofline.adaptive_dominance": {
       "header": "theorem adaptive_dominance : ∀ (S : Rat) (K hits base delta linear uniform : Rat → Rat), 1 ≤ S → S ≤ 4 → 0 ≤ K S → K S ≤ 16 - S → max (linear S) (uniform S) ≤ choice.selected (linear S) (uniform S) (patch.rate S (K S) (hits S) (base S) (delta S))",
       "header_digest": "2cb68099451374d7c830a2df03b1997e22fe2ac58388bfab1fbc8341a374022e"
     },
+    "Wireproof.gb10_joint_spec_prefill_roofline.depth_budget": {
+      "header": "theorem depth_budget : ∀ (a b cap : Nat) (g t₁ t₂ : Nat → Rat), a ≤ cap → b ≤ cap → (∀ i, i < cap → t₂ i < t₁ i) → (∀ i, i < a → t₁ i < g i) → (∀ i, i < b → t₂ i < g i) → (b < cap → g b ≤ t₂ b) → a ≤ b ∧ (a < b ↔ a < cap ∧ t₂ a < g a)",
+      "header_digest": "d6352a7113e6c9009dd2c1209fee9aa20e45fc038416c8d0c5b0c834411dd6d0"
+    },
+    "Wireproof.gb10_joint_spec_prefill_roofline.depth_threshold": {
+      "header": "theorem depth_threshold : ∀ (b₁ b₂ d₁ d₂ k e : Rat), 0 < b₁ → b₁ < b₂ → 0 < d₁ → 0 < d₂ → 0 ≤ k → 0 < e → d₂ / b₂ < d₁ / b₁ → e * d₂ / (b₂ + k * d₂) < e * d₁ / (b₁ + k * d₁)",
+      "header_digest": "746bb6af427bd22cf8353902fbfd37aee72b9f968a287a7c0a6ed5bec265e74a"
+    },
     "Wireproof.gb10_joint_spec_prefill_roofline.disjoint_slices": {
       "header": "theorem disjoint_slices : ∀ (a n i j r s : Nat), i < a → a ≤ j → j < n → r ≤ 1 → s ≤ 1 → r*n+i ≠ s*n+j",
       "header_digest": "f2d950a824f4f52209ce76aa16854ffd587ee03b72f2bd81cd075cc1b515f074"
+    },
+    "Wireproof.gb10_joint_spec_prefill_roofline.exact_mvt": {
+      "header": "theorem exact_mvt : ∀ (e g c d : Rat), 0 < c → 0 < d → (e / c < (e + g) / (c + d) ↔ e * d < g * c)",
+      "header_digest": "74360a7564a6d2473d0909f41dce924b34185e6eefbe850290671d3889d1d87f"
+    },
+    "Wireproof.gb10_joint_spec_prefill_roofline.gb10_prices": {
+      "header": "theorem gb10_prices : 327 / (3320 : Rat) < 275 / 2700 ∧ 313 / (3434 : Rat) < 327 / 3320 ∧ 12593 / (12057 : Rat) > 10444 / 10000",
+      "header_digest": "dc3c1209c428c25af4fa455a6dd54bb7a419168b423d6066db596548a22695aa"
     },
     "Wireproof.gb10_joint_spec_prefill_roofline.linear_fallback": {
       "header": "theorem linear_fallback : ∀ (l u p : Rat), max u p - l ≤ 0 → choice.selected l u p = l",
@@ -32,7 +48,7 @@
       "header_digest": "202d38c52eb6da4f69966e78f60b9630019b507cb8b4cdf1e72f7e92b8f6523d"
     }
   },
-  "skeleton_digest": "320b12e476a78f7cf426d015ccfc0c8e668b888d9b9344ff0bdb5c853dcae7c7",
+  "skeleton_digest": "6b2b346903d62080dcdfd821c34d795830aa7cc0f5c43cfe27581e3043e7617d",
   "skeleton_commands": [
     "3161ed363bb8edce70bf691d15b74fdf554197b5b40cc7d65274bba0a0e5b575",
     "9863551e5e08d388e7a670cb75838f5a11aeeb3a421caf623c7b87caab4718d4",
@@ -78,6 +94,10 @@
     "ff90b2b741d23c1eedceaf5c56bb76405d6c587cb6e7eb1eae44be3816c4b993",
     "d4e1f835ec35666b1114e6d0be42d0a36c530a0e75ee876505ec01c8e96c2887",
     "6337ce2e83831a0c8c137e73218e907d38c1f3b6f1d0b0a2a5b7de2a72d50489",
+    "e5556bd5581d38c3838ffc889a58b01855835d5ee3625eacd756e1bf4a7307c2",
+    "64a0ed1b7dd07f8124b05cac80dbeaa6ce84b48ddee1316cd62e19662919ee92",
+    "f111df02954b153e03ffa57a265e167840a9c21928f9c6019f3d5bfe8dead15b",
+    "e8b178cb5d7eb1ba7abd4c5addd828c5cf8f92767f633f32011125b9b08ba21b",
     "728791820539653afa595b776a2828f569d8f376772fe44af22e2b5e6ebe768e"
   ]
 }

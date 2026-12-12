@@ -67,6 +67,13 @@ pub const ProposalRow = extern struct {
     top_p: f32 = 1,
     min_p: f32 = 0,
 
+    pub fn keyed(s: ?@import("lanes").Sampling, q0: u64) ?ProposalRow {
+        const sm = s orelse return null;
+        if (!(sm.temperature >= 0.7 and sm.temperature <= 1) or
+            sm.top_k != 20 or sm.top_p != 0.95 or sm.min_p != 0) return null;
+        return of(sm, q0, 1);
+    }
+
     // At identity, top-K alone changes support. r39 uses argmax for its linear
     // chain and unit-temperature softmax masses for best-first tree expansion.
     pub fn forPass(s: ?@import("lanes").Sampling, q0: u64, scale: f32, tree: bool) ProposalRow {
@@ -219,6 +226,40 @@ const MarkovGather = struct {
 };
 
 const max_result_bytes = max_streams * (max_block + 1) * @sizeOf(i64) + max_rows * @sizeOf(f32);
+
+// dr.out has space for all 16 linear lanes. A keyed tree uses at most
+// two. Append the keys in the same H2D upload as the roots. Once expansion
+// ends the confidence kernel overwrites this region with the usual scores.
+fn stageKeys(ho: []i64, token_bytes: usize, rows: []const ProposalRow) usize {
+    const keys = std.mem.sliceAsBytes(rows);
+    const end = token_bytes + keys.len;
+    std.debug.assert(end <= max_result_bytes);
+    @memcpy(std.mem.sliceAsBytes(ho)[token_bytes..end], keys);
+    return end;
+}
+
+test "keyed tree staging preserves limits and seeds across active and idle replays" {
+    const SM = @import("lanes").Sampling;
+    for ([_]?SM{ null, .{ .seed = 1, .temperature = 0 }, .{ .seed = 2, .temperature = 1.1 }, .{ .seed = 3, .top_k = 1 }, .{ .seed = 4, .top_p = 1 }, .{ .seed = 5, .min_p = 0.1 } }) |sm| {
+        try std.testing.expect(ProposalRow.keyed(sm, 500) == null);
+    }
+    const keys = [_]ProposalRow{
+        ProposalRow.keyed(.{ .seed = 0xfedcba9876543210, .temperature = 0.7 }, 500).?,
+        ProposalRow.keyed(.{ .seed = 999 }, 1000).?,
+    };
+    try std.testing.expectEqual(@as(u64, 501), keys[0].position);
+    try std.testing.expectEqual(@as(usize, 32), @sizeOf(ProposalRow));
+    for (1..3) |n| for (1..6) |steps| {
+        var buf: [36]i64 = @splat(1);
+        const start = n * (steps + 1) * 8;
+        for ([_][2]ProposalRow{ keys, @splat(.{}), keys }) |pass| {
+            const end = stageKeys(&buf, start, pass[0..n]);
+            try std.testing.expectEqual(start + 32 * n, end);
+            try std.testing.expectEqual(@as(i64, 1), buf[start / 8 - 1]);
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(pass[0..n]), std.mem.asBytes(&buf)[start..end]);
+        }
+    };
+}
 const PassShape = struct {
     streams: usize,
     steps: usize,
@@ -857,7 +898,9 @@ pub const Drafter = struct {
         const ts = steps + 1;
         var ho: [tspec.max_tree_streams * (max_block + 1)]i64 = @splat(0);
         const tree_shape = TreePassShape.stage(cfg, tokens, steps, budget, depth_limits, &ho);
-        try prompt.upload(e, dr.out, &ho, N * ts * 8);
+        const token_bytes = N * ts * 8;
+        const bytes = if (cfg.keyed) stageKeys(&ho, token_bytes, dr.sampling_rows[0..N]) else token_bytes;
+        try prompt.upload(e, dr.out, &ho, bytes);
 
         const shape: PassShape = .{ .streams = N, .steps = steps };
         var eager: [max_result_bytes]u8 align(16) = undefined;

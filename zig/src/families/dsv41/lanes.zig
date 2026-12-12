@@ -1085,6 +1085,7 @@ pub const Lanes = struct {
     tree_rows: u64 = 0,
     tree_accepted: u64 = 0,
     tree_branch_hits: u64 = 0,
+    keyed_passes: [2]u64 = .{ 0, 0 },
     gpa: std.mem.Allocator,
     m: *Model,
     peer: ?link.Link, // rank 1 (null: one rank); every follower gets each frame (Model.followers)
@@ -2130,6 +2131,22 @@ pub const Lanes = struct {
         return .{ .arm = arm, .measure = measure, .single_step = decode and arm == .linear };
     }
 
+    // Both ranks must choose the same policy for the whole pooled pass.
+    // Reset every key on a mixed cohort, including any already staged.
+    fn keyedRows(self: *const Lanes, requests: []const be.DraftRequest, asked: []const *Lane, tokens: []const i64, rows: []draft.ProposalRow) bool {
+        var i: usize = 0;
+        for (requests) |r| {
+            if (r.depth == 0) continue;
+            const first: ?u32 = if (r.rows == null) @intCast(tokens[i]) else null;
+            if (asked[i].loop_params.depth != 2 or !self.needsLoop(asked[i], r.stream, first)) break;
+            rows[i] = draft.ProposalRow.keyed(r.stream.sampling, r.position - 1) orelse break;
+            i += 1;
+        }
+        if (i == rows.len) return true;
+        @memset(rows, .{});
+        return false;
+    }
+
     /// One drafter pass for every stream asked: its pending token at its new length, `depth` drafts held.
     fn draftFn(ptr: *anyopaque, requests: []const be.DraftRequest) anyerror!void {
         const self = of(ptr);
@@ -2208,10 +2225,15 @@ pub const Lanes = struct {
             if (cfg.mvt_delta != 0) for (depths[0..n], 0..) |d, i| {
                 limits |= @as(u16, @intCast(d)) << @intCast(4 * i);
             };
-            // Price the next verify cohort. One active thinker keeps
-            // the entire batch deep, just as in roundWins. Rank 1 follows
-            // this tag in both standalone and fused commit/pass frames.
-            if (cfg.mvt_delta != 0 and cfg.prices != null) {
+            if (cfg.keyed) {
+                if (self.keyedRows(requests, asked[0..n], tokens[0..n], m.dr.?.sampling_rows[0..n])) {
+                    self.keyed_passes[n - 1] += 1;
+                    const count = self.keyed_passes[n - 1];
+                    if (std.math.isPowerOfTwo(count)) std.log.info("r54_keyed_streams={d} r54_keyed_passes={d}", .{ n, count });
+                }
+            } else if (cfg.mvt_delta != 0 and cfg.prices != null) {
+                // Depth pricing follows roundWins. One active thinker
+                // keeps the entire batch deep, even in a mixed cohort.
                 var i: usize = 0;
                 for (requests) |r| {
                     if (r.depth == 0) continue;
@@ -2230,14 +2252,14 @@ pub const Lanes = struct {
                     cpaths[k] = self.tree_paths[k].rows[0..commit_lens[k]];
                 }
                 if (try self.begin(.tree_commit_pass)) {
-                    if (m.proposal.active()) try writeProposalRows(&self.wire, gpa, m.dr.?.sampling_rows[0..n]);
+                    if (cfg.keyed or m.proposal.active()) try writeProposalRows(&self.wire, gpa, m.dr.?.sampling_rows[0..n]);
                     try writeTreeCommit(&self.wire, gpa, cpaths[0..pending_n]);
                     try writeTreePass(&self.wire, gpa, budget, steps, limits, tokens[0..n], q0[0..n], slots[0..n]);
                     try self.flush();
                 }
                 try self.commitTreesLocal(commit_lens[0..pending_n]);
             } else if (try self.begin(.tree_pass)) {
-                if (m.proposal.active()) try writeProposalRows(&self.wire, gpa, m.dr.?.sampling_rows[0..n]);
+                if (cfg.keyed or m.proposal.active()) try writeProposalRows(&self.wire, gpa, m.dr.?.sampling_rows[0..n]);
                 try writeTreePass(&self.wire, gpa, budget, steps, limits, tokens[0..n], q0[0..n], slots[0..n]);
                 try self.flush();
             }
@@ -3178,7 +3200,7 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
             },
             .tree_pass => {
                 const cfg = m.tree_config orelse return error.BadTreeFrame;
-                const pn = if (m.proposal.active()) try readProposalRows(&r, &m.dr.?.sampling_rows) else null;
+                const pn = if (cfg.keyed or m.proposal.active()) try readProposalRows(&r, &m.dr.?.sampling_rows) else null;
                 const f = try decodeTreePass(&r, cfg);
                 if (pn != null and pn.? != f.n) return error.BadTreeFrame;
                 m.passTrees(f.tokens[0..f.n], f.q0[0..f.n], f.slots[0..f.n], f.steps, f.budget, f.depth_limits) catch |err| {
@@ -3189,7 +3211,7 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
             .tree_commit_pass => {
                 const cfg = m.tree_config orelse return error.BadTreeFrame;
                 if (pending_trees.count == 0) return error.BadTreeFrame;
-                const pn = if (m.proposal.active()) try readProposalRows(&r, &m.dr.?.sampling_rows) else null;
+                const pn = if (cfg.keyed or m.proposal.active()) try readProposalRows(&r, &m.dr.?.sampling_rows) else null;
                 const f = try decodeTreeCommitPass(&r, pending_trees.count, cfg);
                 if (pn != null and pn.? != f.pass.n) return error.BadTreeFrame;
                 var cpaths: [tree_spec.max_tree_streams][]const u8 = undefined;
@@ -4596,6 +4618,38 @@ test "r34 adaptive loop depth downshifts post-think and short-think windows with
     ln.loop_min_think_tokens = 0;
     try ln.roundWins(&w_single, &ids, &wins);
     try std.testing.expectEqual(t2, wins[0].loop_params);
+}
+
+test "keyed proposals skip absorb rows and clear the whole cohort on a depth or sampling transition" {
+    var m: Model = undefined;
+    var ln = testLanes(&m);
+    ln.loop_think_only = true;
+    ln.loop_min_think_tokens = 1;
+    var a = try lanes.Stream.init(ln.gpa, .{ .id = "a", .prompt = &.{1}, .max_new = 32, .sampling = .{ .seed = 42 } });
+    defer a.deinit(ln.gpa);
+    var b = try lanes.Stream.init(ln.gpa, .{ .id = "b", .prompt = &.{2}, .max_new = 32, .sampling = .{ .seed = 43 }, .think_end = 128822 });
+    defer b.deinit(ln.gpa);
+    var la: Lane = .{ .slot = 0, .base = 0, .end = 64, .loop_params = .{ .depth = 2 } };
+    var lb: Lane = .{ .slot = 1, .base = 64, .end = 128, .loop_params = .{ .depth = 2 } };
+    const reqs = [_]be.DraftRequest{
+        .{ .stream = &a, .follow = &.{}, .rows = null, .start = 0, .position = 2, .depth = 5 },
+        .{ .stream = &b, .follow = &.{}, .rows = null, .start = 0, .position = 0, .depth = 0 },
+        .{ .stream = &b, .follow = &.{}, .rows = null, .start = 0, .position = 4, .depth = 3 },
+    };
+    var rows: [2]draft.ProposalRow = undefined;
+    const idle: [2]draft.ProposalRow = @splat(.{});
+    try std.testing.expect(ln.keyedRows(&reqs, &.{ &la, &lb }, &.{ 10, 11 }, &rows));
+    try std.testing.expectEqual(@as(u64, 43), rows[1].seed);
+    try std.testing.expectEqual(@as(u64, 4), rows[1].position);
+    try std.testing.expect(!ln.keyedRows(&reqs, &.{ &la, &lb }, &.{ 10, 128822 }, &rows));
+    try std.testing.expectEqual(idle, rows);
+    lb.loop_params.depth = 1;
+    try std.testing.expect(!ln.keyedRows(&reqs, &.{ &la, &lb }, &.{ 10, 11 }, &rows));
+    try std.testing.expectEqual(idle, rows);
+    lb.loop_params.depth = 2;
+    b.sampling.?.top_k = 1;
+    try std.testing.expect(!ln.keyedRows(&reqs, &.{ &la, &lb }, &.{ 10, 11 }, &rows));
+    try std.testing.expectEqual(idle, rows);
 }
 
 test "the stock frame carries no loop bytes and recurrent frames round trip the full tuple" {

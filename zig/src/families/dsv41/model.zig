@@ -505,7 +505,7 @@ pub const Model = struct {
             // Shortlist and temperature kernels index uniform stream strides only.
             const pooled = cfg != null and cfg.?.mvt_delta != 0;
             if (pooled and policy.active()) break :blk error.IncompatibleTreeProposal;
-            var kernels = tree_gpu.Kernels.load(d, image, pooled, pooled and cfg.?.prices != null) catch |err| break :blk err;
+            var kernels = tree_gpu.Kernels.load(d, image, pooled, pooled and cfg.?.prices != null, pooled and cfg.?.keyed) catch |err| break :blk err;
             if (policy.active()) proposal_kernels = tree_gpu.ProposalKernels.load(kernels.module) catch |err| {
                 kernels.module.unload();
                 break :blk err;
@@ -894,10 +894,11 @@ pub const Model = struct {
             envOf("TF_DS_TREE_MAX_STREAMS"),
         )).?;
         const policy = try cfg.withPolicy(envOf("TF_DS_TREE_MVT"), envOf("TF_DS_TREE_MVT_COSTS"), envOf("TF_DS_TREE_MVT_ADAPTIVE"));
-        return try policy.withDepth(envOf("TF_DS_TREE_MVT_DEPTH"), .{
+        const priced = try policy.withDepth(envOf("TF_DS_TREE_MVT_DEPTH"), .{
             envOf("TF_DS_TREE_MVT_T1_BASE"), envOf("TF_DS_TREE_MVT_T1_DELTA"),
             envOf("TF_DS_TREE_MVT_T2_BASE"), envOf("TF_DS_TREE_MVT_T2_DELTA"),
         });
+        return try priced.withKeyed(envOf("TF_DS_TREE_MVT_KEYED"));
     }
 
     fn envOf(name: [:0]const u8) ?[]const u8 {

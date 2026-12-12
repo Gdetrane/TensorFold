@@ -445,9 +445,18 @@ pub const Adaptive = struct {
     rounds: usize = 0,
 
     pub fn choose(b: *const Adaptive) Arm {
+        return b.select(true);
+    }
+
+    /// Boundaries use a calibrated winner but cannot supply a probe sample.
+    pub fn activeArm(b: *const Adaptive) Arm {
+        return b.select(false);
+    }
+
+    fn select(b: *const Adaptive, probe: bool) Arm {
         var best: Arm = .linear;
         for (arms, &b.rates) |arm, *r| {
-            if (r.count < sample_count) return arm;
+            if (r.count < sample_count) return if (probe) arm else .pooled;
             if (r.beats(&b.rates[@backingInt(best)])) best = arm;
         }
         return best;
@@ -469,7 +478,9 @@ pub const Adaptive = struct {
         r.count += 1;
         b.rounds += 1;
         if (b.rounds == 128) {
-            for (&b.rates) |*rate| rate.* = .{ .warm = true };
+            // The first pass of a new epoch can still pay the previous
+            // tree's commit and absorb costs, even with graphs already warm.
+            for (&b.rates) |*rate| rate.* = .{ .warm = false };
             b.rounds = 0;
         }
     }
@@ -600,4 +611,30 @@ test "r40 rate replay charges calibration to the first adaptive epoch" {
         try std.testing.expectEqual(case.epoch_ns, elapsed);
         try std.testing.expectEqual(@as(usize, 0), b.rounds);
     }
+}
+
+test "adaptive reset discards each arm's first observation before counting again" {
+    var b: Adaptive = .{};
+    for (0..131) |_| {
+        const arm = b.choose();
+        b.observe(arm, if (arm == .pooled) 8 else 4, 1000);
+    }
+    try std.testing.expectEqual(@as(usize, 0), b.rounds);
+    for (Adaptive.arms, &b.rates, 0..) |arm, *rate, i| {
+        try std.testing.expectEqual(arm, b.choose());
+        try std.testing.expectEqual(Arm.pooled, b.activeArm());
+        // A transition may still pay for committing the preceding tree.
+        b.observe(arm, 16, 1_000_000);
+        try std.testing.expect(rate.warm);
+        try std.testing.expectEqual(@as(usize, 0), rate.count);
+        try std.testing.expectEqual(@as(usize, 0), rate.tokens);
+        try std.testing.expectEqual(@as(u128, 0), rate.ns);
+        try std.testing.expectEqual(i * Adaptive.sample_count, b.rounds);
+        for (0..Adaptive.sample_count) |_| b.observe(b.choose(), 4, 1000);
+        try std.testing.expectEqual(Adaptive.sample_count, rate.count);
+        try std.testing.expectEqual(4 * Adaptive.sample_count, rate.tokens);
+        try std.testing.expectEqual(1000 * Adaptive.sample_count, rate.ns);
+    }
+    try std.testing.expectEqual(Arm.linear, b.choose());
+    try std.testing.expectEqual(Arm.linear, b.activeArm());
 }

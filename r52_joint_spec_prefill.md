@@ -6,8 +6,8 @@ Local candidate on top of `9e51f6477`. Keep both features off until the paired G
 
 * `TF_DS_TREE_MVT=1` enables the r40 pooled builder from `77459b14d` and `cac38164c`. `TF_DS_TREE_MVT_COSTS` is the marginal row price in microseconds (default 3130, multiples of 10 from 10 to 10230). The builder reserves S roots and admits at most 16 − S extra rows. With K admitted, cost in 10 μs units is 3434 + (S + K − 1) × delta. The next path probability times cost must strictly exceed (S + expected hits) × delta. Binary32 probabilities above the minimum viable threshold fit exactly in Q35.
 * `TF_DS_TREE_MVT_ADAPTIVE=1` enables that builder and compares it with v3 uniform and a single-step linear draft. Both switches default to zero and require `TF_DS_TREE_SPEC=1`. The existing temperature gate, stream cap and capture exclusions apply. Set the cap to 4 to test S=3,4. The new image must be available to both ranks. A nonidentity draft scale or nonzero Markov shortlist with MVT fails startup because r42's proposal kernels require uniform parent strides.
-* Rank 0 keeps separate prices for S=1 through 4. A complete cohort supplies accepted path lengths, draft pass time and elapsed time from verification to the next draft. Slots, offsets, count and path kind must match. Copy, forced, missing and stale observations are discarded. Commit work inside a pass is billed to that pass, which can skew the first observation after a transition. Rank 1 follows the pass opcode and depth word. Zero depth word in adaptive tree frames means v3 with v3 grant probabilities. Different graph keys separate the builders. Linear uses the normal pass, one Markov step, one held draft and no tree build or tree verification.
-* The first pass per arm is warmup. Compare sums over the most recent eight accepted observations by integer cross products, preferring linear on ties. Refresh all three arms every 128 measured rounds. This costs probes, and a short request may end before calibration. The policy has no counterfactual measurement for an idle arm.
+* Rank 0 keeps separate prices for S=1 through 4. A complete cohort supplies accepted path lengths, draft pass time and elapsed time from verification to the next draft. Slots, offsets, count and path kind must match. Copy, forced, missing and stale observations are discarded. Commit work inside a pass is billed to that pass, which can skew the first observation after a transition. Rank 1 follows the pass opcode and depth word. Zero depth word in adaptive tree frames means v3 with v3 grant probabilities. Different graph keys separate the builders. Linear decode uses one Markov step and one held draft. A linear prompt opener keeps the requested depth because the core publishes that count directly. Both skip tree construction and verification.
+* At startup and after every 128 measured rounds, discard the first valid observation for each arm to exclude transition costs. Compare sums over the most recent eight accepted observations by integer cross products, preferring linear on ties. Prompt openings and partial cohorts use the winner for the number of drafting streams, falling back to pooled until all three arms are calibrated. Only complete decode cohorts record trials. This costs probes, and a short request may end before calibration. The policy has no counterfactual measurement for an idle arm.
 
 ## Prefill order and memory
 
@@ -53,7 +53,7 @@ Full five-slot frames select for earlier successful proposals. On that subset K=
 
 ### Local results
 
-* Zig 0.17.0 ran 724 tests successfully, with 8 skips and 0 failures. The 62/62 AArch64 build produced both tf-dsv41-lanes and tensorfold-native. The focused TP2 TBO binary passed all six tests under CUDA memcheck. The layout probe covered 6,150 combinations of rank, format and row count from 1024 through 2048. The 37-layer asynchronous loopback compared 32,763,648 words with zero stale values. It used real streams and events, row stamps and device copies in place of projection math and network transfers.
+* Zig 0.17.0 ran 726 tests successfully, with 8 skips and 0 failures. The 62/62 AArch64 build produced both tf-dsv41-lanes and tensorfold-native. The focused TP2 TBO binary passed all six tests under CUDA memcheck. The layout probe covered 6,150 combinations of rank, format and row count from 1024 through 2048. The 37-layer asynchronous loopback compared 32,763,648 words with zero stale values. It used real streams and events, row stamps and device copies in place of projection math and network transfers.
 * On a GeForce RTX 2070 SUPER (sm_75), the 10 v3 builder cases matched the base image byte for byte over 5,248 bytes. The 20 builder cases included heterogeneous, root-only and full budgets. A seeded CUDA stress run matched scalar search across 1,024 random TP2 frontiers (2,560 trees, 8,807 rows), with thresholds 0.001 through 0.99 and row prices 10 through 10,230 μs. The CUDA graph test checked a one-ULP boundary and a changing depth limit. Twelve indexer modes had maximum error 2.75e−4. The 64 attention/commit cases had maximum error 0.001557 against unrounded FP64, matching the BF16 rounding floor. Worst TP2 log-sum-exp error was 1.01e−7. CUDA memcheck reported zero errors and tree racecheck reported zero hazards before the additional differential asserts.
 * Running each packed x4 stream alone on identical inputs matched all 7,077,888 bytes of attention, rotated output and transformed inputs. The separate Zig serial reference matched 49,152 keyed token draws across S=1..4, including ties, ring wrap, 64 seeds and temperatures 0, 0.7 and 2. End-to-end GB10 token parity and lc15 remain open.
 * NVCC 13.5.37 compiled 19 sm_121 functions. Each used zero stack bytes and zero spill stores/loads. No LDL or STL in SASS. The Zig-installed and verbose-build disassemblies differ only in the ptxasOptions metadata. Installed fatbin SHA-256 `b2bf56c75d9cef84387864366b0c842bb08d91db79298ca1d57df50f60c21378`.
@@ -135,14 +135,19 @@ For the coordinator's isolated TP2 window only. Use both ranks with matching r52
 
 ```bash
 r52_rank() {
-  local cap=$1 adaptive=$2 tbo=$3
-  env TF_DS_TREE_SPEC=1 TF_DS_TREE_TEMP_ONLY=1 TF_DS_TREE_MAX_STREAMS="$cap" \
-    TF_DS_TREE_FATBIN="$KIT_DIR/dsv41_tree_attn.fatbin" TF_DS_TREE_MVT=0 \
+  local cap=$1 adaptive=$2 tbo=$3 fixed=${4:-0} temp_only=${5:-1}
+  local -a profile=()
+  if [[ -n ${NSYS_OUT:-} ]]
+  then
+    profile=(nsys profile --trace=cuda,nvtx --output="$NSYS_OUT")
+  fi
+  env TF_DS_TREE_SPEC=1 TF_DS_TREE_TEMP_ONLY="$temp_only" TF_DS_TREE_MAX_STREAMS="$cap" \
+    TF_DS_TREE_FATBIN="$KIT_DIR/dsv41_tree_attn.fatbin" TF_DS_TREE_MVT="$fixed" \
     TF_DS_TREE_MVT_COSTS=3130 TF_DS_TREE_MVT_ADAPTIVE="$adaptive" TF_DS_PF_TBO="$tbo" \
     TF_DS_PF_GATHER_FP16=1 TF_DS_IDX_SPLIT_BALANCED=1 TF_DS_TFQ3_SHARED_JOIN=1 \
     TF_DS_TFQ3_PF_SHARED_OVERLAP=1 TF_DS_PREFILL_INTERLEAVE_CHUNK=352 \
     TF_DS_SAMPLED_CAL=0 TF_DS_DRAFT_TEMP_SCALE=1 TF_DS_MARKOV_TOPK=0 TF_DS_HYBRID_SPARK=0 \
-    "$BIN_DIR/tf-dsv41-lanes" "$MODEL_DIR" "$CACHE_DIR" "$RANK" 2 "$MASTER_IP" "$PORT" "$KIT_DIR" \
+    "${profile[@]}" "$BIN_DIR/tf-dsv41-lanes" "$MODEL_DIR" "$CACHE_DIR" "$RANK" 2 "$MASTER_IP" "$PORT" "$KIT_DIR" \
     --requests "$REQUESTS" --parallel "$PARALLEL" --streams 4 --pool "$POOL" --drafts 1 \
     --graphs 1 --engram "$ENGRAM_DIR" --token-map "$TOKEN_MAP" --rdma "$RDMA_DEVICES" --logits-sha 1
 }
@@ -150,10 +155,21 @@ r52_rank() {
 r52_rank 2 0 0
 r52_rank 4 0 0
 r52_rank 4 1 0
+# Hold fixed MVT on and toggle only adaptive selection
+r52_rank 4 0 0 1
+r52_rank 4 1 0 1
+# With T=0 requests, disable TEMP_ONLY to exercise greedy trees
+r52_rank 4 0 0 1 0
+r52_rank 4 1 0 1 0
 # Prefill, restoring the r51 cap and disabling adaptive decode
 r52_rank 2 0 0
 r52_rank 2 0 1
+# Separate trace runs with unique output names per rank
+NSYS_OUT="pf-off-rank-$RANK" r52_rank 2 0 0
+NSYS_OUT="pf-tbo-rank-$RANK" r52_rank 2 0 1
 ```
+
+In the Nsight Systems traces, verify that A’s NCCL exchange overlaps B’s output projection on a separate CUDA stream and finishes before B’s exchange. Check the RoCE transport in the NCCL logs. Use unprofiled runs for throughput.
 
 Repeat decode at parallelism 1, 2, 3 and 4, including T=0 and T=0.7. Compare slot-0 token hashes across widths and controls, total wall rate including probes, and the logged policy transitions. Run lc15 and PF46.5K uncached with full 2048-row chunks, plus a contended interleave control. Reject on any token mismatch, OFF logit difference, ON maximum absolute logit difference above 1e−4, missing RoCE overlap, memory violation or throughput regression. Keep the two changes separate pending these measurements.
 

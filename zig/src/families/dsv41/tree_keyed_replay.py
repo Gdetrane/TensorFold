@@ -1,17 +1,16 @@
 """Rebuild anonymized T=2 timing and acceptance counts from the Spark TP2 capture."""
 
 import argparse
-from functools import lru_cache
 import hashlib
 import heapq
 import json
 import math
 from collections import defaultdict
+from functools import lru_cache
 from pathlib import Path
 
 import torch
-
-from tree_cuda_test import replay_tensor_header, replay_tensor
+from tree_cuda_test import replay_tensor, replay_tensor_header
 from tree_depth_replay import CURVES
 
 MASK = (1 << 64) - 1
@@ -25,9 +24,9 @@ def mix(x):
 
 
 @lru_cache(maxsize=300000)
-def gumbel(seed, pos, token):
+def gumbel(seed, pos, token, bits=53):
     x = mix(mix((seed + 0x9E3779B97F4A7C15) & MASK) ^ (pos * 0xD1B54A32D192ED03 & MASK))
-    u = ((mix(x ^ token) >> 11) + 0.5) * 2**-53
+    u = ((mix(x ^ token) >> (64 - bits)) + 0.5) * 2**-bits
     return -math.log(-math.log(u)) if u < 1 else math.inf
 
 
@@ -86,7 +85,8 @@ def frames(rep, shard, split):
             if (v[:, 3] == v[:, 4]).any():
                 t = torch.argsort(x, stable=True, descending=True)[:, :5]
                 v = x.gather(-1, t)
-            z = torch.logsumexp(x, dim=1)
+            # Preserve the small residual mass when the leading logit dominates.
+            z = torch.logsumexp(x.double(), dim=1)
             rows = {
                 p: sorted(
                     zip(tok[:4], (v0 - lse for v0 in val[:4])),
@@ -134,11 +134,12 @@ def future(frame, seed, temp):
 def keyed(row, seed, pos, temp, d):
     vals = []
     for i, z in row:
-        g = gumbel(seed, pos, i) - 0.577
+        g = gumbel(seed, pos, i, 23) - 0.577
         s = (0.84 - 0.03 * d) * z + temp * ((0.65 - 0.1 * d) * g - 0.30 * max(0, g - 2))
         vals.append((i, math.exp(s)))
     tail = max(0, 1 - sum(math.exp(v) for i, v in row))
-    n = sum(v for i, v in vals) + tail**0.75 * math.exp(
+    outside = tail / max(tail, 2**-10) ** 0.25
+    n = sum(v for i, v in vals) + outside * math.exp(
         0.25 + 0.24 * d + 0.8 * (temp - 0.7)
     )
     return [(i, v / n) for i, v in sorted(vals, key=lambda a: -a[1])]
@@ -152,7 +153,7 @@ def tree(frame, seed, temp, condition):
         a, p = heapq.heappop(todo)
         nodes.append((-round(-a * Q), p))
         d = len(p)
-        if d < 5:
+        if d < len(layers):
             row = layers[d][p[-1] if p else root]
             probs = (
                 keyed(row, seed, q + d + 1, temp, d)

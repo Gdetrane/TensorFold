@@ -666,45 +666,54 @@ fn roleDelta(a: Allocator) Allocator.Error!Value {
     return chat.deltaOf(a, "role", "assistant");
 }
 
+const GuardCapture = struct {
+    const api = @import("engine_api");
+    budget: u32 = 0,
+    automatic: bool = false,
+    stall: ?api.governor.Stall = null,
+    fire: api.governor.Fire = .none,
+    params: ?api.LoopRunParams = null,
+    guard: bool = false,
+    close: []const u32 = &.{},
+    end: ?u32 = null,
+
+    fn tokenId(_: *anyopaque, piece: []const u8) ?u32 {
+        return if (std.mem.eql(u8, piece, "</think>")) 128822 else null;
+    }
+
+    fn submit(ctx: *anyopaque, id: api.Id, request: *const api.Request, sink: api.Sink) api.SubmitError!void {
+        const c: *@This() = @ptrCast(@alignCast(ctx));
+        c.budget = request.think_budget;
+        c.automatic = request.budget_guard;
+        c.stall = request.stall;
+        c.params = request.loop_params;
+        c.guard = request.think_collapse_guard;
+        c.close = request.think_close; // owned by the server
+        c.end = request.think_end;
+        sink.event(sink.ctx, id, &.{ .prefilled = 0 });
+        sink.event(sink.ctx, id, &.{ .tokens = &.{'x'} });
+        sink.event(sink.ctx, id, &.{ .finished = .{ .reason = .stop, .stats = .{ .governor_fire = c.fire } } });
+    }
+    fn cancel(_: *anyopaque, _: api.Id) void {}
+    fn info(_: *anyopaque) api.Info {
+        return .{ .loop_max_depth = 4 };
+    }
+    fn status(_: *anyopaque, out: *api.Status, _: []u32) void {
+        out.* = .{};
+    }
+    fn memory(_: *anyopaque, _: bool) ?api.Memory {
+        return null;
+    }
+};
+
 test "OpenAI routes submit the effective loop tuple and refuse invalid controls before streaming" {
     const harness = @import("late_system_test.zig");
     const api = @import("engine_api");
-    const Capture = struct {
-        params: ?api.LoopRunParams = null,
-        guard: bool = false,
-        close: []const u32 = &.{},
-        end: ?u32 = null,
-
-        fn tokenId(_: *anyopaque, piece: []const u8) ?u32 {
-            return if (std.mem.eql(u8, piece, "</think>")) 128822 else null;
-        }
-
-        fn submit(ctx: *anyopaque, id: api.Id, request: *const api.Request, sink: api.Sink) api.SubmitError!void {
-            const c: *@This() = @ptrCast(@alignCast(ctx));
-            c.params = request.loop_params;
-            c.guard = request.think_collapse_guard;
-            c.close = request.think_close; // owned by the server
-            c.end = request.think_end;
-            sink.event(sink.ctx, id, &.{ .prefilled = 0 });
-            sink.event(sink.ctx, id, &.{ .tokens = &.{'x'} });
-            sink.event(sink.ctx, id, &.{ .finished = .{ .reason = .stop } });
-        }
-        fn cancel(_: *anyopaque, _: api.Id) void {}
-        fn info(_: *anyopaque) api.Info {
-            return .{ .loop_max_depth = 4 };
-        }
-        fn status(_: *anyopaque, out: *api.Status, _: []u32) void {
-            out.* = .{};
-        }
-        fn memory(_: *anyopaque, _: bool) ?api.Memory {
-            return null;
-        }
-    };
-    var capture: Capture = .{};
-    const engine: api.Engine = .{ .ctx = &capture, .vtable = &.{ .submit = Capture.submit, .cancel = Capture.cancel, .info = Capture.info, .status = Capture.status, .memory = Capture.memory } };
+    var capture: GuardCapture = .{};
+    const engine: api.Engine = .{ .ctx = &capture, .vtable = &.{ .submit = GuardCapture.submit, .cancel = GuardCapture.cancel, .info = GuardCapture.info, .status = GuardCapture.status, .memory = GuardCapture.memory } };
     var text: harness.DropLate = .{};
     var vocab = text.text().vtable.*;
-    vocab.token_id = Capture.tokenId;
+    vocab.token_id = GuardCapture.tokenId;
     const gpa = std.testing.allocator;
     const srv = try Server.init(gpa, std.testing.io, engine, .{ .ctx = &text, .vtable = &vocab }, .{
         .served_name = "m",
@@ -763,4 +772,63 @@ test "OpenAI routes submit the effective loop tuple and refuse invalid controls 
     defer gpa.free(got.body);
     try std.testing.expectEqual(@as(u16, 400), got.status);
     try std.testing.expect(std.mem.indexOf(u8, got.body, "loaded loop adapter") != null);
+}
+
+test "chat, Responses and Messages use the same effective thinking policy" {
+    const harness = @import("late_system_test.zig");
+    const api = @import("engine_api");
+    var capture: GuardCapture = .{};
+    const engine: api.Engine = .{ .ctx = &capture, .vtable = &.{ .submit = GuardCapture.submit, .cancel = GuardCapture.cancel, .info = GuardCapture.info, .status = GuardCapture.status, .memory = GuardCapture.memory } };
+    var text: harness.DropLate = .{};
+    var vocab = text.text().vtable.*;
+    vocab.token_id = GuardCapture.tokenId;
+    const gpa = std.testing.allocator;
+    const srv = try Server.init(gpa, std.testing.io, engine, .{ .ctx = &text, .vtable = &vocab }, .{
+        .governor = .{ .reserve = .{}, .stall = .{} },
+        .served_name = "m",
+        .model_ids = &.{"m"},
+    }, null);
+    defer srv.deinit();
+    const chat_input = "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]";
+    const msg = chat_input ++ ",\"model\":\"m\",\"max_tokens\":12288";
+    const C = struct {
+        path: []const u8 = "/v1/chat/completions",
+        fields: []const u8,
+        budget: u32 = 0,
+        automatic: bool = false,
+        stall: bool = false,
+        fire: api.governor.Fire = .none,
+    };
+    for ([_]C{
+        .{ .fields = chat_input ++ ",\"max_tokens\":1023" },
+        .{ .fields = chat_input ++ ",\"max_tokens\":1024", .budget = 512, .automatic = true },
+        .{ .fields = msg, .budget = 11059, .automatic = true, .stall = true, .fire = .budget },
+        .{ .fields = msg ++ ",\"thinking_budget\":4000", .budget = 4000 },
+        .{ .fields = msg ++ ",\"reasoning_effort\":\"none\"" },
+        .{ .fields = msg ++ ",\"chat_template_kwargs\":{\"enable_thinking\":false}" },
+        .{ .path = "/v1/completions", .fields = "\"prompt\":\"hi\",\"max_tokens\":16384" },
+        .{ .path = "/v1/responses", .fields = "\"input\":\"hi\",\"store\":false,\"max_output_tokens\":16384", .budget = 14745, .automatic = true, .stall = true, .fire = .stall },
+        .{ .path = "/v1/responses", .fields = "\"input\":\"hi\",\"store\":false,\"max_output_tokens\":16384,\"thinking_budget\":1000", .budget = 1000 },
+        .{ .path = "/v1/messages", .fields = msg },
+        .{ .path = "/v1/messages", .fields = msg ++ ",\"thinking\":{\"type\":\"enabled\"}", .budget = 11059, .automatic = true, .stall = true },
+        .{ .path = "/v1/messages", .fields = msg ++ ",\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":2048}", .budget = 2048 },
+    }) |case| {
+        capture = .{ .fire = case.fire };
+        const body = try std.fmt.allocPrint(gpa, "{{{s}}}", .{case.fields});
+        defer gpa.free(body);
+        const got = try harness.exchange(srv, case.path, body);
+        defer gpa.free(got.body);
+        try std.testing.expectEqual(@as(u16, 200), got.status);
+        try std.testing.expectEqual(case.budget, capture.budget);
+        try std.testing.expectEqual(case.automatic, capture.automatic);
+        try std.testing.expectEqual(case.stall, capture.stall != null);
+        try std.testing.expectEqual(case.budget != 0, capture.close.len > 0);
+    }
+    const scrape = try harness.get(srv, "/metrics");
+    defer gpa.free(scrape.body);
+    for ([_][]const u8{ "think_budget_guard_fires", "stall_excision_fires" }) |name| {
+        const sample = try std.fmt.allocPrint(gpa, "tensorfold:{s} 1\n", .{name});
+        defer gpa.free(sample);
+        try std.testing.expect(std.mem.indexOf(u8, scrape.body, sample) != null);
+    }
 }

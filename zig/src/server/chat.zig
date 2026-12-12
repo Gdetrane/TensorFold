@@ -221,8 +221,24 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
         const budget: i64 = if (budget_field != null and budget_field.?.truthy()) budget_field.?.int64() orelse 0 else srv.config.thinking_budget;
         request.loop_guard = srv.config.loop_guard;
         request.think_collapse_guard = srv.config.loop.think_escape and request.loop_params.active();
-        if (budget > 0 or request.loop_guard or request.think_collapse_guard) {
-            if (budget > 0) request.think_budget = @intCast(@min(budget, std.math.maxInt(u32)));
+        if (budget > 0) {
+            request.think_budget = @intCast(@min(budget, std.math.maxInt(u32)));
+        } else if (request.think_budget == 0) {
+            const governor = srv.config.governor;
+            if (governor.reserve) |reserve| {
+                if (reserve.deadline(request.max_tokens)) |deadline| {
+                    request.think_budget = deadline;
+                    request.budget_guard = true;
+                }
+            }
+            if (governor.stall) |stall| {
+                // Ineligible short replies stay on the ordinary lone-driver path.
+                const earliest: usize = @max(stall.min_think_tokens, 2 * @as(usize, stall.window));
+                const latest = if (request.budget_guard) request.think_budget else request.max_tokens -| 1;
+                if (earliest + srv.think_close.len <= latest) request.stall = stall;
+            }
+        }
+        if (request.think_budget > 0 or request.stall != null or request.loop_guard or request.think_collapse_guard) {
             request.think_close = srv.think_close;
             request.think_end = srv.think_close_end;
         }
@@ -267,7 +283,7 @@ pub fn generate(srv: *Server, cx: *Cx, prepared: Prepared, sink: ?Sink, gone: an
     release(srv, preparing); // a background request waits only while a foreground one prepares
     preparing = false;
     var gen: Generation = .{ .last_out_ns = submitted, .srv = srv, .a = a, .box = &box, .id = id, .reply_id = input.id, .sink = sink, .thinking = thinking or reply_text.isChannel(srv.markers), .stops = .{ .strings = stops_opt.strings }, .ignore_eos = stops_opt.ignore_eos, .max_tokens = request.max_tokens, .tools = input.tools, .token_ids = input.token_ids };
-    defer srv.noteRequest(prepared.prompt_len, box.cached orelse 0, gen.collected.items.len, box.stats.drafted, box.stats.accepted, box.stats.rounds, received, gen.first_ns, gen.last_ns, box.stats.prefill_seconds);
+    defer srv.noteRequest(prepared.prompt_len, box.cached orelse 0, gen.collected.items.len, box.stats, received, gen.first_ns, gen.last_ns);
     errdefer if (!gen.engine_done) gen.cancel(); // the engine writes to the mailbox until it says finished
     const result: Failure!Reply = blk: {
         if (sink != null and input.tools.len > 0) gen.calls = tool_stream.Streamer.init(a, input.tools) catch |e| break :blk e;

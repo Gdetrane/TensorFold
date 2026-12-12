@@ -1,0 +1,97 @@
+{
+  "child_id": "gb10_spill_crc_join",
+  "child_name": "Single-pass spill integrity and two-rank restore latency",
+  "description": "Feed CRC service times into a max-plus restore barrier.",
+  "ops": [
+    {
+      "op": "rewire",
+      "add": {
+        "from_node": "crc",
+        "from_port": "serial",
+        "to_node": "barrier",
+        "to_port": "serial"
+      }
+    },
+    {
+      "op": "rewire",
+      "add": {
+        "from_node": "crc",
+        "from_port": "sliced",
+        "to_node": "barrier",
+        "to_port": "sliced"
+      }
+    },
+    {
+      "op": "add_claim",
+      "id": "scan_balance",
+      "name": "Exact service reduction",
+      "description": "The saved scan and the faster recurrence contribute separately.",
+      "statement_lean": "∀ (b s t u : Rat), crc.serial b s t u - crc.sliced b s t u =\ns * t + (b + s) * (t - u)",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "path_dominance",
+      "name": "Monotone service on every path",
+      "description": "Unchanged work includes any disk, copy or queue time on the same path.",
+      "statement_lean": "∀ (b s t u : Rat), 0 ≤ b → 0 ≤ s → 0 ≤ u → u ≤ t →\ncrc.sliced b s t u ≤ crc.serial b s t u",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "rank_switch",
+      "name": "The join preserves a common absolute saving",
+      "description": "Apply repeatedly to any finite set of dependency paths, including both ranks.",
+      "statement_lean": "∀ (a b r p q d h : Rat), b + d ≤ a → q + d ≤ p →\nbarrier.after a b r p q h + d ≤ barrier.before a b r p q h + h",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "five_percent",
+      "name": "Exact five percent wall time gate",
+      "description": "Both finish times after the change must clear the same deadline, including overhead.",
+      "statement_lean": "∀ (a b r p q h : Rat),\n20 * barrier.after a b r p q h ≤ 19 * barrier.before a b r p q h ↔\n20 * (r + b + h) ≤ 19 * barrier.before a b r p q h ∧\n20 * (q + h) ≤ 19 * barrier.before a b r p q h",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "snapshot_only",
+      "name": "Dropping just the second pass fails on long bulk paths",
+      "description": "Even with zero overhead and no other work, above eighteen snapshot equivalents the saving is below five percent.",
+      "statement_lean": "∀ (b s t r : Rat), 0 < t → 0 ≤ r → 18*s < b →\n19 * (r + crc.serial b s t t) < 20 * (r + crc.sliced b s t t)",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "alias_checks",
+      "name": "Full-span section acceptance",
+      "description": "For identical byte ranges both expected checksums remain mandatory, including when metadata disagree.",
+      "statement_lean": "∀ (f : List UInt8 → UInt32) (payload span : List UInt8) (whole part : UInt32),\npayload = span →\n(f payload = whole ∧ f span = part ↔ f payload = whole ∧ f payload = part)",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "byte_linearity",
+      "name": "Reflected polynomial recurrence is linear",
+      "description": "Each bit step shifts right and conditionally xors the reflected IEEE generator.",
+      "statement_lean": "∀ (x y : BitVec 32),\n∀ (step : BitVec 32 → BitVec 32), (∀ z, step z = (z >>> 1) ^^^ (if z.getLsbD 0 then 3988292384 else 0)) →\nstep (x ^^^ y) = step x ^^^ step y",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "iterated_linearity",
+      "name": "Any number of serial steps distributes over xor",
+      "description": "Eight steps give the zero-byte advance.",
+      "statement_lean": "∀ (step : BitVec 32 → BitVec 32), (∀ x y, step (x ^^^ y) = step x ^^^ step y) →\n∀ (n : Nat) (x y : BitVec 32), Nat.repeat step n (x ^^^ y) = Nat.repeat step n x ^^^ Nat.repeat step n y",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "slice_eight",
+      "name": "Eight serial byte advances equal the xor of table contributions",
+      "description": "The first four contributions absorb the entering state. Inputs are zero-extended bytes or the corresponding state-adjusted contributions.",
+      "statement_lean": "∀ (z : BitVec 32 → BitVec 32), (∀ x y, z (x ^^^ y) = z x ^^^ z y) →\n∀ (a b c d e f g h : BitVec 32),\nz (z (z (z (z (z (z (z a ^^^ b) ^^^ c) ^^^ d) ^^^ e) ^^^ f) ^^^ g) ^^^ h) =\nNat.repeat z 8 a ^^^ Nat.repeat z 7 b ^^^ Nat.repeat z 6 c ^^^ Nat.repeat z 5 d ^^^\nNat.repeat z 4 e ^^^ Nat.repeat z 3 f ^^^ Nat.repeat z 2 g ^^^ z h",
+      "required_assumptions": []
+    }
+  ]
+}

@@ -675,6 +675,7 @@ const ring = 1024;
 const TreePassFrame = struct {
     n: usize = 0,
     budget: u8 = 0,
+    depth_limits: u16 = 0,
     steps: u32 = 0,
     tokens: [tree_spec.max_tree_streams]i64 = @splat(0),
     q0: [tree_spec.max_tree_streams]i64 = @splat(0),
@@ -690,10 +691,10 @@ const TreeCommitPassFrame = struct {
     pass: TreePassFrame = .{},
 };
 
-fn writeTreePass(w: *Wire, gpa: std.mem.Allocator, budget: u8, steps: usize, tokens: []const i64, q0: []const i64, slots: []const i64) !void {
+fn writeTreePass(w: *Wire, gpa: std.mem.Allocator, budget: u8, steps: usize, depth_limits: u16, tokens: []const i64, q0: []const i64, slots: []const i64) !void {
     try w.int(gpa, u8, @intCast(tokens.len));
     try w.int(gpa, u8, budget);
-    try w.int(gpa, u32, @intCast(steps));
+    try w.int(gpa, u32, (@as(u32, depth_limits) << 16) | @as(u32, @intCast(steps)));
     for (tokens, q0, slots) |tok, q, sl| {
         try w.int(gpa, i64, tok);
         try w.int(gpa, i64, q);
@@ -709,14 +710,30 @@ fn writeTreeCommit(w: *Wire, gpa: std.mem.Allocator, paths: []const []const u8) 
     }
 }
 
-fn decodeTreePass(r: *Reader, max_streams_cfg: u8) !TreePassFrame {
+fn decodeTreePass(r: *Reader, cfg: tree_spec.Config) !TreePassFrame {
     if (r.b.len - r.at < 2 + 4) return error.BadTreeFrame;
     const ns: usize = try r.int(u8);
     const budget = try r.int(u8);
-    if (ns == 0 or ns > max_streams_cfg or ns > tree_spec.max_tree_streams) return error.BadTreeFrame;
-    if (budget == 0 or ns * (@as(usize, budget) + 1) > tree_spec.max_rows) return error.BadTreeFrame;
+    if (ns == 0 or ns > cfg.max_streams or ns > tree_spec.max_tree_streams) return error.BadTreeFrame;
+    const max_budget = if (cfg.mvt_delta != 0) cfg.streamBudget(ns) else tree_spec.max_rows / ns - 1;
+    if (budget == 0 or budget > max_budget) return error.BadTreeFrame;
     if (r.b.len - r.at != 4 + ns * 3 * 8) return error.BadTreeFrame;
-    var out: TreePassFrame = .{ .n = ns, .budget = budget, .steps = try r.int(u32) };
+    const word = try r.int(u32);
+    const steps: u32 = if (cfg.mvt_delta != 0) word & 0xffff else word;
+    const limits: u16 = @intCast(word >> 16);
+    if (cfg.mvt_delta != 0) {
+        if (steps == 0 or steps > tree_spec.max_depth) return error.BadTreeFrame;
+        var largest: u16 = 0;
+        var rest = limits;
+        for (0..ns) |_| {
+            const d = rest & 15;
+            if (d == 0 or d > steps) return error.BadTreeFrame;
+            largest = @max(largest, d);
+            rest >>= 4;
+        }
+        if (rest != 0 or largest != steps) return error.BadTreeFrame;
+    }
+    var out: TreePassFrame = .{ .n = ns, .budget = budget, .steps = steps, .depth_limits = limits };
     var seen: [max_streams]bool = @splat(false);
     for (0..ns) |i| {
         out.tokens[i] = try r.int(i64);
@@ -752,9 +769,9 @@ fn decodeTreeCommit(r: *Reader, expected_streams: usize) !TreeCommitFrame {
     return out;
 }
 
-fn decodeTreeCommitPass(r: *Reader, expected_commit_streams: usize, max_streams_cfg: u8) !TreeCommitPassFrame {
+fn decodeTreeCommitPass(r: *Reader, expected_commit_streams: usize, cfg: tree_spec.Config) !TreeCommitPassFrame {
     const commit = try decodeTreeCommitPrefix(r, expected_commit_streams);
-    const pass = try decodeTreePass(r, max_streams_cfg);
+    const pass = try decodeTreePass(r, cfg);
     return .{ .commit = commit, .pass = pass };
 }
 
@@ -817,14 +834,14 @@ test "mixed request parameters survive fused tree frames and reject truncation" 
     const rows = [_]draft.ProposalRow{ .{}, draft.ProposalRow.of(.{ .seed = 42, .temperature = 2 }, 300, 0.7) };
     try writeProposalRows(&w, a, &rows);
     try writeTreeCommit(&w, a, &.{&.{0}});
-    try writeTreePass(&w, a, 7, 5, &.{ 1, 2 }, &.{ 300, 301 }, &.{ 0, 1 });
+    try writeTreePass(&w, a, 7, 5, 0, &.{ 1, 2 }, &.{ 300, 301 }, &.{ 0, 1 });
     var out: [2]draft.ProposalRow = undefined;
     var short: Reader = .{ .b = w.buf.items[0..64] };
     try std.testing.expectError(error.BadFrame, readProposalRows(&short, &out));
     var r: Reader = .{ .b = w.buf.items };
     try std.testing.expectEqual(@as(usize, 2), try readProposalRows(&r, &out));
     try std.testing.expectEqualDeep(rows, out);
-    const f = try decodeTreeCommitPass(&r, 1, 2);
+    const f = try decodeTreeCommitPass(&r, 1, .{ .max_streams = 2 });
     try std.testing.expectEqual(@as(usize, 2), f.pass.n);
 }
 
@@ -1721,12 +1738,13 @@ pub const Lanes = struct {
         if (!tree_spec.eligible(cfg, self.streams.count(), windows.len, false, true)) return false;
         var total_rows: usize = 0;
         for (windows, wins) |window, w| {
-            if (window.indexed_copy or window.tokens.len != 0 or window.held == 0) return false;
+            if (window.indexed_copy or window.tokens.len != 0) return false;
             if (cfg.temp_only and !streamSampled(window.stream)) return false;
             if (w.loop_params.depth > 2 or !std.meta.eql(w.loop_params, wins[0].loop_params)) return false;
             const l = self.streams.getPtr(window.stream) orelse return false;
             if (!l.tree_ready) return false;
             const t = self.m.proposals[w.slot] orelse return false;
+            if (window.held == 0 and (cfg.mvt_delta == 0 or t.len != 1)) return false;
             const retained = self.m.retained_bases[w.slot] orelse return false;
             if (w.slot != retained.slot or w.start != retained.q0 or window.pending != retained.token) return false;
             if (self.m.request_cap -| w.start <= tree_spec.max_depth or w.end -| w.base -| w.start <= tree_spec.max_depth) return false;
@@ -2053,14 +2071,19 @@ pub const Lanes = struct {
             if (pending_n > 0) try self.commitTrees(commit_lens[0..pending_n]);
             return;
         }
-        const tree_pass = tree_spec.eligible(m.tree_config, self.streams.count(), n, false, all_sampled) and self.capture == null;
+        const tree_pass = tree_spec.eligible(m.tree_config, self.streams.count(), n, false, all_sampled) and
+            self.capture == null and (m.tree_config.?.mvt_delta == 0 or steps <= tree_spec.max_depth);
         if (m.proposal.active()) for (samplers[0..n], q0[0..n], m.dr.?.sampling_rows[0..n]) |sm, q, *dst| {
             dst.* = draft.ProposalRow.forPass(sm, @intCast(q), m.proposal.scale, tree_pass);
         };
         const t0 = m.now();
         if (tree_pass) {
             const cfg = m.tree_config.?;
-            const budget = cfg.streamBudget(@max(self.streams.count(), n));
+            const budget = cfg.streamBudget(if (cfg.mvt_delta != 0) n else @max(self.streams.count(), n));
+            var limits: u16 = 0;
+            if (cfg.mvt_delta != 0) for (depths[0..n], 0..) |d, i| {
+                limits |= @as(u16, @intCast(d)) << @intCast(4 * i);
+            };
             if (pending_n > 0) {
                 var cpaths: [tree_spec.max_tree_streams][]const u8 = undefined;
                 for (0..pending_n) |k| {
@@ -2070,16 +2093,16 @@ pub const Lanes = struct {
                 if (try self.begin(.tree_commit_pass)) {
                     if (m.proposal.active()) try writeProposalRows(&self.wire, gpa, m.dr.?.sampling_rows[0..n]);
                     try writeTreeCommit(&self.wire, gpa, cpaths[0..pending_n]);
-                    try writeTreePass(&self.wire, gpa, budget, steps, tokens[0..n], q0[0..n], slots[0..n]);
+                    try writeTreePass(&self.wire, gpa, budget, steps, limits, tokens[0..n], q0[0..n], slots[0..n]);
                     try self.flush();
                 }
                 try self.commitTreesLocal(commit_lens[0..pending_n]);
             } else if (try self.begin(.tree_pass)) {
                 if (m.proposal.active()) try writeProposalRows(&self.wire, gpa, m.dr.?.sampling_rows[0..n]);
-                try writeTreePass(&self.wire, gpa, budget, steps, tokens[0..n], q0[0..n], slots[0..n]);
+                try writeTreePass(&self.wire, gpa, budget, steps, limits, tokens[0..n], q0[0..n], slots[0..n]);
                 try self.flush();
             }
-            try m.passTrees(tokens[0..n], q0[0..n], slots[0..n], steps, budget);
+            try m.passTrees(tokens[0..n], q0[0..n], slots[0..n], steps, budget, limits);
         } else {
             if (pending_n > 0) try self.commitTrees(commit_lens[0..pending_n]);
             if (try self.begin(.pass)) {
@@ -2125,7 +2148,11 @@ pub const Lanes = struct {
         }
         const head = @min(out.len, l.nheld);
         if (l.tree_ready and l.suffix_count == 0 and tree_spec.eligible(self.m.tree_config, self.streams.count(), 1, false, streamSampled(s)) and self.capture == null) {
-            for (out[0..head]) |*o| o.* = 1.0;
+            const reachable: usize = if (self.m.tree_config.?.mvt_delta != 0)
+                if (self.m.proposals[l.slot]) |*t| std.mem.max(u8, t.depths[0..t.len]) else return false
+            else
+                head;
+            for (out[0..head], 0..) |*o, j| o.* = if (j < reachable) 1.0 else 0.0;
         } else if (self.split_cal) |*cal| {
             const bucket = &cal.buckets[@intFromBool(streamSampled(s))];
             var p: f64 = 1;
@@ -3002,9 +3029,9 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
             .tree_pass => {
                 const cfg = m.tree_config orelse return error.BadTreeFrame;
                 const pn = if (m.proposal.active()) try readProposalRows(&r, &m.dr.?.sampling_rows) else null;
-                const f = try decodeTreePass(&r, cfg.max_streams);
+                const f = try decodeTreePass(&r, cfg);
                 if (pn != null and pn.? != f.n) return error.BadTreeFrame;
-                m.passTrees(f.tokens[0..f.n], f.q0[0..f.n], f.slots[0..f.n], f.steps, f.budget) catch |err| {
+                m.passTrees(f.tokens[0..f.n], f.q0[0..f.n], f.slots[0..f.n], f.steps, f.budget, f.depth_limits) catch |err| {
                     try roundRefused(err);
                     continue;
                 };
@@ -3013,7 +3040,7 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
                 const cfg = m.tree_config orelse return error.BadTreeFrame;
                 if (pending_trees.count == 0) return error.BadTreeFrame;
                 const pn = if (m.proposal.active()) try readProposalRows(&r, &m.dr.?.sampling_rows) else null;
-                const f = try decodeTreeCommitPass(&r, pending_trees.count, cfg.max_streams);
+                const f = try decodeTreeCommitPass(&r, pending_trees.count, cfg);
                 if (pn != null and pn.? != f.pass.n) return error.BadTreeFrame;
                 var cpaths: [tree_spec.max_tree_streams][]const u8 = undefined;
                 for (0..f.commit.n) |k| {
@@ -3023,7 +3050,7 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
                 }
                 try pending_trees.commit(m, &seqs, cpaths[0..f.commit.n]);
                 pending_trees = .{};
-                m.passTrees(f.pass.tokens[0..f.pass.n], f.pass.q0[0..f.pass.n], f.pass.slots[0..f.pass.n], f.pass.steps, f.pass.budget) catch |err| {
+                m.passTrees(f.pass.tokens[0..f.pass.n], f.pass.q0[0..f.pass.n], f.pass.slots[0..f.pass.n], f.pass.steps, f.pass.budget, f.pass.depth_limits) catch |err| {
                     try roundRefused(err);
                     continue;
                 };
@@ -4610,9 +4637,9 @@ test "multi-stream tree_pass, tree_commit, and tree_commit_pass wire frames roun
             q0s[i] = 1024 + @as(i64, @intCast(i * 17));
             sls[i] = @intCast(i);
         }
-        try writeTreePass(&w, gpa, budget, 5, toks[0..ns], q0s[0..ns], sls[0..ns]);
+        try writeTreePass(&w, gpa, budget, 5, 0, toks[0..ns], q0s[0..ns], sls[0..ns]);
         var r: Reader = .{ .b = w.buf.items };
-        const tp = try decodeTreePass(&r, @intCast(ns));
+        const tp = try decodeTreePass(&r, .{ .max_streams = @intCast(ns), .max_draft = 15 });
         try std.testing.expectEqual(ns, tp.n);
         try std.testing.expectEqual(budget, tp.budget);
         try std.testing.expectEqual(@as(u32, 5), tp.steps);
@@ -4626,7 +4653,7 @@ test "multi-stream tree_pass, tree_commit, and tree_commit_pass wire frames roun
         // Exceeding configured max_streams must fail
         if (ns > 1) {
             var r_cap: Reader = .{ .b = w.buf.items };
-            try std.testing.expectError(error.BadTreeFrame, decodeTreePass(&r_cap, @intCast(ns - 1)));
+            try std.testing.expectError(error.BadTreeFrame, decodeTreePass(&r_cap, .{ .max_streams = @intCast(ns - 1), .max_draft = 15 }));
         }
     }
 
@@ -4661,9 +4688,9 @@ test "multi-stream tree_pass, tree_commit, and tree_commit_pass wire frames roun
         const toks = [_]i64{ 10, 20, 30, 40 };
         const q0s = [_]i64{ 100, 200, 300, 400 };
         const sls = [_]i64{ 0, 1, 2, 3 };
-        try writeTreePass(&w, gpa, budget, 5, toks[0..ns], q0s[0..ns], sls[0..ns]);
+        try writeTreePass(&w, gpa, budget, 5, 0, toks[0..ns], q0s[0..ns], sls[0..ns]);
         var cp_r: Reader = .{ .b = w.buf.items };
-        const f = try decodeTreeCommitPass(&cp_r, ns, 4);
+        const f = try decodeTreeCommitPass(&cp_r, ns, .{ .max_streams = 4, .max_draft = 15 });
         try std.testing.expectEqual(ns, f.commit.n);
         try std.testing.expectEqual(ns, f.pass.n);
         try std.testing.expectEqual(budget, f.pass.budget);
@@ -4677,27 +4704,39 @@ test "multi-stream tree_pass, tree_commit, and tree_commit_pass wire frames roun
 
         // Truncated or extra trailing byte must fail
         var short_r: Reader = .{ .b = w.buf.items[0 .. w.buf.items.len - 1] };
-        try std.testing.expectError(error.BadTreeFrame, decodeTreeCommitPass(&short_r, ns, 4));
+        try std.testing.expectError(error.BadTreeFrame, decodeTreeCommitPass(&short_r, ns, .{ .max_streams = 4, .max_draft = 15 }));
         try w.int(gpa, u8, 0);
         var long_r: Reader = .{ .b = w.buf.items };
-        try std.testing.expectError(error.BadTreeFrame, decodeTreeCommitPass(&long_r, ns, 4));
+        try std.testing.expectError(error.BadTreeFrame, decodeTreeCommitPass(&long_r, ns, .{ .max_streams = 4, .max_draft = 15 }));
     }
 
     // Duplicate slots and budget overflow must fail with BadTreeFrame
     w.buf.clearRetainingCapacity();
-    try writeTreePass(&w, gpa, 4, 5, &.{ 1, 2 }, &.{ 10, 20 }, &.{ 0, 0 });
+    try writeTreePass(&w, gpa, 4, 5, 0, &.{ 1, 2 }, &.{ 10, 20 }, &.{ 0, 0 });
     var dup_r: Reader = .{ .b = w.buf.items };
-    try std.testing.expectError(error.BadTreeFrame, decodeTreePass(&dup_r, 4));
+    try std.testing.expectError(error.BadTreeFrame, decodeTreePass(&dup_r, .{ .max_streams = 4, .max_draft = 15 }));
 
     w.buf.clearRetainingCapacity();
-    try writeTreePass(&w, gpa, 8, 5, &.{ 1, 2 }, &.{ 10, 20 }, &.{ 0, 1 });
+    try writeTreePass(&w, gpa, 8, 5, 0, &.{ 1, 2 }, &.{ 10, 20 }, &.{ 0, 1 });
     var over_r: Reader = .{ .b = w.buf.items };
-    try std.testing.expectError(error.BadTreeFrame, decodeTreePass(&over_r, 4));
+    try std.testing.expectError(error.BadTreeFrame, decodeTreePass(&over_r, .{ .max_streams = 4, .max_draft = 15 }));
 
     w.buf.clearRetainingCapacity();
-    try writeTreePass(&w, gpa, 4, 5, &.{1}, &.{10}, &.{@as(i64, max_streams)});
+    try writeTreePass(&w, gpa, 4, 5, 0, &.{1}, &.{10}, &.{@as(i64, max_streams)});
     var bad_slot_r: Reader = .{ .b = w.buf.items };
-    try std.testing.expectError(error.BadTreeFrame, decodeTreePass(&bad_slot_r, 4));
+    try std.testing.expectError(error.BadTreeFrame, decodeTreePass(&bad_slot_r, .{ .max_streams = 4, .max_draft = 15 }));
+
+    const mvt: tree_spec.Config = .{ .mvt_delta = 313, .max_streams = 4 };
+    for ([_]u16{ 0x2513, 0x2510, 0x2613, 0x2413 }) |limits| {
+        w.buf.clearRetainingCapacity();
+        try writeTreePass(&w, gpa, 8, 5, limits, &.{ 1, 2, 3, 4 }, &.{ 1, 2, 3, 4 }, &.{ 3, 2, 1, 0 });
+        var r: Reader = .{ .b = w.buf.items };
+        if (limits == 0x2513) {
+            const f = try decodeTreePass(&r, mvt);
+            try std.testing.expectEqual(limits, f.depth_limits);
+            try std.testing.expectEqual(@as(u8, 8), f.budget);
+        } else try std.testing.expectError(error.BadTreeFrame, decodeTreePass(&r, mvt));
+    }
 }
 
 test "TF_DS_TREE_TEMP_ONLY and multi-stream slot state gate greedy vs sampled decode across reuse" {
@@ -4825,6 +4864,33 @@ test "TF_DS_TREE_TEMP_ONLY and multi-stream slot state gate greedy vs sampled de
     for (probs) |p| try std.testing.expectEqual(@as(f64, 1.0), p);
     try std.testing.expect(try Lanes.probabilitiesFn(&ln, &s_sampled3, &probs));
     for (probs) |p| try std.testing.expectEqual(@as(f64, 1.0), p);
+    // A real MVT root-only tree still verifies alongside a deeper stream, even
+    // when the outer grant planner reserves zero extra outputs for that root.
+    m.tree_config.?.mvt_delta = 313;
+    m.tree_storage = @as(@import("tree_gpu.zig").Storage, undefined);
+    m.tree_storage.?.r_cap = 16;
+    m.request_cap = 256;
+    m.proposals[0] = .{ .len = 1 };
+    m.proposals[0].?.depths[0] = 0;
+    m.proposals[1] = .{ .len = 8 };
+    @memcpy(m.proposals[1].?.depths[0..8], &[_]u8{ 0, 1, 2, 1, 3, 2, 4, 3 });
+    m.retained_bases[0] = .{ .slot = 0, .q0 = 10, .token = 77 };
+    m.retained_bases[1] = .{ .slot = 1, .q0 = 20, .token = 88 };
+    try std.testing.expect(try Lanes.probabilitiesFn(&ln, &s_sampled2, &probs));
+    try std.testing.expectEqualSlices(f64, &.{ 0, 0, 0, 0 }, &probs);
+    try std.testing.expect(try Lanes.probabilitiesFn(&ln, &s_sampled3, &probs));
+    try std.testing.expectEqualSlices(f64, &.{ 1, 1, 1, 1 }, &probs);
+    const windows = [_]be.Window{
+        .{ .stream = &s_sampled2, .pending = 77, .held = 0, .tokens = &.{}, .parents = null, .positions = &.{11} },
+        .{ .stream = &s_sampled3, .pending = 88, .held = 4, .tokens = &.{}, .parents = null, .positions = &.{ 21, 22, 23, 24, 25 } },
+    };
+    const wins = [_]Win{
+        .{ .slot = 0, .start = 10, .base = 0, .end = 128, .ids = &.{77}, .absorb = true },
+        .{ .slot = 1, .start = 20, .base = 128, .end = 256, .ids = &.{88}, .absorb = true },
+    };
+    try std.testing.expect(ln.canVerifyTreeBatch(&windows, &wins));
+    m.tree_config.?.mvt_delta = 0;
+    try std.testing.expect(!ln.canVerifyTreeBatch(&windows, &wins));
     Lanes.releaseFn(&ln, &s_sampled2);
     Lanes.releaseFn(&ln, &s_sampled3);
 }

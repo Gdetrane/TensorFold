@@ -501,7 +501,10 @@ pub const Model = struct {
                 std.Io.Dir.cwd().readFileAllocOptions(io, p, a, .limited(1 << 26), .@"16", null) catch |err| break :blk err
             else
                 readKit(a, io, o.kit_dir, "dsv41_tree_attn.fatbin") catch |err| break :blk err;
-            var kernels = tree_gpu.Kernels.load(d, image) catch |err| break :blk err;
+            // Shortlist and temperature kernels index uniform stream strides only.
+            const pooled = cfg != null and cfg.?.mvt_delta != 0;
+            if (pooled and policy.active()) break :blk error.IncompatibleTreeProposal;
+            var kernels = tree_gpu.Kernels.load(d, image, pooled) catch |err| break :blk err;
             if (policy.active()) proposal_kernels = tree_gpu.ProposalKernels.load(kernels.module) catch |err| {
                 kernels.module.unload();
                 break :blk err;
@@ -870,14 +873,15 @@ pub const Model = struct {
     fn readTreeConfig() !?tree.Config {
         const master = envOf("TF_DS_TREE_SPEC") orelse return null;
         if (std.mem.eql(u8, master, "0")) return null;
-        return tree.Config.parse(
+        const cfg = (try tree.Config.parse(
             master,
             envOf("TF_DS_TREE_TAU"),
             envOf("TF_DS_TREE_MAX_DRAFT"),
             envOf("TF_DS_TREE_MAX_BRANCH"),
             envOf("TF_DS_TREE_TEMP_ONLY"),
             envOf("TF_DS_TREE_MAX_STREAMS"),
-        );
+        )).?;
+        return try cfg.withMvt(envOf("TF_DS_TREE_MVT"), envOf("TF_DS_TREE_MVT_COSTS"));
     }
 
     fn envOf(name: [:0]const u8) ?[]const u8 {
@@ -2380,7 +2384,7 @@ pub const Model = struct {
 
     /// Multi-stream (1..max_streams) DSpark pass with zero-sync on-GPU batched tree expansion.
     /// Produces both ready `m.proposals[slot]` trees and exact linear fallback drafts/confs.
-    pub fn passTrees(m: *Model, tokens: []const i64, q0: []const i64, slots: []const i64, steps: usize, budget: u8) !void {
+    pub fn passTrees(m: *Model, tokens: []const i64, q0: []const i64, slots: []const i64, steps: usize, budget: u8, depth_limits: u16) !void {
         if (m.dr == null) return error.NoDrafter;
         const cfg = m.tree_config orelse return error.BadTreeFrame;
         const st = &(m.tree_storage orelse return error.BadTreeFrame);
@@ -2388,7 +2392,7 @@ pub const Model = struct {
         const pool = &m.dpool.?;
         if (tokens.len == 0 or tokens.len > cfg.max_streams or tokens.len > tree.max_tree_streams) return error.BadTreeFrame;
         var out_trees: [tree.max_tree_streams]tree.Tree = undefined;
-        try dr.passTrees(&m.eng, &m.ch, pool, st, cfg, tokens, q0, slots, steps, budget, out_trees[0..tokens.len]);
+        try dr.passTrees(&m.eng, &m.ch, pool, st, cfg, tokens, q0, slots, steps, budget, depth_limits, out_trees[0..tokens.len]);
         for (tokens, q0, slots, 0..) |tok, q, sl, i| {
             const su: usize = @intCast(sl);
             pool.absorbed[su] = @intCast(q);

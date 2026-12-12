@@ -239,6 +239,28 @@ const TreePassShape = struct {
     max_branch: u8,
     tau_bits: u32,
     mvt_delta: u10,
+
+    fn stage(cfg: @import("tree_spec.zig").Config, tokens: []const i64, steps: usize, budget: u8, depth_limits: u16, ho: []i64) TreePassShape {
+        const ts = steps + 1;
+        for (tokens, 0..) |token, i| {
+            ho[i * ts] = token;
+            // Consumed by mvt_init before the first primary token overwrites this column.
+            if (cfg.mvt_delta != 0) ho[i * ts + 1] = (cfg.untag(depth_limits) >> @intCast(4 * i)) & 15;
+        }
+        // Per-replay data, never a graph key or a captured kernel constant.
+        if (cfg.mvt_delta != 0) if (cfg.prices) |prices| {
+            const price = if (depth_limits & @import("tree_spec.zig").t2_tag != 0) prices.t2 else prices.t1;
+            ho[1] |= @as(i64, price.packedWord()) << 32;
+        };
+        return .{
+            .streams = @intCast(tokens.len),
+            .steps = steps,
+            .max_draft = budget,
+            .max_branch = cfg.max_branch,
+            .tau_bits = @bitCast(cfg.tau),
+            .mvt_delta = cfg.mvt_delta,
+        };
+    }
 };
 
 /// One model owns these graphs and their fixed drafter, chunk, pool and host result buffer.
@@ -834,22 +856,10 @@ pub const Drafter = struct {
         try prompt.upload(e, dr.bidx, &hb, R * bw * 8);
         const ts = steps + 1;
         var ho: [tspec.max_tree_streams * (max_block + 1)]i64 = @splat(0);
-        for (0..N) |i| {
-            ho[i * ts] = tokens[i];
-            // Consumed by mvt_init before the first primary token overwrites this column.
-            if (cfg.mvt_delta != 0) ho[i * ts + 1] = (depth_limits >> @intCast(4 * i)) & 15;
-        }
+        const tree_shape = TreePassShape.stage(cfg, tokens, steps, budget, depth_limits, &ho);
         try prompt.upload(e, dr.out, &ho, N * ts * 8);
 
         const shape: PassShape = .{ .streams = N, .steps = steps };
-        const tree_shape: TreePassShape = .{
-            .streams = @intCast(N),
-            .steps = steps,
-            .max_draft = budget,
-            .max_branch = cfg.max_branch,
-            .tau_bits = @bitCast(cfg.tau),
-            .mvt_delta = cfg.mvt_delta,
-        };
         var eager: [max_result_bytes]u8 align(16) = undefined;
         var eager_tree: [tspec.max_tree_streams * @sizeOf(gpu.PackedOut)]u8 align(16) = undefined;
         const host = if (dr.graphs) |g| try g.hostResult(e.d) else &eager;
@@ -992,10 +1002,10 @@ pub const Drafter = struct {
             }
             if (mvt) {
                 try gpu.run(st.k.mvt_step.?, e.s, .{ .x = 1 }, .{ .x = 32 }, .{
-                    st.ranks,                   st.build_work,                              dr.out,                   st.tree_outs,
-                    gpu.int(level),             gpu.int(ts),                                gpu.int(N),               gpu.int(w_tot_cur),
-                    cfg.tau,                    @as(i32, budget),                           @as(i32, cfg.max_branch), pad_tok,
-                    @as(i32, tshape.mvt_delta), @as(i32, @intFromBool(level + 1 == steps)),
+                    st.ranks,                                                  st.build_work,                              dr.out,                   st.tree_outs,
+                    gpu.int(level),                                            gpu.int(ts),                                gpu.int(N),               gpu.int(w_tot_cur),
+                    cfg.tau,                                                   @as(i32, budget),                           @as(i32, cfg.max_branch), pad_tok,
+                    @as(i32, if (cfg.prices != null) 0 else tshape.mvt_delta), @as(i32, @intFromBool(level + 1 == steps)),
                 });
             } else try gpu.run(st.k.build_step, e.s, .{ .x = @intCast(N) }, .{ .x = 32 }, .{
                 st.ranks,
@@ -1708,4 +1718,36 @@ test "pass graph cache is private to one fixed pool and keyed by streams and ste
     try std.testing.expect(!stock.map.contains(.{ .pass = .{ .streams = 4, .steps = 5 } }));
     try std.testing.expect(!stock.map.contains(.{ .pass = .{ .streams = 1, .steps = 3 } }));
     try std.testing.expect(!stock.map.contains(.{ .absorb = 4 }));
+}
+
+test "MVT prices vary per replay without increasing the tree pass graph count" {
+    const tree = @import("tree_spec.zig");
+    const a = std.testing.allocator;
+    var graphs = PassGraphs.init(a);
+    defer graphs.map.deinit(a);
+    const fixed: tree.Config = .{ .mvt_delta = 313, .max_streams = 4 };
+    const priced = try fixed.withDepth("1", @splat(null));
+    const roots = [_]i64{ 103, 5, 200, 8 };
+    for (1..5) |n| {
+        for (1..6) |steps| {
+            const budget = fixed.streamBudget(n);
+            var limits: u16 = 0;
+            for (0..n) |i| limits |= @as(u16, @intCast(steps)) << @intCast(i * 4);
+            var buf: [24]i64 = @splat(0);
+            const old = TreePassShape.stage(fixed, roots[0..n], steps, budget, limits, &buf);
+            try std.testing.expectEqual(@as(i64, @intCast(steps)), buf[1]);
+            for ([_]u16{ 0, tree.t2_tag, 0 }) |tag| {
+                const shape = TreePassShape.stage(priced, roots[0..n], steps, budget, limits | tag, &buf);
+                try std.testing.expectEqual(old, shape);
+                try graphs.map.put(a, .{ .tree_pass = shape }, undefined);
+                const price = if (tag == 0) priced.prices.?.t1 else priced.prices.?.t2;
+                try std.testing.expectEqual(@as(i64, price.packedWord()), buf[1] >> 32);
+                for (0..n) |i| {
+                    try std.testing.expectEqual(roots[i], buf[i * (steps + 1)]);
+                    try std.testing.expectEqual(@as(i64, @intCast(steps)), buf[i * (steps + 1) + 1] & 0xffffffff);
+                }
+            }
+        }
+        try std.testing.expectEqual(n * 5, graphs.count());
+    }
 }

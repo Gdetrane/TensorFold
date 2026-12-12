@@ -9,6 +9,38 @@ pub const max_tree_streams = 4;
 pub const max_commit = 1 + max_depth;
 pub const Top = extern struct { ids: [4]u32, probabilities: [4]f32 };
 
+// Bit 3 is free in the first depth nibble (limits are 1..5).
+pub const t2_tag: u16 = 8;
+
+pub const Price = struct {
+    base: u12,
+    delta: u10,
+
+    fn parse(default: Price, base: ?[]const u8, delta: ?[]const u8) !Price {
+        var p = default;
+        if (base) |v| p.base = std.fmt.parseInt(u12, v, 10) catch return error.BadTreeConfig;
+        if (delta) |v| p.delta = std.fmt.parseInt(u10, v, 10) catch return error.BadTreeConfig;
+        // E*d/C > 2^-12 even for d=1 and 16 rows. See tf_tree_mvt_step.
+        if (p.base == 0 or p.base > 4080 or p.delta == 0) return error.BadTreeConfig;
+        return p;
+    }
+
+    pub fn packedWord(p: Price) u32 {
+        return (@as(u32, p.base) << 10) | p.delta;
+    }
+};
+
+pub const Prices = struct {
+    // In 10 us, one verify row + DSpark pass + tree overhead, then the
+    // rounded endpoint slope over 15 more rows. S roots are charged once.
+    t1: Price = .{ .base = 2700, .delta = 275 },
+    t2: Price = .{ .base = 3320, .delta = 327 },
+
+    pub fn agreement(p: Prices) u64 {
+        return (@as(u64, p.t2.packedWord()) << 32) | p.t1.packedWord();
+    }
+};
+
 pub const Config = struct {
     tau: f32 = 0.15,
     max_draft: u8 = 8,
@@ -18,6 +50,24 @@ pub const Config = struct {
     // Zero retains the uniform v3 policy. Positive values are the marginal row cost in 10 us.
     mvt_delta: u10 = 0,
     adaptive: bool = false,
+    prices: ?Prices = null,
+
+    pub fn withDepth(c: Config, flag: ?[]const u8, costs: [4]?[]const u8) !Config {
+        const mode = flag orelse return c;
+        if (std.mem.eql(u8, mode, "0")) return c;
+        if (!std.mem.eql(u8, mode, "1") or c.mvt_delta == 0) return error.BadTreeConfig;
+        const defaults: Prices = .{};
+        var cfg = c;
+        cfg.prices = .{
+            .t1 = try Price.parse(defaults.t1, costs[0], costs[1]),
+            .t2 = try Price.parse(defaults.t2, costs[2], costs[3]),
+        };
+        return cfg;
+    }
+
+    pub fn untag(c: Config, limits: u16) u16 {
+        return if (c.prices != null) limits & ~t2_tag else limits;
+    }
 
     pub fn withPolicy(c: Config, mvt: ?[]const u8, costs: ?[]const u8, adaptive: ?[]const u8) !Config {
         const flag = adaptive orelse "0";
@@ -84,11 +134,12 @@ pub const Config = struct {
     /// The low two bits of startup word 9 belong to loop replay, including its error sentinel.
     /// Keep the full fp32 threshold, so adjacent representable settings disagree.
     /// Bits 48..51 encode `max_streams - 1` (0 when default `1`, preserving v2 word 9 verbatim).
+    /// Bit 7 selects depth pricing. The two prices are compared separately at startup.
     /// Bits 52..61 carry the MVT cost in 10 us units (zero selects v3).
     /// `temp_only` is a rank-0 request-routing policy (rank 1 follows wire frames) and does not alter word 9.
     pub fn agreement(setting: anyerror!?Config) u64 {
         const c = (setting catch return @as(u64, 1) << 63) orelse return 0;
-        return @as(u64, @intFromBool(c.adaptive)) << 3 | @as(u64, c.mvt_delta) << 52 | @as(u64, c.max_streams - 1) << 48 | @as(u64, @as(u32, @bitCast(c.tau))) << 16 |
+        return @as(u64, @intFromBool(c.prices != null)) << 7 | @as(u64, @intFromBool(c.adaptive)) << 3 | @as(u64, c.mvt_delta) << 52 | @as(u64, c.max_streams - 1) << 48 | @as(u64, @as(u32, @bitCast(c.tau))) << 16 |
             @as(u64, c.max_draft) << 8 | @as(u64, c.max_branch) << 4 | 4;
     }
 
@@ -358,6 +409,32 @@ test "MVT wire agreement preserves every v3 bit and rejects differing calibratio
     try std.testing.expectError(error.BadTreeConfig, base.withMvt("yes", null));
     for ([_][]const u8{ "", "0", "11", "-1", "10240", "NaN" }) |bad| {
         try std.testing.expectError(error.BadTreeConfig, base.withMvt("1", bad));
+    }
+}
+
+test "depth pricing is opt-in, exact on TP2 and bounded for Q35" {
+    const fixed = try (Config{}).withMvt("1", null);
+    const none: [4]?[]const u8 = @splat(null);
+    const old = Config.agreement(fixed);
+    try std.testing.expectEqual(old, Config.agreement(try fixed.withDepth(null, none)));
+    try std.testing.expectEqual(old, Config.agreement(try fixed.withDepth("0", @splat("bad"))));
+    try std.testing.expectError(error.BadTreeConfig, (Config{}).withDepth("1", none));
+    try std.testing.expectError(error.BadTreeConfig, fixed.withDepth("2", none));
+    const cfg = try fixed.withDepth("1", none);
+    try std.testing.expectEqual(old | 0x80, Config.agreement(cfg));
+    try std.testing.expectError(error.TreeConfigMismatch, Config.check(old, Config.agreement(cfg)));
+    const prices = cfg.prices.?;
+    try std.testing.expectEqual(@as(u32, (2700 << 10) | 275), prices.t1.packedWord());
+    try std.testing.expectEqual(@as(u32, (3320 << 10) | 327), prices.t2.packedWord());
+    for (0..4) |i| {
+        var override = none;
+        override[i] = "1";
+        const alternate = try fixed.withDepth("1", override);
+        try std.testing.expect(prices.agreement() != alternate.prices.?.agreement());
+        for ([_][]const u8{ "", "0", "-1", "nan", if (i % 2 == 0) "4081" else "1024" }) |bad| {
+            override[i] = bad;
+            try std.testing.expectError(error.BadTreeConfig, fixed.withDepth("1", override));
+        }
     }
 }
 

@@ -505,7 +505,7 @@ pub const Model = struct {
             // Shortlist and temperature kernels index uniform stream strides only.
             const pooled = cfg != null and cfg.?.mvt_delta != 0;
             if (pooled and policy.active()) break :blk error.IncompatibleTreeProposal;
-            var kernels = tree_gpu.Kernels.load(d, image, pooled) catch |err| break :blk err;
+            var kernels = tree_gpu.Kernels.load(d, image, pooled, pooled and cfg.?.prices != null) catch |err| break :blk err;
             if (policy.active()) proposal_kernels = tree_gpu.ProposalKernels.load(kernels.module) catch |err| {
                 kernels.module.unload();
                 break :blk err;
@@ -893,7 +893,11 @@ pub const Model = struct {
             envOf("TF_DS_TREE_TEMP_ONLY"),
             envOf("TF_DS_TREE_MAX_STREAMS"),
         )).?;
-        return try cfg.withPolicy(envOf("TF_DS_TREE_MVT"), envOf("TF_DS_TREE_MVT_COSTS"), envOf("TF_DS_TREE_MVT_ADAPTIVE"));
+        const policy = try cfg.withPolicy(envOf("TF_DS_TREE_MVT"), envOf("TF_DS_TREE_MVT_COSTS"), envOf("TF_DS_TREE_MVT_ADAPTIVE"));
+        return try policy.withDepth(envOf("TF_DS_TREE_MVT_DEPTH"), .{
+            envOf("TF_DS_TREE_MVT_T1_BASE"), envOf("TF_DS_TREE_MVT_T1_DELTA"),
+            envOf("TF_DS_TREE_MVT_T2_BASE"), envOf("TF_DS_TREE_MVT_T2_DELTA"),
+        });
     }
 
     fn envOf(name: [:0]const u8) ?[]const u8 {
@@ -977,6 +981,21 @@ pub const Model = struct {
         var all: [4][n]u64 = undefined;
         if (o.world > all.len) return error.BadWorld;
         try dev.download(n * 8, std.mem.sliceAsBytes(all[0..o.world]));
+        // Decide from the same gathered words on both ranks, before any
+        // rank-local early return. A parse/load error clears the mode bit.
+        // Leave the entire r52 startup exchange untouched when disabled.
+        const depth = for (all[0..o.world]) |r| {
+            if (r[9] & 0x80 == 0) break false;
+        } else true;
+        if (depth) {
+            const prices = (try tree_config).?.prices.?.agreement();
+            try dev.upload(0, std.mem.asBytes(&prices));
+            try m.comm.allGather(dev.ptr, dev.ptr + 8, 1, .u64, m.stream);
+            try m.stream.synchronize();
+            var words: [4]u64 = undefined;
+            try dev.download(8, std.mem.sliceAsBytes(words[0..o.world]));
+            for (words[0..o.world]) |word| if (word != prices) return error.TreeConfigMismatch;
+        }
         // this rank's own parse errors first (each rank names what it could not read), then any other rank's
         const mode = try want_mode;
         const pool = try want_pool;

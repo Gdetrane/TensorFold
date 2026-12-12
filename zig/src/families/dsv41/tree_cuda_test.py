@@ -151,7 +151,14 @@ def ref_best_first(expand_fn, pending, tau, max_draft, max_branch, steps, root_b
     return tokens, parents, depths, masks, p_draft, ranks
 
 
-def ref_mvt_prefixes(trees, tau, cap, delta):
+DEPTH_PRICES = ((2700, 275), (3320, 327))
+
+
+def priced_limit(limit, base, delta):
+    return limit | (((base << 10) | delta) << 32)
+
+
+def ref_mvt_prefixes(trees, tau, cap, delta, base=3434):
     """Merge independent best-first trees. Cumulative products use binary32 as on the GPU."""
     lengths = [1] * len(trees)
     scores = []
@@ -167,7 +174,7 @@ def ref_mvt_prefixes(trees, tau, cap, delta):
         if not choices:
             break
         p, _, neg_s = max(choices)
-        if p < tau or p * (3434 + (rows - 1) * delta) <= expected * delta:
+        if p < tau or p * (base + (rows - 1) * delta) <= expected * delta:
             break
         lengths[-neg_s] += 1
         expected += p
@@ -219,7 +226,7 @@ def test_gpu_tree_builder(driver, uniform_only=False):
                   ((4, 0.02, 8, 4, 5, -16.0, [42, 55, 301, 888]), 10)])
     if uniform_only:
         cases = cases[:len(configs)]
-    uniform = []
+    packed = []
     for (S, tau, max_draft, max_branch, steps, peak, pendings), delta in cases:
         base = [torch.randn(S * block_n, cols, device=D, dtype=torch.float32) + 300.0 for _ in range(2)]
         for s in range(S):
@@ -303,8 +310,7 @@ def test_gpu_tree_builder(driver, uniform_only=False):
         torch.cuda.synchronize()
         raw_bytes = tree_outs_dev.cpu().numpy().tobytes()
         sz = ct.sizeof(PackedOut)
-        if not delta:
-            uniform.append(raw_bytes + dr_out.cpu().numpy().tobytes())
+        packed.append(raw_bytes + dr_out.cpu().numpy().tobytes())
 
         refs = []
         for s in range(S):
@@ -350,10 +356,10 @@ def test_gpu_tree_builder(driver, uniform_only=False):
                 assert abs(got.p_draft[i] - r_p[i]) < 1e-5, f"p_draft[{i}] {got.p_draft[i]} vs {r_p[i]}"
 
     assert worst_lse_err < 1e-5
-    return len(cases), worst_lse_err, uniform
+    return len(cases), worst_lse_err, packed
 
 
-def test_mvt_graph_boundary(driver):
+def test_mvt_graph_boundary(driver, priced=False):
     """Replay one graph with a different depth limit or a one-ULP change at equality."""
     work = torch.empty(2800, dtype=torch.int32, device=D)
     dr_out = torch.zeros(3, dtype=torch.int64, device=D)
@@ -371,14 +377,27 @@ def test_mvt_graph_boundary(driver):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         dr_out.copy_(inputs)
-        driver.run("mvt_init", (1, 1, 1), (32, 1, 1), dr_out, work, 3, 14, 2)
+        driver.run("mvt_depth_init" if priced else "mvt_init", (1, 1, 1), (32, 1, 1), dr_out, work, 3, 14, 2)
         for level in range(2):
             driver.run("mvt_step", (1, 1, 1), (32, 1, 1), stats[level], work, dr_out, output,
-                       level, 3, 1, 1, 0.001, 8, 1, 14, 202, level)
+                       level, 3, 1, 1, 0.001, 8, 1, 14, 0 if priced else 202, level)
+
+    if priced:
+        # A first gain of 0.1 lies strictly between T1 and T2. Include
+        # extreme override values and alternate deeply on the SAME graph.
+        vals[0, 0, 9] = 10
+        vals[1, 0, 9] = 2
+        for base, delta, n in [(2700, 275, 1), (3320, 327, 2), (4080, 1, 3),
+                               (1, 1023, 1), (3320, 327, 2), (2700, 275, 1)]:
+            inputs[1] = priced_limit(2, base, delta)
+            graph.replay()
+            t = PackedOut.from_buffer_copy(output.cpu().numpy().tobytes())
+            assert t.len == n and dr_out.cpu().tolist() == [42, 0, 0], (base, delta, n, t.len)
+        vals[0, 0, 9] = 8
 
     for mass, depth, expected_len in [(2.0, 2, 2), (2 - 2**-23, 2, 3), (2 - 2**-23, 1, 2), (2.0, 2, 2)]:
         vals[1, 0, 9] = mass
-        inputs[1] = depth
+        inputs[1] = priced_limit(depth, 3434, 202) if priced else depth
         graph.replay()
         t = PackedOut.from_buffer_copy(output.cpu().numpy().tobytes())
         assert t.len == expected_len and dr_out.cpu().tolist() == [42, 0, 0], (mass, depth, t.len)
@@ -1059,14 +1078,18 @@ def replay_frame(f, header, head, embed, tau):
     return dict(root=root, target=target, dist=dist, queries=queries, ref=ref, mvt_ref=mvt_ref)
 
 
-def replay_built(driver, frames, delta, tau, work, roots, ranks, outputs):
+def replay_built(driver, frames, delta, tau, work, roots, ranks, outputs, base=None):
     streams = len(frames)
     cap = min(8, 16 - streams if delta else 16 // streams - 1)
     width = min(16, streams * (cap + 1))
     stride = cap + 1
     roots[:streams, 1] = 5
     roots[:streams, 0] = torch.tensor([f["root"] for f in frames])
-    driver.run("mvt_init" if delta else "build_init", (streams, 1, 1), (32, 1, 1),
+    init = "mvt_init" if delta else "build_init"
+    if base is not None:
+        init = "mvt_depth_init"
+        roots[0, 1] = priced_limit(5, base, delta)
+    driver.run(init, (streams, 1, 1), (32, 1, 1),
                roots, work, 6, 14, stride)
     for level in range(5):
         w = width if level else streams
@@ -1089,13 +1112,13 @@ def replay_built(driver, frames, delta, tau, work, roots, ranks, outputs):
         ranks[:len(raw)].copy_(torch.frombuffer(raw, dtype=torch.uint8))
         if delta:
             driver.run("mvt_step", (1, 1, 1), (32, 1, 1), ranks, work, roots, outputs,
-                       level, 6, streams, w, tau, cap, 3, 14, delta, int(level == 4))
+                       level, 6, streams, w, tau, cap, 3, 14, 0 if base is not None else delta, int(level == 4))
         else:
             driver.run("build_step", (streams, 1, 1), (32, 1, 1), ranks, work, roots, outputs,
                        level, 6, wp, stride, w, tau, cap, 3, 14, int(level == 4))
     raw = outputs.cpu().numpy().tobytes()
     refs = [f["mvt_ref" if delta else "ref"] for f in frames]
-    lengths = ref_mvt_prefixes(refs, tau, cap, delta) if delta else [min(cap + 1, len(r[0])) for r in refs]
+    lengths = ref_mvt_prefixes(refs, tau, cap, delta, base or 3434) if delta else [min(cap + 1, len(r[0])) for r in refs]
     trees = []
     for s, ref in enumerate(refs):
         t = PackedOut.from_buffer_copy(raw, s * ct.sizeof(PackedOut))
@@ -1141,7 +1164,8 @@ def stress_mvt(driver):
     ranks = torch.empty(32 * 48, dtype=torch.uint8, device=D)
     outputs = torch.empty(4 * 216, dtype=torch.uint8, device=D)
     rng = random.Random(52)
-    total = 0
+    total = [0, 0, 0]
+    strict = 0
     for i in range(1024):
         delta = rng.choice([1, 10, 202, 313, 1023])
         tau = rng.choice([0.001, 0.02, 0.15, 0.5, 0.99])
@@ -1150,9 +1174,14 @@ def stress_mvt(driver):
             q = Queries(4 * i + j)
             ref = ref_best_first(q.expand, 42, tau, 8, 3, 5, root_branch=3)
             frames.append(dict(root=42, queries=q, mvt_ref=ref))
-        trees = replay_built(driver, frames, delta, tau, work, roots, ranks, outputs)
-        total += sum(t.len for t in trees)
-    print(f"MVT stress: 1024 randomized frontiers, 2560 trees, {total} rows")
+        lengths = []
+        for j, (base, price) in enumerate(((None, delta), *DEPTH_PRICES)):
+            trees = replay_built(driver, frames, price, tau, work, roots, ranks, outputs, base)
+            total[j] += sum(t.len for t in trees)
+            lengths.append([t.len for t in trees])
+        assert all(a <= b for a, b in zip(lengths[1], lengths[2])), lengths
+        strict += lengths[1] != lengths[2]
+    print(f"MVT stress: 1024 frontiers x 3 prices, 7680 trees, rows {total}, {strict} strict T2 expansions")
 
 
 def replay_reward(t, frame):
@@ -1286,6 +1315,7 @@ def main():
     parser.add_argument("--replay", type=Path, help="directory containing the T=2 replay manifest and splits")
     parser.add_argument("--weights", type=Path, help="read-only directory with the matching Markov weights")
     parser.add_argument("--stress-mvt", action="store_true", help="compare synthetic TP2 frontiers against scalar search")
+    parser.add_argument("--r52-cubin", type=Path, help="byte-compare v3, fixed MVT and linear outputs with r52c")
     parser.add_argument("--baseline-cubin", type=Path, help="byte-compare v3 tree and linear outputs with the control image")
     parser.add_argument("--shortlist-replay", type=Path, help="first-step K=1 ablation with no external weights")
     args = parser.parse_args()
@@ -1312,12 +1342,13 @@ def main():
     driver = Driver(args.cubin)
     test_draft_policies(driver)
     test_mvt_graph_boundary(driver)
-    if args.baseline_cubin:
-        _, _, control = test_gpu_tree_builder(Driver(args.baseline_cubin), uniform_only=True)
-    n_build, lse_err, uniform = test_gpu_tree_builder(driver)
-    if args.baseline_cubin:
-        assert uniform == control, "disabled MVT changed a packed tree or linear output"
-        print(f"OFF parity: {len(control)} uniform configurations, {sum(map(len, control))} bytes identical")
+    test_mvt_graph_boundary(driver, priced=True)
+    n_build, lse_err, packed = test_gpu_tree_builder(driver)
+    for image, uniform_only in ((args.baseline_cubin, True), (args.r52_cubin, False)):
+        if image:
+            _, _, control = test_gpu_tree_builder(Driver(image), uniform_only=uniform_only)
+            assert packed[:len(control)] == control, "OFF changed a packed tree or linear output"
+            print(f"OFF parity: {len(control)} configurations, {sum(map(len, control))} bytes identical")
     torch.cuda.empty_cache()
     n_idx, idx_err = test_zero_copy_indexer(driver, kernels)
     torch.cuda.empty_cache()

@@ -1,0 +1,617 @@
+{
+  "id": "gb10_keyed_frontier",
+  "name": "Keyed path reliability and nonaffine renewal pricing on GB10",
+  "nodes": [
+    {
+      "instance_id": "het",
+      "map_id": "orbgrand_het_shift",
+      "label": "CDF-ORBGRAND Heterogeneous Slot Shift Gain (Li & Zhang, arXiv:2512.00347)"
+    },
+    {
+      "instance_id": "spd",
+      "map_id": "gb10_multistream_speedup",
+      "label": "Combined Throughput Speedup of ORBGRAND+MVT over Uniform r37 v3 on GB10"
+    },
+    {
+      "instance_id": "curve",
+      "map_id": "renewal",
+      "label": "Renewal reward excess at a fixed outside rate"
+    },
+    {
+      "instance_id": "pair",
+      "map_id": "censor",
+      "label": "Paired lower bound for partially observed path prefixes"
+    }
+  ],
+  "maps": {
+    "orbgrand_het_shift": {
+      "assumptions": [
+        {
+          "description": "Streams have heterogeneous draft reliability",
+          "expression": "p_hi > p_lo and E_unif >= 1",
+          "id": "het_pos"
+        }
+      ],
+      "domain_tag": "coding_theory",
+      "equation": "Delta_het = p_hi - p_lo; E_het = E_unif + p_hi - p_lo",
+      "id": "orbgrand_het_shift",
+      "inputs": [
+        {
+          "description": "Expected accepted tokens under uniform per-stream budget",
+          "dimension": {},
+          "domain": {
+            "kind": "interval",
+            "value": {
+              "max": 16.0,
+              "max_inclusive": true,
+              "min": 1.0,
+              "min_inclusive": true
+            }
+          },
+          "name": "E_unif",
+          "symbol": "E_unif",
+          "unit_label": "1"
+        },
+        {
+          "description": "Marginal acceptance probability of high-reliability stream",
+          "dimension": {},
+          "domain": {
+            "kind": "interval",
+            "value": {
+              "max": 0.99,
+              "max_inclusive": true,
+              "min": 0.01,
+              "min_inclusive": true
+            }
+          },
+          "name": "p_hi",
+          "symbol": "p_hi",
+          "unit_label": "1"
+        },
+        {
+          "description": "Marginal acceptance probability of low-reliability stream",
+          "dimension": {},
+          "domain": {
+            "kind": "interval",
+            "value": {
+              "max": 0.99,
+              "max_inclusive": true,
+              "min": 0.01,
+              "min_inclusive": true
+            }
+          },
+          "name": "p_lo",
+          "symbol": "p_lo",
+          "unit_label": "1"
+        }
+      ],
+      "lean_expr": "Delta_het := p_hi - p_lo; E_het := E_unif + p_hi - p_lo",
+      "name": "CDF-ORBGRAND Heterogeneous Slot Shift Gain (Li & Zhang, arXiv:2512.00347)",
+      "outputs": [
+        {
+          "description": "Net token gain p_hi - p_lo from shifting 1 row from low- to high-reliability stream",
+          "dimension": {},
+          "domain": {
+            "kind": "real"
+          },
+          "name": "Delta_het",
+          "symbol": "Delta_het",
+          "unit_label": "1"
+        },
+        {
+          "description": "Expected accepted tokens under heterogeneous allocation",
+          "dimension": {},
+          "domain": {
+            "kind": "interval",
+            "value": {
+              "max": 16.0,
+              "max_inclusive": true,
+              "min": 1.0,
+              "min_inclusive": true
+            }
+          },
+          "name": "E_het",
+          "symbol": "E_het",
+          "unit_label": "1"
+        }
+      ],
+      "provenance": {
+        "document": "arXiv:2512.00347v2 (Li & Zhang, 2025/2026)",
+        "locator": "Sec. IV BICM Heterogeneous Channels"
+      },
+      "version": "1.0.0"
+    },
+    "gb10_multistream_speedup": {
+      "assumptions": [
+        {
+          "description": "Positive tokens and round times",
+          "expression": "E_unif > 0 and E_het > 0 and T_unif > 0 and T_mvt > 0",
+          "id": "gb10_pos"
+        }
+      ],
+      "domain_tag": "gb10_decode_roofline",
+      "equation": "R_unif = E_unif / T_unif; R_mvt = E_het / T_mvt; S_comb = (E_het / T_mvt) / (E_unif / T_unif)",
+      "id": "gb10_multistream_speedup",
+      "inputs": [
+        {
+          "description": "Uniform r37 v3 expected tokens per round",
+          "dimension": {},
+          "domain": {
+            "kind": "interval",
+            "value": {
+              "max": 16.0,
+              "max_inclusive": true,
+              "min": 1.0,
+              "min_inclusive": true
+            }
+          },
+          "name": "E_unif",
+          "symbol": "E_unif",
+          "unit_label": "1"
+        },
+        {
+          "description": "ORBGRAND+MVT expected tokens per round",
+          "dimension": {},
+          "domain": {
+            "kind": "interval",
+            "value": {
+              "max": 16.0,
+              "max_inclusive": true,
+              "min": 1.0,
+              "min_inclusive": true
+            }
+          },
+          "name": "E_het",
+          "symbol": "E_het",
+          "unit_label": "1"
+        },
+        {
+          "description": "Uniform r37 v3 round latency",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "interval",
+            "value": {
+              "max": 0.2,
+              "max_inclusive": true,
+              "min": 0.02,
+              "min_inclusive": true
+            }
+          },
+          "name": "T_unif",
+          "symbol": "T_unif",
+          "unit_label": "s"
+        },
+        {
+          "description": "ORBGRAND+MVT pruned round latency",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "interval",
+            "value": {
+              "max": 0.2,
+              "max_inclusive": true,
+              "min": 0.02,
+              "min_inclusive": true
+            }
+          },
+          "name": "T_mvt",
+          "symbol": "T_mvt",
+          "unit_label": "s"
+        }
+      ],
+      "lean_expr": "R_unif := E_unif / T_unif; R_mvt := E_het / T_mvt; S_comb := (E_het / T_mvt) / (E_unif / T_unif)",
+      "name": "Combined Throughput Speedup of ORBGRAND+MVT over Uniform r37 v3 on GB10",
+      "outputs": [
+        {
+          "description": "Uniform throughput E_unif / T_unif",
+          "dimension": {
+            "time": -1
+          },
+          "domain": {
+            "kind": "positive"
+          },
+          "name": "R_unif",
+          "symbol": "R_unif",
+          "unit_label": "1/s"
+        },
+        {
+          "description": "ORBGRAND+MVT throughput E_het / T_mvt",
+          "dimension": {
+            "time": -1
+          },
+          "domain": {
+            "kind": "positive"
+          },
+          "name": "R_mvt",
+          "symbol": "R_mvt",
+          "unit_label": "1/s"
+        },
+        {
+          "description": "Net speedup multiplier R_mvt / R_unif",
+          "dimension": {},
+          "domain": {
+            "kind": "positive"
+          },
+          "name": "S_comb",
+          "symbol": "S_comb",
+          "unit_label": "1"
+        }
+      ],
+      "provenance": {
+        "document": "Live GB10 TF_DS_LOOP_ROUND_MS (R=1..16)",
+        "locator": "r38/r39 calibrated decode curve"
+      },
+      "version": "1.0.0"
+    },
+    "renewal": {
+      "id": "renewal",
+      "name": "Renewal reward excess at a fixed outside rate",
+      "version": "1.0.0",
+      "inputs": [
+        {
+          "name": "reward",
+          "symbol": "reward",
+          "dimension": {},
+          "unit_label": "1",
+          "domain": {
+            "kind": "interval",
+            "value": {
+              "min": 1,
+              "max": 16,
+              "min_inclusive": true,
+              "max_inclusive": true
+            }
+          },
+          "description": "Expected committed count after the row exchange"
+        },
+        {
+          "name": "rate",
+          "symbol": "rate",
+          "dimension": {
+            "time": -1
+          },
+          "unit_label": "1/s",
+          "domain": {
+            "kind": "interval",
+            "value": {
+              "min": 0,
+              "max": 200,
+              "min_inclusive": true,
+              "max_inclusive": true
+            }
+          },
+          "description": "Outside rate in tokens per second"
+        },
+        {
+          "name": "cost",
+          "symbol": "cost",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "interval",
+            "value": {
+              "min": 0.01,
+              "max": 0.2,
+              "min_inclusive": true,
+              "max_inclusive": true
+            }
+          },
+          "description": "Measured verification duration"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "excess",
+          "symbol": "excess",
+          "dimension": {},
+          "unit_label": "1",
+          "domain": {
+            "kind": "real"
+          },
+          "description": "Surplus tokens"
+        }
+      ],
+      "assumptions": [],
+      "equation": "excess = reward - rate * cost",
+      "lean_expr": "excess := reward - rate * cost",
+      "provenance": {
+        "document": "R54 keyed DSpark frontier",
+        "locator": "r54_keyed_frontier.md"
+      },
+      "domain_tag": "renewal_theory"
+    },
+    "censor": {
+      "id": "censor",
+      "name": "Paired lower bound for partially observed path prefixes",
+      "version": "1.0.0",
+      "inputs": [
+        {
+          "name": "old",
+          "symbol": "old",
+          "dimension": {},
+          "unit_label": "1",
+          "domain": {
+            "kind": "interval",
+            "value": {
+              "min": 1,
+              "max": 12,
+              "min_inclusive": true,
+              "max_inclusive": true
+            }
+          },
+          "description": "Recorded control commitments"
+        },
+        {
+          "name": "loss",
+          "symbol": "loss",
+          "dimension": {},
+          "unit_label": "1",
+          "domain": {
+            "kind": "interval",
+            "value": {
+              "min": 0,
+              "max": 10,
+              "min_inclusive": true,
+              "max_inclusive": true
+            }
+          },
+          "description": "Worst extra control commitments beyond shared continuation"
+        },
+        {
+          "name": "new",
+          "symbol": "new",
+          "dimension": {},
+          "unit_label": "1",
+          "domain": {
+            "kind": "interval",
+            "value": {
+              "min": 1,
+              "max": 12,
+              "min_inclusive": true,
+              "max_inclusive": true
+            }
+          },
+          "description": "Recorded keyed commitments"
+        },
+        {
+          "name": "before",
+          "symbol": "before",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "interval",
+            "value": {
+              "min": 0.01,
+              "max": 0.2,
+              "min_inclusive": true,
+              "max_inclusive": true
+            }
+          },
+          "description": "Time billed to control"
+        },
+        {
+          "name": "after",
+          "symbol": "after",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "interval",
+            "value": {
+              "min": 0.01,
+              "max": 0.2,
+              "min_inclusive": true,
+              "max_inclusive": true
+            }
+          },
+          "description": "Time billed to keyed policy including overhead"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "margin",
+          "symbol": "margin",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "real"
+          },
+          "description": "Seconds of paired cross product slack"
+        }
+      ],
+      "assumptions": [],
+      "equation": "margin = new * before - (old + loss) * after",
+      "lean_expr": "margin := new * before - (old + loss) * after",
+      "provenance": {
+        "document": "R54 keyed DSpark frontier",
+        "locator": "r54_keyed_frontier.md"
+      },
+      "domain_tag": "partial_identification"
+    }
+  },
+  "wires": [
+    {
+      "from_node": "het",
+      "from_port": "E_het",
+      "to_node": "spd",
+      "to_port": "E_het"
+    },
+    {
+      "from_node": "het",
+      "from_port": "E_het",
+      "to_node": "curve",
+      "to_port": "reward"
+    }
+  ],
+  "boundary_inputs": [
+    {
+      "node": "het",
+      "port": "E_unif"
+    },
+    {
+      "node": "het",
+      "port": "p_hi"
+    },
+    {
+      "node": "het",
+      "port": "p_lo"
+    },
+    {
+      "node": "spd",
+      "port": "E_unif"
+    },
+    {
+      "node": "spd",
+      "port": "T_unif"
+    },
+    {
+      "node": "spd",
+      "port": "T_mvt"
+    },
+    {
+      "node": "curve",
+      "port": "rate"
+    },
+    {
+      "node": "curve",
+      "port": "cost"
+    },
+    {
+      "node": "pair",
+      "port": "old"
+    },
+    {
+      "node": "pair",
+      "port": "loss"
+    },
+    {
+      "node": "pair",
+      "port": "new"
+    },
+    {
+      "node": "pair",
+      "port": "before"
+    },
+    {
+      "node": "pair",
+      "port": "after"
+    }
+  ],
+  "boundary_outputs": [
+    {
+      "node": "het",
+      "port": "Delta_het"
+    },
+    {
+      "node": "het",
+      "port": "E_het"
+    },
+    {
+      "node": "spd",
+      "port": "R_unif"
+    },
+    {
+      "node": "spd",
+      "port": "R_mvt"
+    },
+    {
+      "node": "spd",
+      "port": "S_comb"
+    },
+    {
+      "node": "curve",
+      "port": "excess"
+    },
+    {
+      "node": "pair",
+      "port": "margin"
+    }
+  ],
+  "claims": [
+    {
+      "id": "row_exchange",
+      "name": "Moving a row to a higher path mass improves the fixed width objective",
+      "statement_lean": "∀ (e h l r t : Rat), l < h → renewal.excess e r t < renewal.excess (orbgrand_het_shift.E_het e h l) r t",
+      "required_assumptions": [
+        "orbgrand_het_shift::het_pos"
+      ],
+      "description": "Moving a row to a higher path mass improves the fixed width objective"
+    },
+    {
+      "id": "path_order",
+      "name": "A child cannot precede a strictly better ancestor",
+      "statement_lean": "∀ (p q v : Rat), 0 ≤ p → q ≤ 1 → p < v → p * q < v",
+      "required_assumptions": [],
+      "description": "A child cannot precede a strictly better ancestor"
+    },
+    {
+      "id": "prefix_scan",
+      "name": "The larger surplus of two prefixes keeps a bound on both",
+      "statement_lean": "∀ (a b r ta tb : Rat), let u := renewal.excess a r ta; let v := renewal.excess b r tb; let best := if u < v then v else u; u ≤ best ∧ v ≤ best",
+      "required_assumptions": [],
+      "description": "The larger surplus of two prefixes keeps a bound on both"
+    },
+    {
+      "id": "valley",
+      "name": "A losing marginal row can precede a winning block",
+      "statement_lean": "∀ (e r t x y a b : Rat), x < r * a → r * (a + b) < x + y → renewal.excess (e + x) r (t + a) < renewal.excess e r t ∧ renewal.excess e r t < renewal.excess (e + x + y) r (t + a + b)",
+      "required_assumptions": [],
+      "description": "A losing marginal row can precede a winning block"
+    },
+    {
+      "id": "renewal_sum",
+      "name": "Surplus aggregates before the rate comparison",
+      "statement_lean": "∀ (x y r a b : Rat), renewal.excess (x + y) r (a + b) = renewal.excess x r a + renewal.excess y r b",
+      "required_assumptions": [],
+      "description": "Surplus aggregates before the rate comparison"
+    },
+    {
+      "id": "integer_scan",
+      "name": "Q35 candidate comparison in 10 microsecond ticks is exact for represented scores",
+      "statement_lean": "∀ (x y r a b : Rat), (x * 34359738368 * 100000 - r * a * 34359738368 < y * 34359738368 * 100000 - r * b * 34359738368) ↔ renewal.excess (100000 * x) r a < renewal.excess (100000 * y) r b",
+      "required_assumptions": [],
+      "description": "Q35 candidate comparison in 10 microsecond ticks is exact for represented scores"
+    },
+    {
+      "id": "integer_range",
+      "name": "Both nonnegative products fit a signed 64 bit accumulator",
+      "statement_lean": "∀ (x r t : Nat), x ≤ 16 * 34359738368 → r ≤ 105 → t ≤ 7808 → x * 100000 < 9223372036854775808 ∧ r * t * 34359738368 < 9223372036854775808",
+      "required_assumptions": [],
+      "description": "Both nonnegative products fit a signed 64 bit accumulator"
+    },
+    {
+      "id": "censored_pair",
+      "name": "Common suffix hits only help the faster round when control-only excess is bounded",
+      "statement_lean": "∀ (c n l a b x y : Rat), 0 ≤ b → b ≤ a → 0 ≤ y → x ≤ y + l → 0 < censor.margin c l n a b → (c + x) * b < (n + y) * a",
+      "required_assumptions": [],
+      "description": "Common suffix hits only help the faster round when control-only excess is bounded"
+    },
+    {
+      "id": "overhead_budget",
+      "name": "Any added service charge strictly inside the observed margin preserves dominance",
+      "statement_lean": "∀ (c n l a b h : Rat), (c + l) * h < censor.margin c l n a b → 0 < censor.margin c l n a (b + h)",
+      "required_assumptions": [],
+      "description": "Any added service charge strictly inside the observed margin preserves dominance"
+    },
+    {
+      "id": "rate_dominance",
+      "name": "Positive cross product slack implies a higher actual rate",
+      "statement_lean": "∀ (c n a b : Rat), 0 < a → 0 < b → c * b < n * a → gb10_multistream_speedup.R_unif c n a b < gb10_multistream_speedup.R_mvt c n a b",
+      "required_assumptions": [],
+      "description": "Positive cross product slack implies a higher actual rate"
+    }
+  ],
+  "parent_ids": [
+    "gb10_orbgrand_mvt_cuda"
+  ]
+}

@@ -804,6 +804,11 @@ test "chat, Responses and Messages use the same effective thinking policy" {
         .{ .fields = chat_input ++ ",\"max_tokens\":1024", .budget = 512, .automatic = true },
         .{ .fields = msg, .budget = 11059, .automatic = true, .stall = true, .fire = .budget },
         .{ .fields = msg ++ ",\"thinking_budget\":4000", .budget = 4000 },
+        .{ .fields = msg ++ ",\"thinking_budget\":-1" },
+        .{ .fields = msg ++ ",\"thinking_budget\":0" },
+        .{ .fields = msg ++ ",\"thinking_budget\":-9223372036854775809" },
+        .{ .fields = msg ++ ",\"thinking_budget\":9223372036854775808" },
+        .{ .fields = msg ++ ",\"thinking_budget\":4294967296", .budget = std.math.maxInt(u32) },
         .{ .fields = msg ++ ",\"reasoning_effort\":\"none\"" },
         .{ .fields = msg ++ ",\"chat_template_kwargs\":{\"enable_thinking\":false}" },
         .{ .path = "/v1/completions", .fields = "\"prompt\":\"hi\",\"max_tokens\":16384" },
@@ -824,6 +829,9 @@ test "chat, Responses and Messages use the same effective thinking policy" {
         try std.testing.expectEqual(case.stall, capture.stall != null);
         try std.testing.expectEqual(case.budget != 0, capture.close.len > 0);
     }
+    const invalid = try harness.exchange(srv, "/v1/chat/completions", "{" ++ msg ++ ",\"thinking_budget\":1e9999}");
+    defer gpa.free(invalid.body);
+    try std.testing.expectEqual(@as(u16, 400), invalid.status);
     const scrape = try harness.get(srv, "/metrics");
     defer gpa.free(scrape.body);
     for ([_][]const u8{ "think_budget_guard_fires", "stall_excision_fires" }) |name| {

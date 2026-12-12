@@ -114,7 +114,7 @@ pub const flags = [_]Flag{
 
 /// The variables this binary honours as the Python engine does, then the CUDA build's.
 pub const env = [_][]const u8{ "TENSORFOLD_API_KEY", "TENSORFOLD_NO_LIVE", "TENSORFOLD_SEED_SALT", "TENSORFOLD_REQUEST_LOG", "TENSORFOLD_NO_UPDATE_CHECK", "HF_HOME", "HF_HUB_CACHE", "HF_HUB_OFFLINE" } ++
-    spill_env ++
+    spill_env ++ @import("serve.zig").governor_env ++
     (if (cuda_build) [_][]const u8{ "TF_DS_LOOP_DIR", "TF_DS_LOOP_MODE", "TF_DS_LOOP_DEPTH", "TF_DS_LOOP_THINK_ESCAPE", "TF_DS_LOOP_CD_OMEGA", "TF_DS_LOOP_CD_REF", "TF_DS_LOOP_CD_SPACE", "TF_DS_LOOP_CD_MARGIN", "TF_DS_LOOP_ROUND_MS", "TF_DS_LOOP_ZERO", "TF_CUDA_DEVICE", "TF_CUDA_SEGMENTS", "TENSORFOLD_CUDA_KERNELS", "TENSORFOLD_MEMORY_RESERVE_GIB", "TENSORFOLD_CUDA_MEMORY_LIMIT_GB" } else [_][]const u8{});
 
 /// The prompt cache tier's variables (api.Spill): its knobs beyond the flags.
@@ -510,4 +510,22 @@ test "spill flags and variables: off by default, checked, passed whole" {
     try capabilities(&out.writer, .{ .version = "0.6.5" });
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"--spill-gib\": {}") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"TF_SPILL_LOAD_MS\"") != null);
+}
+
+test "capabilities advertise every native thinking governor setting" {
+    const a = std.testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    try capabilities(&out.writer, .{ .version = "test" });
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, out.written(), .{});
+    defer parsed.deinit();
+    const names = parsed.value.object.get("env").?.array.items;
+    for ([_][]const u8{
+        "TF_DS_THINK_BUDGET_GUARD", "TF_DS_THINK_RESERVE_MIN",      "TF_DS_THINK_RESERVE_FRAC_BPS", "TF_DS_THINK_MIN_MAX_TOKENS",
+        "TF_DS_STALL_EXCISION",     "TF_DS_STALL_MIN_THINK_TOKENS", "TF_DS_STALL_WINDOW",           "TF_DS_STALL_THRESH_PCT",
+    }) |key| {
+        var count: usize = 0;
+        for (names) |name| count += @intFromBool(std.mem.eql(u8, key, name.string));
+        try std.testing.expectEqual(1, count);
+    }
 }

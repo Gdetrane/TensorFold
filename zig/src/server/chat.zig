@@ -217,13 +217,15 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
     };
     try srv.checkFeatures(cx, f, input.tools.len > 0, thinking, rendered.ids, input.tools, &request);
     if (thinking and srv.think_close.len > 0) {
-        const budget_field = f.get("thinking_budget");
-        const budget: i64 = if (budget_field != null and budget_field.?.truthy()) budget_field.?.int64() orelse 0 else srv.config.thinking_budget;
+        // Preserve the legacy server fallback for zero. Explicit values, even
+        // integers outside i64, must never opt a caller into automatic policies.
+        const budget_field = f.field("thinking_budget");
+        const budget = if (budget_field != null and budget_field.?.truthy()) budget_field.?.int64() else srv.config.thinking_budget;
         request.loop_guard = srv.config.loop_guard;
         request.think_collapse_guard = srv.config.loop.think_escape and request.loop_params.active();
-        if (budget > 0) {
-            request.think_budget = @intCast(@min(budget, std.math.maxInt(u32)));
-        } else if (request.think_budget == 0) {
+        if (budget != null and budget.? > 0) {
+            request.think_budget = @intCast(@min(budget.?, std.math.maxInt(u32)));
+        } else if (budget_field == null and budget == 0 and request.think_budget == 0) {
             const governor = srv.config.governor;
             if (governor.reserve) |reserve| {
                 if (reserve.deadline(request.max_tokens)) |deadline| {

@@ -1,6 +1,8 @@
 """Audit IEEE slicing, historical payloads and the competing-path deadline."""
 import binascii
+import csv
 import json
+from fractions import Fraction
 from itertools import product
 from random import Random
 from statistics import median
@@ -82,4 +84,22 @@ for blocks, snaps, slow, fast, rest, peer, saved, tax in product(
     ties += int(before > 0 and 20 * after == 19 * before)
 metrics.update(paths=trials, path_errors=violations, gate_passes=wins, rank_swaps=switches,
                boundary_ties=ties)
+
+# Paired alternating arms, one warmup after each reopen. The final two
+# columns are an independent strip-back experiment with slicing always on.
+with open("paired.csv", newline="", encoding="utf-8") as src:
+    rows = [tuple(map(int, row)) for row in list(csv.reader(src))[1:]]
+sizes = (4, 22, 32, 44, 164)
+if sorted(r[:2] for r in rows) != list(product(sizes, range(10))):
+    raise ValueError("incomplete or duplicated restore pairs")
+if min(min(r[2:]) for r in rows) <= 0:
+    raise ValueError("invalid restore time")
+gains = {k: [1 - Fraction(on, off) for b, _, off, on, _, _ in rows if b == k] for k in sizes}
+metrics.update(
+    measured_pairs=len(rows),
+    local_wins=sum(on < off for _, _, off, on, _, _ in rows),
+    local_min_median_ppm=round(10**6 * min(map(median, gains.values()))),
+    short_reuse_ppm=round(10**6 * median(
+        1 - Fraction(one, two) for b, _, _, _, two, one in rows if b == 4)),
+)
 print(json.dumps({"metrics": metrics}))

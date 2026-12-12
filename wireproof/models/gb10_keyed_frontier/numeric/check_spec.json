@@ -1,0 +1,14 @@
+{
+  "id": "keyed_frontier_t2",
+  "composition_digest": "e4e26ec4734527d9624e2148b5d07b564eecd9add02cef75fa5d06fb87319832",
+  "command": ["uv", "run", "--offline", "--no-project", "--no-cache", "python", "-ISB", "check.py"],
+  "stage_files": ["check.py","heldout.json"],
+  "timeout_secs": 30,
+  "expectations": [
+    {"metric":"batches","min_bound":35968,"max_bound":35968},
+    {"metric":"temp1_min_pct","min_bound":5},
+    {"metric":"worst_charged_pct","min_bound":0.001},
+    {"metric":"scans","min_bound":7482,"max_bound":7482},
+    {"metric":"recoveries","min_bound":1}
+  ]
+}

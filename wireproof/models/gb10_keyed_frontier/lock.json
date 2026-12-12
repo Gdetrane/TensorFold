@@ -1,0 +1,100 @@
+{
+  "format_version": 1,
+  "composition_id": "gb10_keyed_frontier",
+  "composition_digest": "e4e26ec4734527d9624e2148b5d07b564eecd9add02cef75fa5d06fb87319832",
+  "theorems": {
+    "Wireproof.gb10_keyed_frontier.censored_pair": {
+      "header": "theorem censored_pair : ∀ (c n l a b x y : Rat), 0 ≤ b → b ≤ a → 0 ≤ y → x ≤ y + l → 0 < censor.margin c l n a b → (c + x) * b < (n + y) * a",
+      "header_digest": "f7eb927bbca8f297e765e9507bbe4835fc5fa937af17cb7c1108ffc53d0134bb"
+    },
+    "Wireproof.gb10_keyed_frontier.integer_range": {
+      "header": "theorem integer_range : ∀ (x r t : Nat), x ≤ 16 * 34359738368 → r ≤ 105 → t ≤ 7808 → x * 100000 < 9223372036854775808 ∧ r * t * 34359738368 < 9223372036854775808",
+      "header_digest": "60b6fcc6ecad03779b6bf2a6de5b361ea876e686cfb137398f3ca5eac9d30072"
+    },
+    "Wireproof.gb10_keyed_frontier.integer_scan": {
+      "header": "theorem integer_scan : ∀ (x y r a b : Rat), (x * 34359738368 * 100000 - r * a * 34359738368 < y * 34359738368 * 100000 - r * b * 34359738368) ↔ renewal.excess (100000 * x) r a < renewal.excess (100000 * y) r b",
+      "header_digest": "6d2ce213d9d93d91f1c1b44fac9bc1ff3bc905040de68eb626ed31a25f3a318e"
+    },
+    "Wireproof.gb10_keyed_frontier.overhead_budget": {
+      "header": "theorem overhead_budget : ∀ (c n l a b h : Rat), (c + l) * h < censor.margin c l n a b → 0 < censor.margin c l n a (b + h)",
+      "header_digest": "4a3a6d87c4683d180bdf53ebdb2880df4640d0921143dffe9a10ba166656f9d4"
+    },
+    "Wireproof.gb10_keyed_frontier.path_order": {
+      "header": "theorem path_order : ∀ (p q v : Rat), 0 ≤ p → q ≤ 1 → p < v → p * q < v",
+      "header_digest": "d08a35840f5536609d844b3c6deeecb1297bd583c08007967c5aacc76b438544"
+    },
+    "Wireproof.gb10_keyed_frontier.prefix_scan": {
+      "header": "theorem prefix_scan : ∀ (a b r ta tb : Rat), let u := renewal.excess a r ta; let v := renewal.excess b r tb; let best := if u < v then v else u; u ≤ best ∧ v ≤ best",
+      "header_digest": "473507a2ae11cd51b5c609273464e7f22a7ed17a3b9c37b87fb49e18acc0d022"
+    },
+    "Wireproof.gb10_keyed_frontier.rate_dominance": {
+      "header": "theorem rate_dominance : ∀ (c n a b : Rat), 0 < a → 0 < b → c * b < n * a → gb10_multistream_speedup.R_unif c n a b < gb10_multistream_speedup.R_mvt c n a b",
+      "header_digest": "52b06495b91474e4fcfc7dabd1558e533c2731611836dc3227906b50d5b2f932"
+    },
+    "Wireproof.gb10_keyed_frontier.renewal_sum": {
+      "header": "theorem renewal_sum : ∀ (x y r a b : Rat), renewal.excess (x + y) r (a + b) = renewal.excess x r a + renewal.excess y r b",
+      "header_digest": "7e30bcf2e12be9a199fe0d3f13df5905478de21ae73d7406db8e1fd0c99f54ff"
+    },
+    "Wireproof.gb10_keyed_frontier.row_exchange": {
+      "header": "theorem row_exchange : ∀ (e h l r t : Rat), l < h → renewal.excess e r t < renewal.excess (orbgrand_het_shift.E_het e h l) r t",
+      "header_digest": "ba4b4fdf8f3789136b4befb5cd3e4ff410e6f0d403b916426330f36dc98cb129"
+    },
+    "Wireproof.gb10_keyed_frontier.valley": {
+      "header": "theorem valley : ∀ (e r t x y a b : Rat), x < r * a → r * (a + b) < x + y → renewal.excess (e + x) r (t + a) < renewal.excess e r t ∧ renewal.excess e r t < renewal.excess (e + x + y) r (t + a + b)",
+      "header_digest": "b636896fe097f110becef207a466e7ed3d7e56abeadcd984f6c087fca888de67"
+    }
+  },
+  "skeleton_digest": "fa8ff1f3de3ea19df5608575bfabfeafb27595f36b25bbf4eee59cca577a45e5",
+  "skeleton_commands": [
+    "c0a41fd036c9d43f3426c8860032dbd8ee9a5e1444eede4d33f13f7b7d2cc1b7",
+    "359a5b4e876d702d1c9721b195163f09fbdabac0ceaa42216b74b04a29061fe9",
+    "33dca5726a7891bb14d0f85518661e35e9210da17599aa3f35c4f8191ab92f36",
+    "e9c8d77cbe0d245d8cfad7de92ca66f3978563790ba26504e5ca8669d70f909f",
+    "580099344357eead3e17d449c400043af06437937129892e8e0737d62bf4b039",
+    "8956d564a7fd902d2ca8ee619e4bd0e438b5ab4b0689748d411018085866025b",
+    "6f18e49f0c4188ac06022dfb43d4de3e08b7f3e485b472454dcb4e485ecbd293",
+    "eafba4859117b94dc86281570406e9b26d5bcdcfaffab372c03eeb7bb1390794",
+    "feba71bd3ed9f840a1e9fb3d3391743d28905429221309faf2b4661d56b66751",
+    "5b3c4290f857eddc13f89157280ac429321c7de230a7dad4d173ec638344dfce",
+    "0004472042b32948d4551a3bcdb8162f39d6d644ad00ed2f7372496e876d89e5",
+    "8e3fcf90889ef6dc77c5e68504f16f9f5b1173db53244078f5befb7a4cda16b4",
+    "027ab0904e61a4259d85bace865438599947cb34ded5de8fad974c557c068724",
+    "b744b831bac88ab285dd4d63c645ce375d3227b29a4baf228660639b04f2b4e6",
+    "3cb43a9e74e6e2ee6c2db2737da220dd8d41ab3959c8f58563c528f4fd9dd79f",
+    "4e4599af4d810087bbc5e8e25dcd3885d1c0ca9ab3229b3f281d1a31953a7d6a",
+    "23d587a63751aa103a0921bde80adf029b3bdd02785e00982a1bc77c95d510c1",
+    "274572500037f35708b8cc8bfff83161ab5e5b5e63554b94d004fe66e0f94d98",
+    "610b765e118c34e410de1171ea41655bdf795335128882c769d67c4c628d0bfa",
+    "61c0b74d5ad71c501f34b5f759fbe29f5095786513a5632aea98d85d0a225f48",
+    "70eeda047d383c4ee6ca1e2bf5571fd079fdd5f8090dcf56711cdca2100e8750",
+    "086828fb90bf9876cfd022f6728de3355453078bc80b69b7c99d0f9e9bf31999",
+    "fe47d3b011aa0728e7cd60bee21457aea01484a114f504c0fcae4326d33515c3",
+    "669eda72155dc122001b803f3f732e6588cb9932b70bd821758753d9a2b545d4",
+    "bf1e6dfd5fd79996250deea15a9690e35edddd417f5dd8a0e31baa511e7845f9",
+    "412724ff8e169f4e51a8eb19037439bf9f80b862683512349a0ec32e5085e950",
+    "7b720d4482b8e1790fa22c456e3775475e98ed40d3f758973d57d535cba3879f",
+    "3ac25b52003123c02b7d3ae79f561f35375286c8d99708eac7b558dfe4388da1",
+    "cb1bf48ce38b3904181c694096541cd6c8338ff4938e8376c808f53dcfc0d57e",
+    "2ad793401c1910c444d6b18edaac2aa3bec6240cdf7e7cecea687e65b90819db",
+    "deadfbff78a1dbdd0471106782788f290cd537db7666b528c4c1e9dac0e89e15",
+    "3e91aa1e581d8bbc9efa49391086c01f3f5dc60c565ef7b13d98055f0f3f26a6",
+    "afcdf4bead27ed159162354f13e8e58054f60d11af7732840cfed5d96a3f2057",
+    "703b39edf3fe623001706bb2c5413bc3ec88716413c7f6ec50d37f04ce2b5354",
+    "737d81c2a58ad3c6733a9e67f6f01ded7738254e7777cc8323b25119d244b38a",
+    "c9d7f1a35d7611128d3fbdd16a6b2789b5f141cc4b5ededd1cbabe94c9c79ee1",
+    "ca1bb5f97e9f970feef180b70d86975032b580c981e33a46a909bbbb4014c5e9",
+    "40085a3adcb7b0f65f91f39f15a084ada5379f75040ee830ae505c6c5f2df746",
+    "24c8bab7b80049ea0848cfa33e99fcd4c059cf5c6648582c68b830925242a020",
+    "9717ba2b48aef982ff577a06336662b1f1c34d460f64ddc2e99d831cca03e01a",
+    "135e27f2c37bef080cee7781104d42d7c5f20d23c554f3ff961a68cf6df39849",
+    "e27949633d7cea12eb93fdc25090f50ea6256fda9e50d0bb41bb5d42273f7346",
+    "5ffd65305fba89c4591119d9a60d60b252e2c8858c57193eef03629e4f9c85a9",
+    "77178219574efa711dd51384c1665db98a84a4ee0dc16065237a47d45d113161",
+    "ab5b25c270ac8ede0ef6fa52aad55b24e8b18aab94301052a5953f25c52be4a3",
+    "ca04f9d24d93b972c47809ad22944730fd34f4c99d05c7d46b01a2400b07a6c7",
+    "a123cd94bd6dbf9337450d51b72a921714850eb28c14553eda73f77a4f769364",
+    "94f8cab9a393d2c9bd2979418f913dadb1b7842aa43b08ab9ac16419489a57af",
+    "67490173aa2a179974880c4a676b4d7463842df6993ab1ef625cf8f40ff277af",
+    "01db5586604df96bdac4e743d0a4410dc13d8ec7c4e6eb6f7e28ac94ece96957"
+  ]
+}

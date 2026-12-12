@@ -1,0 +1,13 @@
+name = "gb10_spill_crc_join"
+
+[composition]
+parents = ["parents/crc.json", "parents/barrier.json"]
+mutation = "mutation.json"
+
+[lean]
+source = "proofs.lean"
+command = ["lean"]
+timeout_secs = 120
+
+[numeric]
+spec = "numeric/check_spec.json"

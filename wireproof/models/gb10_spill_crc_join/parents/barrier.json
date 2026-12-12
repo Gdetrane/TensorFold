@@ -1,0 +1,165 @@
+{
+  "id": "barrier_model",
+  "name": "Restore completion under competing paths",
+  "nodes": [
+    {
+      "instance_id": "barrier",
+      "map_id": "barrier",
+      "label": "Restore completion under competing paths"
+    }
+  ],
+  "maps": {
+    "barrier": {
+      "id": "barrier",
+      "version": "1.0.0",
+      "name": "Restore completion under competing paths",
+      "domain_tag": "gb10_nvme_paging",
+      "inputs": [
+        {
+          "name": "serial",
+          "symbol": "serial",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Baseline path checksum service"
+        },
+        {
+          "name": "sliced",
+          "symbol": "sliced",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "One-pass path checksum service"
+        },
+        {
+          "name": "rest",
+          "symbol": "rest",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Unchanged path latency"
+        },
+        {
+          "name": "other",
+          "symbol": "other",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Slowest competing path before"
+        },
+        {
+          "name": "nextOther",
+          "symbol": "nextOther",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Slowest competing path after"
+        },
+        {
+          "name": "tax",
+          "symbol": "tax",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Added latency outside the join"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "before",
+          "symbol": "before",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Baseline finish time"
+        },
+        {
+          "name": "after",
+          "symbol": "after",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Candidate finish time"
+        }
+      ],
+      "assumptions": [],
+      "lean_expr": "before := max (rest + serial) other; after := max (rest + sliced) nextOther + tax",
+      "equation": "before = max (rest + serial) other; after = max (rest + sliced) nextOther + tax",
+      "provenance": {
+        "document": "README.md",
+        "locator": "Restore completion under competing paths"
+      }
+    }
+  },
+  "wires": [],
+  "boundary_inputs": [
+    {
+      "node": "barrier",
+      "port": "serial"
+    },
+    {
+      "node": "barrier",
+      "port": "sliced"
+    },
+    {
+      "node": "barrier",
+      "port": "rest"
+    },
+    {
+      "node": "barrier",
+      "port": "other"
+    },
+    {
+      "node": "barrier",
+      "port": "nextOther"
+    },
+    {
+      "node": "barrier",
+      "port": "tax"
+    }
+  ],
+  "boundary_outputs": [
+    {
+      "node": "barrier",
+      "port": "before"
+    },
+    {
+      "node": "barrier",
+      "port": "after"
+    }
+  ],
+  "claims": [],
+  "parent_ids": []
+}

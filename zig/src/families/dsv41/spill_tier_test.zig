@@ -2264,6 +2264,7 @@ test "CUDA spill CRC restores all 16 planes and the snapshot from disk" {
     defer gpa.free(got);
     var device = try cuda.DeviceBuffer.fromHost(&driver, expected);
     defer device.free();
+    try ctx.synchronize(); // Complete the fixture upload before SpillDev reads from its nonblocking stream.
     var ptr = device.ptr;
     for (layout.blockPlanes()) |p| {
         switch (p.kind) {

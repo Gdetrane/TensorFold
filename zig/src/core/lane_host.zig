@@ -656,6 +656,7 @@ pub const LaneHost = struct {
             .think_budget = r.think_budget,
             .budget_guard = r.budget_guard,
             .stall = r.stall,
+            .hesitation = r.hesitation,
             .think_close = r.think_close,
             .think_end = if (r.think_end) |t| t else -1,
             .loop_guard = r.loop_guard,
@@ -816,7 +817,7 @@ pub const LaneHost = struct {
     fn loneFits(h: *LaneHost, job: *Job) bool {
         const r = job.request;
         const lone = h.lone orelse return false;
-        if ((r.sampling != null and !lone.sampled) or !r.drafts or r.think_budget > 0 or r.loop_guard or job.stream.stall != null or job.stream.think_collapse_guard or r.call != null or r.structure != null) return false;
+        if ((r.sampling != null and !lone.sampled) or !r.drafts or r.think_budget > 0 or r.loop_guard or job.stream.stall != null or job.stream.hesitation != null or job.stream.think_collapse_guard or r.call != null or r.structure != null) return false;
         h.lock();
         defer h.unlock();
         return h.admitted.items.len == 1 and h.queued.items.len == 0 and h.cancels.items.len == 0 and h.core.activeCount() == 0 and h.waitingCount() == 0;
@@ -1792,6 +1793,15 @@ test "a lane host serves the core's own tokens, in order, and cancels between ro
     try std.testing.expectEqual(Reason.stop, stalled.wait());
     try std.testing.expectEqual(api.governor.Fire.stall, stalled.fire);
     try std.testing.expectEqualSlices(u32, &.{ 90, 91, 92, 40, 41, 42, 96 }, stalled.tokens.items[32..]);
+
+    var hesitant: Box = .{};
+    defer hesitant.tokens.deinit(gpa);
+    target.pattern = &.{ 11, 12, 13 };
+    const hesitation: Request = .{ .prompt = &prompt, .max_tokens = 100, .hesitation = .{ .min_think = 3, .window = 10, .count = 3, .cues = &.{&.{ 11, 12 }} }, .think_close = &.{ 90, 91, 92 }, .think_end = 91, .eos = &.{96} };
+    try e.submit(7, &hesitation, .{ .ctx = &hesitant, .event = Box.event });
+    try std.testing.expectEqual(Reason.stop, hesitant.wait());
+    try std.testing.expectEqual(api.governor.Fire.hesitation, hesitant.fire);
+    try std.testing.expectEqualSlices(u32, &.{ 90, 91, 92, 40, 41, 42, 96 }, hesitant.tokens.items[11..]);
 }
 
 test "prefill chunk contention requires eligible decode, independently of parked service" {

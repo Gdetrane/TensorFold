@@ -233,14 +233,18 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
                     request.budget_guard = true;
                 }
             }
+            // Ineligible short replies stay on the ordinary lone-driver path.
+            const latest = if (request.budget_guard) request.think_budget else request.max_tokens -| 1;
             if (governor.stall) |stall| {
-                // Ineligible short replies stay on the ordinary lone-driver path.
                 const earliest: usize = @max(stall.min_think_tokens, 2 * @as(usize, stall.window));
-                const latest = if (request.budget_guard) request.think_budget else request.max_tokens -| 1;
                 if (earliest + srv.think_close.len <= latest) request.stall = stall;
             }
+            if (governor.hesitation) |h| {
+                const earliest = @as(usize, h.min_think) + h.count;
+                if (earliest + srv.think_close.len <= latest) request.hesitation = h;
+            }
         }
-        if (request.think_budget > 0 or request.stall != null or request.loop_guard or request.think_collapse_guard) {
+        if (request.think_budget > 0 or request.stall != null or request.hesitation != null or request.loop_guard or request.think_collapse_guard) {
             request.think_close = srv.think_close;
             request.think_end = srv.think_close_end;
         }

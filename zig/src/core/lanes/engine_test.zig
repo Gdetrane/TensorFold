@@ -63,6 +63,7 @@ const GuardCase = struct {
     think_budget: u32 = 0,
     budget_guard: bool = false,
     stall: ?sm.governor.Stall = null,
+    hesitation: ?sm.governor.Hesitation = null,
     loop_guard: bool = true,
     think_collapse_guard: bool = false,
     loop_depth: u8 = 1,
@@ -95,7 +96,7 @@ fn runGuard(cases: []const GuardCase, step_limit: usize) ![]GuardOut {
     defer gpa.free(proposers);
     for (cases, streams, proposers) |item, *s, *p| {
         p.* = try SuffixLookup.init(gpa, .{ .min_match = 4 });
-        s.* = try sm.Stream.init(gpa, .{ .id = "guard", .prompt = item.prompt, .max_new = item.max_new, .eos = &.{96}, .drafts = item.drafts, .proposer = p.proposer(), .think_budget = item.think_budget, .budget_guard = item.budget_guard, .stall = item.stall, .think_close = &.{ 90, 91, 92 }, .think_end = 91, .think_open = item.think_open, .loop_guard = item.loop_guard, .think_collapse_guard = item.think_collapse_guard, .loop_params = .{ .depth = item.loop_depth } });
+        s.* = try sm.Stream.init(gpa, .{ .id = "guard", .prompt = item.prompt, .max_new = item.max_new, .eos = &.{96}, .drafts = item.drafts, .proposer = p.proposer(), .think_budget = item.think_budget, .budget_guard = item.budget_guard, .stall = item.stall, .hesitation = item.hesitation, .think_close = &.{ 90, 91, 92 }, .think_end = 91, .think_open = item.think_open, .loop_guard = item.loop_guard, .think_collapse_guard = item.think_collapse_guard, .loop_params = .{ .depth = item.loop_depth } });
     }
     defer for (streams, proposers) |*s, *p| {
         s.deinit(gpa);
@@ -463,7 +464,12 @@ test "stall preflight and commit agree for every split, including a natural clos
     }
 }
 
-test "required call waits for the actual forced end token after stall" {
+test "required call waits for the actual forced end token after stall or hesitation" {
+    try checkGuardedCall(false);
+    try checkGuardedCall(true);
+}
+
+fn checkGuardedCall(hesitation: bool) !void {
     const Lex = struct {
         fn blank(_: *anyopaque, t: u32) bool {
             return t == 92;
@@ -481,11 +487,12 @@ test "required call waits for the actual forced end token after stall" {
         .max_new = 180,
         .think_end = 91,
         .think_close = &.{ 90, 91, 92 },
-        .stall = .{ .min_think_tokens = 128, .window = 64 },
+        .stall = if (hesitation) null else .{ .min_think_tokens = 128, .window = 64 },
+        .hesitation = if (hesitation) cue_guard else null,
         .call = .{ .opener = 89, .think_open = 88, .think_end = 91, .lex = .{ .ctx = undefined, .blank = Lex.blank, .text = Lex.text, .encode = Lex.encode } },
     });
     defer s.deinit(gpa);
-    _ = try s.commit(gpa, &oscillation());
+    _ = try s.commit(gpa, if (hesitation) &cue_pattern else &oscillation());
     try std.testing.expect(!s.gate.?.armed and !s.think_open);
     while (s.popForce()) |t| {
         _ = try s.commit(gpa, &.{t});
@@ -522,4 +529,86 @@ test "a stop before the speculative budget marker cannot report an intervention"
     const marker = try s.startClose(gpa);
     try std.testing.expectEqual(2, try s.commit(gpa, &.{ 7, 96, marker }));
     try std.testing.expect(s.reason == .stop and s.governor_fire == .none);
+}
+
+const cue_pattern = [_]u32{ 3, 5, 6, 8, 10, 11, 12, 22, 11, 12, 45, 46, 11, 12, 77, 78 };
+const cue_guard: sm.governor.Hesitation = .{
+    .min_think = 5,
+    .window = 8,
+    .count = 3,
+    .cues = &.{ &.{ 11, 12 }, &.{ 46, 11, 12 }, &.{ 11, 12 } },
+};
+
+test "hesitation cues preserve x1, x4, plain, disabled and closed streams" {
+    const active: GuardCase = .{ .prompt = &p2, .max_new = 80, .cycle_after = 0, .pattern = &cue_pattern, .hesitation = cue_guard };
+    var plain = active;
+    plain.drafts = false;
+    var off = active;
+    off.hesitation = null;
+    var closed = active;
+    closed.think_open = false;
+    const solo = try runGuard(&.{active}, 1000);
+    defer freeGuard(solo);
+    const batch = try runGuard(&.{ active, plain, off, closed }, 1000);
+    defer freeGuard(batch);
+    for ([_]GuardOut{ solo[0], batch[0], batch[1] }) |result| {
+        try std.testing.expectEqual(sm.governor.Fire.hesitation, result.fire);
+        try std.testing.expectEqualSlices(u32, cue_pattern[0..14] ++ [_]u32{ 90, 91, 92, 40, 41, 42, 96 }, result.emitted);
+        try std.testing.expect(result.period == null and result.reason == .stop);
+    }
+    try std.testing.expectEqualSlices(u32, batch[2].emitted, batch[3].emitted);
+    for (batch[2..]) |result| try std.testing.expect(result.fire == .none and result.emitted.len == 80);
+
+    var reserve = active;
+    reserve.think_budget = 16;
+    reserve.budget_guard = true;
+    var fits = reserve;
+    fits.think_budget = 17;
+    const overlap = try runGuard(&.{ reserve, fits }, 1000);
+    defer freeGuard(overlap);
+    try std.testing.expectEqual(sm.governor.Fire.budget, overlap[0].fire);
+    try std.testing.expectEqual(@as(u32, 91), overlap[0].emitted[15]);
+    try std.testing.expectEqual(sm.governor.Fire.hesitation, overlap[1].fire);
+    try std.testing.expectEqualSlices(u32, solo[0].emitted, overlap[1].emitted);
+}
+
+test "hesitation preflight never commits rejected cue endings at any batch split" {
+    const spec: sm.Spec = .{ .id = "hesitation", .prompt = &p1, .max_new = 64, .hesitation = cue_guard, .think_close = &.{ 90, 91, 92 }, .think_end = 91 };
+    for (0..14) |split| {
+        var s = try sm.Stream.init(gpa, spec);
+        defer s.deinit(gpa);
+        _ = try s.commit(gpa, cue_pattern[0..split]);
+        const tail = cue_pattern[split..];
+        const before = s.hesitation.?.*;
+        for (0..3) |_| try std.testing.expectEqual(13 - split, sm.loopCut(&s, tail).?);
+        try std.testing.expectEqualDeep(before, s.hesitation.?.*);
+        var rejected = cue_pattern;
+        rejected[13] = 91;
+        try std.testing.expectEqual(null, sm.loopCut(&s, rejected[split..]));
+        try std.testing.expectEqual(14 - split, try s.commit(gpa, tail));
+        try std.testing.expectEqual(sm.governor.Fire.hesitation, s.governor_fire);
+        try std.testing.expectEqualSlices(u32, spec.think_close, s.force.items);
+        try std.testing.expect(!s.think_open);
+    }
+    var s = try sm.Stream.init(gpa, spec);
+    defer s.deinit(gpa);
+    _ = try s.commit(gpa, cue_pattern[0..13]);
+    try std.testing.expectEqual(0, sm.loopCut(&s, &.{12}).?);
+    _ = try s.commit(gpa, &.{ 91, 11, 12, 11, 12, 11, 12 });
+    try std.testing.expect(!s.think_open and s.governor_fire == .none and s.force.items.len == 0);
+}
+
+test "hesitation counts distinct cue ends strictly after warmup and expires the oldest event" {
+    const Hesitation = sm.governor.Hesitation;
+    var d = Hesitation.Detector{ .cfg = .{ .min_think = 2, .count = 2, .window = 4, .cues = &.{ &.{ 1, 2 }, &.{ 1, 2 }, &.{} } } };
+    const tokens = [_]u32{ 8, 1, 2, 1, 2, 7, 8, 1, 2, 1, 2 };
+    // 3 straddles warmup, 5 and 9 are exactly W apart. Only 9 and 11 fit.
+    for (1..tokens.len + 1) |n| try std.testing.expectEqual(n == 11, d.observe(tokens[0..n], &.{}, n));
+    var widest = Hesitation.Detector{ .cfg = .{ .min_think = 1, .window = 128, .count = 128, .cues = &.{&.{1}} } };
+    const dense: [129]u32 = @splat(1);
+    for (1..dense.len + 1) |n| try std.testing.expectEqual(n == 129, widest.observe(&.{}, &dense, n));
+    var short = try sm.Stream.init(gpa, .{ .id = "short", .prompt = &p1, .max_new = 17, .hesitation = cue_guard, .think_close = &.{ 90, 91, 92 }, .think_end = 91 });
+    defer short.deinit(gpa);
+    _ = try short.commit(gpa, &cue_pattern);
+    try std.testing.expect(short.governor_fire == .none and short.force.items.len == 0);
 }

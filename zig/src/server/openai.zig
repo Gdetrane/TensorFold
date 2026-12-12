@@ -671,6 +671,7 @@ const GuardCapture = struct {
     budget: u32 = 0,
     automatic: bool = false,
     stall: ?api.governor.Stall = null,
+    hesitation: ?api.governor.Hesitation = null,
     fire: api.governor.Fire = .none,
     params: ?api.LoopRunParams = null,
     guard: bool = false,
@@ -686,6 +687,7 @@ const GuardCapture = struct {
         c.budget = request.think_budget;
         c.automatic = request.budget_guard;
         c.stall = request.stall;
+        c.hesitation = request.hesitation;
         c.params = request.loop_params;
         c.guard = request.think_collapse_guard;
         c.close = request.think_close; // owned by the server
@@ -779,12 +781,12 @@ test "chat, Responses and Messages use the same effective thinking policy" {
     const api = @import("engine_api");
     var capture: GuardCapture = .{};
     const engine: api.Engine = .{ .ctx = &capture, .vtable = &.{ .submit = GuardCapture.submit, .cancel = GuardCapture.cancel, .info = GuardCapture.info, .status = GuardCapture.status, .memory = GuardCapture.memory } };
-    var text: harness.DropLate = .{};
+    var text: harness.DropLate = .{ .probe = " Wait" };
     var vocab = text.text().vtable.*;
     vocab.token_id = GuardCapture.tokenId;
     const gpa = std.testing.allocator;
     const srv = try Server.init(gpa, std.testing.io, engine, .{ .ctx = &text, .vtable = &vocab }, .{
-        .governor = .{ .reserve = .{}, .stall = .{} },
+        .governor = .{ .reserve = .{}, .stall = .{}, .hesitation = .{} },
         .served_name = "m",
         .model_ids = &.{"m"},
     }, null);
@@ -797,12 +799,14 @@ test "chat, Responses and Messages use the same effective thinking policy" {
         budget: u32 = 0,
         automatic: bool = false,
         stall: bool = false,
+        hesitation: bool = false,
         fire: api.governor.Fire = .none,
     };
     for ([_]C{
         .{ .fields = chat_input ++ ",\"max_tokens\":1023" },
         .{ .fields = chat_input ++ ",\"max_tokens\":1024", .budget = 512, .automatic = true },
-        .{ .fields = msg, .budget = 11059, .automatic = true, .stall = true, .fire = .budget },
+        .{ .fields = msg, .budget = 11059, .automatic = true, .stall = true, .hesitation = true, .fire = .budget },
+        .{ .fields = chat_input ++ ",\"max_tokens\":6144", .budget = 5529, .automatic = true, .stall = true },
         .{ .fields = msg ++ ",\"thinking_budget\":4000", .budget = 4000 },
         .{ .fields = msg ++ ",\"thinking_budget\":-1" },
         .{ .fields = msg ++ ",\"thinking_budget\":0" },
@@ -812,10 +816,10 @@ test "chat, Responses and Messages use the same effective thinking policy" {
         .{ .fields = msg ++ ",\"reasoning_effort\":\"none\"" },
         .{ .fields = msg ++ ",\"chat_template_kwargs\":{\"enable_thinking\":false}" },
         .{ .path = "/v1/completions", .fields = "\"prompt\":\"hi\",\"max_tokens\":16384" },
-        .{ .path = "/v1/responses", .fields = "\"input\":\"hi\",\"store\":false,\"max_output_tokens\":16384", .budget = 14745, .automatic = true, .stall = true, .fire = .stall },
+        .{ .path = "/v1/responses", .fields = "\"input\":\"hi\",\"store\":false,\"max_output_tokens\":16384", .budget = 14745, .automatic = true, .stall = true, .hesitation = true, .fire = .stall },
         .{ .path = "/v1/responses", .fields = "\"input\":\"hi\",\"store\":false,\"max_output_tokens\":16384,\"thinking_budget\":1000", .budget = 1000 },
         .{ .path = "/v1/messages", .fields = msg },
-        .{ .path = "/v1/messages", .fields = msg ++ ",\"thinking\":{\"type\":\"enabled\"}", .budget = 11059, .automatic = true, .stall = true },
+        .{ .path = "/v1/messages", .fields = msg ++ ",\"thinking\":{\"type\":\"enabled\"}", .budget = 11059, .automatic = true, .stall = true, .hesitation = true, .fire = .hesitation },
         .{ .path = "/v1/messages", .fields = msg ++ ",\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":2048}", .budget = 2048 },
     }) |case| {
         capture = .{ .fire = case.fire };
@@ -827,14 +831,21 @@ test "chat, Responses and Messages use the same effective thinking policy" {
         try std.testing.expectEqual(case.budget, capture.budget);
         try std.testing.expectEqual(case.automatic, capture.automatic);
         try std.testing.expectEqual(case.stall, capture.stall != null);
+        try std.testing.expectEqual(case.hesitation, capture.hesitation != null);
+        if (capture.hesitation) |h| {
+            try std.testing.expectEqual(api.governor.Hesitation.phrases.len, h.cues.len);
+            try std.testing.expect(h.cues.ptr == srv.config.governor.hesitation.?.cues.ptr);
+            try std.testing.expectEqualSlices(u32, &.{ ' ', 'W', 'a', 'i', 't' }, h.cues[1]);
+        }
         try std.testing.expectEqual(case.budget != 0, capture.close.len > 0);
     }
+    try std.testing.expectEqual(1, text.encodes);
     const invalid = try harness.exchange(srv, "/v1/chat/completions", "{" ++ msg ++ ",\"thinking_budget\":1e9999}");
     defer gpa.free(invalid.body);
     try std.testing.expectEqual(@as(u16, 400), invalid.status);
     const scrape = try harness.get(srv, "/metrics");
     defer gpa.free(scrape.body);
-    for ([_][]const u8{ "think_budget_guard_fires", "stall_excision_fires" }) |name| {
+    for ([_][]const u8{ "think_budget_guard_fires", "stall_excision_fires", "hesitation_excision_fires" }) |name| {
         const sample = try std.fmt.allocPrint(gpa, "tensorfold:{s} 1\n", .{name});
         defer gpa.free(sample);
         try std.testing.expect(std.mem.indexOf(u8, scrape.body, sample) != null);

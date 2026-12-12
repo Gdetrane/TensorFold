@@ -112,8 +112,9 @@ pub fn configuredLoop(args: cli.Args, environ: ?*const std.process.Environ.Map, 
 
 /// Also published by the native launcher so an explicit switch can reach this parser.
 pub const governor_env = [_][]const u8{
-    "TF_DS_THINK_BUDGET_GUARD", "TF_DS_THINK_RESERVE_MIN",      "TF_DS_THINK_RESERVE_FRAC_BPS", "TF_DS_THINK_MIN_MAX_TOKENS",
-    "TF_DS_STALL_EXCISION",     "TF_DS_STALL_MIN_THINK_TOKENS", "TF_DS_STALL_WINDOW",           "TF_DS_STALL_THRESH_PCT",
+    "TF_DS_THINK_BUDGET_GUARD", "TF_DS_THINK_RESERVE_MIN",          "TF_DS_THINK_RESERVE_FRAC_BPS",  "TF_DS_THINK_MIN_MAX_TOKENS",
+    "TF_DS_STALL_EXCISION",     "TF_DS_STALL_MIN_THINK_TOKENS",     "TF_DS_STALL_WINDOW",            "TF_DS_STALL_THRESH_PCT",
+    "TF_DS_STALL_HESITATION",   "TF_DS_STALL_HESITATION_MIN_THINK", "TF_DS_STALL_HESITATION_WINDOW", "TF_DS_STALL_HESITATION_COUNT",
 };
 
 const GovernorEnv = struct {
@@ -154,6 +155,14 @@ const GovernorEnv = struct {
             s.window = @intCast(try e.number("TF_DS_STALL_WINDOW", s.window, Stall.min_window, Stall.max_window));
             s.thresh_pct = @intCast(try e.number("TF_DS_STALL_THRESH_PCT", s.thresh_pct, 1, 100));
             cfg.stall = s;
+        }
+        if (try e.enabled("TF_DS_STALL_HESITATION")) {
+            const Hesitation = api.governor.Hesitation;
+            var h: Hesitation = .{};
+            h.min_think = try e.number("TF_DS_STALL_HESITATION_MIN_THINK", h.min_think, 1, std.math.maxInt(u32));
+            h.window = @intCast(try e.number("TF_DS_STALL_HESITATION_WINDOW", h.window, 1, std.math.maxInt(u16)));
+            h.count = @intCast(try e.number("TF_DS_STALL_HESITATION_COUNT", h.count, 1, @min(h.window, Hesitation.max_count)));
+            cfg.hesitation = h;
         }
         return cfg;
     }
@@ -380,4 +389,37 @@ test "thinking governor parses strict opt-in controls at startup" {
     const cfg = try e.parse();
     try std.testing.expectEqual(1750, cfg.reserve.?.deadline(2001).?);
     try std.testing.expectEqualDeep(api.governor.Stall{ .min_think_tokens = 300, .window = 128, .thresh_pct = 83 }, cfg.stall.?);
+}
+
+test "hesitation settings are independent, bounded, and ignored while disabled" {
+    var map: std.process.Environ.Map = .init(std.testing.allocator);
+    defer map.deinit();
+    var e = GovernorEnv{ .map = &map };
+    const flag = "TF_DS_STALL_HESITATION";
+    const warmup = flag ++ "_MIN_THINK";
+    const window = flag ++ "_WINDOW";
+    const count = flag ++ "_COUNT";
+    try map.put(flag, "0");
+    try map.put(count, "x");
+    try std.testing.expectEqualDeep(server_mod.Governor{}, try e.parse());
+    try map.put(flag, "yes");
+    try std.testing.expectError(error.ExpectedZeroOrOne, e.parse());
+    try map.put(flag, "1");
+    try std.testing.expectError(error.ExpectedDecimalInteger, e.parse());
+    _ = map.swapRemove(count);
+    try std.testing.expectEqualDeep(server_mod.Governor{ .hesitation = .{} }, try e.parse());
+    for ([_][2][]const u8{
+        .{ warmup, "0" }, .{ window, "0" }, .{ window, "65536" }, .{ count, "0" }, .{ count, "129" },
+    }) |pair| {
+        try map.put(pair[0], pair[1]);
+        try std.testing.expectError(error.OutOfRange, e.parse());
+        try std.testing.expectEqualStrings(pair[0], e.key);
+        _ = map.swapRemove(pair[0]);
+    }
+    try map.put(window, "16");
+    try map.put(count, "17");
+    try std.testing.expectError(error.OutOfRange, e.parse());
+    try map.put(warmup, "100");
+    try map.put(count, "5");
+    try std.testing.expectEqualDeep(api.governor.Hesitation{ .min_think = 100, .window = 16, .count = 5 }, (try e.parse()).hesitation.?);
 }

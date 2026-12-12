@@ -168,7 +168,7 @@ pub const Engine = struct {
         const position: u64 = s.prompt_len;
         const drawn = try e.backend.first(s, position);
         var feed: Feed = .{ .handle = drawn };
-        const forced = try e.forcedNext(s);
+        const forced = try e.forcedNext(s, &feed);
         if (forced) |t| feed = .{ .value = t };
         // tool_choice required: a drawn first token passes the gate; a forced one is committed as it is
         if (s.gate != null and forced == null) feed = .{ .value = try e.correctCall(s, try e.readFeed(feed)) };
@@ -634,7 +634,7 @@ pub const Engine = struct {
         }
         var current: Feed = .{ .handle = s.inflight.? };
         s.inflight = null;
-        const forced = try e.forcedNext(s);
+        const forced = try e.forcedNext(s, &current);
         if (forced) |t| current = .{ .value = t };
         var token: u32 = undefined;
         if (s.gate != null) {
@@ -662,7 +662,7 @@ pub const Engine = struct {
     fn landInflight(e: *Engine, s: *Stream) !void {
         var current: Feed = .{ .handle = s.inflight.? };
         s.inflight = null;
-        const forced = try e.forcedNext(s);
+        const forced = try e.forcedNext(s, &current);
         if (forced) |t| current = .{ .value = t };
         var token = try e.readFeed(current);
         if (forced == null) token = try e.correctCall(s, token);
@@ -695,9 +695,16 @@ pub const Engine = struct {
     }
 
     /// The thinking budget's or a forced fix's token at the next position instead of the draw.
-    fn forcedNext(e: *Engine, s: *Stream) !?u32 {
+    fn forcedNext(e: *Engine, s: *Stream, drawn: *Feed) !?u32 {
         if (s.popForce()) |t| return t;
-        if (s.cutsNext()) return try s.startClose(e.gpa);
+        if (s.cutsNext()) {
+            if (s.budget_guard) {
+                const token = try e.readFeed(drawn.*);
+                drawn.* = .{ .value = token };
+                if (@as(i64, token) == s.think_end) return null;
+            }
+            return try s.startClose(e.gpa);
+        }
         return null;
     }
 

@@ -8,6 +8,8 @@ const Proposer = @import("proposer.zig").Proposer;
 const Sampling = @import("sampling.zig").Sampling;
 const State = @import("depth.zig").State;
 
+pub const governor = @import("governor.zig");
+
 pub const Reason = enum {
     none,
     stop,
@@ -115,20 +117,36 @@ pub fn detectThinkCollapse(head: []const u32, tail: []const u32, n: usize) ?u32 
 }
 
 fn guardActive(s: *const Stream) bool {
-    return (s.loop_guard or s.think_collapse_guard) and s.think_open and s.think_end >= 0 and s.loop_period == null;
+    return (s.loop_guard or s.think_collapse_guard or s.stall != null or s.hesitation != null) and s.think_open and s.think_end >= 0 and s.loop_period == null;
 }
 
-fn guardAt(s: *const Stream, head: []const u32, tail: []const u32, n: usize) ?u32 {
-    return if (s.think_collapse_guard) detectThinkCollapse(head, tail, n) else cycleAt(head, tail, n);
+const GuardHit = union(enum) { loop: u32, stall, hesitation };
+
+fn guardAt(s: *const Stream, detector: ?*governor.Hesitation.Detector, head: []const u32, tail: []const u32, n: usize) ?GuardHit {
+    // A queued close must fit entirely before the automatic answer reserve,
+    // even when a legacy cycle or collapse check wins over the stall check.
+    const end = n + s.think_close.len;
+    if (s.budget_guard and end > s.think_budget) return null;
+    if (s.think_collapse_guard or s.loop_guard) {
+        const period = if (s.think_collapse_guard) detectThinkCollapse(head, tail, n) else cycleAt(head, tail, n);
+        if (period) |p| return .{ .loop = p };
+    }
+    // Leave room for the whole forced sequence and at least one answer token.
+    if (end >= s.max_new or (s.think_budget > 0 and end > s.think_budget)) return null;
+    if (s.stall) |stall| if (stall.firesAt(head, tail, n)) return .stall;
+    if (detector) |d| if (d.observe(head, tail, n)) return .hesitation;
+    return null;
 }
 
 /// Return the first token index in a candidate batch that would fire the guard.
 pub fn loopCut(s: *const Stream, tokens: []const u32) ?usize {
     if (!guardActive(s)) return null;
     const emitted = s.emitted();
+    var trial: ?governor.Hesitation.Detector = if (s.hesitation) |d| d.* else null;
+    const detector = if (trial) |*d| d else null;
     for (tokens, 0..) |token, i| {
         if (@as(i64, token) == s.think_end) return null;
-        if (guardAt(s, emitted, tokens, emitted.len + i + 1) != null) return i;
+        if (guardAt(s, detector, emitted, tokens, emitted.len + i + 1) != null) return i;
     }
     return null;
 }
@@ -246,6 +264,9 @@ pub const Spec = struct {
     stop_check: ?StopCheck = null,
     cancel_check: ?CancelCheck = null,
     think_budget: u32 = 0,
+    budget_guard: bool = false,
+    stall: ?governor.Stall = null,
+    hesitation: ?governor.Hesitation = null,
     think_close: []const u32 = &.{},
     think_end: i64 = -1,
     think_open: ?bool = null, // null: a budget or a guard with a close marker opens the block
@@ -290,6 +311,10 @@ pub const Stream = struct {
     stop_check: ?StopCheck,
     cancel_check: ?CancelCheck,
     think_budget: u32,
+    budget_guard: bool,
+    stall: ?governor.Stall,
+    hesitation: ?*governor.Hesitation.Detector = null,
+    governor_fire: governor.Fire = .none,
     think_close: []const u32,
     think_end: i64,
     think_open: bool,
@@ -352,6 +377,9 @@ pub const Stream = struct {
 
     pub fn init(gpa: Allocator, spec: Spec) !Stream {
         const collapse_guard = spec.think_collapse_guard and spec.loop_params.active();
+        const can_close = spec.think_close.len > 0 and spec.think_end >= 0;
+        const stall = if (can_close) spec.stall else null;
+        const hesitation = if (can_close) spec.hesitation else null;
         var s: Stream = .{
             .id = spec.id,
             .loop_params = spec.loop_params,
@@ -365,9 +393,11 @@ pub const Stream = struct {
             .stop_check = spec.stop_check,
             .cancel_check = spec.cancel_check,
             .think_budget = spec.think_budget,
+            .budget_guard = spec.budget_guard and spec.think_budget > 0 and spec.think_end >= 0,
+            .stall = stall,
             .think_close = spec.think_close,
             .think_end = spec.think_end,
-            .think_open = spec.think_open orelse (spec.think_budget > 0 or ((spec.loop_guard or collapse_guard) and spec.think_end >= 0)),
+            .think_open = spec.think_open orelse (spec.think_budget > 0 or stall != null or hesitation != null or ((spec.loop_guard or collapse_guard) and spec.think_end >= 0)),
             .loop_guard = spec.loop_guard,
             .think_collapse_guard = collapse_guard,
             .chunks = spec.chunks,
@@ -377,7 +407,15 @@ pub const Stream = struct {
         if (spec.call) |c| {
             s.gate = call_gate.Gate.afterPrompt(spec.prompt, c.opener, c.think_open, c.think_end, c.lex, c.lead, c.names, c.tail);
         }
+        errdefer s.deinit(gpa);
         try s.context.appendSlice(gpa, spec.prompt);
+        if (stall != null or hesitation != null) try s.force.ensureTotalCapacity(gpa, spec.think_close.len);
+        if (hesitation) |cfg| {
+            if (cfg.count == 0 or cfg.count > governor.Hesitation.max_count or cfg.count > cfg.window or cfg.cues.len == 0) return error.InvalidHesitation;
+            const detector = try gpa.create(governor.Hesitation.Detector);
+            detector.* = .{ .cfg = cfg };
+            s.hesitation = detector;
+        }
         return s;
     }
 
@@ -385,6 +423,7 @@ pub const Stream = struct {
         if (s.gate) |*g| g.deinit(gpa);
         s.context.deinit(gpa);
         s.force.deinit(gpa);
+        if (s.hesitation) |d| gpa.destroy(d);
         s.dropRoundState(gpa);
     }
 
@@ -435,12 +474,15 @@ pub const Stream = struct {
         return s.think_open and s.think_budget > 0 and s.think_close.len > 0;
     }
 
-    /// The index the thinking budget replaces with `think_close[0]`, or null if the block closed first.
+    /// Index to replace with the close token, or null if the block closed first.
     pub fn thinkCut(s: *const Stream, tokens: anytype) ?usize {
         if (!s.budgetActive()) return null;
         const done = s.emitted().len;
         for (tokens, 0..) |t, i| {
-            if (done + i + 1 >= s.think_budget) return i;
+            if (done + i + 1 >= s.think_budget) {
+                if (s.budget_guard and @as(i64, t) == s.think_end) return null;
+                return i;
+            }
             if (@as(i64, t) == s.think_end) return null;
         }
         return null;
@@ -455,6 +497,12 @@ pub const Stream = struct {
     pub fn startClose(s: *Stream, gpa: Allocator) !u32 {
         s.think_open = false;
         s.force.clearRetainingCapacity();
+        if (s.budget_guard) {
+            // The marker itself occupies B-R. Forcing the formatting newlines
+            // here would consume answer slots and change a natural close at B-R.
+            s.governor_fire = .budget;
+            return @intCast(s.think_end);
+        }
         try s.force.appendSlice(gpa, s.think_close[1..]);
         return s.think_close[0];
     }
@@ -563,12 +611,18 @@ pub const Stream = struct {
             landed += 1;
             if (s.gate) |*g| g.observe(gpa, t) catch return error.OutOfMemory;
             if (@as(i64, t) == s.think_end) s.think_open = false;
-            const fire = if (guardActive(s)) guardAt(s, s.emitted(), &.{}, s.emitted().len) else null;
+            const fire = if (guardActive(s)) guardAt(s, s.hesitation, s.emitted(), &.{}, s.emitted().len) else null;
             if (s.isEos(t) or s.stopped()) {
+                // A stop earlier in this verify can discard a preselected budget marker.
+                if (s.governor_fire == .budget and s.emitted().len < s.think_budget) s.governor_fire = .none;
                 s.finished = true;
                 s.reason = .stop;
-            } else if (fire) |period| {
-                s.loop_period = period;
+            } else if (fire) |hit| {
+                switch (hit) {
+                    .loop => |period| s.loop_period = period,
+                    .stall => s.governor_fire = .stall,
+                    .hesitation => s.governor_fire = .hesitation,
+                }
                 if (s.emitted().len >= s.max_new) {
                     s.finished = true;
                     s.reason = .length;

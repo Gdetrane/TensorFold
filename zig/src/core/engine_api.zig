@@ -8,6 +8,7 @@ pub const Id = u64;
 
 /// One request's sampling (Python's exact_sampling.Sampling); a request without one decodes greedily.
 pub const Sampling = lanes.Sampling;
+pub const governor = lanes.stream.governor;
 pub const LoopRunParams = lanes.stream.LoopRunParams;
 pub const LoopMode = lanes.stream.LoopMode;
 pub const parseRoundMs = lanes.config.parseRoundMs;
@@ -88,6 +89,10 @@ pub const Request = struct {
     chunks: []const u32 = &.{},
     /// Most reply tokens inside a think block before the engine writes ``think_close`` (0: no limit).
     think_budget: u32 = 0,
+    /// Automatic inclusive deadline. Explicit thinking budgets keep their original close sequence.
+    budget_guard: bool = false,
+    stall: ?governor.Stall = null,
+    hesitation: ?governor.Hesitation = null,
     think_close: []const u32 = &.{},
     think_end: ?u32 = null,
     /// The offered tools as JSON text, for drafters that propose a call's structure; empty: no tools.
@@ -119,6 +124,7 @@ pub const Stats = struct {
     prefill_raised: []const bool = &.{},
     /// Detected think-loop period, or zero for a vocabulary collapse without an exact period.
     loop_period: ?u32 = null,
+    governor_fire: governor.Fire = .none,
     /// Prompt prefill duration measured by the engine host, in seconds.
     prefill_seconds: ?f64 = null,
     /// The drafter's own counters as a JSON object, or empty.

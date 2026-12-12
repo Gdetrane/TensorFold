@@ -115,6 +115,12 @@ pub const LoopConfig = struct {
     }
 };
 
+pub const Governor = struct {
+    reserve: ?api.governor.Reserve = null,
+    stall: ?api.governor.Stall = null,
+    hesitation: ?api.governor.Hesitation = null,
+};
+
 pub const Config = struct {
     served_name: []const u8,
     /// The served name first, then aliases, without repeats.
@@ -123,6 +129,7 @@ pub const Config = struct {
     enable_thinking: bool = true,
     reasoning_effort: ?[]const u8 = null,
     thinking_budget: i64 = 0,
+    governor: Governor = .{},
     loop_guard: bool = false,
     loop: LoopConfig = .{},
     /// The chat template sees no assistant turn's reasoning_content: a client that replays every turn's reasoning
@@ -185,7 +192,8 @@ pub const Server = struct {
     /// Reads what the template and tokenizer decide once: late system role, think markers, efforts, the forced close.
     pub fn init(gpa: Allocator, io: std.Io, engine: api.Engine, text: model_text.Text, config: Config, keys: ?*auth.Store) !*Server {
         const srv = try gpa.create(Server);
-        srv.* = .{ .gpa = gpa, .io = io, .engine = engine, .info = engine.info(), .text = text, .config = config, .keys = keys, .metrics = .{ .gpa = gpa }, .store = .{ .gpa = gpa }, .gate = .init(config.prepare_floor_gib), .arena = .init(gpa) };
+        srv.* = .{ .gpa = gpa, .io = io, .engine = engine, .info = engine.info(), .text = text, .config = config, .keys = keys, .metrics = .{ .gpa = gpa, .governor_enabled = config.governor.reserve != null or config.governor.stall != null or config.governor.hesitation != null }, .store = .{ .gpa = gpa }, .gate = .init(config.prepare_floor_gib), .arena = .init(gpa) };
+        errdefer srv.deinit();
         if (config.keep_warm_s > 0) if (engine.keepaliveTarget()) |target| {
             srv.keepalive = api.keepalive.Keepalive.start(gpa, io, target, @as(i64, config.keep_warm_s) * std.time.ns_per_s) catch |e| blk: {
                 log.line("idle keepalive off: {s}", .{@errorName(e)});
@@ -209,6 +217,16 @@ pub const Server = struct {
             const trail = try text.encode(a, "\n\n", false);
             srv.think_close = try std.mem.concat(a, u32, &.{ lead, &.{end}, trail });
             srv.think_close_end = end;
+            if (srv.config.governor.hesitation) |*h| {
+                // All requests borrow the same immutable patterns. A direct
+                // engine/test caller can supply its own vocabulary instead.
+                if (h.cues.len == 0) {
+                    const phrases = api.governor.Hesitation.phrases;
+                    const cues = try a.alloc([]const u32, phrases.len);
+                    for (phrases, cues) |phrase, *cue| cue.* = try srv.text.encode(a, phrase, false);
+                    h.cues = cues;
+                }
+            }
         }
         if (srv.info.prefill_step > 0) {
             srv.chunks = try chunk_plan.markers(srv, a, srv.info.prefill_step);
@@ -350,10 +368,10 @@ pub const Server = struct {
     }
 
     /// Counts one finished request for /metrics.
-    pub fn noteRequest(srv: *Server, prompt_len: usize, cached: usize, generated: usize, drafted: u64, accepted: u64, rounds: u64, received: i96, first: ?i96, last: ?i96, prefill: ?f64) void {
+    pub fn noteRequest(srv: *Server, prompt_len: usize, cached: usize, generated: usize, stats: api.Stats, received: i96, first: ?i96, last: ?i96) void {
         const now = clock.nowNs(srv.io);
         const tpot = srv.metrics.tpotValue(first, last, generated);
-        srv.metrics.note(srv.io, prompt_len, cached, generated, drafted, accepted, rounds, @max(0, clock.seconds(now - received)), if (first) |f| clock.seconds(f - received) else null, if (first) |f| @max(0, clock.seconds(now - f)) else null, prefill, tpot);
+        srv.metrics.note(srv.io, prompt_len, cached, generated, stats, @max(0, clock.seconds(now - received)), if (first) |f| clock.seconds(f - received) else null, if (first) |f| @max(0, clock.seconds(now - f)) else null, tpot);
     }
 
     /// Accepts connections until ``stop`` is set, each on its own thread.

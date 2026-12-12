@@ -1,0 +1,59 @@
+{
+  "format_version": 1,
+  "composition_id": "gb10_cognitive_budget_governor",
+  "composition_digest": "3644ac13eccd95325e14c10bb804df64478bf25abbc93e3622598ceffe6e1eea",
+  "theorems": {
+    "Wireproof.gb10_cognitive_budget_governor.answer_room": {
+      "header": "theorem answer_room : ∀ (b bmin m a t h c : Rat), 0 < m → m < bmin → bmin ≤ b → 0 ≤ a → a * b + 1 ≤ b → let r := reserve.room b m a let k := reserve.cut b m a k < t → policy.fire k t h c = 1 ∧ 0 < k ∧ 0 < r ∧ m ≤ r ∧ a * b ≤ r ∧ b - k = r",
+      "header_digest": "9500e109f1419f64d8cf162e24e06bdf576b33dd4f1a8f5e09572057fb875fe8"
+    },
+    "Wireproof.gb10_cognitive_budget_governor.passivity": {
+      "header": "theorem passivity : ∀ (b m a t h c p n g s : Rat), t ≤ reserve.cut b m a → h < c → let f := policy.fire (reserve.cut b m a) t h c f = 0 ∧ impact.changed f p n g s = 0",
+      "header_digest": "5f05653917e0b00bb5df82591040a646e56384c7fdc9761b5ce4647dfd195dda"
+    },
+    "Wireproof.gb10_cognitive_budget_governor.selective_dominance": {
+      "header": "theorem selective_dominance : ∀ (k t u h j c p rescue loss avoided cost extra : Rat), t ≤ k → h < c → c ≤ j → 0 < p → p ≤ 1 → 0 < rescue → rescue ≤ 1 → 0 ≤ cost → cost < avoided → let good := policy.fire k t h c let bad := policy.fire k u j c 0 < impact.accuracy bad p 0 rescue (avoided - cost) + impact.accuracy good (1 - p) 0 (-loss) (-extra) ∧ impact.latency bad p 0 rescue (avoided - cost) + impact.latency good (1 - p) 0 (-loss) (-extra) < 0",
+      "header_digest": "d75fd6b2b2ba0db19a42127f2ca24af7742e86796481faee72062444814b6d8a"
+    }
+  },
+  "skeleton_digest": "1125138d01e3e75b0cd1092915c52f0055152fff93f52cfcd35e1f9fc309e9e9",
+  "skeleton_commands": [
+    "f493bccfa185fd7ddc68d926e1a73680cd2189b989beac4b4609b6c36b8b634e",
+    "f5a43edb467a343751d07687fef72c0be0b7ad09bf7543ad73eddca1567fcf6a",
+    "33ea74081740174156e384c437058ede3b51e2a745f040cf4a2c000d9185cdbd",
+    "b58b48e23c239c6c83d253d1d25e2f78f1fdc8563864f5655b91648ddf6f1740",
+    "8ef89f22070695c2607304aac672adc3c429768b3fa73f456be645b2ea5a9ce1",
+    "731c059a062925ff73267acc3df72b2c80f09a9d9345f9df0ac4a4ba992e2a15",
+    "da6da954bf6e458e11b07c224969c326c2ecc0e8b0d856290f68589f7e1fde7f",
+    "343db87a5a8a5471ba87093675a66f3e70352b7d5bfe131d64b617358d8a4891",
+    "60b70f82fd4b835e0770510730610c5b36674eb9401ab93c5a77bf3afb90c595",
+    "9ab1ad3af5ffcd48e0e5f843e712a14cbce73eb375410e08c0f3ff35ecbf19a2",
+    "eed9e96a529590432ae883cd8de718961bd3e519dad9e2310cf3814a0b6c8d0c",
+    "7648d4dfde12c02f833eaf9b1a9d37010736482483f0c297aa3ec5a25c3c4898",
+    "6cbaf85cfb68dfd99080621f54a054efcc770c06c76dc3e5108f293f2eed602b",
+    "20f096daafaf38dc2befda00c238cb53678fb668c7d166a0ee348cfffa4e6dd6",
+    "0fba90b98f416355d9454c6a72caa362f9479402ded97fa0cb132ba8433810db",
+    "55b6c1361b3d0bc659db54dd894088ab13db0a432dba2ed46d39d4b5f190cd0b",
+    "aab8f81e3db4aaaf8646a84896efcf39a9d3eb2b2e30b8afcaf7c441b9808ba6",
+    "d6d4ad78d5453a679d80979ecbe73a19f945e634de8e25124a9f2ac0e622a8af",
+    "0eb73d12793cafa845d516ad07627810aabd0ec54c63f294a1a5df6a5bbb1a23",
+    "60f9c70eb2709c3f791cc7d1d90d60cdf2f50d325c9dec4b7316863e1e789fd4",
+    "7a4802ee137672240ca40650064fcff7126b37aa6ca1860070656756f9ddce70",
+    "696cf76abfee9e6dd99baeaa05fa6052caaedd9e6b0bc83a61b8ca04e01490cd",
+    "8b565904024218e88748d7b2112dcefd578b6bbed6873d9e44603e0e68acf73e",
+    "1f007b6cf9de189970bd2a2265bccb8bf89610b0f7045a8beccab342de76ad41",
+    "005d3e202739fd72ac8baddfd61767242610d6c329bc3fa021e0fc9bacace9b6",
+    "1cab09f5eff5543cf0229c93efdacadc2a0c2456cd397cf6e0e79948337df758",
+    "19993530f27d8d46b34894f009743f9fd1ce089a4e6bd2d67ad8a535d5086603",
+    "0099b5003ce7ed43cb897ebfa2566f1768cee05edb1e7bb987aeaaf3cb7d0dec",
+    "6c3ce48a101e8402a39f783de8cdb707e61aa259610093adf3013afcaa087363",
+    "9f149146f544d71d8e551d26e16452448e8934243afd72dd738bac7971b6c70b",
+    "49bea893656edf20ceb96589f3451838b9c9ca5eb1bee995846e6b1d887439b6",
+    "fc00b26f290bdb108c293d574c1516793b814444caba350fcb5e7c0ebb10735f",
+    "283c0520567bfd14e8de7893d337ce0174b5933cbd9c4cdaeac2bdb3014d0819",
+    "abf1ae21af5bacae636108426a1c4c645288f2d0d9d95f7403378ab58937acfc",
+    "6aaf38f66f34d13723ea41deeefccb8c8b0e583b0dfe6a40ab6f190d9fd2e31f",
+    "beb85c66a71fe224b213b9cd5558fe11715d301ee00d406976998b16f2e1405a",
+    "c16181a8dd899f83bf5b2ea8831f409f44947be54f23cfb7087b3d76d854035c"
+  ]
+}

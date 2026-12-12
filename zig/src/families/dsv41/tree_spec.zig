@@ -17,6 +17,26 @@ pub const Config = struct {
     max_streams: u8 = 1,
     // Zero retains the uniform v3 policy. Positive values are the marginal row cost in 10 us.
     mvt_delta: u10 = 0,
+    adaptive: bool = false,
+
+    pub fn withPolicy(c: Config, mvt: ?[]const u8, costs: ?[]const u8, adaptive: ?[]const u8) !Config {
+        const flag = adaptive orelse "0";
+        if (std.mem.eql(u8, flag, "0")) return c.withMvt(mvt, costs);
+        if (!std.mem.eql(u8, flag, "1")) return error.BadTreeConfig;
+        // Adaptive includes the pooled builder, including when fixed MVT is off.
+        _ = try c.withMvt(mvt, costs);
+        var cfg = try c.withMvt("1", costs);
+        cfg.adaptive = true;
+        return cfg;
+    }
+
+    /// The zero depth word selects the legacy uniform pass only in adaptive
+    /// mode. Both ranks derive the same graph key, without sharing timers.
+    pub fn forFrame(c: Config, limits: u16) Config {
+        var cfg = c;
+        if (c.adaptive and limits == 0) cfg.mvt_delta = 0;
+        return cfg;
+    }
 
     pub fn withMvt(c: Config, flag: ?[]const u8, costs: ?[]const u8) !Config {
         const mode = flag orelse return c;
@@ -68,7 +88,7 @@ pub const Config = struct {
     /// `temp_only` is a rank-0 request-routing policy (rank 1 follows wire frames) and does not alter word 9.
     pub fn agreement(setting: anyerror!?Config) u64 {
         const c = (setting catch return @as(u64, 1) << 63) orelse return 0;
-        return @as(u64, c.mvt_delta) << 52 | @as(u64, c.max_streams - 1) << 48 | @as(u64, @as(u32, @bitCast(c.tau))) << 16 |
+        return @as(u64, @intFromBool(c.adaptive)) << 3 | @as(u64, c.mvt_delta) << 52 | @as(u64, c.max_streams - 1) << 48 | @as(u64, @as(u32, @bitCast(c.tau))) << 16 |
             @as(u64, c.max_draft) << 8 | @as(u64, c.max_branch) << 4 | 4;
     }
 
@@ -400,4 +420,97 @@ test "heterogeneous packed masks and Engram suffixes are local to each stream" {
         row0 += len;
     }
     try std.testing.expectEqual(@as(usize, max_rows), row0);
+}
+
+pub const Arm = enum { linear, uniform, pooled };
+
+/// One bucket per active stream count. Compare tokens / ns by exact cross
+/// products. The first pass of each arm can include graph capture. Train on
+/// eight subsequent complete rounds and refresh the controls periodically.
+pub const Adaptive = struct {
+    const Rate = struct {
+        warm: bool = false,
+        count: usize = 0,
+        tokens: usize = 0,
+        ns: u64 = 0,
+
+        fn beats(a: Rate, b: Rate) bool {
+            return @as(u128, a.tokens) * b.ns > @as(u128, b.tokens) * a.ns;
+        }
+    };
+    const arms = [_]Arm{ .linear, .uniform, .pooled };
+    const sample_count = 8;
+    rates: [3]Rate = @splat(.{}),
+    rounds: usize = 0,
+
+    pub fn choose(b: *const Adaptive) Arm {
+        var best: Arm = .linear;
+        for (arms, b.rates) |arm, r| {
+            if (r.count < sample_count) return arm;
+            if (r.beats(b.rates[@backingInt(best)])) best = arm;
+        }
+        return best;
+    }
+
+    pub fn observe(b: *Adaptive, arm: Arm, tokens: usize, ns: u64) void {
+        if (ns == 0 or tokens == 0 or tokens > max_rows) return;
+        const r = &b.rates[@backingInt(arm)];
+        if (!r.warm) {
+            r.warm = true;
+            return;
+        }
+        // Discount stale evidence without extrapolating unobserved hit rates.
+        if (r.count == 2 * sample_count) {
+            r.ns /= 2;
+            r.tokens /= 2;
+            r.count /= 2;
+        }
+        r.ns +|= ns;
+        r.tokens += tokens;
+        r.count += 1;
+        b.rounds += 1;
+        if (b.rounds == 128) {
+            for (&b.rates) |*rate| rate.* = .{ .warm = true };
+            b.rounds = 0;
+        }
+    }
+};
+
+test "adaptive MVT preserves fixed startup, frame selection and hybrid bit" {
+    const c: Config = .{ .max_streams = 4 };
+    const fixed = try c.withMvt("1", null);
+    try std.testing.expectEqualDeep(fixed, try c.withPolicy("1", null, "0"));
+    try std.testing.expectEqualDeep(c, try c.withPolicy(null, null, null));
+    const a = try c.withPolicy(null, null, "1");
+    try std.testing.expectEqual(Config.agreement(fixed) | 8, Config.agreement(a));
+    try std.testing.expectError(error.TreeConfigMismatch, Config.check(Config.agreement(a), Config.agreement(fixed)));
+    try std.testing.expectError(error.BadTreeConfig, c.withPolicy(null, null, "yes"));
+    try std.testing.expectEqual(@as(u8, 3), a.forFrame(0).streamBudget(4));
+    try std.testing.expectEqual(@as(u8, 8), a.forFrame(0x5555).streamBudget(4));
+}
+
+test "adaptive selection includes both controls, ties, stale wins and regime changes" {
+    for (1..5) |n| {
+        for ([_]Arm{ .linear, .uniform, .pooled }) |best| {
+            var b: Adaptive = .{};
+            for (0..27) |_| {
+                const arm = b.choose();
+                b.observe(arm, if (arm == best) 2 * n else n, 1000);
+            }
+            try std.testing.expectEqual(best, b.choose());
+            for (0..32) |_| b.observe(b.choose(), n, 10000);
+            // Equal losing controls start at the same price. Recalibrate
+            // under a sustained shift, where both tree paths lose.
+            for (0..160) |_| {
+                const arm = b.choose();
+                b.observe(arm, n, if (arm == .linear) 100 else 500);
+            }
+            try std.testing.expectEqual(Arm.linear, b.choose());
+        }
+    }
+    var b: Adaptive = .{};
+    for (0..27) |_| b.observe(b.choose(), 4, 100);
+    try std.testing.expectEqual(Arm.linear, b.choose());
+    b.observe(.pooled, 16, 0);
+    try std.testing.expectEqual(Arm.linear, b.choose());
 }

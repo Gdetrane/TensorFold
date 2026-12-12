@@ -1098,6 +1098,36 @@ def replay_reward(t, frame):
     return sum(exact), lo[0], hi[0]
 
 
+def replay_shortlist(root):
+    """K=1 is the base argmax regardless of conditional bias or temperature.
+
+    Use *all* recorded first decisions with a stock candidate, including
+    rejections. Never assume a target after the recorded prefix diverges.
+    """
+    for split in ("train", "val"):
+        n = stock = narrow = lost = rescued = full = full_lost = 0
+        for path in sorted((root / split).glob("frame-*.safetensors")):
+            with path.open("rb") as f:
+                h = replay_tensor_header(f)
+                valid = replay_tensor(f, h, "valid_slots").item()
+                draft = replay_tensor(f, h, "draft_input_tokens")[1].item()
+                if not valid or draft < 0:
+                    continue
+                target = replay_tensor(f, h, "teacher_argmax")[0].item()
+                assert target >= 0
+                candidate = replay_tensor(f, h, "base")[0].argmax().item()
+                n += 1
+                stock += draft == target
+                narrow += candidate == target
+                lost += draft == target and candidate != target
+                rescued += draft != target and candidate == target
+                full += valid == 5
+                full_lost += valid == 5 and candidate != target
+        assert n and stock - narrow == lost - rescued
+        print(json.dumps(dict(split=split, frames=n, stock_hits=stock, k1_hits=narrow,
+                              lost=lost, rescued=rescued, full=full, full_lost=full_lost)))
+
+
 def run_replay(driver, replay, model):
     manifest = json.loads((replay / "manifest.json").read_text())
     weights = {}
@@ -1157,7 +1187,11 @@ def main():
     parser.add_argument("kernel_source", type=Path, help="local stock deepseek_v41/cuda/kernels.py")
     parser.add_argument("--replay", type=Path, help="directory containing the T=2 replay manifest and splits")
     parser.add_argument("--weights", type=Path, help="read-only directory with the matching Markov weights")
+    parser.add_argument("--shortlist-replay", type=Path, help="first-step K=1 ablation with no external weights")
     args = parser.parse_args()
+    if args.shortlist_replay:
+        replay_shortlist(args.shortlist_replay)
+        return
     if args.replay:
         if not args.weights:
             parser.error("--replay requires --weights")

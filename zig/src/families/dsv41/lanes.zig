@@ -579,6 +579,7 @@ const Lane = struct {
     decoding: bool = false,
     first: u64 = 0, // the prompt's draw (a handle)
     tree_ready: bool = false,
+    linear_one: bool = false,
     held: [draft.max_block]u32 = undefined,
     confs: [draft.max_block]f32 = undefined,
     nheld: usize = 0,
@@ -710,17 +711,18 @@ fn writeTreeCommit(w: *Wire, gpa: std.mem.Allocator, paths: []const []const u8) 
     }
 }
 
-fn decodeTreePass(r: *Reader, cfg: tree_spec.Config) !TreePassFrame {
+fn decodeTreePass(r: *Reader, setting: tree_spec.Config) !TreePassFrame {
     if (r.b.len - r.at < 2 + 4) return error.BadTreeFrame;
     const ns: usize = try r.int(u8);
     const budget = try r.int(u8);
-    if (ns == 0 or ns > cfg.max_streams or ns > tree_spec.max_tree_streams) return error.BadTreeFrame;
-    const max_budget = if (cfg.mvt_delta != 0) cfg.streamBudget(ns) else tree_spec.max_rows / ns - 1;
-    if (budget == 0 or budget > max_budget) return error.BadTreeFrame;
+    if (ns == 0 or ns > setting.max_streams or ns > tree_spec.max_tree_streams) return error.BadTreeFrame;
     if (r.b.len - r.at != 4 + ns * 3 * 8) return error.BadTreeFrame;
     const word = try r.int(u32);
-    const steps: u32 = if (cfg.mvt_delta != 0) word & 0xffff else word;
     const limits: u16 = @intCast(word >> 16);
+    const cfg = setting.forFrame(limits);
+    if (budget == 0 or budget > cfg.streamBudget(ns)) return error.BadTreeFrame;
+    const steps: u32 = if (cfg.mvt_delta != 0) word & 0xffff else word;
+    if (steps == 0 or steps > draft.max_block) return error.BadTreeFrame;
     if (cfg.mvt_delta != 0) {
         if (steps == 0 or steps > tree_spec.max_depth) return error.BadTreeFrame;
         var largest: u16 = 0;
@@ -996,7 +998,44 @@ const TreeBatch = struct {
     }
 };
 
+// Retire a sample only when the exact pass, verify windows and accepted
+// paths match. Never bill a prefill pause or a copy/forced window to an arm.
+const Trial = struct {
+    arm: tree_spec.Arm,
+    n: usize,
+    slots: [tree_spec.max_tree_streams]usize = undefined,
+    starts: [tree_spec.max_tree_streams]usize = undefined,
+    pass_ns: u64,
+    verify_start: ?u64 = null,
+
+    fn matches(t: Trial, windows: []const be.Window, wins: []const Win, tree: bool) bool {
+        if (t.n != windows.len or tree != (t.arm != .linear) or t.verify_start != null) return false;
+        for (windows, wins, 0..) |w, v, i| {
+            if (w.tokens.len != 0 or w.indexed_copy or v.slot != t.slots[i] or v.start != t.starts[i]) return false;
+        }
+        return true;
+    }
+
+    fn retire(t: Trial, ln: *Lanes, requests: []const be.DraftRequest) void {
+        const start = t.verify_start orelse return;
+        if (t.n != requests.len) return;
+        var tokens: usize = 0;
+        for (requests, 0..) |r, i| {
+            const l = ln.streams.getPtr(r.stream) orelse return;
+            if (l.slot != t.slots[i] or r.start != t.starts[i]) return;
+            const path = r.rows orelse return;
+            tokens += path.len;
+        }
+        const b = &ln.policies[t.n - 1];
+        const old = b.choose();
+        b.observe(t.arm, tokens, t.pass_ns +| (ln.m.now() -| start));
+        if (b.choose() != old) std.log.info("dsv41: adaptive S={d} arm={s} rounds={d}", .{ t.n, @tagName(b.choose()), b.rounds });
+    }
+};
+
 pub const Lanes = struct {
+    policies: [tree_spec.max_tree_streams]tree_spec.Adaptive = @splat(.{}),
+    trial: ?Trial = null,
     pending_trees: TreeBatch = .{},
     tree_paths: [tree_spec.max_tree_streams]tree_spec.Path = @splat(.{}),
     tree_rounds: u64 = 0,
@@ -1117,7 +1156,7 @@ pub const Lanes = struct {
         break :blk v;
     };
     pub fn backend(self: *Lanes) be.Backend {
-        return .{ .ptr = self, .vtable = if (self.suffix_fill.rows != 0) &fill_vtable else &base_vtable };
+        return .{ .ptr = self, .vtable = if (self.suffix_fill.rows != 0 or (self.m.tree_config != null and self.m.tree_config.?.adaptive)) &fill_vtable else &base_vtable };
     }
 
     /// The facts the round loop reads: windows of the pending row and up to the drafter's block, several streams'
@@ -1723,7 +1762,11 @@ pub const Lanes = struct {
         var ids: [max_streams][max_rows]i32 = undefined;
         var wins: [max_streams]Win = undefined;
         try self.roundWins(windows, &ids, &wins);
-        if (self.canVerifyTreeBatch(windows, wins[0..windows.len])) {
+        const use_tree = self.canVerifyTreeBatch(windows, wins[0..windows.len]);
+        if (self.trial) |*t| {
+            if (t.matches(windows, wins[0..windows.len], use_tree)) t.verify_start = self.m.now() else self.trial = null;
+        }
+        if (use_tree) {
             return self.verifyTreeBatch(wins[0..windows.len], windows, out);
         }
         for (wins[0..windows.len]) |w| self.m.clearTreeSlot(w.slot);
@@ -2025,6 +2068,10 @@ pub const Lanes = struct {
         const gpa = self.gpa;
         if (m.dr == null) return error.NoDraftHead;
         const block = m.dr.?.n;
+        if (self.trial) |t| {
+            t.retire(self, requests);
+            self.trial = null;
+        }
         var samplers: [max_streams]?lanes.Sampling = undefined;
         var tokens: [max_streams]i64 = undefined;
         var q0: [max_streams]i64 = undefined;
@@ -2051,6 +2098,7 @@ pub const Lanes = struct {
             if (r.lanes != null or r.early) return error.TreesNotBuilt;
             const l = self.streams.getPtr(r.stream) orelse return error.UnknownStream;
             l.tree_ready = false;
+            l.linear_one = false;
             l.nheld = 0;
             l.suffix_count = 0;
             if (r.depth == 0) continue;
@@ -2071,14 +2119,24 @@ pub const Lanes = struct {
             if (pending_n > 0) try self.commitTrees(commit_lens[0..pending_n]);
             return;
         }
-        const tree_pass = tree_spec.eligible(m.tree_config, self.streams.count(), n, false, all_sampled) and
+        const eligible = tree_spec.eligible(m.tree_config, self.streams.count(), n, false, all_sampled) and
             self.capture == null and (m.tree_config.?.mvt_delta == 0 or steps <= tree_spec.max_depth);
+        // Prompt opening does not call the held-count hook. Only adapt a
+        // complete decode cohort and keep the original pass at boundaries.
+        const adapt = eligible and m.tree_config.?.adaptive and n == self.streams.count() and n == requests.len and requests[0].rows != null;
+        const arm: tree_spec.Arm = if (adapt) self.policies[n - 1].choose() else if (eligible) .pooled else .linear;
+        const tree_pass = arm != .linear;
+        const linear_one = adapt and arm == .linear;
+        if (linear_one) {
+            steps = 1;
+            @memset(depths[0..n], 1);
+        }
         if (m.proposal.active()) for (samplers[0..n], q0[0..n], m.dr.?.sampling_rows[0..n]) |sm, q, *dst| {
             dst.* = draft.ProposalRow.forPass(sm, @intCast(q), m.proposal.scale, tree_pass);
         };
         const t0 = m.now();
         if (tree_pass) {
-            const cfg = m.tree_config.?;
+            const cfg = if (arm == .uniform) m.tree_config.?.forFrame(0) else m.tree_config.?;
             const budget = cfg.streamBudget(if (cfg.mvt_delta != 0) n else @max(self.streams.count(), n));
             var limits: u16 = 0;
             if (cfg.mvt_delta != 0) for (depths[0..n], 0..) |d, i| {
@@ -2119,6 +2177,14 @@ pub const Lanes = struct {
             try m.pass(tokens[0..n], q0[0..n], slots[0..n], steps);
             if (self.capture) |c| try c.stage(m, self.step - 1, slots[0..n], q0[0..n], tokens[0..n]);
         }
+        if (adapt) {
+            var t: Trial = .{ .arm = arm, .n = n, .pass_ns = m.now() - t0 };
+            for (0..n) |i| {
+                t.slots[i] = @intCast(slots[i]);
+                t.starts[i] = @intCast(q0[i]);
+            }
+            self.trial = t;
+        }
         if (self.prof) |*p| {
             p.pass += m.now() - t0;
             p.passes += 1;
@@ -2132,6 +2198,7 @@ pub const Lanes = struct {
             }
             l.nheld = k;
             l.tree_ready = tree_pass;
+            l.linear_one = linear_one;
         }
     }
 
@@ -2179,6 +2246,7 @@ pub const Lanes = struct {
         const self = of(ptr);
         if (s.finished or s.force.items.len != 0 or s.pending == null) return null;
         const l = self.streams.getPtr(s) orelse return error.UnknownStream;
+        if (l.linear_one) return .{ .count = 1 };
         const trunk = l.held[0..l.nheld];
         const context = s.context.items;
         if (context.len == 0 or context[context.len - 1] != s.pending.?) return null;
@@ -2460,6 +2528,7 @@ pub const Lanes = struct {
             if (self.kv) |k| k.forgetKey(@intFromPtr(s)); // (a request that never placed: its refusal record goes)
             return;
         };
+        self.trial = null;
         var touches_pending = false;
         for (0..self.pending_trees.count) |k| {
             if (self.pending_trees.rounds[k].slot == kv.value.slot) {
@@ -4893,4 +4962,51 @@ test "TF_DS_TREE_TEMP_ONLY and multi-stream slot state gate greedy vs sampled de
     try std.testing.expect(!ln.canVerifyTreeBatch(&windows, &wins));
     Lanes.releaseFn(&ln, &s_sampled2);
     Lanes.releaseFn(&ln, &s_sampled3);
+}
+
+test "adaptive TP2 frames switch graphs and reject oversized uniform rows" {
+    const cfg = try (tree_spec.Config{ .max_streams = 4 }).withPolicy(null, null, "1");
+    var w: Wire = .{};
+    const a = std.testing.allocator;
+    defer w.buf.deinit(a);
+    for ([_]u16{ 0x3355, 0, 0x1235, 0 }) |limits| {
+        w.buf.clearRetainingCapacity();
+        const budget = cfg.forFrame(limits).streamBudget(4);
+        try writeTreePass(&w, a, budget, 5, limits, &.{ 50, 60, 70, 80 }, &.{ 1, 2, 3, 4 }, &.{ 3, 2, 0, 1 });
+        var r: Reader = .{ .b = w.buf.items };
+        const frame = try decodeTreePass(&r, cfg);
+        try std.testing.expectEqual(limits, frame.depth_limits);
+        try std.testing.expectEqual(budget, frame.budget);
+        w.buf.items[1] = budget + 1;
+        r.at = 0;
+        try std.testing.expectError(error.BadTreeFrame, decodeTreePass(&r, cfg));
+    }
+}
+
+test "adaptive linear fallback publishes just one held draft and discards unmatched telemetry" {
+    var m: Model = undefined;
+    m.tree_config = .{ .adaptive = true, .max_streams = 4, .mvt_delta = 313 };
+    const a = std.testing.allocator;
+    var ln: Lanes = .{ .gpa = a, .m = &m, .peer = null };
+    defer ln.deinit();
+    var s = try lanes.Stream.init(a, .{ .id = "linear", .prompt = &.{ 8, 1 }, .max_new = 10 });
+    defer s.deinit(a);
+    s.pending = 1;
+    try ln.streams.put(a, &s, .{ .slot = 3, .base = 0, .end = 128, .nheld = 1, .linear_one = true });
+    const h = try ln.backend().vtable.tree.?(&ln, &s, a);
+    try std.testing.expectEqual(@as(u32, 1), h.?.count);
+    var trial: Trial = .{ .n = 1, .arm = .linear, .pass_ns = 10 };
+    trial.slots[0] = 3;
+    trial.starts[0] = 8;
+    var win: Win = undefined;
+    win.slot = 3;
+    win.start = 8;
+    var window: be.Window = .{ .stream = &s, .pending = 1, .held = 1, .tokens = &.{}, .parents = null, .positions = &.{ 9, 10 } };
+    try std.testing.expect(trial.matches(&.{window}, &.{win}, false));
+    try std.testing.expect(!trial.matches(&.{window}, &.{win}, true));
+    win.start += 1;
+    try std.testing.expect(!trial.matches(&.{window}, &.{win}, false));
+    win.start -= 1;
+    window.tokens = &.{5};
+    try std.testing.expect(!trial.matches(&.{window}, &.{win}, false));
 }

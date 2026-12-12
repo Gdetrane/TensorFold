@@ -198,19 +198,28 @@ pub const Tree = struct {
         std.debug.assert(picks.len == t.len and limit > 0);
         var path: Path = .{};
         var r: u8 = 0;
-        while (true) {
-            path.rows[path.len] = r;
-            path.len += 1;
-            path.bonus = picks[r];
-            if (path.len == limit) break;
-            r = t.child(r, picks[r]) orelse break;
-            path.branch_hits += @intFromBool(t.ranks[r] != 0);
-        }
+        while (true) r = path.advance(t, r, picks[r], limit) orelse break;
         return path;
     }
 };
 
-pub const Path = struct { rows: [1 + max_depth]u8 = undefined, len: usize = 0, bonus: u32 = 0, branch_hits: usize = 0 };
+pub const Path = struct {
+    rows: [1 + max_depth]u8 = undefined,
+    len: usize = 0,
+    bonus: u32 = 0,
+    branch_hits: usize = 0,
+
+    /// Shared by eager and on-path target sampling, including the final bonus.
+    pub fn advance(path: *Path, t: *const Tree, r: u8, pick: u32, limit: usize) ?u8 {
+        path.rows[path.len] = r;
+        path.len += 1;
+        path.bonus = pick;
+        if (path.len == limit) return null;
+        const next = t.child(r, pick) orelse return null;
+        path.branch_hits += @intFromBool(t.ranks[next] != 0);
+        return next;
+    }
+};
 
 /// provider.expand(depth, previous_token) returns full-vocabulary softmax probabilities,
 /// descending by logit. Ties in the frontier retain insertion order as in the offline replay.

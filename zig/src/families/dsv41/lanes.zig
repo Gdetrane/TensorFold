@@ -870,6 +870,49 @@ test "changing draft support preserves every keyed target pick including the rej
     }
 }
 
+// sampleRow is keyed by seed, absolute position and token id. No RNG
+// state advances for a sibling. Only realized picks are read by verify.
+fn sampleTreePath(t: *const tree_spec.Tree, logits: []const f32, vocab: usize, sm: ?lanes.Sampling, limit: usize, picks: []u32) !tree_spec.Path {
+    var path: tree_spec.Path = .{};
+    var r: u8 = 0;
+    while (true) {
+        picks[r] = try draw(logits[r * vocab ..][0..vocab], t.pos[r] + 1, sm);
+        r = path.advance(t, r, picks[r], limit) orelse break;
+    }
+    return path;
+}
+
+test "sampled tree visits only realized rows with eager keyed picks, cuts and bonus" {
+    var t: tree_spec.Tree = .{ .len = 7 };
+    t.tokens[0..7].* = .{ 99, 0, 1, 0, 1, 0, 1 };
+    t.parents[0..7].* = .{ -1, 0, 0, 1, 1, 2, 2 };
+    t.ranks[0..7].* = .{ 0, 0, 1, 0, 1, 0, 1 };
+    t.pos[0..7].* = .{ 300, 301, 301, 302, 302, 302, 302 };
+    const logits = [_]f32{ 2, 2, 1.8, 0, 1, 2, 2, 0, 2, 1.6, 2, 0, 0, 1, 0, 2, 2, 0, 1, 2, 2, 2, 0, 0, 0, 0, 2, 2 };
+    var seen: u8 = 0;
+    for (0..256) |seed| {
+        for ([_]f64{ 0.7, 2 }) |temp| {
+            const sm: lanes.Sampling = .{ .seed = seed, .temperature = temp, .top_k = 4, .top_p = 0.95 };
+            var eager: [7]u32 = undefined;
+            for (&eager, 0..) |*x, r| x.* = try draw(logits[r * 4 ..][0..4], t.pos[r] + 1, sm);
+            for (1..4) |limit| {
+                var picks: [7]u32 = @splat(99);
+                const path = try sampleTreePath(&t, &logits, 4, sm, limit, &picks);
+                const ref = t.walk(&eager, limit);
+                try std.testing.expectEqualSlices(u8, ref.rows[0..ref.len], path.rows[0..path.len]);
+                try std.testing.expectEqual(ref.bonus, path.bonus);
+                try std.testing.expectEqual(ref.branch_hits, path.branch_hits);
+                try std.testing.expectEqual(picks.len - path.len, std.mem.countScalar(u32, &picks, 99));
+                for (path.rows[0..path.len]) |r| {
+                    seen |= @as(u8, 1) << @intCast(r);
+                    try std.testing.expectEqual(eager[r], picks[r]);
+                }
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(u8, 127), seen);
+}
+
 fn streamSampled(s: *const lanes.Stream) bool {
     return if (s.sampling) |sm| sm.temperature > 0 else false;
 }
@@ -1047,6 +1090,7 @@ pub const Lanes = struct {
     peer: ?link.Link, // rank 1 (null: one rank); every follower gets each frame (Model.followers)
     vision: ?*@import("vision.zig").Vision = null, // rank 0's tower (a vision checkpoint served with its kit's vision/)
     loop_max_depth: u8 = 1,
+    tree_path_sample: bool = false, // rank 0 only, no graph or wire change
     loop_think_only: bool = false, // TF_DS_LOOP_THINK_ONLY=1: downshift T>=2 -> T=1 once </think> closes
     loop_min_think_tokens: u32 = 0, // TF_DS_LOOP_MIN_THINK_TOKENS=N: stay T=1 until emitted >= N inside <think>
     step: u64 = 0,
@@ -1091,6 +1135,7 @@ pub const Lanes = struct {
     pub fn initDepth(gpa: std.mem.Allocator, m: *Model, default_depth: u8) Lanes {
         var ln: Lanes = .{ .gpa = gpa, .m = m, .loop_max_depth = loopMaxDepth(m), .peer = if (m.world > 1) m.peer() else null };
         if (std.mem.eql(u8, getenv("TF_DS_SAMPLED_CAL") orelse "0", "1")) ln.split_cal = .{};
+        ln.tree_path_sample = std.mem.eql(u8, getenv("TF_DS_TREE_PATH_SAMPLE") orelse "0", "1");
         ln.loop_think_only = if (getenv("TF_DS_LOOP_THINK_ONLY")) |v| (std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "true")) else false;
         ln.loop_min_think_tokens = if (getenv("TF_DS_LOOP_MIN_THINK_TOKENS")) |v| std.fmt.parseInt(u32, v, 10) catch 0 else 0;
         if (ln.loop_max_depth > 1 and (ln.loop_think_only or ln.loop_min_think_tokens > 0)) {
@@ -1827,12 +1872,17 @@ pub const Lanes = struct {
             const tr = tb.rounds[k];
             const t = &m.proposals[tr.slot].?;
             var picks: [tree_spec.max_rows]u32 = undefined;
-            if (all_greedy) {
-                @memcpy(picks[0..t.len], greedy_picks[tr.row0..][0..t.len]);
-            } else {
-                for (0..t.len) |r| picks[r] = try draw(logits[(tr.row0 + r) * m.vocab ..][0..m.vocab], t.pos[r] + 1, window.stream.sampling);
-            }
-            const path = t.walk(picks[0..t.len], @min(tree_spec.max_commit, window.rows()));
+            const limit = @min(tree_spec.max_commit, window.rows());
+            const path = if (!all_greedy and self.tree_path_sample)
+                try sampleTreePath(t, logits[tr.row0 * m.vocab ..], m.vocab, window.stream.sampling, limit, picks[0..t.len])
+            else blk: {
+                if (all_greedy) {
+                    @memcpy(picks[0..t.len], greedy_picks[tr.row0..][0..t.len]);
+                } else {
+                    for (0..t.len) |r| picks[r] = try draw(logits[(tr.row0 + r) * m.vocab ..][0..m.vocab], t.pos[r] + 1, window.stream.sampling);
+                }
+                break :blk t.walk(picks[0..t.len], limit);
+            };
             // Hand the lane core the realized chain. A final unequal proposal marks a bonus.
             // Its normal stop, tool and thinking cuts can shorten this path before commit.
             @memset(o.sampled, 0);

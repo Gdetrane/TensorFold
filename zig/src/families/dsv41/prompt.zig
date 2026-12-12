@@ -1311,7 +1311,7 @@ pub fn indexSubBlockRows(len: usize, rb: usize, balanced: bool) usize {
 /// (bf16 [window + RING_EXTRA, head_dim]). A compressed layer also attends to its kv source's latents the indexer picks
 /// (a kv source first compresses the chunk into them). `floor`: no window key before this position.
 pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize, ring: u64, floor: usize, kv_done: bool) !void {
-    return attentionImpl(false, e, ch, cs, sh, li, ring, floor, kv_done, null);
+    return attentionImpl(false, e, ch, cs, sh, li, ring, floor, kv_done, null, null);
 }
 
 fn useWindowRing(n: usize, start: usize, window: usize, floor: usize, enforce_floor: bool) bool {
@@ -1455,7 +1455,76 @@ pub fn finishPrefillProfile(pt: *PhaseTimer) !void {
     pt.ms[@backingInt(PhaseTimer.Phase.attn)] = attention_ms;
 }
 
-pub fn attentionImpl(comptime adapted: bool, e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize, ring: u64, floor: usize, kv_done: bool, pt: anytype) !void {
+/// Only the row-local output projections are split. All KV writes, index
+/// collectives and MLA have completed in program order before this point.
+/// TP2 sends its own rows directly from the final [rank, row, D] buffer.
+/// No pack, transpose, new tensor allocation or intermediate rounding.
+const Tbo = struct {
+    e: *const Engine,
+    ch: *Chunk,
+    lay: *const weights.Layer,
+    side: EngramAsync,
+    fmt: GatherFormat,
+
+    fn project(t: Tbo, first: usize, rows: usize, dst: u64) !void {
+        const e = t.e;
+        const ch = t.ch;
+        const lay = t.lay;
+        const d = e.c.hidden;
+        const stride = e.heads() * e.c.head_dim;
+        const gk = stride / lay.groups;
+        const uw = lay.groups * lay.wo_a[0].n;
+        var col: usize = 0;
+        for (lay.wo_a[0..lay.groups], 0..) |wo, g| {
+            const x = ch.o + (first * stride + g * gk) * 2;
+            try mmRows(e, ch, rows, wo, x, stride, ch.u + col * 2, .bf16, uw);
+            col += wo.n;
+        }
+        // ch.u, ws, and the optional conversion scratch ch.pa are main-only.
+        // On older kits preserve the original FP32 -> scaled FP16 conversion.
+        const wo = lay.wo_b;
+        if (t.fmt == .f16_s16) {
+            const k = if (wo.lanes) (e.pf_lanes orelse return error.MissingKernel) else e.pf;
+            if (try exl3_prefill.matmulF16S16(k, e.t, ch.ws, wo, ch.u, .bf16, uw, dst, d, rows)) return;
+            try mmRows(e, ch, rows, wo, ch.u, uw, ch.pa, .fp32, d);
+            try e.ops.f32ToF16S16(e.s, ch.pa, dst, rows * d);
+        } else {
+            try mmRows(e, ch, rows, wo, ch.u, uw, dst, if (t.fmt == .bf16) .bf16 else .fp32, d);
+        }
+    }
+
+    fn exchange(t: Tbo, send: u64, recv: u64, count: usize, first: bool) !void {
+        const ty: cuda.nccl.DataType = switch (t.fmt) {
+            .f32 => .f32,
+            .bf16 => .bf16,
+            .f16_s16 => .f16,
+        };
+        const main = t.e.s;
+        const side = t.side;
+        if (first) {
+            try side.start.record(main);
+            try side.s.wait(side.start);
+        } else {
+            // B is ready. Join A before reusing this communicator on main.
+            try main.wait(side.done);
+        }
+        try t.e.comm.exchange(send, count, recv, count, ty, 1 - t.e.comm.rank, if (first) side.s else main);
+        if (first) try side.done.record(side.s);
+    }
+
+    fn run(pipeline: anytype, rank: u32, ga: u64, n: usize, d: usize, fmt: GatherFormat) !void {
+        const bytes: usize = if (fmt == .f32) 4 else 2;
+        const a = exl3_prefill.splitRows(n).?;
+        for ([_]usize{ 0, a }, [_]usize{ a, n - a }) |first, rows| {
+            const send = ga + (rank * n + first) * d * bytes;
+            const recv = ga + ((1 - rank) * n + first) * d * bytes;
+            try pipeline.project(first, rows, send);
+            try pipeline.exchange(send, recv, rows * d, first == 0);
+        }
+    }
+};
+
+pub fn attentionImpl(comptime adapted: bool, e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usize, ring: u64, floor: usize, kv_done: bool, tbo: ?EngramAsync, pt: anytype) !void {
     const lay = e.w.layers[li];
     const c = e.c;
     const n = ch.n;
@@ -1579,6 +1648,12 @@ pub fn attentionImpl(comptime adapted: bool, e: *const Engine, ch: *Chunk, cs: *
         try uploadRingIndices(e, ch.ring_idx, start + n - keep, keep, ring_rows);
         try e.ops.scatterRows(e.s, kv + (n - keep) * hd * 2, hd * 2, ch.ring_idx, ring, hd * 2, hd * 2, keep);
         try attentionMark(pt, e.s, .a_core);
+    }
+    if (tbo) |side| {
+        const fmt = gatherFormat(e, ch, adapted);
+        const t: Tbo = .{ .e = e, .ch = ch, .lay = &e.w.layers[li], .side = side, .fmt = fmt };
+        try Tbo.run(t, e.comm.rank, ch.ga, n, c.hidden, fmt);
+        return attentionMark(pt, e.s, .a_woa);
     }
     // wo_a: each group's column block of o read in place, written into its column block of u; then wo_b to fp32
     const groups = lay.groups;
@@ -2853,4 +2928,178 @@ test "balanced TP2 indexer split partitions 50/50 with 16-row alignment and >= 6
     try std.testing.expectEqual(@as(?IndexSplitPlan, null), indexSplitPlan(127, 8192, 127, kk, ke, 65536, true, true));
     try std.testing.expectEqual(@as(?IndexSplitPlan, null), indexSplitPlan(2048, 512, 2048, kk, ke, 65536, true, true));
     try std.testing.expectEqual(@as(?IndexSplitPlan, null), indexSplitPlan(2048, 8192, 2048, kk, ke, 65536, false, true));
+}
+
+test "TP2 TBO projects A then B into disjoint rank planes, including odd tails" {
+    const Probe = struct {
+        ga: u64,
+        n: usize,
+        rank: usize,
+        width: usize,
+        next: usize = 0,
+        issued: usize = 0,
+        ready: ?u64 = null,
+
+        fn project(p: *@This(), first: usize, rows: usize, dst: u64) !void {
+            try std.testing.expectEqual(p.next, first);
+            try std.testing.expect(p.ready == null);
+            try std.testing.expectEqual(p.ga + (p.rank * p.n + first) * p.width, dst);
+            try std.testing.expect(first % 128 == 0 and rows >= 512);
+            try std.testing.expectEqual(@as(usize, @intFromBool(first != 0)), p.issued);
+            p.ready = dst;
+            p.next += rows;
+        }
+
+        fn exchange(p: *@This(), send: u64, recv: u64, count: usize, first: bool) !void {
+            try std.testing.expectEqual(p.ready.?, send);
+            try std.testing.expectEqual(p.issued == 0, first);
+            const start = if (first) 0 else exl3_prefill.splitRows(p.n).?;
+            try std.testing.expectEqual(p.ga + ((1 - p.rank) * p.n + start) * p.width, recv);
+            try std.testing.expectEqual((p.next - start) * 5120, count);
+            p.ready = null;
+            p.issued += 1;
+        }
+    };
+    for ([_]usize{ 0, 1, 128, 352, 1023 }) |n| try std.testing.expect(exl3_prefill.splitRows(n) == null);
+    for (1024..2049) |n| {
+        for ([_]GatherFormat{ .f32, .bf16, .f16_s16 }) |fmt| {
+            for (0..2) |rank| {
+                var probe: Probe = .{ .ga = 1024, .rank = rank, .n = n, .width = if (fmt == .f32) 20480 else 10240 };
+                try Tbo.run(&probe, @intCast(rank), probe.ga, n, 5120, fmt);
+                try std.testing.expectEqual(n, probe.next);
+                try std.testing.expectEqual(@as(usize, 2), probe.issued);
+            }
+        }
+    }
+}
+
+test "TP2 TBO records and waits before NCCL consumes A and before main exchanges B" {
+    const Trace = struct {
+        var calls: [12]u8 = undefined;
+        var at: usize = 0;
+        fn append(c: u8) c_int {
+            calls[at] = c;
+            at += 1;
+            return 0;
+        }
+        fn record(ev: cuda.abi.Event, s: cuda.abi.Stream) callconv(.c) c_int {
+            std.debug.assert(@intFromPtr(ev) == (if (s == null) @as(usize, 2) else 3));
+            return append(if (s == null) 'A' else 'D');
+        }
+        fn wait(s: cuda.abi.Stream, ev: cuda.abi.Event, flags: c_uint) callconv(.c) c_int {
+            std.debug.assert(flags == 0 and @intFromPtr(ev) == (if (s == null) @as(usize, 3) else 2));
+            return append(if (s == null) 'J' else 'W');
+        }
+        fn begin() callconv(.c) c_int {
+            return append('(');
+        }
+        fn end() callconv(.c) c_int {
+            return append(')');
+        }
+        fn send(src: u64, n: usize, ty: cuda.nccl.DataType, peer: c_int, _: cuda.nccl.Comm, s: cuda.abi.Stream) callconv(.c) c_int {
+            std.debug.assert(src == 100 and peer == 1 and ty == .f16 and n == 32);
+            return append(if (s == null) 's' else 'S');
+        }
+        fn recv(dst: u64, n: usize, ty: cuda.nccl.DataType, peer: c_int, _: cuda.nccl.Comm, s: cuda.abi.Stream) callconv(.c) c_int {
+            std.debug.assert(dst == 200 and peer == 1 and ty == .f16 and n == 32);
+            return append(if (s == null) 'r' else 'R');
+        }
+    };
+    var driver: cuda.Driver = undefined;
+    driver.api.cuStreamWaitEvent = Trace.wait;
+    driver.api.cuEventRecord = Trace.record;
+    var nc: comm.Comm = .{ .lib = undefined, .comm = null, .world = 2, .rank = 0 };
+    nc.lib.api.ncclGroupStart = Trace.begin;
+    nc.lib.api.ncclGroupEnd = Trace.end;
+    nc.lib.api.ncclSend = Trace.send;
+    nc.lib.api.ncclRecv = Trace.recv;
+    var e: Engine = undefined;
+    e.s = .{ .d = &driver, .handle = null };
+    e.comm = &nc;
+    const side: EngramAsync = .{
+        .s = .{ .d = &driver, .handle = @ptrFromInt(1) },
+        .start = .{ .d = &driver, .handle = @ptrFromInt(2) },
+        .done = .{ .d = &driver, .handle = @ptrFromInt(3) },
+    };
+    const t: Tbo = .{ .e = &e, .ch = undefined, .lay = undefined, .fmt = .f16_s16, .side = side };
+    Trace.at = 0;
+    try t.exchange(100, 200, 32, true);
+    try std.testing.expectEqualStrings("AW(SR)D", Trace.calls[0..Trace.at]);
+    try t.exchange(100, 200, 32, false);
+    try std.testing.expectEqualStrings("AW(SR)DJ(sr)", Trace.calls[0..Trace.at]);
+}
+
+test "TP2 TBO CUDA reuses GA and events across 37 layers with loopback transport" {
+    if (!enabled("TF_DS_TEST_PF_TBO")) return error.SkipZigTest;
+    // Use real asynchronous CUDA streams, event dependencies and the production
+    // exchange path. Substitute a device copy for the two-node wire and row
+    // stamps for the Blackwell-only projections. Capture each layer before
+    // reusing GA, with no intermediate host barrier.
+    const Loopback = struct {
+        var driver: *const cuda.Driver = undefined;
+        var source: u64 = 0;
+        fn group() callconv(.c) c_int {
+            return 0;
+        }
+        fn send(src: u64, _: usize, _: cuda.nccl.DataType, _: c_int, _: cuda.nccl.Comm, _: cuda.abi.Stream) callconv(.c) c_int {
+            source = src;
+            return 0;
+        }
+        fn recv(dst: u64, count: usize, ty: cuda.nccl.DataType, _: c_int, _: cuda.nccl.Comm, s: cuda.abi.Stream) callconv(.c) c_int {
+            const bytes: usize = if (ty == .f32) 4 else 2;
+            return driver.api.cuMemcpyDtoDAsync_v2(dst, source, count * bytes, s);
+        }
+
+        t: Tbo,
+        layer: u32,
+        fn project(p: @This(), first: usize, rows: usize, dst: u64) !void {
+            const stamp = 2 * p.layer + @as(u32, @intFromBool(first != 0)) + 1;
+            try driver.check(driver.api.cuMemsetD32Async(dst, stamp, rows * 128, p.t.e.s.handle), "TBO stamp");
+        }
+        fn exchange(p: @This(), send_ptr: u64, recv_ptr: u64, count: usize, first: bool) !void {
+            try p.t.exchange(send_ptr, recv_ptr, count, first);
+        }
+    };
+    var driver = try cuda.Driver.open();
+    defer driver.close();
+    Loopback.driver = &driver;
+    var ctx = try cuda.Context.init(&driver, 0);
+    defer ctx.deinit();
+    var nc: comm.Comm = .{ .lib = undefined, .comm = null, .world = 2, .rank = 0 };
+    nc.lib.api.ncclGroupStart = Loopback.group;
+    nc.lib.api.ncclGroupEnd = Loopback.group;
+    nc.lib.api.ncclSend = Loopback.send;
+    nc.lib.api.ncclRecv = Loopback.recv;
+    var e: Engine = undefined;
+    e.s = try cuda.Stream.init(&driver, true);
+    defer e.s.deinit();
+    e.comm = &nc;
+    var side = try EngramAsync.init(&driver);
+    defer side.deinit();
+    const n = 1153;
+    const per_rank = n * 128;
+    const size = 2 * per_rank * 4;
+    var ga = try cuda.DeviceBuffer.alloc(&driver, size);
+    defer ga.free();
+    var snapshots = try cuda.DeviceBuffer.alloc(&driver, 37 * size);
+    defer snapshots.free();
+    const got = try std.testing.allocator.alloc(u32, 2 * per_rank);
+    defer std.testing.allocator.free(got);
+    for ([_]GatherFormat{ .f32, .bf16, .f16_s16 }, 0..) |fmt, i| {
+        nc.rank = @intCast(i % 2);
+        const t: Tbo = .{ .e = &e, .ch = undefined, .lay = undefined, .fmt = fmt, .side = side };
+        for (0..37) |li| {
+            const pipe: Loopback = .{ .t = t, .layer = @intCast(li) };
+            try Tbo.run(pipe, nc.rank, ga.ptr, n, if (fmt == .f32) 128 else 256, fmt);
+            try driver.check(driver.api.cuMemcpyDtoDAsync_v2(snapshots.ptr + li * size, ga.ptr, size, e.s.handle), "TBO snapshot");
+        }
+        try e.s.synchronize();
+        for (0..37) |li| {
+            try snapshots.download(li * size, std.mem.sliceAsBytes(got));
+            for (got, 0..) |value, j| {
+                const expected = 2 * li + @as(usize, @intFromBool(j % per_rank >= 512 * 128)) + 1;
+                if (value != expected) return error.StaleTboRow;
+            }
+        }
+    }
 }

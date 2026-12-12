@@ -212,6 +212,7 @@ pub const Model = struct {
     aio: ?*engram_aio.Aio = null,
     paio: ?*engram_aio.Aio = null, // the prompt chunks' Engram reads, on a ring of their own
     paio2: ?*engram_aio.Aio = null, // TF_DS_ENGRAM_LEAD: the second Engram layer's prompt reads, on a ring of their own
+    pf_tbo: ?prompt.EngramAsync = null, // independent of Engram and TFQ3 side streams
     engram_async: ?prompt.EngramAsync = null, // TF_DS_ENGRAM_ASYNC_COMM: dedicated comm stream + events
     eh: ?prompt.EngramHost = null,
     host_pos: []i64,
@@ -655,6 +656,17 @@ pub const Model = struct {
         m.engram_async = if (ag.engram_async_comm and sp.pair == null) try prompt.EngramAsync.init(d) else null;
         errdefer if (m.engram_async) |*ea| ea.deinit();
         m.eng.engram_async = m.engram_async;
+        m.pf_tbo = if (ag.pf_tbo and sp.pair == null) try prompt.EngramAsync.init(d) else null;
+        errdefer if (m.pf_tbo) |*side| side.deinit();
+        if (m.pf_tbo != null) {
+            // Plain cuBLAS layers can select a different reduction for half M.
+            // Never make a rank-local decision to skip a collective mid-fill.
+            for (m.w.layers) |*lay| {
+                if (lay.wo_b.plain != 0) return error.TboNeedsQuantizedProjection;
+                for (lay.wo_a[0..lay.groups]) |wo| if (wo.plain != 0) return error.TboNeedsQuantizedProjection;
+            }
+            if (o.rank == 0) std.log.info("dsv41: PF_TBO enabled for TP2 projection batches >=1024", .{});
+        }
         if (o.rank == 0 and (ag.engram_async_comm or ag.pf_gather_fmt != .f32 or ag.idx_split_balanced)) {
             std.log.info("dsv41: prefill opt: engram_async_comm={} pf_gather_fmt={s} pfdense_f16_s16={} idx_split_balanced={}", .{
                 ag.engram_async_comm,
@@ -911,6 +923,7 @@ pub const Model = struct {
         window: usize,
         engram_pf_opt: bool,
         engram_async_comm: bool,
+        pf_tbo: bool,
         pf_gather_fmt: prompt.GatherFormat,
         idx_split_balanced: bool,
     };
@@ -930,6 +943,7 @@ pub const Model = struct {
             .digest = m.loop_digest,
         };
         const engram_pf_opt = o.world == 2 and engram_lead.enabled(envOf("TF_DS_ENGRAM_PF_OPT"));
+        const pf_tbo = o.world == 2 and engram_lead.enabled(envOf("TF_DS_PF_TBO"));
         const engram_async_comm = o.world == 2 and engram_lead.enabled(envOf("TF_DS_ENGRAM_ASYNC_COMM"));
         const pf_gather_bf16 = o.world == 2 and engram_lead.enabled(envOf("TF_DS_PF_GATHER_BF16"));
         const pf_gather_fp16 = o.world == 2 and engram_lead.enabled(envOf("TF_DS_PF_GATHER_FP16"));
@@ -937,6 +951,7 @@ pub const Model = struct {
         const bad_idx_split = idx_split_balanced and !prompt.idx_split;
         const base4 = engram.PrefillCommFlags.agreement(engram.PrefillHalf.agreement(o.window_rows, engram_pf_opt), .{
             .engram_async_comm = engram_async_comm,
+            .pf_tbo = pf_tbo,
             .pf_gather_bf16 = pf_gather_bf16,
             .pf_gather_fp16 = pf_gather_fp16,
             .idx_split_balanced = idx_split_balanced,
@@ -1001,6 +1016,7 @@ pub const Model = struct {
             .window = window,
             .engram_pf_opt = engram_pf_opt,
             .engram_async_comm = engram_async_comm,
+            .pf_tbo = pf_tbo,
             .pf_gather_fmt = if (pf_gather_fp16) .f16_s16 else if (pf_gather_bf16) .bf16 else .f32,
             .idx_split_balanced = idx_split_balanced,
         };
@@ -1132,6 +1148,10 @@ pub const Model = struct {
         if (m.capture) |c| c.file.close(m.io);
         m.joinAhead();
         m.stream.synchronize() catch {};
+        if (m.pf_tbo) |*side| {
+            side.s.synchronize() catch {};
+            side.deinit();
+        }
         if (m.tree_module) |*module| module.unload();
         if (m.img_buf) |*b| b.free();
         m.spans.deinit(m.gpa);
@@ -2100,11 +2120,20 @@ pub const Model = struct {
         // a DSpark tap reads the streams after the layer's Engram (_forward_k's order)
         const tap_index = if (taps) std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li)) else null;
         try prompt.attnMixesTapped(e, ch, li, tap_index);
-        if (pt) |t| {
-            try prompt.beginAttentionProfile(t, m.stream);
-            try prompt.attentionImpl(adapted, e, ch, &m.view, shared, li, ring, floor, kv_done, t);
-        } else try prompt.attentionImpl(adapted, e, ch, &m.view, shared, li, ring, floor, kv_done, null);
-        switch (want_fmt) {
+        const tbo = if (!adapted and exl3_prefill.splitRows(ch.n) != null) m.pf_tbo else null;
+        {
+            // A failed enqueue after the fork could leave a peer in exchange
+            // and ga still in flight. End this communicator before reuse.
+            errdefer if (tbo) |side| {
+                _ = m.comm.abort();
+                side.s.synchronize() catch {};
+            };
+            if (pt) |t| {
+                try prompt.beginAttentionProfile(t, m.stream);
+                try prompt.attentionImpl(adapted, e, ch, &m.view, shared, li, ring, floor, kv_done, tbo, t);
+            } else try prompt.attentionImpl(adapted, e, ch, &m.view, shared, li, ring, floor, kv_done, tbo, null);
+        }
+        if (tbo == null) switch (want_fmt) {
             .f32 => try prompt.gather(e, ch, ch.pa, ch.ga),
             .bf16 => try prompt.gatherWithFormat(e, ch, ch.pa, ch.ga, .bf16),
             .f16_s16 => {
@@ -2115,7 +2144,7 @@ pub const Model = struct {
                     try prompt.gatherWithFormat(e, ch, ch.pm, ch.ga, .f16_s16);
                 }
             },
-        }
+        };
         ch.ga_fmt = want_fmt;
         if (pt) |t| try t.mark(m.stream, .gather_a);
         if (engram_prefetch) |ep| {

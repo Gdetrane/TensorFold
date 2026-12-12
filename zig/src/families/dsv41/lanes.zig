@@ -726,7 +726,7 @@ fn decodeTreePass(r: *Reader, setting: tree_spec.Config) !TreePassFrame {
     if (cfg.mvt_delta != 0) {
         if (steps == 0 or steps > tree_spec.max_depth) return error.BadTreeFrame;
         var largest: u16 = 0;
-        var rest = limits;
+        var rest = cfg.untag(limits);
         for (0..ns) |_| {
             const d = rest & 15;
             if (d == 0 or d > steps) return error.BadTreeFrame;
@@ -1991,11 +1991,17 @@ pub const Lanes = struct {
         l.think_scan_pos = emitted.len;
     }
 
-    fn wantDownshiftToT1(self: *const Lanes, base: LoopRunParams, l: *const Lane, stream: *const lanes.Stream) bool {
-        if (!base.active()) return false;
-        if (self.loop_think_only and l.saw_think_end) return true;
-        if (self.loop_min_think_tokens > 0 and stream.emitted().len < self.loop_min_think_tokens) return true;
-        return false;
+    // Engine.started drafts before committing the opening token. Later
+    // calls already include the entire accepted path in emitted().
+    fn needsLoop(self: *const Lanes, l: *Lane, stream: *const lanes.Stream, opening: ?u32) bool {
+        if (self.loop_think_only or self.loop_min_think_tokens > 0) updateThinkClosed(l, stream);
+        if (!l.loop_params.active()) return false;
+        if (self.loop_think_only) {
+            if (l.saw_think_end) return false;
+            if (opening) |token| if (stream.think_end >= 0 and token == stream.think_end) return false;
+        }
+        return self.loop_min_think_tokens == 0 or
+            stream.emitted().len + @as(usize, @intFromBool(opening != null)) >= self.loop_min_think_tokens;
     }
 
     /// verifyFn's windows as both ranks build them (each stream's Lane: slot, extent, part, generation; its pending
@@ -2024,17 +2030,13 @@ pub const Lanes = struct {
             // Downshift eligible T>=2 streams to T=1 only when no active stream in the same batch requires T>=2,
             // avoiding any double-pass split penalty on concurrent x4 batches while capturing 100% of x1 and all-easy x4 gains.
             var any_active_kept = false;
-            for (windows, 0..) |w, k| {
+            for (windows) |w| {
                 const l = self.streams.getPtr(w.stream).?;
-                updateThinkClosed(l, w.stream);
-                if (wins[k].loop_params.active() and !self.wantDownshiftToT1(wins[k].loop_params, l, w.stream)) {
-                    any_active_kept = true;
-                }
+                if (self.needsLoop(l, w.stream, null)) any_active_kept = true;
             }
             if (!any_active_kept) {
-                for (windows, 0..) |w, k| {
-                    const l = self.streams.getPtr(w.stream).?;
-                    if (self.wantDownshiftToT1(wins[k].loop_params, l, w.stream)) wins[k].loop_params = .{};
+                for (wins[0..windows.len]) |*w| {
+                    if (w.loop_params.active()) w.loop_params = .{};
                 }
             }
         }
@@ -2156,6 +2158,21 @@ pub const Lanes = struct {
             if (cfg.mvt_delta != 0) for (depths[0..n], 0..) |d, i| {
                 limits |= @as(u16, @intCast(d)) << @intCast(4 * i);
             };
+            // Price the next verify cohort. One active thinker keeps
+            // the entire batch deep, just as in roundWins. Rank 1 follows
+            // this tag in both standalone and fused commit/pass frames.
+            if (cfg.mvt_delta != 0 and cfg.prices != null) {
+                var i: usize = 0;
+                for (requests) |r| {
+                    if (r.depth == 0) continue;
+                    const first: ?u32 = if (r.rows == null) @intCast(tokens[i]) else null;
+                    if (self.needsLoop(asked[i], r.stream, first)) {
+                        limits |= tree_spec.t2_tag;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
             if (pending_n > 0) {
                 var cpaths: [tree_spec.max_tree_streams][]const u8 = undefined;
                 for (0..pending_n) |k| {
@@ -4493,6 +4510,14 @@ test "r34 adaptive loop depth downshifts post-think and short-think windows with
     try ln.roundWins(&w_single, &ids, &wins);
     try std.testing.expectEqual(t2, wins[0].loop_params);
 
+    // Price opening requests as the subsequent verify will see them.
+    const lane0 = ln.streams.getPtr(&s0).?;
+    ln.loop_min_think_tokens = 1;
+    try std.testing.expect(!ln.needsLoop(lane0, &s0, null));
+    try std.testing.expect(ln.needsLoop(lane0, &s0, 10));
+    try std.testing.expect(!ln.needsLoop(lane0, &s0, 128822));
+    try std.testing.expect(!lane0.saw_think_end);
+
     // 2. min_think_tokens=3 -> emitted < 3 stays T=1, emitted >= 3 (before </think>) escalates to T=2
     ln.loop_min_think_tokens = 3;
     try ln.roundWins(&w_single, &ids, &wins);
@@ -4810,10 +4835,17 @@ test "multi-stream tree_pass, tree_commit, and tree_commit_pass wire frames roun
     try std.testing.expectError(error.BadTreeFrame, decodeTreePass(&bad_slot_r, .{ .max_streams = 4, .max_draft = 15 }));
 
     const mvt: tree_spec.Config = .{ .mvt_delta = 313, .max_streams = 4 };
-    for ([_]u16{ 0x2513, 0x2510, 0x2613, 0x2413 }) |limits| {
+    const priced = try mvt.withDepth("1", @splat(null));
+    for ([_]u16{ 0x2513, 0x251b, 0x2518, 0x2593, 0x2510, 0x2613, 0x2413 }) |limits| {
         w.buf.clearRetainingCapacity();
         try writeTreePass(&w, gpa, 8, 5, limits, &.{ 1, 2, 3, 4 }, &.{ 1, 2, 3, 4 }, &.{ 3, 2, 1, 0 });
         var r: Reader = .{ .b = w.buf.items };
+        var tagged = r;
+        if (limits == 0x2513 or limits == 0x251b) {
+            const f = try decodeTreePass(&tagged, priced);
+            try std.testing.expectEqual(limits, f.depth_limits);
+            try std.testing.expectEqual(@as(u16, 0x2513), priced.untag(f.depth_limits));
+        } else try std.testing.expectError(error.BadTreeFrame, decodeTreePass(&tagged, priced));
         if (limits == 0x2513) {
             const f = try decodeTreePass(&r, mvt);
             try std.testing.expectEqual(limits, f.depth_limits);

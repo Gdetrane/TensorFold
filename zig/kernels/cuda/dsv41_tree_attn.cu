@@ -64,6 +64,7 @@ struct MvtWork {
     int owner[16], parent[16], count, depth_limit[4];
     PoolNode pool[5 * 15];
     int local_row[5 * 15];
+    unsigned price;
 };
 static_assert(sizeof(MvtWork) <= sizeof(TreeBuildWork));
 static_assert(offsetof(MvtWork, batch_tokens) == 0);
@@ -571,8 +572,8 @@ extern "C" __global__ void tf_tree_build_init(
     }
 }
 
-extern "C" __global__ void tf_tree_mvt_init(
-    const long long* dr_out, MvtWork* work, int ts, int pad_tok, int /*unused*/) {
+__device__ __forceinline__ void mvt_init(
+    const long long* dr_out, MvtWork* work, int ts, int pad_tok) {
     int lane = threadIdx.x;
     if (blockIdx.x || lane >= 16) return;
     int streams = gridDim.x;
@@ -581,6 +582,19 @@ extern "C" __global__ void tf_tree_mvt_init(
     work->batch_tokens[lane] = lane < streams ? dr_out[lane * ts] : pad_tok;
     if (lane < streams) work->depth_limit[lane] = dr_out[lane * ts + 1];
     if (!lane) work->count = 0;
+}
+
+extern "C" __global__ void tf_tree_mvt_init(
+    const long long* dr_out, MvtWork* work, int ts, int pad_tok, int /*unused*/) {
+    mvt_init(dr_out, work, ts, pad_tok);
+}
+
+// Separate symbol makes a stale kit fail at load. Copy before level zero
+// overwrites dr_out[1] with the primary token, even on graph replay.
+extern "C" __global__ void tf_tree_mvt_depth_init(
+    const long long* dr_out, MvtWork* work, int ts, int pad_tok, int /*unused*/) {
+    mvt_init(dr_out, work, ts, pad_tok);
+    if (!blockIdx.x && !threadIdx.x) work->price = static_cast<unsigned long long>(dr_out[1]) >> 32;
 }
 
 __device__ __forceinline__ int batch_owner(const TreeBuildWork* work, int row, int stride) {
@@ -1021,8 +1035,16 @@ extern "C" __global__ void tf_tree_mvt_step(
         out.depths[0] = out.ranks[0] = 0;
     }
 
+    // Zero is reserved for the depth init path. All positive legacy
+    // deltas retain the original base and ignore the workspace price.
+    int base = 3434;
+    if (!delta) {
+        unsigned price = work->price;
+        base = price >> 10;
+        delta = price & 1023;
+    }
     // The admitted binary32 scores are exactly representable in Q35. Even at
-    // the cheapest allowed row, E*dC/C >= 1/(3434+15) > 2^-12. Integer
+    // the cheapest allowed row, E*dC/C >= 1/(4080+15) > 2^-12. Integer
     // cross-products preserve strict equality without FP64 or division.
     unsigned long long expected = static_cast<unsigned long long>(streams) << 35;
     for (int rows = streams; rows < 16; ++rows) {
@@ -1040,7 +1062,7 @@ extern "C" __global__ void tf_tree_mvt_step(
         float p = rank_value(best);
         if (p < 0x1p-12f) break;
         auto gain = __float2ull_rn(p * 0x1p35f);
-        if (gain * (3434 + (rows - 1) * delta) <= expected * delta) break;
+        if (gain * (base + (rows - 1) * delta) <= expected * delta) break;
         expected += gain;
         if (!lane) {
             int idx = ~static_cast<unsigned>(best);

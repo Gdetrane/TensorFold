@@ -39,6 +39,9 @@ fn ensure(ok: bool, src: std.builtin.SourceLocation) !void {
 const Opts = struct {
     tag: []const u8,
     block_size: usize = block_bytes,
+    tokens_per_block: u32 = block_tokens,
+    token_limit: u32 = max_tokens,
+    small_size: usize = small_max,
     readers: u32 = 3,
     uring_reads: bool = false,
     write_slots: usize = 8,
@@ -166,7 +169,7 @@ const H = struct {
         const dfd = try fsio.freshDir(gpa, r);
         _ = c.close(dfd);
         const counts = [4]usize{ o.write_slots, o.read_slots, o.small_slots, o.restore_slots };
-        const per = [4]usize{ o.block_size, o.block_size, small_max, small_max };
+        const per = [4]usize{ o.block_size, o.block_size, o.small_size, o.small_size };
         for (0..4) |i| {
             h.bufs[i] = try gpa.alignedAlloc(u8, .fromByteUnits(slots.alignment), @max(counts[i] * per[i], 0));
             h.lists[i] = .{h.bufs[i]};
@@ -175,7 +178,7 @@ const H = struct {
             .root = h.root,
             .rank = 0,
             .compat = @splat(0x5a),
-            .limits = .{ .max_tokens = max_tokens, .block_tokens = block_tokens, .block_bytes = o.block_size, .max_small_bytes = small_max },
+            .limits = .{ .max_tokens = o.token_limit, .block_tokens = o.tokens_per_block, .block_bytes = o.block_size, .max_small_bytes = o.small_size },
             .cap_bytes = o.cap,
             .floor_bytes = o.floor,
             .quota = o.quota,
@@ -220,14 +223,14 @@ const H = struct {
     }
 
     fn rowBytes(h: *H) usize {
-        return @intCast(h.cfg.limits.block_bytes / block_tokens);
+        return @intCast(h.cfg.limits.block_bytes / h.cfg.limits.block_tokens);
     }
 
     /// Source `id`'s rows on the fake device (deterministic bytes, made on first use).
     fn src(h: *H, id: u64) []u8 {
         const gop = h.rows.getOrPut(h.gpa, id) catch @panic("oom");
         if (!gop.found_existing) {
-            const r = h.gpa.alloc(u8, max_tokens * h.rowBytes()) catch @panic("oom");
+            const r = h.gpa.alloc(u8, h.cfg.limits.max_tokens * h.rowBytes()) catch @panic("oom");
             var prng = std.Random.DefaultPrng.init(id *% 0x9e3779b97f4a7c15 +% 1);
             prng.random().bytes(r);
             gop.value_ptr.* = r;
@@ -247,6 +250,7 @@ fn smallByte(source: u64, at: usize, i: usize) u8 {
 const KO = struct {
     lineage: Lineage,
     source: u64,
+    sections: []const store.SectionSpec = &secs,
     gen: u64 = 1,
     shared: bool = false,
     group: u64 = 0,
@@ -258,7 +262,7 @@ const KO = struct {
 /// The engine at a keep: `keep`, then the small state and tail captured from the device, reported.
 fn keepIds(h: *H, ids: []const u32, o: KO) store.KeepResult {
     const at = ids.len;
-    const tail_tokens = at % block_tokens;
+    const tail_tokens = at % h.cfg.limits.block_tokens;
     const row_bytes = h.rowBytes();
     const r = h.s.keep(.{
         .keyed = ids,
@@ -267,7 +271,7 @@ fn keepIds(h: *H, ids: []const u32, o: KO) store.KeepResult {
         .lineage = o.lineage,
         .shared = o.shared,
         .group = o.group,
-        .sections = &secs,
+        .sections = o.sections,
         .tail_bytes = tail_tokens * row_bytes,
         .source = .{ .id = o.source, .generation = o.gen },
     });
@@ -312,7 +316,7 @@ fn write(h: *H, ids: []const u32, o: KO) !Digest {
     try ensure(r == .queued, @src());
     const d = settle(h);
     try ensure(d.done, @src());
-    const key = format.pointKey(ids, block_tokens, o.media);
+    const key = format.pointKey(ids, h.cfg.limits.block_tokens, o.media);
     try ensure(h.s.presence(key), @src());
     return key;
 }
@@ -327,6 +331,10 @@ fn restore(h: *H, key: Digest) !?[]u8 {
 }
 
 fn restoreInto(h: *H, key: Digest, out: []u8) bool {
+    return restorePayload(h, key, out, null);
+}
+
+fn restorePayload(h: *H, key: Digest, out: []u8, snap: ?[]u8) bool {
     const id = h.s.beginRead(key) catch return false;
     var committed = false;
     defer if (!committed) {
@@ -347,7 +355,11 @@ fn restoreInto(h: *H, key: Digest, out: []u8) bool {
     }
     var small_ok = false;
     for (0..2500) |_| {
-        if (h.s.readSmallView(id) != null) {
+        if (h.s.readSmallView(id)) |view| {
+            if (snap) |dest| {
+                if (dest.len != view.bytes.len) return false;
+                @memcpy(dest, view.bytes);
+            }
             small_ok = true;
             break;
         }
@@ -2094,6 +2106,106 @@ fn benchRestore(readers: u32, size: usize) !void {
             std.debug.print("store_bench round={d} readers={d} KiB={d} direct={} enabled={} mode={s} batches={d} blocks={d} ms={d:.3} MB/s={d:.2}\n", .{
                 round, readers, size >> 10, direct, on, mode, after.uring_batches - before.uring_batches, blocks, ms, @as(f64, @floatFromInt(out.len)) / (ms * 1000),
             });
+        }
+    }
+}
+
+test "sliced CRC accepts persisted partial blocks and checks every snapshot CRC independently" {
+    const single = [_]store.SectionSpec{.{ .name = "dsv41.small", .len = 503 }};
+    for ([_][]const store.SectionSpec{ &single, &secs }) |sections| {
+        const h = try H.init(testing.allocator, .{ .tag = "sliced-crc", .read_slots = 2 });
+        defer h.deinit();
+        const ids = try idsOf(testing.allocator, 4 * block_tokens + 3, 54);
+        defer testing.allocator.free(ids);
+        const key = try write(h, ids, .{ .lineage = lin(54), .source = 54, .sections = sections });
+        const want = h.src(54)[0 .. ids.len * bpt];
+        for ([_]bool{ false, true }) |on| {
+            h.cfg.sliced_crc = on;
+            try h.reopen();
+            try checkRestored(h, key, want);
+            // Change one expected CRC before starting the readers, then reopen
+            // from the unmodified manifest for each independent fault.
+            for (0..sections.len + 2) |fault| {
+                try h.reopen();
+                const p = h.s.points.get(key).?;
+                if (fault == 0) {
+                    p.small_crc ^= 1;
+                } else if (fault == 1) {
+                    p.blocks[p.blocks.len - 1].crc ^= 1;
+                } else {
+                    p.sections[fault - 2].crc ^= 1;
+                }
+                const out = try testing.allocator.alloc(u8, want.len);
+                defer testing.allocator.free(out);
+                try testing.expect(!restoreInto(h, key, out));
+                try testing.expectEqual(1, h.s.counts().crc_errors);
+            }
+        }
+    }
+}
+
+// Opt in on a scratch NVMe filesystem. Same persisted point on both arms,
+// one warmup after each reopen, four pread workers, no io_uring.
+test "sliced CRC direct restore benchmark" {
+    const flag = c.getenv("TF_SPILL_TEST_SLICED_CRC") orelse return;
+    if (!std.mem.eql(u8, std.mem.span(flag), "1")) return;
+    if (c.getenv("TF_SPILL_TEST_DIR") == null) return error.NeedScratchDirectory;
+    for ([_]u32{ 4, 22, 32, 44, 164 }) |blocks| try benchSlicedCrc(blocks);
+}
+
+fn benchSlicedCrc(blocks: u32) !void {
+    const gpa = testing.allocator;
+    const tokens = 2048 * blocks;
+    const block_size = 2048 * 890;
+    const small_size = 6_684_672;
+    const plan = try slots.plan(128 << 20, block_size, small_size, 4, 2);
+    const h = try H.init(gpa, .{
+        .tag = "sliced-bench",
+        .tokens_per_block = 2048,
+        .token_limit = tokens,
+        .block_size = block_size,
+        .small_size = small_size,
+        .write_slots = plan.write,
+        .read_slots = plan.read,
+        .readers = 4,
+        .cap = 512 << 20,
+    });
+    defer h.deinit();
+    const ids = try idsOf(gpa, tokens, 54);
+    defer gpa.free(ids);
+    const key = try write(h, ids, .{
+        .lineage = lin(54),
+        .source = 54,
+        .sections = &.{.{ .name = "dsv41.small", .len = small_size }},
+    });
+    var nb: [80]u8 = undefined;
+    const name = try std.fmt.bufPrintSentinel(&nb, "{s}.blk", .{format.hex(&h.s.points.get(key).?.blocks[0].name)}, 0);
+    var file = try fsio.openRead(h.dir(.blocks), name, true);
+    defer file.close();
+    if (!file.direct) return error.NeedDirectIO;
+    const want = h.src(54);
+    const out = try gpa.alloc(u8, want.len);
+    defer gpa.free(out);
+    const snap = try gpa.alloc(u8, small_size);
+    defer gpa.free(snap);
+    const expected = try gpa.alloc(u8, small_size);
+    defer gpa.free(expected);
+    for (expected, 0..) |*b, i| b.* = smallByte(54, tokens, i);
+    for (0..10) |round| {
+        for (0..2) |arm| {
+            h.cfg.sliced_crc = (round + arm) % 2 == 1;
+            try h.reopen();
+            for (0..2) |rep| {
+                @memset(out, 0);
+                @memset(snap, 0);
+                const start = std.Io.Clock.awake.now(io);
+                try testing.expect(restorePayload(h, key, out, snap));
+                const ns = start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds();
+                try testing.expectEqualSlices(u8, want, out);
+                try testing.expectEqualSlices(u8, expected, snap);
+                try testing.expect(readsDrained(h));
+                if (rep == 1) std.debug.print("spill_crc blocks={d} round={d} sliced={} ns={d}\n", .{ blocks, round, h.cfg.sliced_crc, ns });
+            }
         }
     }
 }

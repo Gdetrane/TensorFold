@@ -221,6 +221,8 @@ pub fn main(init: std.process.Init) !u8 {
         }
     }
     const spill = try dsv41.spill_tier.Settings.follower(spillFlag, spillEnv);
+    // Benchmark only. Hold this constant across both checksum implementations.
+    const time_spill = std.mem.eql(u8, spillEnv("TF_DS_SPILL_TIMING") orelse "0", "1");
     // the spill tier's refusals from the arguments and environment alone, before the weights load
     if (spill != null) {
         const pre: anyerror!void = if (o.world != 2)
@@ -384,6 +386,7 @@ pub fn main(init: std.process.Init) !u8 {
                 try cacheKey(a, r.prompt, images, j);
                 if (r.drop_memory) dropMemory(io, st);
                 // a durable point longer than memory: restored first (the lane host parks the request meanwhile)
+                const probe_start = if (time_spill) std.Io.Timestamp.now(io, .awake) else null;
                 const pr = st.probeMediaTagged(j.key, &.{}, images.len > 0, j.media, r.loopParams().prefixTag());
                 if (pr.durable) |p| if (st.restoreBegin(p, j.key)) |rs| {
                     var got = st.restorePoll(rs, 40 * std.time.ns_per_ms);
@@ -391,6 +394,10 @@ pub fn main(init: std.process.Init) !u8 {
                         if (core.live.items.len > 0) try core.step();
                     }
                     if (got == .adopted) j.restored = p.at;
+                    if (probe_start) |start| {
+                        const ns = start.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds;
+                        try w.print("{{\"rank\": 0, \"request\": {d}, \"restore_ns\": {d}}}\n", .{ admitted, ns });
+                    }
                     try w.print("{{\"rank\": 0, \"request\": {d}, \"restore\": \"{s}\", \"at\": {d}}}\n", .{ admitted, @tagName(got), p.at });
                 } else |err| try w.print("{{\"rank\": 0, \"request\": {d}, \"restore_refused\": \"{s}\"}}\n", .{ admitted, @errorName(err) });
                 const look = try st.lookupTagged(a, j.key, @intCast(r.prompt.len), &.{}, &.{}, r.loopParams().prefixTag());

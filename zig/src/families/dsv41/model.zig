@@ -881,7 +881,7 @@ pub const Model = struct {
             envOf("TF_DS_TREE_TEMP_ONLY"),
             envOf("TF_DS_TREE_MAX_STREAMS"),
         )).?;
-        return try cfg.withMvt(envOf("TF_DS_TREE_MVT"), envOf("TF_DS_TREE_MVT_COSTS"));
+        return try cfg.withPolicy(envOf("TF_DS_TREE_MVT"), envOf("TF_DS_TREE_MVT_COSTS"), envOf("TF_DS_TREE_MVT_ADAPTIVE"));
     }
 
     fn envOf(name: [:0]const u8) ?[]const u8 {
@@ -2392,7 +2392,7 @@ pub const Model = struct {
         const pool = &m.dpool.?;
         if (tokens.len == 0 or tokens.len > cfg.max_streams or tokens.len > tree.max_tree_streams) return error.BadTreeFrame;
         var out_trees: [tree.max_tree_streams]tree.Tree = undefined;
-        try dr.passTrees(&m.eng, &m.ch, pool, st, cfg, tokens, q0, slots, steps, budget, depth_limits, out_trees[0..tokens.len]);
+        try dr.passTrees(&m.eng, &m.ch, pool, st, cfg.forFrame(depth_limits), tokens, q0, slots, steps, budget, depth_limits, out_trees[0..tokens.len]);
         for (tokens, q0, slots, 0..) |tok, q, sl, i| {
             const su: usize = @intCast(sl);
             pool.absorbed[su] = @intCast(q);

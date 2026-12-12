@@ -655,11 +655,16 @@ test "follower settings: flags over the environment, off without a directory or 
             if (std.mem.eql(u8, n, "TF_DS_SPILL_MIN_TOKENS")) return "2048";
             if (std.mem.eql(u8, n, "TF_DS_SPILL_GATE_MIN_REUSE_HITS")) return "3";
             if (std.mem.eql(u8, n, "TF_DS_SPILL_URING")) return "1";
+            if (std.mem.eql(u8, n, "TF_DS_SPILL_SLICED_CRC")) return "1";
             return on(n) orelse env(n);
         }
     };
     const s = (try tier.Settings.follower(Env.flagSome, Env.env)).?;
     try testing.expect(!s.uring_reads);
+    try testing.expect(!s.sliced_crc);
+    try testing.expect(!try tier.Settings.slicedCrc("0"));
+    try testing.expectError(error.BadSpillSetting, tier.Settings.slicedCrc("2"));
+    try testing.expect((try tier.Settings.follower(Env.flagNone, Env.tuned)).?.sliced_crc);
     try testing.expect(!try tier.Settings.uringReads("0"));
     try testing.expectError(error.BadSpillUring, tier.Settings.uringReads("2"));
     try testing.expect((try tier.Settings.follower(Env.flagNone, Env.tuned)).?.uring_reads);
@@ -983,7 +988,7 @@ const Pair = struct {
     a: fingerprint.Agreement = undefined,
 
     /// How the follower's store scans at the agreement (tests of rank 0's awaitFollowers), and rank 0's hello bound.
-    const Scan = struct { strays: usize = 0, scan_ns: u64 = 0, stall_ns: u64 = 0, hello_ns: ?u64 = null, min_tokens: u32 = bt };
+    const Scan = struct { strays: usize = 0, scan_ns: u64 = 0, stall_ns: u64 = 0, hello_ns: ?u64 = null, min_tokens: u32 = bt, sliced_crc: bool = false };
 
     fn start(tag: []const u8, staging_bytes: u64, epoch: u64) !*Pair {
         return startWith(tag, staging_bytes, epoch, try testLayout());
@@ -1014,6 +1019,8 @@ const Pair = struct {
         const port = testPort();
         p.r0.settings.min_tokens = scan.min_tokens;
         p.r1.settings.min_tokens = scan.min_tokens;
+        p.r0.settings.sliced_crc = scan.sliced_crc;
+        p.r1.settings.sliced_crc = scan.sliced_crc;
         p.peer.* = .{ .port = port, .rank = p.r1 };
         errdefer p.deinit();
         if (scan.strays > 0) try p.r1.strays(1, scan.strays);
@@ -1077,7 +1084,12 @@ const Pair = struct {
 };
 
 test "two ranks: written on both, restored on both after every rank says present; damage on either rank aborts everywhere" {
-    const pr = try Pair.start("pair", 0, 77);
+    try checkPairRestore(false);
+    try checkPairRestore(true);
+}
+
+fn checkPairRestore(sliced_crc: bool) !void {
+    const pr = try Pair.startScan("pair", 0, 77, try testLayout(), .{ .sliced_crc = sliced_crc });
     defer pr.deinit();
     const r0 = pr.r0;
     const w = &pr.w;
@@ -2201,5 +2213,104 @@ test "same ids at the same cut recover independent stock and looped states after
         defer r.sim.freeSnap(sn.buf);
         try testing.expectEqual(tag, sn.prefix_tag);
         try testing.expect(std.mem.allEqual(u8, r.sim.bytes(sn.buf, r.sim.layout.small_bytes), @intCast(10 + i)));
+    }
+}
+
+// Exercise the serving copies, including the read-slot event handoff. No
+// weights or GPU kernels needed. Write once and reopen the same point twice.
+test "CUDA spill CRC restores all 16 planes and the snapshot from disk" {
+    const flag = std.c.getenv("TF_DS_TEST_SPILL_CUDA") orelse return error.SkipZigTest;
+    if (!std.mem.eql(u8, std.mem.span(flag), "1")) return error.SkipZigTest;
+    const cuda = @import("cuda");
+    const Model = @import("model.zig").Model;
+    const native = @import("native.zig");
+    const config = @import("config.zig");
+    const Side = tier.Side(Model.SpillDev);
+    const block = 2048;
+    const blocks = 4;
+    const tokens = block * blocks;
+    var why: config.Why = .{};
+    const cfg = try config.parse(gpa, config.test_config, &why);
+    const layout = try state.StateLayout.fromConfig(&cfg, state.Geometry.of(&cfg, block, 16, 64), .replicated);
+    var path: [256]u8 = undefined;
+    const dir = try spill.fsio.testRoot(&path, "cuda-crc");
+    _ = std.c.close(try spill.fsio.freshDir(gpa, dir));
+    defer spill.fsio.dropDir(gpa, dir);
+    var settings: tier.Settings = .{ .dir = dir, .gib = 1, .min_free_gib = 0, .staging_mib = 64 };
+    var driver = try cuda.Driver.open();
+    defer driver.close();
+    var ctx = try cuda.Context.init(&driver, 0);
+    defer ctx.deinit();
+    var stage = try native.spillStaging(&ctx, settings);
+    defer stage.free();
+    // Only the stream, context and block planes are used by SpillDev.
+    const m = try gpa.create(Model);
+    defer gpa.destroy(m);
+    m.ctx = &ctx;
+    m.stream = try cuda.Stream.init(&driver, true);
+    defer m.stream.deinit();
+    m.caches.cap = tokens;
+    const events = try native.spillEvents(gpa, m, tier.eventCount(try tier.stagingPlan(settings, &layout)));
+    defer {
+        for (events) |*e| e.deinit();
+        gpa.free(events);
+    }
+    const size = try layout.pointBytes(tokens);
+    const expected = try gpa.alloc(u8, size);
+    defer gpa.free(expected);
+    var rng = std.Random.DefaultPrng.init(54);
+    rng.random().bytes(expected);
+    const got = try gpa.alloc(u8, size);
+    defer gpa.free(got);
+    var device = try cuda.DeviceBuffer.fromHost(&driver, expected);
+    defer device.free();
+    var ptr = device.ptr;
+    for (layout.blockPlanes()) |p| {
+        switch (p.kind) {
+            .comp_codes => m.caches.comp_codes[p.layer] = ptr,
+            .comp_scales => m.caches.comp_scales[p.layer] = ptr,
+            .idx_codes => m.caches.idx_codes[p.layer] = ptr,
+            .idx_scales => m.caches.idx_scales[p.layer] = ptr,
+            else => unreachable,
+        }
+        ptr += p.spanBytes(tokens);
+    }
+    try testing.expectEqual(device.ptr + size, ptr + layout.small_bytes);
+    var ids: [tokens]u32 = undefined;
+    testIds(&ids, 54);
+    const key = format.pointKey(&ids, block, &.{});
+    for (0..3) |leg| {
+        settings.sliced_crc = leg == 2;
+        var gens = try state.Generations.init(gpa, tokens, block);
+        const side = Side.create(gpa, io, .{ .m = m }, layout, gens, settings, 0, @splat(54), tokens, @alignCast(stage.bytes), events, .{}) catch |err| {
+            gens.deinit(gpa);
+            return err;
+        };
+        defer side.destroy();
+        const deadline = monotonic() + 10 * std.time.ns_per_s;
+        if (leg == 0) {
+            try testing.expectEqual(tier.Kept.queued, side.keepPoint(.{ .keyed = &ids, .key = key, .at = tokens, .base = 0, .snap = 1, .buf = ptr, .lineage = .{ .root = @splat(54) } }));
+            try testing.expectEqual(0, side.flush(deadline));
+            try testing.expect(side.store.presence(key));
+            continue;
+        }
+        try device.fill8(0xa5, m.stream.handle);
+        const rx = try side.newRx(leg, key, tokens, blocks);
+        rx.dst = try side.gens.reserve(0, tokens);
+        rx.snap = .{ .id = leg + 1, .buf = ptr };
+        rx.rid = try side.store.beginRead(key);
+        while (!Side.rxReady(rx) and rx.why == .none and monotonic() < deadline) {
+            _ = side.retire();
+            side.rxStep(rx, null, std.time.ns_per_ms);
+            side.rxSmall(rx);
+            std.Io.sleep(io, .fromMicroseconds(50), .awake) catch {};
+        }
+        try testing.expect(Side.rxReady(rx) and side.rxValid(rx));
+        var done = try side.rxCommit(rx);
+        defer done.lineage.deinit(gpa);
+        side.rxDrop(rx);
+        try device.download(0, got);
+        try testing.expectEqualSlices(u8, expected, got);
+        try stagingDrains(side.store);
     }
 }

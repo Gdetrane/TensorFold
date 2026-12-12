@@ -464,6 +464,7 @@ pub fn spillSettings(dir: []const u8, gib: f64, min_free_gib: f64, quota: f64, m
     if (getenv("TF_DS_SPILL_STAGING_MIB")) |v| s.staging_mib = std.fmt.parseInt(u32, std.mem.trim(u8, v, " "), 10) catch return error.BadSpillSetting;
     if (s.staging_mib < spill_tier.min_staging_mib) return error.BadSpillSetting;
     s.uring_reads = try spill_tier.Settings.uringReads(getenv("TF_DS_SPILL_URING"));
+    s.sliced_crc = try spill_tier.Settings.slicedCrc(getenv("TF_DS_SPILL_SLICED_CRC"));
     s.image_cache = spill_tier.Settings.imageCache(getenv("TF_DS_IMAGE_CACHE")); // (pictures' points: the fingerprint's reading)
     return s;
 }

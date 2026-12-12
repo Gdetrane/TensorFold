@@ -83,6 +83,8 @@ pub const Config = struct {
     staging: Staging,
     readers: u32 = 4,
     uring_reads: bool = false,
+    /// Accelerate payload verification on restore only. The stored CRC is unchanged.
+    sliced_crc: bool = false,
     /// Restores at once (each holds a restore slot for its small state).
     max_reads: u32 = 4,
     direct: bool = true,
@@ -2673,9 +2675,13 @@ pub const Store = struct {
         return if (e == error.EndOfFile) error.Damaged else error.Io;
     }
 
+    fn restoreCrc(s: *const Store, bytes: []const u8) u32 {
+        return if (s.cfg.sliced_crc) @import("crc32.zig").hash(bytes) else format.crc32(bytes);
+    }
+
     fn checkBlock(s: *Store, f: direct_io.File, b: format.BlockRef, buf: slots_mod.Buffer) BlockReadError!void {
         if (!f.direct) fsio.dropPages(&s.hooks, f.fd, "block");
-        if (format.crc32(buf[0..@intCast(b.bytes)]) != b.crc) return error.Damaged;
+        if (s.restoreCrc(buf[0..@intCast(b.bytes)]) != b.crc) return error.Damaged;
     }
 
     fn readBlock(s: *Store, b: format.BlockRef, buf: slots_mod.Buffer) BlockReadError!void {
@@ -2695,8 +2701,17 @@ pub const Store = struct {
         if (len == 0) return p.small_crc == format.crc32(&.{});
         _ = f.read(buf, 0, len) catch return false;
         if (!f.direct) fsio.dropPages(&s.hooks, f.fd, "small");
-        if (format.crc32(buf[0..len]) != p.small_crc) return false;
-        for (p.sections) |sec| if (format.crc32(buf[@intCast(sec.offset)..][0..@intCast(sec.len)]) != sec.crc) return false;
+        const whole = s.restoreCrc(buf[0..len]);
+        if (whole != p.small_crc) return false;
+        for (p.sections) |sec| {
+            // dsv41.small covers the whole snapshot. Reuse that scan, but still
+            // check both recorded CRCs independently. Other ranges need their own scan.
+            const crc = if (s.cfg.sliced_crc and sec.offset == 0 and sec.len == len)
+                whole
+            else
+                s.restoreCrc(buf[@intCast(sec.offset)..][0..@intCast(sec.len)]);
+            if (crc != sec.crc) return false;
+        }
         return true;
     }
 

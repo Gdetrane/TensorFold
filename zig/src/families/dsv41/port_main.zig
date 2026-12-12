@@ -74,7 +74,7 @@ fn spillCase(comptime mode: pk.Mode) Case {
             const l = try spill.StateLayout.init(&shapes, g, .replicated);
             const cap: usize = 8 * 256;
             var addr: [16]u64 = undefined;
-            var at: u64 = 0;
+            var at: u64 = 16; // spillBlocks treats address zero as absent even for the CPU reference.
             for (l.blockPlanes(), 0..) |p, i| {
                 addr[i] = base + at;
                 at += (cap / p.ratio + 2) * p.row;

@@ -1,0 +1,351 @@
+{
+  "id": "gb10_spill_crc_join",
+  "name": "Single-pass spill integrity and two-rank restore latency",
+  "nodes": [
+    {
+      "instance_id": "crc",
+      "map_id": "crc",
+      "label": "IEEE CRC work per dependency path"
+    },
+    {
+      "instance_id": "barrier",
+      "map_id": "barrier",
+      "label": "Restore completion under competing paths"
+    }
+  ],
+  "maps": {
+    "barrier": {
+      "id": "barrier",
+      "version": "1.0.0",
+      "name": "Restore completion under competing paths",
+      "inputs": [
+        {
+          "name": "serial",
+          "symbol": "serial",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "Baseline path checksum service"
+        },
+        {
+          "name": "sliced",
+          "symbol": "sliced",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "One-pass path checksum service"
+        },
+        {
+          "name": "rest",
+          "symbol": "rest",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "Unchanged path latency"
+        },
+        {
+          "name": "other",
+          "symbol": "other",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "Slowest competing path before"
+        },
+        {
+          "name": "nextOther",
+          "symbol": "nextOther",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "Slowest competing path after"
+        },
+        {
+          "name": "tax",
+          "symbol": "tax",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "Added latency outside the join"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "before",
+          "symbol": "before",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "Baseline finish time"
+        },
+        {
+          "name": "after",
+          "symbol": "after",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "Candidate finish time"
+        }
+      ],
+      "assumptions": [],
+      "equation": "before = max (rest + serial) other; after = max (rest + sliced) nextOther + tax",
+      "lean_expr": "before := max (rest + serial) other; after := max (rest + sliced) nextOther + tax",
+      "provenance": {
+        "document": "README.md",
+        "locator": "Restore completion under competing paths"
+      },
+      "domain_tag": "gb10_nvme_paging"
+    },
+    "crc": {
+      "id": "crc",
+      "version": "1.0.0",
+      "name": "IEEE CRC work per dependency path",
+      "inputs": [
+        {
+          "name": "blockWords",
+          "symbol": "blockWords",
+          "dimension": {},
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "1",
+          "description": "Eight-byte units of unique block payload on path"
+        },
+        {
+          "name": "snapWords",
+          "symbol": "snapWords",
+          "dimension": {},
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "1",
+          "description": "Eight-byte units of single-section snapshot on path"
+        },
+        {
+          "name": "slow",
+          "symbol": "slow",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "Scalar cost per eight bytes"
+        },
+        {
+          "name": "fast",
+          "symbol": "fast",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "Slicing cost per eight bytes"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "serial",
+          "symbol": "serial",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "Baseline path checksum service"
+        },
+        {
+          "name": "sliced",
+          "symbol": "sliced",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "One-pass path checksum service"
+        }
+      ],
+      "assumptions": [],
+      "equation": "serial = (blockWords + 2 * snapWords) * slow; sliced = (blockWords + snapWords) * fast",
+      "lean_expr": "serial := (blockWords + 2 * snapWords) * slow; sliced := (blockWords + snapWords) * fast",
+      "provenance": {
+        "document": "README.md",
+        "locator": "IEEE CRC work per dependency path"
+      },
+      "domain_tag": "linear_codes"
+    }
+  },
+  "wires": [
+    {
+      "from_node": "crc",
+      "from_port": "serial",
+      "to_node": "barrier",
+      "to_port": "serial"
+    },
+    {
+      "from_node": "crc",
+      "from_port": "sliced",
+      "to_node": "barrier",
+      "to_port": "sliced"
+    }
+  ],
+  "boundary_inputs": [
+    {
+      "node": "crc",
+      "port": "blockWords"
+    },
+    {
+      "node": "crc",
+      "port": "snapWords"
+    },
+    {
+      "node": "crc",
+      "port": "slow"
+    },
+    {
+      "node": "crc",
+      "port": "fast"
+    },
+    {
+      "node": "barrier",
+      "port": "rest"
+    },
+    {
+      "node": "barrier",
+      "port": "other"
+    },
+    {
+      "node": "barrier",
+      "port": "nextOther"
+    },
+    {
+      "node": "barrier",
+      "port": "tax"
+    }
+  ],
+  "boundary_outputs": [
+    {
+      "node": "crc",
+      "port": "serial"
+    },
+    {
+      "node": "crc",
+      "port": "sliced"
+    },
+    {
+      "node": "barrier",
+      "port": "before"
+    },
+    {
+      "node": "barrier",
+      "port": "after"
+    }
+  ],
+  "claims": [
+    {
+      "id": "scan_balance",
+      "name": "Exact service reduction",
+      "statement_lean": "∀ (b s t u : Rat), crc.serial b s t u - crc.sliced b s t u =\ns * t + (b + s) * (t - u)",
+      "description": "The saved scan and the faster recurrence contribute separately.",
+      "required_assumptions": []
+    },
+    {
+      "id": "path_dominance",
+      "name": "Monotone service on every path",
+      "statement_lean": "∀ (b s t u : Rat), 0 ≤ b → 0 ≤ s → 0 ≤ u → u ≤ t →\ncrc.sliced b s t u ≤ crc.serial b s t u",
+      "description": "Unchanged work includes any disk, copy or queue time on the same path.",
+      "required_assumptions": []
+    },
+    {
+      "id": "rank_switch",
+      "name": "The join preserves a common absolute saving",
+      "statement_lean": "∀ (a b r p q d h : Rat), b + d ≤ a → q + d ≤ p →\nbarrier.after a b r p q h + d ≤ barrier.before a b r p q h + h",
+      "description": "Apply repeatedly to any finite set of dependency paths, including both ranks.",
+      "required_assumptions": []
+    },
+    {
+      "id": "five_percent",
+      "name": "Exact five percent wall time gate",
+      "statement_lean": "∀ (a b r p q h : Rat),\n20 * barrier.after a b r p q h ≤ 19 * barrier.before a b r p q h ↔\n20 * (r + b + h) ≤ 19 * barrier.before a b r p q h ∧\n20 * (q + h) ≤ 19 * barrier.before a b r p q h",
+      "description": "Both finish times after the change must clear the same deadline, including overhead.",
+      "required_assumptions": []
+    },
+    {
+      "id": "snapshot_only",
+      "name": "Dropping just the second pass fails on long bulk paths",
+      "statement_lean": "∀ (b s t r : Rat), 0 < t → 0 ≤ r → 18*s < b →\n19 * (r + crc.serial b s t t) < 20 * (r + crc.sliced b s t t)",
+      "description": "Even with zero overhead and no other work, above eighteen snapshot equivalents the saving is below five percent.",
+      "required_assumptions": []
+    },
+    {
+      "id": "alias_checks",
+      "name": "Full-span section acceptance",
+      "statement_lean": "∀ (f : List UInt8 → UInt32) (payload span : List UInt8) (whole part : UInt32),\npayload = span →\n(f payload = whole ∧ f span = part ↔ f payload = whole ∧ f payload = part)",
+      "description": "For identical byte ranges both expected checksums remain mandatory, including when metadata disagree.",
+      "required_assumptions": []
+    },
+    {
+      "id": "byte_linearity",
+      "name": "Reflected polynomial recurrence is linear",
+      "statement_lean": "∀ (x y : BitVec 32),\n∀ (step : BitVec 32 → BitVec 32), (∀ z, step z = (z >>> 1) ^^^ (if z.getLsbD 0 then 3988292384 else 0)) →\nstep (x ^^^ y) = step x ^^^ step y",
+      "description": "Each bit step shifts right and conditionally xors the reflected IEEE generator.",
+      "required_assumptions": []
+    },
+    {
+      "id": "iterated_linearity",
+      "name": "Any number of serial steps distributes over xor",
+      "statement_lean": "∀ (step : BitVec 32 → BitVec 32), (∀ x y, step (x ^^^ y) = step x ^^^ step y) →\n∀ (n : Nat) (x y : BitVec 32), Nat.repeat step n (x ^^^ y) = Nat.repeat step n x ^^^ Nat.repeat step n y",
+      "description": "Eight steps give the zero-byte advance.",
+      "required_assumptions": []
+    },
+    {
+      "id": "slice_eight",
+      "name": "Eight serial byte advances equal the xor of table contributions",
+      "statement_lean": "∀ (z : BitVec 32 → BitVec 32), (∀ x y, z (x ^^^ y) = z x ^^^ z y) →\n∀ (a b c d e f g h : BitVec 32),\nz (z (z (z (z (z (z (z a ^^^ b) ^^^ c) ^^^ d) ^^^ e) ^^^ f) ^^^ g) ^^^ h) =\nNat.repeat z 8 a ^^^ Nat.repeat z 7 b ^^^ Nat.repeat z 6 c ^^^ Nat.repeat z 5 d ^^^\nNat.repeat z 4 e ^^^ Nat.repeat z 3 f ^^^ Nat.repeat z 2 g ^^^ z h",
+      "description": "The first four contributions absorb the entering state. Inputs are zero-extended bytes or the corresponding state-adjusted contributions.",
+      "required_assumptions": []
+    }
+  ],
+  "parent_ids": [
+    "crc_model",
+    "barrier_model"
+  ]
+}

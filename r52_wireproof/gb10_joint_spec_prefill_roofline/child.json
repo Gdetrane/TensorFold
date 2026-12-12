@@ -1,0 +1,490 @@
+{
+  "id": "gb10_joint_spec_prefill_roofline",
+  "name": "TP2 stream dependent proposal selection and row disjoint prefill",
+  "nodes": [
+    {
+      "instance_id": "patch",
+      "map_id": "patch",
+      "label": "Mandatory roots and pooled optional rows at stream specific marginal cost"
+    },
+    {
+      "instance_id": "choice",
+      "map_id": "choice",
+      "label": "Choose a strict improvement over both controls or reuse the faster control unchanged"
+    },
+    {
+      "instance_id": "pipeline",
+      "map_id": "pipeline",
+      "label": "One independent A exchange and B projection per layer"
+    },
+    {
+      "instance_id": "stack",
+      "map_id": "stack",
+      "label": "Ideal critical path savings at 37 MoE layers including unchanged serial work"
+    }
+  ],
+  "maps": {
+    "patch": {
+      "id": "patch",
+      "version": "1.0.0",
+      "name": "Mandatory roots and pooled optional rows at stream specific marginal cost",
+      "inputs": [
+        {
+          "name": "S",
+          "symbol": "S",
+          "dimension": {},
+          "domain": {
+            "kind": "interval",
+            "value": {
+              "min": 1,
+              "max": 4,
+              "min_inclusive": true,
+              "max_inclusive": true
+            }
+          },
+          "unit_label": "1",
+          "description": "S"
+        },
+        {
+          "name": "K",
+          "symbol": "K",
+          "dimension": {},
+          "domain": {
+            "kind": "interval",
+            "value": {
+              "min": 0,
+              "max": 15,
+              "min_inclusive": true,
+              "max_inclusive": true
+            }
+          },
+          "unit_label": "1",
+          "description": "K"
+        },
+        {
+          "name": "hits",
+          "symbol": "hits",
+          "dimension": {},
+          "domain": {
+            "kind": "interval",
+            "value": {
+              "min": 0,
+              "max": 15,
+              "min_inclusive": true,
+              "max_inclusive": true
+            }
+          },
+          "unit_label": "1",
+          "description": "hits"
+        },
+        {
+          "name": "base",
+          "symbol": "base",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "positive"
+          },
+          "unit_label": "s",
+          "description": "base"
+        },
+        {
+          "name": "delta",
+          "symbol": "delta",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "positive"
+          },
+          "unit_label": "s",
+          "description": "delta"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "rate",
+          "symbol": "rate",
+          "dimension": {
+            "time": -1
+          },
+          "domain": {
+            "kind": "positive"
+          },
+          "unit_label": "1/s",
+          "description": "rate"
+        },
+        {
+          "name": "threshold",
+          "symbol": "threshold",
+          "dimension": {},
+          "domain": {
+            "kind": "positive"
+          },
+          "unit_label": "1",
+          "description": "threshold"
+        }
+      ],
+      "assumptions": [],
+      "equation": "rate = (S + hits) / (base + (S + K - 1) * delta); threshold = (S + hits) * delta / (base + (S + K - 1) * delta)",
+      "lean_expr": "rate := (S + hits) / (base + (S + K - 1) * delta); threshold := (S + hits) * delta / (base + (S + K - 1) * delta)",
+      "provenance": {
+        "document": "Track C TP2 schedule",
+        "locator": "Mandatory roots and pooled optional rows at stream specific marginal cost"
+      },
+      "domain_tag": "speculative_decoding"
+    },
+    "choice": {
+      "id": "choice",
+      "version": "1.0.0",
+      "name": "Choose a strict improvement over both controls or reuse the faster control unchanged",
+      "inputs": [
+        {
+          "name": "linear",
+          "symbol": "linear",
+          "dimension": {
+            "time": -1
+          },
+          "domain": {
+            "kind": "positive"
+          },
+          "unit_label": "1/s",
+          "description": "linear"
+        },
+        {
+          "name": "uniform",
+          "symbol": "uniform",
+          "dimension": {
+            "time": -1
+          },
+          "domain": {
+            "kind": "positive"
+          },
+          "unit_label": "1/s",
+          "description": "uniform"
+        },
+        {
+          "name": "pooled",
+          "symbol": "pooled",
+          "dimension": {
+            "time": -1
+          },
+          "domain": {
+            "kind": "positive"
+          },
+          "unit_label": "1/s",
+          "description": "pooled"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "selected",
+          "symbol": "selected",
+          "dimension": {
+            "time": -1
+          },
+          "domain": {
+            "kind": "positive"
+          },
+          "unit_label": "1/s",
+          "description": "selected"
+        }
+      ],
+      "assumptions": [],
+      "equation": "selected = if linear < max uniform pooled then max uniform pooled else linear",
+      "lean_expr": "selected := if linear < max uniform pooled then max uniform pooled else linear",
+      "provenance": {
+        "document": "Track C TP2 schedule",
+        "locator": "Choose a strict improvement over both controls or reuse the faster control unchanged"
+      },
+      "domain_tag": "gb10_decode_roofline"
+    },
+    "pipeline": {
+      "id": "pipeline",
+      "version": "1.0.0",
+      "name": "One independent A exchange and B projection per layer",
+      "inputs": [
+        {
+          "name": "comm",
+          "symbol": "comm",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "comm"
+        },
+        {
+          "name": "comp",
+          "symbol": "comp",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "comp"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "serial",
+          "symbol": "serial",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "serial"
+        },
+        {
+          "name": "parallel",
+          "symbol": "parallel",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "parallel"
+        }
+      ],
+      "assumptions": [],
+      "equation": "serial = comm + comp; parallel = max comm comp",
+      "lean_expr": "serial := comm + comp; parallel := max comm comp",
+      "provenance": {
+        "document": "Track C TP2 schedule",
+        "locator": "One independent A exchange and B projection per layer"
+      },
+      "domain_tag": "roce_transport"
+    },
+    "stack": {
+      "id": "stack",
+      "version": "1.0.0",
+      "name": "Ideal critical path savings at 37 MoE layers including unchanged serial work",
+      "inputs": [
+        {
+          "name": "serial",
+          "symbol": "serial",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "serial"
+        },
+        {
+          "name": "parallel",
+          "symbol": "parallel",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "parallel"
+        },
+        {
+          "name": "other",
+          "symbol": "other",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "other"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "oldTime",
+          "symbol": "oldTime",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "oldTime"
+        },
+        {
+          "name": "newTime",
+          "symbol": "newTime",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "newTime"
+        }
+      ],
+      "assumptions": [],
+      "equation": "oldTime = other + 37 * serial; newTime = other + 37 * parallel",
+      "lean_expr": "oldTime := other + 37 * serial; newTime := other + 37 * parallel",
+      "provenance": {
+        "document": "Track C TP2 schedule",
+        "locator": "Ideal critical path savings at 37 MoE layers including unchanged serial work"
+      },
+      "domain_tag": "gb10_prefill_roofline"
+    }
+  },
+  "wires": [
+    {
+      "from_node": "patch",
+      "from_port": "rate",
+      "to_node": "choice",
+      "to_port": "pooled"
+    },
+    {
+      "from_node": "pipeline",
+      "from_port": "serial",
+      "to_node": "stack",
+      "to_port": "serial"
+    },
+    {
+      "from_node": "pipeline",
+      "from_port": "parallel",
+      "to_node": "stack",
+      "to_port": "parallel"
+    }
+  ],
+  "boundary_inputs": [
+    {
+      "node": "patch",
+      "port": "S"
+    },
+    {
+      "node": "patch",
+      "port": "K"
+    },
+    {
+      "node": "patch",
+      "port": "hits"
+    },
+    {
+      "node": "patch",
+      "port": "base"
+    },
+    {
+      "node": "patch",
+      "port": "delta"
+    },
+    {
+      "node": "choice",
+      "port": "linear"
+    },
+    {
+      "node": "choice",
+      "port": "uniform"
+    },
+    {
+      "node": "pipeline",
+      "port": "comm"
+    },
+    {
+      "node": "pipeline",
+      "port": "comp"
+    },
+    {
+      "node": "stack",
+      "port": "other"
+    }
+  ],
+  "boundary_outputs": [
+    {
+      "node": "patch",
+      "port": "rate"
+    },
+    {
+      "node": "patch",
+      "port": "threshold"
+    },
+    {
+      "node": "choice",
+      "port": "selected"
+    },
+    {
+      "node": "pipeline",
+      "port": "serial"
+    },
+    {
+      "node": "pipeline",
+      "port": "parallel"
+    },
+    {
+      "node": "stack",
+      "port": "oldTime"
+    },
+    {
+      "node": "stack",
+      "port": "newTime"
+    }
+  ],
+  "claims": [
+    {
+      "id": "adaptive_dominance",
+      "name": "adaptive dominance",
+      "statement_lean": "∀ (S : Rat) (K hits base delta linear uniform : Rat → Rat), 1 ≤ S → S ≤ 4 → 0 ≤ K S → K S ≤ 16 - S → max (linear S) (uniform S) ≤ choice.selected (linear S) (uniform S) (patch.rate S (K S) (hits S) (base S) (delta S))",
+      "description": "All feasible schedules including S=1,2,3,4. Rates are net and measured on identical work. Sampling error and calibration rounds are outside the bound.",
+      "required_assumptions": []
+    },
+    {
+      "id": "linear_fallback",
+      "name": "linear fallback",
+      "statement_lean": "∀ (l u p : Rat), max u p - l ≤ 0 → choice.selected l u p = l",
+      "description": "No tree cost on the linear path, including equality. A losing pooled arm alone cannot exclude a winning uniform arm.",
+      "required_assumptions": []
+    },
+    {
+      "id": "marginal_stop",
+      "name": "marginal stop",
+      "statement_lean": "∀ (S K hits base delta gain : Rat), 0 < base + (S + K - 1) * delta → 0 < delta → gain * (base + (S + K - 1) * delta) ≤ (S + hits) * delta → patch.rate S (K + 1) (hits + gain) base delta ≤ patch.rate S K hits base delta",
+      "description": "Cross multiplication implements the stream dependent threshold with no division rounding.",
+      "required_assumptions": []
+    },
+    {
+      "id": "overlap_37",
+      "name": "overlap 37",
+      "statement_lean": "∀ (comm comp other : Rat), 0 ≤ comm → 0 ≤ comp → stack.oldTime (pipeline.serial comm comp) (pipeline.parallel comm comp) other - stack.newTime (pipeline.serial comm comp) (pipeline.parallel comm comp) other = 37 * min comm comp",
+      "description": "Independent resources, no contention or launch overhead. For unequal layers sum the per-layer minimum.",
+      "required_assumptions": []
+    },
+    {
+      "id": "rank_order",
+      "name": "rank order",
+      "statement_lean": "∀ (a i : Nat) (r0 r1 : Nat → Rat) (step : Rat → Rat → Rat) (z : Rat), (if i < a then [r0 i, r1 i] else [r0 (a + (i - a)), r1 (a + (i - a))]).foldl step z = [r0 i, r1 i].foldl step z",
+      "description": "Rank-major destination, same row operator even with nonassociative rounding. Rat values can encode arbitrary finite bit patterns.",
+      "required_assumptions": []
+    },
+    {
+      "id": "disjoint_slices",
+      "name": "disjoint slices",
+      "statement_lean": "∀ (a n i j r s : Nat), i < a → a ≤ j → j < n → r ≤ 1 → s ≤ 1 → r*n+i ≠ s*n+j",
+      "description": "Within the existing two rank-major planes, A and B have no common addresses.",
+      "required_assumptions": []
+    },
+    {
+      "id": "scratch_floor",
+      "name": "scratch floor",
+      "statement_lean": "∀ (n a d free : Rat), 0 ≤ a → a ≤ n → 0 ≤ d → 15360 ≤ free → let extra := 2 * a * d + 2 * (n - a) * d - 2 * n * d; extra = 0 ∧ extra ≤ 256 ∧ 15360 ≤ free - extra",
+      "description": "MiB per row d. Reuse rank slots for ping-pong and assume 15 GiB available after communicator and stream initialization.",
+      "required_assumptions": []
+    }
+  ],
+  "parent_ids": []
+}

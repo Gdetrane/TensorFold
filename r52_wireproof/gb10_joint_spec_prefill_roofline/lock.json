@@ -1,0 +1,83 @@
+{
+  "format_version": 1,
+  "composition_id": "gb10_joint_spec_prefill_roofline",
+  "composition_digest": "e2ce9055cd47d9da32e5b5fc64f028f415ca71245af3a353c3da99f629f27792",
+  "theorems": {
+    "Wireproof.gb10_joint_spec_prefill_roofline.adaptive_dominance": {
+      "header": "theorem adaptive_dominance : ∀ (S : Rat) (K hits base delta linear uniform : Rat → Rat), 1 ≤ S → S ≤ 4 → 0 ≤ K S → K S ≤ 16 - S → max (linear S) (uniform S) ≤ choice.selected (linear S) (uniform S) (patch.rate S (K S) (hits S) (base S) (delta S))",
+      "header_digest": "2cb68099451374d7c830a2df03b1997e22fe2ac58388bfab1fbc8341a374022e"
+    },
+    "Wireproof.gb10_joint_spec_prefill_roofline.disjoint_slices": {
+      "header": "theorem disjoint_slices : ∀ (a n i j r s : Nat), i < a → a ≤ j → j < n → r ≤ 1 → s ≤ 1 → r*n+i ≠ s*n+j",
+      "header_digest": "f2d950a824f4f52209ce76aa16854ffd587ee03b72f2bd81cd075cc1b515f074"
+    },
+    "Wireproof.gb10_joint_spec_prefill_roofline.linear_fallback": {
+      "header": "theorem linear_fallback : ∀ (l u p : Rat), max u p - l ≤ 0 → choice.selected l u p = l",
+      "header_digest": "618bf78ca7db9636a3561ad398b4cdef7efc08993f8b56703f1212cd37488c58"
+    },
+    "Wireproof.gb10_joint_spec_prefill_roofline.marginal_stop": {
+      "header": "theorem marginal_stop : ∀ (S K hits base delta gain : Rat), 0 < base + (S + K - 1) * delta → 0 < delta → gain * (base + (S + K - 1) * delta) ≤ (S + hits) * delta → patch.rate S (K + 1) (hits + gain) base delta ≤ patch.rate S K hits base delta",
+      "header_digest": "6b83e0b4bb5f7fbcaae531fe4c57a0c4e52f9a6427ec478f16489af33448b4cd"
+    },
+    "Wireproof.gb10_joint_spec_prefill_roofline.overlap_37": {
+      "header": "theorem overlap_37 : ∀ (comm comp other : Rat), 0 ≤ comm → 0 ≤ comp → stack.oldTime (pipeline.serial comm comp) (pipeline.parallel comm comp) other - stack.newTime (pipeline.serial comm comp) (pipeline.parallel comm comp) other = 37 * min comm comp",
+      "header_digest": "4176f7fae68a71fc38a2f46b90eea76fa69268b2a33e2bb29346ca1255c66938"
+    },
+    "Wireproof.gb10_joint_spec_prefill_roofline.rank_order": {
+      "header": "theorem rank_order : ∀ (a i : Nat) (r0 r1 : Nat → Rat) (step : Rat → Rat → Rat) (z : Rat), (if i < a then [r0 i, r1 i] else [r0 (a + (i - a)), r1 (a + (i - a))]).foldl step z = [r0 i, r1 i].foldl step z",
+      "header_digest": "5619ee1e8ea3e16b2ce525beb083cc440f098c4f22fe7ed599c53f362ce34d31"
+    },
+    "Wireproof.gb10_joint_spec_prefill_roofline.scratch_floor": {
+      "header": "theorem scratch_floor : ∀ (n a d free : Rat), 0 ≤ a → a ≤ n → 0 ≤ d → 15360 ≤ free → let extra := 2 * a * d + 2 * (n - a) * d - 2 * n * d; extra = 0 ∧ extra ≤ 256 ∧ 15360 ≤ free - extra",
+      "header_digest": "202d38c52eb6da4f69966e78f60b9630019b507cb8b4cdf1e72f7e92b8f6523d"
+    }
+  },
+  "skeleton_digest": "320b12e476a78f7cf426d015ccfc0c8e668b888d9b9344ff0bdb5c853dcae7c7",
+  "skeleton_commands": [
+    "3161ed363bb8edce70bf691d15b74fdf554197b5b40cc7d65274bba0a0e5b575",
+    "9863551e5e08d388e7a670cb75838f5a11aeeb3a421caf623c7b87caab4718d4",
+    "3ffcfb7a25c2b77282143bdc8b0d6ffa87fd62581e1c463f01c3d15bf74457c5",
+    "d0b87cc91facbf43f56249988b7389748aa518211553d3a927f7b8c55d2241b5",
+    "e5f4dbeac7c4a5a998da39d7948be1f1d95bd42418800d0ea21189d03901779e",
+    "f0aa25ff356fa4f5747b45e2eb5405274771b0a323b260caf6a789f2b1ec11e9",
+    "08da16aa9d1800219fa5df4311c7c195591528a2dd18977b0ec81a4c3bbfa658",
+    "d57a8fa1c5d9db9fa0c87a6fb21f9230fedef39b1d537c922a74cf445d316937",
+    "e89298863ac2301417305fb3fbbcba96fa0da2ffde8bf8641fd1620c846502b0",
+    "1f0f35938d3d93c3040c857265ece9a02ec744482dbe5c660897d19ca6577ff1",
+    "1fb3c388d7ddcc8231494cbba57acb5bb1f83f36f9f3dc8167903dc32a27108f",
+    "05bb78bcb514aa12d6d85b96017affa0cfaa4120b721b8ddc25c3ff17b9094d3",
+    "2a9641a1109a260934545b5bb5d2474106c0114d3f892914cb748be63b91eb05",
+    "9a3f636e25a8d24de5de341465c53fac6249b9372f529913cca51f73f5b01339",
+    "3da94843beeb68e11b69e5bf29073d575e09dd01227e246ff0a0f618ade12c9f",
+    "7815c42fb451f0141df2be319c4cc8e2e01854439d4d0594f2d777f87bca3634",
+    "239c455080f53aea18cd18aa0b7b2c1cd0f5c82b1752f52fa713047991135d0f",
+    "0861b9b2ccbbed28e47a5b41d193bc983cccaabda6beed7b4a88723065ffbd7f",
+    "b692d14797e5288f43df6e82f7fa9e02665adda99dcd44361f6c045ad2cc8b19",
+    "f67fe8480c43c78865b76c08c85cfb9de7e1bd72c58ba9e9025e0bf3f4efb5f3",
+    "748547fc127b9604fdbde9dcb5bcf44c4315aa32fb1d66313d5f5b35c93f5162",
+    "ad2f9c160f2ae4d46b510ed63506af07ce5f12e73122bf49f58d99f34ba1e0e7",
+    "03391ba6dd67d1da50d2e555bd6a5fe6df7dfcaa7f85f8158d2993dd3ed1bdc2",
+    "2bfabadcae51767a0155b7351d14d1c7d3a7f35ae82abdeed37bc1338a59221e",
+    "75861fcccc09a76cdc5059b190739e6a7fc80daa77ec17d8b10427b084dcca43",
+    "78f6af3ab75467bbfeb9e5f365f5c22f2d1fd0a013c64ea5e74e6c4a5e5d5e24",
+    "7c91f6349a332d7c6a54147fec4831e01e2d5d995741f7d897fc475504d92e5b",
+    "0caebea9f74951ddeba79f25041faf3047b3018c040961f7a2796ed6546190a3",
+    "e6760a117ed81ec58cb3216520ec873b69b3d727fe30fc58157c38d590bc7e93",
+    "15337b5262426bbf9017d997c17992a6cbcd2774d3bec676bffff8c5911418c4",
+    "7fa52ca50f23f3d1dc57b962554f1439caf0b2c75996ea5a8d76b9137c252e0c",
+    "19c8cff09215cdb5753d4dd49cfa3e750a4c4807d83bd1826c13dc524d073dc6",
+    "79e794b8ed9f61efd0d640c418a3b820d22400cc248db9b742687b3fd9031ede",
+    "c0c644e21358e6e830b4532df7a1e6711ebf7f90dffd5e1bac383bb5ac98d2bd",
+    "746b9373b10b96287ad2ab10b6e26360b73dfba34ea3d6052099750075f6f152",
+    "106cb928ff74160b810194e9590d20db43181d1fb91f6d5797d722eb917587d3",
+    "d960afc5257b28cef39e8a38d4729cde3c031dae509def9f406808cf695f087d",
+    "d3374582992d2dd19dea360ebe15ef8d2345efb2be9c5842dbdeb127362d6b0d",
+    "8ddb04ea0a3332b2b2f3f2dc02bfd464d564553ce2e9922bf57e2e889aeb4cf0",
+    "45021a49793056c1a81fdef6b1aaf3435b43e66fd5bbb0044c6191ffa2225244",
+    "2dab4e1887f5631b4840710f4068b952958cf3bbed510e0ad335b417bbe871cf",
+    "ff90b2b741d23c1eedceaf5c56bb76405d6c587cb6e7eb1eae44be3816c4b993",
+    "d4e1f835ec35666b1114e6d0be42d0a36c530a0e75ee876505ec01c8e96c2887",
+    "6337ce2e83831a0c8c137e73218e907d38c1f3b6f1d0b0a2a5b7de2a72d50489",
+    "728791820539653afa595b776a2828f569d8f376772fe44af22e2b5e6ebe768e"
+  ]
+}

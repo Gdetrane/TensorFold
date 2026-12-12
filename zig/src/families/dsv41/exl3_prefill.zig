@@ -12,6 +12,12 @@ const weights = @import("weights.zig");
 
 pub const DType = exl3_linear.DType;
 
+/// Preserve every 64/128-row tile and keep both halves on the same
+/// >=256-row GEMM specialization. The final partial tile belongs to B.
+pub fn splitRows(n: usize) ?usize {
+    return if (n >= 1024) std.mem.alignBackward(usize, n / 2, 128) else null;
+}
+
 const fused_widths = [_]u32{ 6, 8, 10, 12, 16 };
 const FusedFuncs = [fused_widths.len]cuda.Function;
 const Tile = enum {

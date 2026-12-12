@@ -1,0 +1,63 @@
+{
+  "composition_id": "gb10_spill_crc_join",
+  "composition_digest": "cb31bea176fc4fb7ef4f77671f6608e4751aefcde6dcea065c00320284efcab6",
+  "statement_lock_digest": "f369f95057a85bbe2fccb4d4265eb62caf67a434b76ad1b751600aff526927f3",
+  "source_digest": "3f46839139acb7073311ab10e211f7f712c07c7c7b55f80682d68efc65166958",
+  "theorems": [
+    "Wireproof.gb10_spill_crc_join.alias_checks",
+    "Wireproof.gb10_spill_crc_join.byte_linearity",
+    "Wireproof.gb10_spill_crc_join.five_percent",
+    "Wireproof.gb10_spill_crc_join.iterated_linearity",
+    "Wireproof.gb10_spill_crc_join.path_dominance",
+    "Wireproof.gb10_spill_crc_join.rank_switch",
+    "Wireproof.gb10_spill_crc_join.scan_balance",
+    "Wireproof.gb10_spill_crc_join.slice_eight",
+    "Wireproof.gb10_spill_crc_join.snapshot_only"
+  ],
+  "lean_version": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)",
+  "verifier": "subprocess:lean",
+  "passed": true,
+  "diagnostics": [],
+  "axioms": {
+    "Wireproof.gb10_spill_crc_join.alias_checks": [],
+    "Wireproof.gb10_spill_crc_join.byte_linearity": [
+      "propext",
+      "Quot.sound"
+    ],
+    "Wireproof.gb10_spill_crc_join.five_percent": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "Wireproof.gb10_spill_crc_join.iterated_linearity": [
+      "propext",
+      "Quot.sound"
+    ],
+    "Wireproof.gb10_spill_crc_join.path_dominance": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "Wireproof.gb10_spill_crc_join.rank_switch": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "Wireproof.gb10_spill_crc_join.scan_balance": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "Wireproof.gb10_spill_crc_join.slice_eight": [
+      "propext",
+      "Quot.sound"
+    ],
+    "Wireproof.gb10_spill_crc_join.snapshot_only": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ]
+  },
+  "elapsed_ms": 512,
+  "verified_at_utc": "2026-12-12T23:10:20Z"
+}

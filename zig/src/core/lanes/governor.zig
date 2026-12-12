@@ -1,7 +1,7 @@
 //! Thinking policies over generated token positions. No prompt, RNG, clock or batch state.
 const std = @import("std");
 
-pub const Fire = enum { none, budget, stall };
+pub const Fire = enum { none, budget, stall, hesitation };
 
 pub const Reserve = struct {
     min_tokens: u32 = 512,
@@ -69,4 +69,57 @@ pub const Stall = struct {
         }
         return repeats * 100 >= count * cfg.thresh_pct;
     }
+};
+
+/// Count cue endings in the trailing window after a warmup. Tokenize these
+/// once per server. Bare words also cover punctuation and line-boundary
+/// variants with a separate preceding token (for example, "\n\nWait,").
+pub const Hesitation = struct {
+    min_think: u32 = 6144,
+    window: u16 = 8192,
+    count: u8 = 33,
+    cues: []const []const u32 = &.{},
+
+    pub const max_count = 128;
+    pub const phrases = [_][]const u8{
+        "Wait",         " Wait",         "wait",         " wait",
+        "double check", " double check", "double-check", " double-check",
+        "let me check", " let me check", "Let me check", " Let me check",
+        "Hold on",      " Hold on",      "hold on",      " hold on",
+        "Actually",     " Actually",     "Hmm",          " Hmm",
+    };
+
+    /// No match may cross the warmup boundary. Multiple spellings ending
+    /// on the same token are one event, even with a non-injective tokenizer.
+    pub fn matches(cfg: Hesitation, head: []const u32, tail: []const u32, n: usize) bool {
+        if (n <= cfg.min_think) return false;
+        const last = at(head, tail, n - 1);
+        for (cfg.cues) |cue| {
+            if (cue.len == 0 or cue.len > n - cfg.min_think or cue[cue.len - 1] != last) continue;
+            for (cue[0 .. cue.len - 1], n - cue.len..) |id, i| {
+                if (at(head, tail, i) != id) break;
+            } else return true;
+        }
+        return false;
+    }
+
+    fn at(head: []const u32, tail: []const u32, pos: usize) u32 {
+        return if (pos < head.len) head[pos] else tail[pos - head.len];
+    }
+
+    /// One-based positions of the last COUNT hits. A preflight copies this
+    /// small ring, so even a rejected draft cannot advance the live cursor.
+    pub const Detector = struct {
+        cfg: Hesitation,
+        ends: [max_count]u32 = @splat(0),
+        next: u8 = 0,
+
+        pub fn observe(d: *Detector, head: []const u32, tail: []const u32, n: usize) bool {
+            if (!d.cfg.matches(head, tail, n)) return false;
+            d.ends[d.next] = @intCast(n);
+            d.next = if (d.next + 1 == d.cfg.count) 0 else d.next + 1;
+            const oldest = d.ends[d.next];
+            return oldest != 0 and n - oldest < d.cfg.window;
+        }
+    };
 };

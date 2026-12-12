@@ -45,6 +45,7 @@ pub const Metrics = struct {
     governor_enabled: bool = false,
     think_budget_guard_fires: u64 = 0,
     stall_excision_fires: u64 = 0,
+    hesitation_excision_fires: u64 = 0,
     latency: Histogram = .{},
     ttft: Histogram = .{},
     decode: Histogram = .{},
@@ -71,6 +72,7 @@ pub const Metrics = struct {
             .none => {},
             .budget => m.think_budget_guard_fires += 1,
             .stall => m.stall_excision_fires += 1,
+            .hesitation => m.hesitation_excision_fires += 1,
         }
         m.latency.observe(latency);
         if (ttft) |t| m.ttft.observe(t);
@@ -145,6 +147,7 @@ pub const Metrics = struct {
         if (snap.governor_enabled) {
             try gauge(w, "think_budget_guard_fires", "counter", "Replies forced out of thinking at the automatic answer reserve.", snap.think_budget_guard_fires);
             try gauge(w, "stall_excision_fires", "counter", "Replies forced out of thinking after four-gram novelty collapsed.", snap.stall_excision_fires);
+            try gauge(w, "hesitation_excision_fires", "counter", "Replies forced out of thinking after repeated hesitation cues.", snap.hesitation_excision_fires);
         }
         const live = streams[0..@min(status.streams, streams.len)];
         try family(w, "kv_cache_usage_ratio", "gauge", "Tokens in a stream cache divided by that stream's context window.");

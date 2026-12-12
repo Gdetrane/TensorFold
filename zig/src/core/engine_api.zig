@@ -92,6 +92,7 @@ pub const Request = struct {
     /// Automatic inclusive deadline. Explicit thinking budgets keep their original close sequence.
     budget_guard: bool = false,
     stall: ?governor.Stall = null,
+    hesitation: ?governor.Hesitation = null,
     think_close: []const u32 = &.{},
     think_end: ?u32 = null,
     /// The offered tools as JSON text, for drafters that propose a call's structure; empty: no tools.

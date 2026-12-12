@@ -130,11 +130,13 @@ const GovernorEnv = struct {
     }
 
     fn number(e: *GovernorEnv, key: []const u8, default: u32, min: u32, max: u32) !u32 {
-        const raw = env(e.map, key) orelse return default;
         e.key = key;
-        if (raw.len == 0) return error.ExpectedDecimalInteger;
-        for (raw) |digit| if (!std.ascii.isDigit(digit)) return error.ExpectedDecimalInteger;
-        const value = try std.fmt.parseInt(u32, raw, 10);
+        var value = default;
+        if (env(e.map, key)) |raw| {
+            if (raw.len == 0) return error.ExpectedDecimalInteger;
+            for (raw) |digit| if (!std.ascii.isDigit(digit)) return error.ExpectedDecimalInteger;
+            value = try std.fmt.parseInt(u32, raw, 10);
+        }
         if (value < min or value > max) return error.OutOfRange;
         return value;
     }
@@ -389,6 +391,16 @@ test "thinking governor parses strict opt-in controls at startup" {
     const cfg = try e.parse();
     try std.testing.expectEqual(1750, cfg.reserve.?.deadline(2001).?);
     try std.testing.expectEqualDeep(api.governor.Stall{ .min_think_tokens = 300, .window = 128, .thresh_pct = 83 }, cfg.stall.?);
+}
+
+test "hesitation count default must fit the configured window" {
+    var map: std.process.Environ.Map = .init(std.testing.allocator);
+    defer map.deinit();
+    var e = GovernorEnv{ .map = &map };
+    try map.put("TF_DS_STALL_HESITATION", "1");
+    try map.put("TF_DS_STALL_HESITATION_WINDOW", "16");
+    try std.testing.expectError(error.OutOfRange, e.parse());
+    try std.testing.expectEqualStrings("TF_DS_STALL_HESITATION_COUNT", e.key);
 }
 
 test "hesitation settings are independent, bounded, and ignored while disabled" {

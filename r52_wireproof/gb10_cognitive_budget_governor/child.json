@@ -1,0 +1,400 @@
+{
+  "id": "gb10_cognitive_budget_governor",
+  "name": "Answer reserve and selective thinking termination",
+  "nodes": [
+    {
+      "instance_id": "reserve",
+      "map_id": "reserve",
+      "label": "Reserve after the single closing token"
+    },
+    {
+      "instance_id": "policy",
+      "map_id": "policy",
+      "label": "First intervention before a natural close"
+    },
+    {
+      "instance_id": "impact",
+      "map_id": "impact",
+      "label": "Intervention on a population stratum"
+    }
+  ],
+  "maps": {
+    "reserve": {
+      "id": "reserve",
+      "version": "1.0.0",
+      "name": "Reserve after the single closing token",
+      "inputs": [
+        {
+          "name": "b",
+          "symbol": "b",
+          "dimension": {},
+          "domain": {
+            "kind": "positive"
+          },
+          "unit_label": "1",
+          "description": "Total output tokens"
+        },
+        {
+          "name": "m",
+          "symbol": "m",
+          "dimension": {},
+          "domain": {
+            "kind": "positive"
+          },
+          "unit_label": "1",
+          "description": "Minimum answer tokens"
+        },
+        {
+          "name": "alpha",
+          "symbol": "alpha",
+          "dimension": {},
+          "domain": {
+            "kind": "interval",
+            "value": {
+              "min": 0.0,
+              "max": 1.0,
+              "min_inclusive": true,
+              "max_inclusive": true
+            }
+          },
+          "unit_label": "1",
+          "description": "Reserved fraction"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "room",
+          "symbol": "room",
+          "dimension": {},
+          "domain": {
+            "kind": "positive"
+          },
+          "unit_label": "1",
+          "description": "Reserved answer tokens"
+        },
+        {
+          "name": "cut",
+          "symbol": "cut",
+          "dimension": {},
+          "domain": {
+            "kind": "real"
+          },
+          "unit_label": "1",
+          "description": "Last thinking position, including the end marker"
+        }
+      ],
+      "assumptions": [],
+      "equation": "room = max m (Rat.ceil (alpha * b) : Rat); cut = b - max m (Rat.ceil (alpha * b) : Rat)",
+      "lean_expr": "room := max m (Rat.ceil (alpha * b) : Rat); cut := b - max m (Rat.ceil (alpha * b) : Rat)",
+      "provenance": {
+        "document": "Track B",
+        "locator": "Reserve after the single closing token"
+      },
+      "domain_tag": "token_budget"
+    },
+    "policy": {
+      "id": "policy",
+      "version": "1.0.0",
+      "name": "First intervention before a natural close",
+      "inputs": [
+        {
+          "name": "cut",
+          "symbol": "cut",
+          "dimension": {},
+          "domain": {
+            "kind": "real"
+          },
+          "unit_label": "1",
+          "description": "Inclusive close deadline"
+        },
+        {
+          "name": "t",
+          "symbol": "t",
+          "dimension": {},
+          "domain": {
+            "kind": "positive"
+          },
+          "unit_label": "1",
+          "description": "Natural close or censored sentinel above the cap"
+        },
+        {
+          "name": "h",
+          "symbol": "h",
+          "dimension": {},
+          "domain": {
+            "kind": "interval",
+            "value": {
+              "min": 0.0,
+              "max": 1.0,
+              "min_inclusive": true,
+              "max_inclusive": true
+            }
+          },
+          "unit_label": "1",
+          "description": "Peak eligible pre-close hazard, zero without a window"
+        },
+        {
+          "name": "c",
+          "symbol": "c",
+          "dimension": {},
+          "domain": {
+            "kind": "interval",
+            "value": {
+              "min": 0.0,
+              "max": 1.0,
+              "min_inclusive": true,
+              "max_inclusive": true
+            }
+          },
+          "unit_label": "1",
+          "description": "Hazard threshold"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "fire",
+          "symbol": "fire",
+          "dimension": {},
+          "domain": {
+            "kind": "interval",
+            "value": {
+              "min": 0.0,
+              "max": 1.0,
+              "min_inclusive": true,
+              "max_inclusive": true
+            }
+          },
+          "unit_label": "1",
+          "description": "Indicator for forced termination"
+        }
+      ],
+      "assumptions": [],
+      "equation": "fire = if h < c then (if t ≤ cut then 0 else 1) else 1",
+      "lean_expr": "if h < c then (if t ≤ cut then 0 else 1) else 1",
+      "provenance": {
+        "document": "Track B",
+        "locator": "First intervention before a natural close"
+      },
+      "domain_tag": "prefix_selection"
+    },
+    "impact": {
+      "id": "impact",
+      "version": "1.0.0",
+      "name": "Intervention on a population stratum",
+      "inputs": [
+        {
+          "name": "f",
+          "symbol": "f",
+          "dimension": {},
+          "domain": {
+            "kind": "interval",
+            "value": {
+              "min": 0.0,
+              "max": 1.0,
+              "min_inclusive": true,
+              "max_inclusive": true
+            }
+          },
+          "unit_label": "1",
+          "description": "Selection indicator"
+        },
+        {
+          "name": "p",
+          "symbol": "p",
+          "dimension": {},
+          "domain": {
+            "kind": "interval",
+            "value": {
+              "min": 0.0,
+              "max": 1.0,
+              "min_inclusive": true,
+              "max_inclusive": true
+            }
+          },
+          "unit_label": "1",
+          "description": "Population mass"
+        },
+        {
+          "name": "n",
+          "symbol": "n",
+          "dimension": {},
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "1",
+          "description": "Tokens changed if selected"
+        },
+        {
+          "name": "gain",
+          "symbol": "gain",
+          "dimension": {},
+          "domain": {
+            "kind": "real"
+          },
+          "unit_label": "1",
+          "description": "Conditional change in success probability"
+        },
+        {
+          "name": "saved",
+          "symbol": "saved",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "real"
+          },
+          "unit_label": "s",
+          "description": "Avoided duration less forced close, answer time and overhead"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "changed",
+          "symbol": "changed",
+          "dimension": {},
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "1",
+          "description": "Altered tokens"
+        },
+        {
+          "name": "accuracy",
+          "symbol": "accuracy",
+          "dimension": {},
+          "domain": {
+            "kind": "real"
+          },
+          "unit_label": "1",
+          "description": "Change in expected success"
+        },
+        {
+          "name": "latency",
+          "symbol": "latency",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "real"
+          },
+          "unit_label": "s",
+          "description": "Change in mean duration"
+        }
+      ],
+      "assumptions": [],
+      "equation": "changed = f * n; accuracy = f * (p * gain); latency = -(f * (p * saved))",
+      "lean_expr": "changed := f * n; accuracy := f * (p * gain); latency := -(f * (p * saved))",
+      "provenance": {
+        "document": "Track B",
+        "locator": "Intervention on a population stratum"
+      },
+      "domain_tag": "conditional_expectation"
+    }
+  },
+  "wires": [
+    {
+      "from_node": "reserve",
+      "from_port": "cut",
+      "to_node": "policy",
+      "to_port": "cut"
+    },
+    {
+      "from_node": "policy",
+      "from_port": "fire",
+      "to_node": "impact",
+      "to_port": "f"
+    }
+  ],
+  "boundary_inputs": [
+    {
+      "node": "reserve",
+      "port": "b"
+    },
+    {
+      "node": "reserve",
+      "port": "m"
+    },
+    {
+      "node": "reserve",
+      "port": "alpha"
+    },
+    {
+      "node": "policy",
+      "port": "t"
+    },
+    {
+      "node": "policy",
+      "port": "h"
+    },
+    {
+      "node": "policy",
+      "port": "c"
+    },
+    {
+      "node": "impact",
+      "port": "p"
+    },
+    {
+      "node": "impact",
+      "port": "n"
+    },
+    {
+      "node": "impact",
+      "port": "gain"
+    },
+    {
+      "node": "impact",
+      "port": "saved"
+    }
+  ],
+  "boundary_outputs": [
+    {
+      "node": "reserve",
+      "port": "room"
+    },
+    {
+      "node": "reserve",
+      "port": "cut"
+    },
+    {
+      "node": "policy",
+      "port": "fire"
+    },
+    {
+      "node": "impact",
+      "port": "changed"
+    },
+    {
+      "node": "impact",
+      "port": "accuracy"
+    },
+    {
+      "node": "impact",
+      "port": "latency"
+    }
+  ],
+  "claims": [
+    {
+      "id": "answer_room",
+      "name": "Reserve feasibility and exact headroom",
+      "statement_lean": "∀ (b bmin m a t h c : Rat), 0 < m → m < bmin → bmin ≤ b → 0 ≤ a → a * b + 1 ≤ b →\nlet r := reserve.room b m a\nlet k := reserve.cut b m a\nk < t → policy.fire k t h c = 1 ∧ 0 < k ∧ 0 < r ∧ m ≤ r ∧ a * b ≤ r ∧ b - k = r",
+      "description": "Require a feasible minimum and at least one token outside the requested fractional reserve. The deadline includes the closing token.",
+      "required_assumptions": []
+    },
+    {
+      "id": "passivity",
+      "name": "Zero collateral through the deadline",
+      "statement_lean": "∀ (b m a t h c p n g s : Rat), t ≤ reserve.cut b m a → h < c →\nlet f := policy.fire (reserve.cut b m a) t h c\nf = 0 ∧ impact.changed f p n g s = 0",
+      "description": "Natural closing position includes the end marker. Hazard is over eligible prefixes strictly before natural closure.",
+      "required_assumptions": []
+    },
+    {
+      "id": "selective_dominance",
+      "name": "Strict accuracy and latency improvement under separation",
+      "statement_lean": "∀ (k t u h j c p rescue loss avoided cost extra : Rat), t ≤ k → h < c → c ≤ j →\n0 < p → p ≤ 1 → 0 < rescue → rescue ≤ 1 → 0 ≤ cost → cost < avoided →\nlet good := policy.fire k t h c\nlet bad := policy.fire k u j c\n0 < impact.accuracy bad p 0 rescue (avoided - cost) + impact.accuracy good (1 - p) 0 (-loss) (-extra) ∧\nimpact.latency bad p 0 rescue (avoided - cost) + impact.latency good (1 - p) 0 (-loss) (-extra) < 0",
+      "description": "Positive stall mass, positive rescue probability and a cheaper replacement including overhead are necessary modeling assumptions. Productive paths close in time.",
+      "required_assumptions": []
+    }
+  ],
+  "parent_ids": []
+}

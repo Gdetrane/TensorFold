@@ -2061,6 +2061,23 @@ pub const Lanes = struct {
         }
     }
 
+    const AdaptiveChoice = struct {
+        arm: tree_spec.Arm,
+        measure: bool,
+        single_step: bool,
+    };
+
+    fn adaptiveChoice(self: *const Lanes, n: usize, requests: []const be.DraftRequest) ?AdaptiveChoice {
+        if (n == 0 or n > self.policies.len or n > requests.len) return null;
+        const decode = requests[0].rows != null;
+        const measure = decode and n == self.streams.count() and n == requests.len;
+        const bucket = &self.policies[n - 1];
+        const arm = if (measure) bucket.choose() else bucket.activeArm();
+        // Engine.started publishes the requested depth directly. Only
+        // askDrafts calls suffixFn to publish a shorter linear chain.
+        return .{ .arm = arm, .measure = measure, .single_step = decode and arm == .linear };
+    }
+
     /// One drafter pass for every stream asked: its pending token at its new length, `depth` drafts held.
     fn draftFn(ptr: *anyopaque, requests: []const be.DraftRequest) anyerror!void {
         const self = of(ptr);
@@ -2121,13 +2138,10 @@ pub const Lanes = struct {
         }
         const eligible = tree_spec.eligible(m.tree_config, self.streams.count(), n, false, all_sampled) and
             self.capture == null and (m.tree_config.?.mvt_delta == 0 or steps <= tree_spec.max_depth);
-        // Prompt opening does not call the held-count hook. Only adapt a
-        // complete decode cohort and keep the original pass at boundaries.
-        const adapt = eligible and m.tree_config.?.adaptive and n == self.streams.count() and n == requests.len and requests[0].rows != null;
-        const arm: tree_spec.Arm = if (adapt) self.policies[n - 1].choose() else if (eligible) .pooled else .linear;
+        const choice = if (eligible and m.tree_config.?.adaptive) self.adaptiveChoice(n, requests) else null;
+        const arm: tree_spec.Arm = if (choice) |c| c.arm else if (eligible) .pooled else .linear;
         const tree_pass = arm != .linear;
-        const linear_one = adapt and arm == .linear;
-        if (linear_one) {
+        if (choice != null and choice.?.single_step) {
             steps = 1;
             @memset(depths[0..n], 1);
         }
@@ -2177,7 +2191,7 @@ pub const Lanes = struct {
             try m.pass(tokens[0..n], q0[0..n], slots[0..n], steps);
             if (self.capture) |c| try c.stage(m, self.step - 1, slots[0..n], q0[0..n], tokens[0..n]);
         }
-        if (adapt) {
+        if (choice != null and choice.?.measure) {
             var t: Trial = .{ .arm = arm, .n = n, .pass_ns = m.now() - t0 };
             for (0..n) |i| {
                 t.slots[i] = @intCast(slots[i]);
@@ -2198,7 +2212,7 @@ pub const Lanes = struct {
             }
             l.nheld = k;
             l.tree_ready = tree_pass;
-            l.adaptive_arm = if (adapt) arm else null;
+            l.adaptive_arm = if (choice) |c| c.arm else null;
         }
     }
 
@@ -5016,4 +5030,48 @@ test "adaptive linear fallback publishes just one held draft and discards unmatc
     win.start -= 1;
     window.tokens = &.{5};
     try std.testing.expect(!trial.matches(&.{window}, &.{win}, false));
+}
+
+test "adaptive boundaries use the calibrated draft count bucket without probing" {
+    const a = std.testing.allocator;
+    var m: Model = undefined;
+    var ln: Lanes = .{ .gpa = a, .m = &m, .peer = null };
+    defer ln.deinit();
+    var streams: [2]lanes.Stream = undefined;
+    var reqs: [2]be.DraftRequest = undefined;
+    for (&streams, &reqs, 0..) |*s, *r, i| {
+        r.* = .{ .stream = s, .follow = &.{1}, .rows = &.{0}, .start = 1, .position = 3, .depth = 4 };
+        try ln.streams.put(a, s, .{ .slot = i, .base = 128 * i, .end = 128 * (i + 1) });
+    }
+    try std.testing.expect(ln.adaptiveChoice(0, &.{}) == null);
+    try std.testing.expect(ln.adaptiveChoice(ln.policies.len + 1, &reqs) == null);
+    try std.testing.expectEqual(tree_spec.Arm.pooled, ln.adaptiveChoice(1, reqs[0..1]).?.arm);
+    const probe = ln.adaptiveChoice(2, &reqs).?;
+    try std.testing.expect(probe.measure and probe.arm == .linear and probe.single_step);
+
+    for ([_]tree_spec.Arm{ .linear, .uniform, .pooled }) |winner| {
+        const bucket = &ln.policies[0];
+        bucket.* = .{};
+        for (0..27) |_| {
+            const arm = bucket.choose();
+            bucket.observe(arm, if (arm == winner) 2 else 1, 1000);
+        }
+        const partial = ln.adaptiveChoice(1, reqs[0..1]).?;
+        try std.testing.expectEqual(winner, partial.arm);
+        try std.testing.expect(!partial.measure and partial.single_step == (winner == .linear));
+        reqs[1].depth = 0;
+        try std.testing.expectEqualDeep(partial, ln.adaptiveChoice(1, &reqs).?);
+        reqs[1].depth = 4;
+        // Isolate the prompt boundary with no other streams active.
+        try std.testing.expect(ln.streams.remove(&streams[1]));
+        reqs[0].rows = null;
+        const opening = ln.adaptiveChoice(1, reqs[0..1]).?;
+        try std.testing.expectEqual(winner, opening.arm);
+        try std.testing.expect(!opening.measure and !opening.single_step);
+        reqs[0].rows = &.{0};
+        const full = ln.adaptiveChoice(1, reqs[0..1]).?;
+        try std.testing.expect(full.measure and full.arm == winner);
+        try std.testing.expectEqual(@as(usize, 24), bucket.rounds);
+        try ln.streams.put(a, &streams[1], .{ .slot = 1, .base = 128, .end = 256 });
+    }
 }

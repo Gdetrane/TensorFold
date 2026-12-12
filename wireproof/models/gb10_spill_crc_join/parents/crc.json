@@ -1,0 +1,129 @@
+{
+  "id": "crc_model",
+  "name": "IEEE CRC work per dependency path",
+  "nodes": [
+    {
+      "instance_id": "crc",
+      "map_id": "crc",
+      "label": "IEEE CRC work per dependency path"
+    }
+  ],
+  "maps": {
+    "crc": {
+      "id": "crc",
+      "version": "1.0.0",
+      "name": "IEEE CRC work per dependency path",
+      "domain_tag": "linear_codes",
+      "inputs": [
+        {
+          "name": "blockWords",
+          "symbol": "blockWords",
+          "dimension": {},
+          "unit_label": "1",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Eight-byte units of unique block payload on path"
+        },
+        {
+          "name": "snapWords",
+          "symbol": "snapWords",
+          "dimension": {},
+          "unit_label": "1",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Eight-byte units of single-section snapshot on path"
+        },
+        {
+          "name": "slow",
+          "symbol": "slow",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Scalar cost per eight bytes"
+        },
+        {
+          "name": "fast",
+          "symbol": "fast",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Slicing cost per eight bytes"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "serial",
+          "symbol": "serial",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Baseline path checksum service"
+        },
+        {
+          "name": "sliced",
+          "symbol": "sliced",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "One-pass path checksum service"
+        }
+      ],
+      "assumptions": [],
+      "lean_expr": "serial := (blockWords + 2 * snapWords) * slow; sliced := (blockWords + snapWords) * fast",
+      "equation": "serial = (blockWords + 2 * snapWords) * slow; sliced = (blockWords + snapWords) * fast",
+      "provenance": {
+        "document": "README.md",
+        "locator": "IEEE CRC work per dependency path"
+      }
+    }
+  },
+  "wires": [],
+  "boundary_inputs": [
+    {
+      "node": "crc",
+      "port": "blockWords"
+    },
+    {
+      "node": "crc",
+      "port": "snapWords"
+    },
+    {
+      "node": "crc",
+      "port": "slow"
+    },
+    {
+      "node": "crc",
+      "port": "fast"
+    }
+  ],
+  "boundary_outputs": [
+    {
+      "node": "crc",
+      "port": "serial"
+    },
+    {
+      "node": "crc",
+      "port": "sliced"
+    }
+  ],
+  "claims": [],
+  "parent_ids": []
+}

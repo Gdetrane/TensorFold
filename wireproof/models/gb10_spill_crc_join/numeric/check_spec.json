@@ -1,0 +1,20 @@
+{
+  "id": "spill_crc_join",
+  "composition_digest": "cb31bea176fc4fb7ef4f77671f6608e4751aefcde6dcea065c00320284efcab6",
+  "command": ["uv", "run", "--offline", "--no-project", "--no-cache", "python", "-ISB", "check.py"],
+  "stage_files": ["check.py", "fixture.json"],
+  "timeout_secs": 30,
+  "expectations": [
+    {"metric": "crc_cases", "min_bound": 3081, "max_bound": 3081},
+    {"metric": "crc_errors", "min_bound": 0, "max_bound": 0},
+    {"metric": "old_bytes", "min_bound": 24789712896, "max_bound": 24789712896},
+    {"metric": "new_bytes", "min_bound": 23024959488, "max_bound": 23024959488},
+    {"metric": "peak_snapshot_only_ppm", "min_bound": 21405, "max_bound": 21405},
+    {"metric": "min_proxy_crc_ppm", "min_bound": 100000, "max_bound": 1000000},
+    {"metric": "paths", "min_bound": 5184, "max_bound": 5184},
+    {"metric": "path_errors", "min_bound": 0, "max_bound": 0},
+    {"metric": "gate_passes", "min_bound": 4016, "max_bound": 4016},
+    {"metric": "rank_swaps", "min_bound": 270, "max_bound": 270},
+    {"metric": "boundary_ties", "min_bound": 12, "max_bound": 12}
+  ]
+}

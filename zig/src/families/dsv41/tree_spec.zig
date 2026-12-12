@@ -51,6 +51,20 @@ pub const Config = struct {
     mvt_delta: u10 = 0,
     adaptive: bool = false,
     prices: ?Prices = null,
+    keyed: bool = false,
+
+    pub fn withKeyed(c: Config, flag: ?[]const u8) !Config {
+        const mode = flag orelse return c;
+        if (std.mem.eql(u8, mode, "0")) return c;
+        // The fitted survival model and the captured ABI cover fixed MS1/2
+        // pooled trees, with the original r53 policy for every ineligible pass.
+        if (!std.mem.eql(u8, mode, "1") or !c.temp_only or c.max_streams > 2 or
+            c.prices != null or c.adaptive or c.mvt_delta != 313 or
+            c.tau != 0.15 or c.max_draft != 8 or c.max_branch != 3) return error.BadTreeConfig;
+        var cfg = c;
+        cfg.keyed = true;
+        return cfg;
+    }
 
     pub fn withDepth(c: Config, flag: ?[]const u8, costs: [4]?[]const u8) !Config {
         const mode = flag orelse return c;
@@ -134,13 +148,13 @@ pub const Config = struct {
     /// The low two bits of startup word 9 belong to loop replay, including its error sentinel.
     /// Keep the full fp32 threshold, so adjacent representable settings disagree.
     /// Bits 48..51 encode `max_streams - 1` (0 when default `1`, preserving v2 word 9 verbatim).
-    /// Bit 7 selects depth pricing. The two prices are compared separately at startup.
+    /// Bit 7 selects depth pricing. Bit 12 selects keyed frames (max_draft fits in bits 8..11).
     /// Bits 52..61 carry the MVT cost in 10 us units (zero selects v3).
     /// `temp_only` is a rank-0 request-routing policy (rank 1 follows wire frames) and does not alter word 9.
     pub fn agreement(setting: anyerror!?Config) u64 {
         const c = (setting catch return @as(u64, 1) << 63) orelse return 0;
         return @as(u64, @intFromBool(c.prices != null)) << 7 | @as(u64, @intFromBool(c.adaptive)) << 3 | @as(u64, c.mvt_delta) << 52 | @as(u64, c.max_streams - 1) << 48 | @as(u64, @as(u32, @bitCast(c.tau))) << 16 |
-            @as(u64, c.max_draft) << 8 | @as(u64, c.max_branch) << 4 | 4;
+            @as(u64, @intFromBool(c.keyed)) << 12 | @as(u64, c.max_draft) << 8 | @as(u64, c.max_branch) << 4 | 4;
     }
 
     pub fn check(local: u64, remote: u64) !void {
@@ -148,6 +162,28 @@ pub const Config = struct {
         if (local >> 2 != remote >> 2) return error.TreeConfigMismatch;
     }
 };
+
+test "keyed frontier requires the calibrated pooled policy and both TP ranks" {
+    const c: Config = .{ .temp_only = true, .max_streams = 2, .mvt_delta = 313 };
+    try std.testing.expectEqual(c, try c.withKeyed(null));
+    try std.testing.expectEqual(c, try c.withKeyed("0"));
+    const k = try c.withKeyed("1");
+    try std.testing.expectEqual(@as(u64, 1 << 12), Config.agreement(k) ^ Config.agreement(c));
+    try std.testing.expectError(error.TreeConfigMismatch, Config.check(Config.agreement(c), Config.agreement(k)));
+    try std.testing.expectError(error.BadTreeConfig, c.withKeyed("true"));
+    for (0..6) |i| {
+        var bad = c;
+        switch (i) {
+            0 => bad.temp_only = false,
+            1 => bad.max_streams = 3,
+            2 => bad.mvt_delta = 0,
+            3 => bad.adaptive = true,
+            4 => bad.prices = .{},
+            else => bad.tau = 0.2,
+        }
+        try std.testing.expectError(error.BadTreeConfig, bad.withKeyed("1"));
+    }
+}
 
 pub fn eligible(config: ?Config, active_streams: usize, draft_streams: usize, linear_suffix: bool, sampled: bool) bool {
     const c = config orelse return false;

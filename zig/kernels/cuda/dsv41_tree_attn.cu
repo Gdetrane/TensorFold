@@ -957,15 +957,67 @@ extern "C" __global__ void tf_tree_build_step(
     }
 }
 
+// r38 T=2 verification time in 10 us ticks. The DSpark and tree charges
+// are common to all widths. Compare every feasible prefix, including roots.
+static __device__ __constant__ int deep_ticks[16] = {
+    2900, 3327, 3756, 4241, 4365, 4692, 5140, 5589, 5775, 6148, 6535, 6522, 7040, 7170, 7541, 7808
+};
+
+__device__ __forceinline__ long long surplus(unsigned long long expected, int streams, int rows) {
+    const long long rate = streams == 1 ? 70 : 105;
+    return static_cast<long long>(expected) * 100000 - ((rate * deep_ticks[rows - 1]) << 35);
+}
+
+// Estimate the chance of *visiting* each child given the target's known
+// random key. This is a draft heuristic only. The CPU still draws the true
+// token from verified logits with its original FP64 filtering and Gumbel.
+__device__ __forceinline__ void keyed_children(PoolNode* row, const DraftRow& p, int level, float path) {
+    Key seed = draft_mix(p.seed + 0x9E3779B97F4A7C15ull);
+    seed = draft_mix(seed ^ ((p.position + level) * 0xD1B54A32D192ED03ull));
+    float tail = 1.f, total = 0.f;
+    for (int j = 0; j < 4; ++j) {
+        PoolNode node = row[j];
+        tail -= node.prob;
+        const float u = (float(draft_mix(seed ^ node.token) >> 41) + .5f) * 0x1p-23f;
+        const float g = -logf(-logf(u)) - .577f;
+        const float z = (.84f - .03f * level) * logf(node.prob) +
+            p.temperature * ((.65f - .1f * level) * g - .30f * fmaxf(0.f, g - 2.f));
+        node.prob = expf(z);
+        total += node.prob;
+        int i = j;
+        while (i && node.prob > row[i-1].prob) {
+            row[i] = row[i-1];
+            --i;
+        }
+        row[i] = node;
+    }
+    // Keep an outside option for tokens absent from the four summaries.
+    tail = fmaxf(0.f, tail);
+    // t^.75 has unbounded slope at zero. Use its chord below 2^-10 so
+    // subtracting nearly unit mass after TP2 reduction stays well conditioned.
+    float outside = tail * rsqrtf(sqrtf(fmaxf(tail, 0x1p-10f)));
+    total += outside * expf(.25f + .24f * level + .8f * (p.temperature - .7f));
+    for (int j = 0; j < 4; ++j) {
+        row[j].prob = fminf(1.f, row[j].prob / total);
+        row[j].score = path * row[j].prob;
+    }
+}
+
 // One warp pools the depth frontier. Keep at most K=16-S nodes at each depth,
 // subject to each stream's cap. A pruned node already has K higher-priority
 // competitors (or a full stream) at this depth. Its descendants cannot outrank
 // it. Defer the MVT decision until all depths are visible.
-extern "C" __global__ void tf_tree_mvt_step(
+template<bool Keyed>
+__device__ __forceinline__ void mvt_step(
     const TreeStats* ranks, MvtWork* work, long long* dr_out, TreePackedOut* outs,
     int level, int ts, int streams, int width, float tau, int cap, int branch,
     int pad_tok, int delta, int finalize) {
     int lane = threadIdx.x;
+    // Keyed passes append one DraftRow per stream. The confidence kernel
+    // reuses these bytes only after the last Markov step. Zero disables the
+    // whole batch without adding a graph key at a depth transition.
+    const auto* params = reinterpret_cast<const DraftRow*>(dr_out + streams * ts);
+    const bool keyed = Keyed && params[0].temperature > 0;
     int s = lane < width ? work->owner[lane] : -1;
     int parent = s >= 0 && level < work->depth_limit[s] ? work->parent[lane] : -2;
     float path = parent >= 0 ? work->pool[parent].score : 1.0f;
@@ -980,7 +1032,7 @@ extern "C" __global__ void tf_tree_mvt_step(
         float mass = a.mass * expf(a.maximum - m) + b.mass * expf(b.maximum - m);
         float inv = mass > 0 ? 1.0f / mass : 0.0f;
         int ia = 0, ib = 0;
-        for (int j = 0; j < children; ++j) {
+        for (int j = 0; j < (keyed ? 4 : children); ++j) {
             bool second = b.val[ib] > a.val[ia] || (a.val[ia] == b.val[ib] && b.id[ib] < a.id[ia]);
             unsigned token = second ? b.id[ib] : a.id[ia];
             float logit = second ? b.val[ib++] : a.val[ia++];
@@ -988,6 +1040,7 @@ extern "C" __global__ void tf_tree_mvt_step(
             candidates[lane][j] = {path * prob, prob, token, pack_meta(parent, level + 1, j) | (s << 24)};
             if (!j) primary = token;
         }
+        if (keyed) keyed_children(candidates[lane], params[s], level, path);
     }
     __syncwarp();
     if (lane < 16) {
@@ -1008,7 +1061,10 @@ extern "C" __global__ void tf_tree_mvt_step(
         if (!best) break;
         unsigned tie = ~static_cast<unsigned>(best);
         int winner = tie & 31, owner = tie >> 16;
-        bool is_primary = winner < streams && ((tie >> 5) & 3) == 0;
+        // The linear fallback and confidence head must still follow the
+        // unperturbed argmax, even when it loses the keyed sibling race.
+        int index = (tie >> 5) & 3;
+        bool is_primary = winner < streams && (keyed ? meta_rank(candidates[winner][index].meta) == 0 : index == 0);
         int dst = is_primary ? winner : next++;
         __syncwarp();
         if (lane == winner) {
@@ -1047,6 +1103,8 @@ extern "C" __global__ void tf_tree_mvt_step(
     // the cheapest allowed row, E*dC/C >= 1/(4080+15) > 2^-12. Integer
     // cross-products preserve strict equality without FP64 or division.
     unsigned long long expected = static_cast<unsigned long long>(streams) << 35;
+    long long best_surplus = keyed ? surplus(expected, streams, streams) : 0;
+    int keep[2] = {1, 1};
     for (int rows = streams; rows < 16; ++rows) {
         __syncwarp();
         unsigned long long key = 0;
@@ -1062,7 +1120,7 @@ extern "C" __global__ void tf_tree_mvt_step(
         float p = rank_value(best);
         if (p < 0x1p-12f) break;
         auto gain = __float2ull_rn(p * 0x1p35f);
-        if (gain * (base + (rows - 1) * delta) <= expected * delta) break;
+        if (!keyed && gain * (base + (rows - 1) * delta) <= expected * delta) break;
         expected += gain;
         if (!lane) {
             int idx = ~static_cast<unsigned>(best);
@@ -1077,8 +1135,35 @@ extern "C" __global__ void tf_tree_mvt_step(
             out.depths[r] = meta_depth(node.meta);
             out.ranks[r] = meta_rank(node.meta);
             out.p_draft[r] = node.prob;
+            if (keyed) {
+                long long value = surplus(expected, streams, rows + 1);
+                if (value > best_surplus) {
+                    best_surplus = value;
+                    keep[0] = outs[0].len;
+                    if (streams == 2) keep[1] = outs[1].len;
+                }
+            }
         }
     }
+    // Each global prefix is a prefix in each stream's packed output.
+    if (keyed && !lane) {
+        outs[0].len = keep[0];
+        if (streams == 2) outs[1].len = keep[1];
+    }
+}
+
+extern "C" __global__ void tf_tree_mvt_step(
+    const TreeStats* ranks, MvtWork* work, long long* dr_out, TreePackedOut* outs,
+    int level, int ts, int streams, int width, float tau, int cap, int branch,
+    int pad_tok, int delta, int finalize) {
+    mvt_step<false>(ranks, work, dr_out, outs, level, ts, streams, width, tau, cap, branch, pad_tok, delta, finalize);
+}
+
+extern "C" __global__ void tf_tree_mvt_keyed_step(
+    const TreeStats* ranks, MvtWork* work, long long* dr_out, TreePackedOut* outs,
+    int level, int ts, int streams, int width, float tau, int cap, int branch,
+    int pad_tok, int delta, int finalize) {
+    mvt_step<true>(ranks, work, dr_out, outs, level, ts, streams, width, tau, cap, branch, pad_tok, delta, finalize);
 }
 
 // ---------------------------------------------------------------------------

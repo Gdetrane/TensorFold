@@ -579,7 +579,7 @@ const Lane = struct {
     decoding: bool = false,
     first: u64 = 0, // the prompt's draw (a handle)
     tree_ready: bool = false,
-    linear_one: bool = false,
+    adaptive_arm: ?tree_spec.Arm = null,
     held: [draft.max_block]u32 = undefined,
     confs: [draft.max_block]f32 = undefined,
     nheld: usize = 0,
@@ -1787,7 +1787,7 @@ pub const Lanes = struct {
             const l = self.streams.getPtr(window.stream) orelse return false;
             if (!l.tree_ready) return false;
             const t = self.m.proposals[w.slot] orelse return false;
-            if (window.held == 0 and (cfg.mvt_delta == 0 or t.len != 1)) return false;
+            if (window.held == 0 and (cfg.mvt_delta == 0 or l.adaptive_arm == .uniform or t.len != 1)) return false;
             const retained = self.m.retained_bases[w.slot] orelse return false;
             if (w.slot != retained.slot or w.start != retained.q0 or window.pending != retained.token) return false;
             if (self.m.request_cap -| w.start <= tree_spec.max_depth or w.end -| w.base -| w.start <= tree_spec.max_depth) return false;
@@ -2098,7 +2098,7 @@ pub const Lanes = struct {
             if (r.lanes != null or r.early) return error.TreesNotBuilt;
             const l = self.streams.getPtr(r.stream) orelse return error.UnknownStream;
             l.tree_ready = false;
-            l.linear_one = false;
+            l.adaptive_arm = null;
             l.nheld = 0;
             l.suffix_count = 0;
             if (r.depth == 0) continue;
@@ -2198,7 +2198,7 @@ pub const Lanes = struct {
             }
             l.nheld = k;
             l.tree_ready = tree_pass;
-            l.linear_one = linear_one;
+            l.adaptive_arm = if (adapt) arm else null;
         }
     }
 
@@ -2215,7 +2215,7 @@ pub const Lanes = struct {
         }
         const head = @min(out.len, l.nheld);
         if (l.tree_ready and l.suffix_count == 0 and tree_spec.eligible(self.m.tree_config, self.streams.count(), 1, false, streamSampled(s)) and self.capture == null) {
-            const reachable: usize = if (self.m.tree_config.?.mvt_delta != 0)
+            const reachable: usize = if (self.m.tree_config.?.mvt_delta != 0 and l.adaptive_arm != .uniform)
                 if (self.m.proposals[l.slot]) |*t| std.mem.max(u8, t.depths[0..t.len]) else return false
             else
                 head;
@@ -2246,7 +2246,7 @@ pub const Lanes = struct {
         const self = of(ptr);
         if (s.finished or s.force.items.len != 0 or s.pending == null) return null;
         const l = self.streams.getPtr(s) orelse return error.UnknownStream;
-        if (l.linear_one) return .{ .count = 1 };
+        if (l.adaptive_arm == .linear) return .{ .count = 1 };
         const trunk = l.held[0..l.nheld];
         const context = s.context.items;
         if (context.len == 0 or context[context.len - 1] != s.pending.?) return null;
@@ -4239,7 +4239,7 @@ test "Hybrid Spark indexed predictions preserve greedy and keyed sampled targets
 
         fn bound(ptr: *anyopaque, stream: *lanes.Stream) usize {
             const target: *lanes.fake.Fake = @ptrCast(@alignCast(ptr));
-            const fx: *@This() = @fieldParentPtr("target", target);
+            const fx: *@This() = @alignCast(@fieldParentPtr("target", target));
             return Lanes.copyRoom(&fx.backend, stream);
         }
 
@@ -4958,6 +4958,13 @@ test "TF_DS_TREE_TEMP_ONLY and multi-stream slot state gate greedy vs sampled de
         .{ .slot = 1, .start = 20, .base = 128, .end = 256, .ids = &.{88}, .absorb = true },
     };
     try std.testing.expect(ln.canVerifyTreeBatch(&windows, &wins));
+    // A uniform probe must expose exactly v3's grant probabilities even
+    // though the startup config also enables the pooled builder.
+    ln.streams.getPtr(&s_sampled2).?.adaptive_arm = .uniform;
+    try std.testing.expect(!ln.canVerifyTreeBatch(&windows, &wins));
+    try std.testing.expect(try Lanes.probabilitiesFn(&ln, &s_sampled2, &probs));
+    try std.testing.expectEqualSlices(f64, &.{ 1, 1, 1, 1 }, &probs);
+    ln.streams.getPtr(&s_sampled2).?.adaptive_arm = null;
     m.tree_config.?.mvt_delta = 0;
     try std.testing.expect(!ln.canVerifyTreeBatch(&windows, &wins));
     Lanes.releaseFn(&ln, &s_sampled2);
@@ -4992,7 +4999,7 @@ test "adaptive linear fallback publishes just one held draft and discards unmatc
     var s = try lanes.Stream.init(a, .{ .id = "linear", .prompt = &.{ 8, 1 }, .max_new = 10 });
     defer s.deinit(a);
     s.pending = 1;
-    try ln.streams.put(a, &s, .{ .slot = 3, .base = 0, .end = 128, .nheld = 1, .linear_one = true });
+    try ln.streams.put(a, &s, .{ .slot = 3, .base = 0, .end = 128, .nheld = 1, .adaptive_arm = .linear });
     const h = try ln.backend().vtable.tree.?(&ln, &s, a);
     try std.testing.expectEqual(@as(u32, 1), h.?.count);
     var trial: Trial = .{ .n = 1, .arm = .linear, .pass_ns = 10 };

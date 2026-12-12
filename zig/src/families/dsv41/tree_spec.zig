@@ -432,9 +432,10 @@ pub const Adaptive = struct {
         warm: bool = false,
         count: usize = 0,
         tokens: usize = 0,
-        ns: u64 = 0,
+        ns: u128 = 0,
+        history: [sample_count]struct { tokens: usize = 0, ns: u64 = 0 } = @splat(.{}),
 
-        fn beats(a: Rate, b: Rate) bool {
+        fn beats(a: *const Rate, b: *const Rate) bool {
             return @as(u128, a.tokens) * b.ns > @as(u128, b.tokens) * a.ns;
         }
     };
@@ -445,9 +446,9 @@ pub const Adaptive = struct {
 
     pub fn choose(b: *const Adaptive) Arm {
         var best: Arm = .linear;
-        for (arms, b.rates) |arm, r| {
+        for (arms, &b.rates) |arm, *r| {
             if (r.count < sample_count) return arm;
-            if (r.beats(b.rates[@backingInt(best)])) best = arm;
+            if (r.beats(&b.rates[@backingInt(best)])) best = arm;
         }
         return best;
     }
@@ -459,14 +460,12 @@ pub const Adaptive = struct {
             r.warm = true;
             return;
         }
-        // Discount stale evidence without extrapolating unobserved hit rates.
-        if (r.count == 2 * sample_count) {
-            r.ns /= 2;
-            r.tokens /= 2;
-            r.count /= 2;
-        }
-        r.ns +|= ns;
-        r.tokens += tokens;
+        // Evict the exact contribution. Halving an odd token total
+        // would bias ties and retain stale evidence after a regime change.
+        const prev = &r.history[r.count % sample_count];
+        r.ns = r.ns - prev.ns + ns;
+        r.tokens = r.tokens - prev.tokens + tokens;
+        prev.* = .{ .tokens = tokens, .ns = ns };
         r.count += 1;
         b.rounds += 1;
         if (b.rounds == 128) {
@@ -513,4 +512,92 @@ test "adaptive selection includes both controls, ties, stale wins and regime cha
     try std.testing.expectEqual(Arm.linear, b.choose());
     b.observe(.pooled, 16, 0);
     try std.testing.expectEqual(Arm.linear, b.choose());
+}
+
+test "adaptive prices exact rolling ties and drops stale pooled wins within eight samples" {
+    for (1..5) |n| {
+        var b: Adaptive = .{};
+        for (0..27) |_| {
+            const arm = b.choose();
+            b.observe(arm, if (arm == .pooled) 2 * n else n, 1000);
+        }
+        try std.testing.expectEqual(Arm.pooled, b.choose());
+        for (0..8) |i| {
+            const arm = b.choose();
+            try std.testing.expectEqual(Arm.pooled, arm);
+            b.observe(arm, n, 1000);
+            if (i == 7) try std.testing.expectEqual(Arm.linear, b.choose());
+        }
+        for (0..28) |i| {
+            const tokens = n + @as(usize, @intFromBool(i % 5 == 0));
+            b.observe(.linear, tokens, 1000 * tokens);
+            b.observe(.uniform, tokens, 1000 * tokens);
+            b.observe(.pooled, tokens, 1000 * tokens);
+            if (i >= 7) try std.testing.expectEqual(Arm.linear, b.choose());
+        }
+    }
+}
+
+test "keyed targets match serial x1 across x1..x4, changing prefix lengths and ring wrap" {
+    const sampling = @import("sampling.zig");
+    const Source = struct {
+        pub fn expand(_: @This(), _: u8, _: u32) !Top {
+            return .{ .ids = .{ 1, 2, 0, 3 }, .probabilities = .{ 0.50, 0.28, 0.14, 0.07 } };
+        }
+    };
+    const logits = [4][4]f32{ .{ 0, 0, 0, 0 }, .{ 0, 0, 0, 2 }, .{ 2, 0, 1, 0 }, .{ 0, 1, 2, 0 } };
+    const q0 = 143;
+    for ([_]f32{ 0, 0.7, 2 }) |temp| {
+        for (0..64) |seed| {
+            const sm: sampling.Sampling = .{ .seed = seed, .temperature = temp, .top_k = 4, .top_p = 1 };
+            var serial: [64]u32 = undefined;
+            var prev: u32 = 3;
+            for (&serial, 0..) |*tok, i| {
+                tok.* = @intCast(try sampling.sampleRow(&logits[prev], q0 + i + 1, sm));
+                prev = tok.*;
+            }
+            for (1..5) |n| {
+                var i: usize = 0;
+                var pending: u32 = 3;
+                while (i < serial.len) {
+                    const cfg: Config = .{ .tau = 0.001, .max_draft = 15, .mvt_delta = 313 };
+                    var t = try build(Source{}, cfg, pending, q0 + i, 5, 128, 144);
+                    // Vary the other streams' demand, including root-only
+                    // proposals and the maximum legal allocation for slot 0.
+                    t.len = 1 + (seed + i * 7 + n) % (1 + @as(usize, cfg.streamBudget(n)));
+                    var draws: [max_rows]u32 = undefined;
+                    for (0..t.len) |r| draws[r] = @intCast(try sampling.sampleRow(&logits[t.tokens[r]], t.pos[r] + 1, sm));
+                    const path = t.walk(draws[0..t.len], @min(max_commit, serial.len - i));
+                    for (path.rows[0..path.len]) |r| {
+                        try std.testing.expectEqual(serial[i], draws[r]);
+                        i += 1;
+                    }
+                    pending = path.bonus;
+                }
+            }
+        }
+    }
+}
+
+test "r40 rate replay charges calibration to the first adaptive epoch" {
+    // Measured aggregate tok/s in hundredths. Replay equal token counts
+    // per arm to isolate policy overhead from context and capture noise.
+    const Case = struct { n: usize, rates: [3]u64, best: Arm, epoch_ns: u64 };
+    for ([_]Case{
+        .{ .n = 1, .rates = .{ 7505, 8035, 7726 }, .best = .uniform, .epoch_ns = 1642756972 },
+        .{ .n = 2, .rates = .{ 8656, 9402, 9043 }, .best = .uniform, .epoch_ns = 2810741023 },
+        .{ .n = 4, .rates = .{ 12691, 11516, 12489 }, .best = .linear, .epoch_ns = 4162441168 },
+    }) |case| {
+        var b: Adaptive = .{};
+        var elapsed: u64 = 0;
+        for (0..131) |i| {
+            const arm = b.choose();
+            if (i >= 27) try std.testing.expectEqual(case.best, arm);
+            const ns = 100 * std.time.ns_per_s * case.n / case.rates[@backingInt(arm)];
+            b.observe(arm, case.n, ns);
+            elapsed += ns;
+        }
+        try std.testing.expectEqual(case.epoch_ns, elapsed);
+        try std.testing.expectEqual(@as(usize, 0), b.rounds);
+    }
 }

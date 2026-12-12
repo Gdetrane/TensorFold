@@ -1,6 +1,9 @@
-"""Run r37 v3 multi-stream (S=1..4) CUDA byte-layout, zero-sync tree builder, zero-copy indexer, and attention parity checks on sm_75."""
+"""Run r37 multi-stream (S=1..4) CUDA byte-layout, zero-sync tree builder, zero-copy indexer, and attention parity checks on sm_75."""
 import argparse
 import ctypes as ct
+import hashlib
+import json
+import random
 import math
 import struct
 import sys
@@ -108,7 +111,7 @@ def key_to_f32(kv):
     return struct.unpack("f", struct.pack("I", bits))[0]
 
 
-def ref_best_first(expand_fn, pending, tau, max_draft, max_branch, steps):
+def ref_best_first(expand_fn, pending, tau, max_draft, max_branch, steps, root_branch=4):
     """Exact Python reference of tree_spec.build (greedy best-first, insertion-order tie-break)."""
     tokens = [pending]
     parents = [-1]
@@ -123,7 +126,7 @@ def ref_best_first(expand_fn, pending, tau, max_draft, max_branch, steps):
         d = depths[parent]
         if d < steps:
             ids, probs = expand_fn(d, tokens[parent])
-            ch = 4 if parent == 0 else max_branch
+            ch = root_branch if parent == 0 else max_branch
             for j in range(ch):
                 queue.append((score * probs[j], parent, ids[j], probs[j], j))
         if not queue:
@@ -146,6 +149,29 @@ def ref_best_first(expand_fn, pending, tau, max_draft, max_branch, steps):
         parent = r
         score = v_score
     return tokens, parents, depths, masks, p_draft, ranks
+
+
+def ref_mvt_prefixes(trees, tau, cap, delta):
+    """Merge independent best-first trees. Cumulative products use binary32 as on the GPU."""
+    lengths = [1] * len(trees)
+    scores = []
+    for _, parents, _, _, probs, _ in trees:
+        path = [1.0]
+        for parent, prob in zip(parents[1:], probs[1:]):
+            path.append(F(path[parent] * prob).value)
+        scores.append(path)
+    expected = float(len(trees))
+    for rows in range(len(trees), 16):
+        choices = [(path[r], -trees[s][2][r], -s) for s, (r, path) in enumerate(zip(lengths, scores))
+                   if r < len(path) and r <= cap]
+        if not choices:
+            break
+        p, _, neg_s = max(choices)
+        if p < tau or p * (3434 + (rows - 1) * delta) <= expected * delta:
+            break
+        lengths[-neg_s] += 1
+        expected += p
+    return lengths
 
 
 def test_gpu_tree_builder(driver):
@@ -182,35 +208,50 @@ def test_gpu_tree_builder(driver):
     ]
 
     worst_lse_err = 0.0
-    for S, tau, max_draft, max_branch, steps, peak, pendings in configs:
+    cases = [(cfg, 0) for cfg in configs]
+    for S in range(1, 5):
+        cases.extend([
+            ((S, 0.02, 8, 4, 5, 16.0, [42, 301, 55, 888][:S]), 10),
+            ((S, 0.02, 8, 3, 5, 3.0, [42, 301, 55, 888][:S]), 313),
+        ])
+    # Four medium-confidence streams compete for the last row; swap in a strong last stream too.
+    cases.extend([((4, 0.01, 12, 4, 5, 15.0, [42, 55, 301, 888]), 1),
+                  ((4, 0.02, 8, 4, 5, -16.0, [42, 55, 301, 888]), 10)])
+    for (S, tau, max_draft, max_branch, steps, peak, pendings), delta in cases:
         base = [torch.randn(S * block_n, cols, device=D, dtype=torch.float32) + 300.0 for _ in range(2)]
         for s in range(S):
             for lv in range(block_n):
                 row = s * block_n + lv
-                base[0][row, 37 + s * 11 + lv] = 300.0 + peak
-                base[1][row, 37 + s * 11 + lv] = 300.0 + peak  # cross-rank tie!
-                base[0][row, 200 + s * 13 + lv] = 300.0 + peak - 0.35
-                base[1][row, 400 + s * 17 + lv] = 300.0 + peak - 0.85
+                height = abs(peak)
+                if delta == 10 and s != (0 if peak > 0 else S - 1):
+                    height = 3.0
+                base[0][row, 37 + s * 11 + lv] = 300.0 + height
+                base[1][row, 37 + s * 11 + lv] = 300.0 + height  # cross-rank tie!
+                base[0][row, 200 + s * 13 + lv] = 300.0 + height - 0.35
+                base[1][row, 400 + s * 17 + lv] = 300.0 + height - 0.85
 
         ts = steps + 1
         w_per_next = min(16 // S, max_draft + 1)
-        w_tot_max = S * w_per_next
+        w_tot_max = min(16, S * (max_draft + 1)) if delta else S * w_per_next
         assert w_tot_max <= 16
         work = torch.zeros(11200 // 4, dtype=torch.int32, device=D)
         dr_out = torch.zeros((S, ts), dtype=torch.int64, device=D)
         for s, p in enumerate(pendings):
             dr_out[s, 0] = p
+            if delta:
+                dr_out[s, 1] = steps
         tree_outs_dev = torch.zeros((S * ct.sizeof(PackedOut)) // 4, dtype=torch.int32, device=D)
         partials = [torch.empty((w_tot_max * n_tiles, 12), dtype=torch.int32, device=D) for _ in range(2)]
         local = [torch.empty((w_tot_max, 12), dtype=torch.int32, device=D) for _ in range(2)]
         ranks_buf = torch.empty((2 * w_tot_max, 12), dtype=torch.int32, device=D)
         stage = [torch.empty((w_tot_max, cols), dtype=torch.float16, device=D) for _ in range(2)]
 
-        driver.run("build_init", (S, 1, 1), (32, 1, 1), dr_out, work, ts, 14, w_per_next)
+        driver.run("mvt_init" if delta else "build_init", (S, 1, 1), (32, 1, 1), dr_out, work, ts, 14, w_per_next)
 
         for lv in range(steps):
             w_per_cur = 1 if lv == 0 else w_per_next
-            w_tot_cur = S * w_per_cur
+            w_tot_cur = (S if lv == 0 else w_tot_max) if delta else S * w_per_cur
+            stride = 0 if delta else w_per_cur
             batch_toks = work[: 2 * w_tot_cur].view(torch.int64)
             for rk in range(2):
                 for gb in range(w_tot_cur):
@@ -228,13 +269,13 @@ def test_gpu_tree_builder(driver):
                     work,
                     lv,
                     block_n,
-                    w_per_cur,
+                    stride,
                     cols,
                     rk * cols,
                     partials[rk],
                     n_tiles,
                 )
-                driver.run("markov_rank_batch", (1, w_tot_cur, 1), (256, 1, 1), partials[rk], work, w_per_cur, n_tiles, local[rk])
+                driver.run("markov_rank_batch", (1, w_tot_cur, 1), (256, 1, 1), partials[rk], work, stride, n_tiles, local[rk])
             ranks_buf[:w_tot_cur].copy_(local[0][:w_tot_cur])
             ranks_buf[w_tot_cur : 2 * w_tot_cur].copy_(local[1][:w_tot_cur])
             if lv == 0:
@@ -248,32 +289,20 @@ def test_gpu_tree_builder(driver):
                     ).double()
                     worst_lse_err = max(worst_lse_err, abs(mmax + math.log(mass) - float(torch.logsumexp(full_logits, 0))))
 
-            driver.run(
-                "build_step",
-                (S, 1, 1),
-                (32, 1, 1),
-                ranks_buf,
-                work,
-                dr_out,
-                tree_outs_dev,
-                lv,
-                ts,
-                w_per_cur,
-                w_per_next,
-                w_tot_cur,
-                float(tau),
-                max_draft,
-                max_branch,
-                14,
-                int(lv + 1 == steps),
-            )
+            if delta:
+                driver.run("mvt_step", (1, 1, 1), (32, 1, 1), ranks_buf, work, dr_out, tree_outs_dev,
+                           lv, ts, S, w_tot_cur, tau, max_draft, max_branch, 14, delta, int(lv + 1 == steps))
+            else:
+                driver.run("build_step", (S, 1, 1), (32, 1, 1), ranks_buf, work, dr_out, tree_outs_dev,
+                           lv, ts, w_per_cur, w_per_next, w_tot_cur, tau, max_draft, max_branch, 14,
+                           int(lv + 1 == steps))
 
         torch.cuda.synchronize()
         raw_bytes = tree_outs_dev.cpu().numpy().tobytes()
         sz = ct.sizeof(PackedOut)
 
+        refs = []
         for s in range(S):
-            got = PackedOut.from_buffer_copy(raw_bytes[s * sz : (s + 1) * sz])
             cache_ref = {}
 
             def expand_ref(d, prev, s_idx=s):
@@ -289,8 +318,24 @@ def test_gpu_tree_builder(driver):
                 cache_ref[key] = (ids, probs)
                 return ids, probs
 
-            r_tok, r_par, r_dep, r_msk, r_p, r_rk = ref_best_first(expand_ref, pendings[s], tau, max_draft, max_branch, steps)
-            assert got.len == len(r_tok), f"len mismatch S={S} s={s}: {got.len} vs {len(r_tok)}"
+            refs.append(ref_best_first(expand_ref, pendings[s], tau, max_draft, max_branch, steps, max_branch if delta else 4))
+            lin = [pendings[s]]
+            for lv in range(steps):
+                ids, _ = expand_ref(lv, lin[-1])
+                lin.append(ids[0])
+            assert dr_out[s].cpu().tolist() == lin, f"linear fallback mismatch S={S} s={s}: {dr_out[s].cpu().tolist()} vs {lin}"
+
+        lengths = ref_mvt_prefixes(refs, tau, max_draft, delta) if delta else [len(ref[0]) for ref in refs]
+        assert sum(lengths) <= 16
+        if delta == 10:
+            assert max(lengths) == 9 and lengths.count(1) == S - 1, lengths
+        if delta == 313:
+            assert lengths == [1] * S, lengths
+        if delta == 1:
+            assert sum(lengths) == 16, lengths
+        for s, (r_tok, r_par, r_dep, r_msk, r_p, r_rk) in enumerate(refs):
+            got = PackedOut.from_buffer_copy(raw_bytes[s * sz : (s + 1) * sz])
+            assert got.len == lengths[s], f"len mismatch S={S} s={s}: {got.len} vs {lengths[s]}"
             for i in range(got.len):
                 assert got.tokens[i] == r_tok[i], f"token[{i}] {got.tokens[i]} vs {r_tok[i]}"
                 assert got.parents[i] == r_par[i], f"parent[{i}] {got.parents[i]} vs {r_par[i]}"
@@ -299,14 +344,39 @@ def test_gpu_tree_builder(driver):
                 assert got.ranks[i] == r_rk[i], f"rank[{i}] {got.ranks[i]} vs {r_rk[i]}"
                 assert abs(got.p_draft[i] - r_p[i]) < 1e-5, f"p_draft[{i}] {got.p_draft[i]} vs {r_p[i]}"
 
-            lin = [pendings[s]]
-            for lv in range(steps):
-                ids, _ = expand_ref(lv, lin[-1])
-                lin.append(ids[0])
-            assert dr_out[s].cpu().tolist() == lin, f"linear fallback mismatch S={S} s={s}: {dr_out[s].cpu().tolist()} vs {lin}"
-
     assert worst_lse_err < 1e-5
-    return len(configs), worst_lse_err
+    return len(cases), worst_lse_err
+
+
+def test_mvt_graph_boundary(driver):
+    """Replay one graph with a different depth limit or a one-ULP change at equality."""
+    work = torch.empty(2800, dtype=torch.int32, device=D)
+    dr_out = torch.zeros(3, dtype=torch.int64, device=D)
+    inputs = torch.tensor([42, 2, 0], dtype=torch.int64, device=D)
+    output = torch.empty(216, dtype=torch.uint8, device=D)
+    stats = torch.zeros((2, 2, 12), dtype=torch.int32, device=D)
+    vals = stats.view(torch.float32)
+    vals[:, :, :4] = -100
+    vals[:, 0, 0] = 0
+    vals[:, 0, 8] = 0
+    vals[:, 1, 8] = -100
+    vals[:, 1, 9] = 1
+    vals[0, 0, 9] = 8
+    stats[:, :, 4:8] = torch.arange(8, device=D).reshape(2, 4)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        dr_out.copy_(inputs)
+        driver.run("mvt_init", (1, 1, 1), (32, 1, 1), dr_out, work, 3, 14, 2)
+        for level in range(2):
+            driver.run("mvt_step", (1, 1, 1), (32, 1, 1), stats[level], work, dr_out, output,
+                       level, 3, 1, 1, 0.001, 8, 1, 14, 202, level)
+
+    for mass, depth, expected_len in [(2.0, 2, 2), (2 - 2**-23, 2, 3), (2 - 2**-23, 1, 2), (2.0, 2, 2)]:
+        vals[1, 0, 9] = mass
+        inputs[1] = depth
+        graph.replay()
+        t = PackedOut.from_buffer_copy(output.cpu().numpy().tobytes())
+        assert t.len == expected_len and dr_out.cpu().tolist() == [42, 0, 0], (mass, depth, t.len)
 
 
 def build_multi_meta(stream_specs, ring):
@@ -392,6 +462,7 @@ def test_zero_copy_indexer(driver, kernels):
         ([(p1, 4096, 1, 64)], 1, 8192, True, False, True),
         ([(p1, 8191, 1, 64)], 2, 8192, True, True, True),
         ([(p1, 8192, 1, 64)], 2, 8192, True, False, True),
+        ([([-1], 255, 3, 64), ([-1], 4095, 1, 256), (p2, 8191, 0, 512), (p1[:8], 1024, 2, 768)], 2, 8192, True, True, True),
         # Multi-stream S=2 & S=4 with distinct q0s, slots, and bases!
         ([(p2, 254, 0, 64), (p2, 4095, 1, 192)], 1, 8192, True, True, True),
         ([(p2, 8191, 0, 64), (p2, 255, 2, 256)], 2, 8192, True, False, True),
@@ -881,12 +952,219 @@ def test_draft_policies(driver):
         assert [x.tokens[0] for x in trees] == anchors[:,0].tolist()
     print("Draft GPU parity: K=1,7,64,256, dense/cached and sparse bias, keyed proposals, greedy and sampled trees", flush=True)
 
+def replay_tensor_header(f):
+    n = int.from_bytes(f.read(8), "little")
+    return json.loads(f.read(n)), n + 8
+
+
+def replay_tensor(f, header, key):
+    fields, start = header
+    meta = fields[key]
+    lo, hi = meta["data_offsets"]
+    f.seek(start + lo)
+    raw = bytearray(f.read(hi - lo))
+    dtype = {"I32": torch.int32, "F32": torch.float32, "BF16": torch.bfloat16, "F16": torch.float16}
+    return torch.frombuffer(raw, dtype=dtype[meta["dtype"]]).reshape(meta["shape"])
+
+
+def replay_frame(f, header, head, embed, tau):
+    """Prepare full-vocabulary TP2 statistics and an independent scalar priority-queue oracle."""
+    base = replay_tensor(f, header, "base").cuda()
+    root = replay_tensor(f, header, "tokens").tolist()[0]
+    target = replay_tensor(f, header, "teacher_argmax").tolist()
+    inputs = replay_tensor(f, header, "draft_input_tokens").tolist()
+    assert inputs == [root] + target[:-1], "the capture must contain the greedy prefix"
+    ids = replay_tensor(f, header, "top_ids").tolist()
+    logits = replay_tensor(f, header, "top_logits").double()
+    logz = replay_tensor(f, header, "logsumexp").double()
+    # Full T=1 mass and the 64th logit bound the unobserved, temperature-scaled tail.
+    rel = logits - logits.max(dim=1, keepdim=True).values
+    mass = (rel / 0.7).exp()
+    tail1 = ((logz - logits.max(dim=1).values).exp() - rel.exp().sum(1)).clamp_min(0)
+    tail = tail1 * (rel.min(dim=1).values * (1 / 0.7 - 1)).exp()
+    denom = mass.sum(1)
+    dist = []
+    for d in range(5):
+        dist.append((dict(zip(ids[d], (mass[d] / denom[d]).tolist())), float(tail[d] / denom[d]),
+                     float(mass[d].min() / denom[d])))
+
+    queries, reference = {}, {}
+    primary, frontier = root, {root: 1.0}
+    cols = head.shape[0] // 2
+    for level in range(5):
+        parents = sorted(set(frontier) | {primary})
+        prev = torch.tensor(parents, device=D)
+        bias = embed[prev].half() @ head.T
+        values = (base[level] + bias.float()).reshape(len(parents), 2, cols)
+        # Stable token-ID tie break within each vocabulary shard. Use true FP64
+        # normalizers for the independent oracle; the ABI records contain FP32.
+        top_ids = torch.argsort(values, dim=-1, descending=True, stable=True)[:, :, :4]
+        top_vals = values.gather(-1, top_ids)
+        maxima = top_vals[:, :, 0]
+        shard_mass = (values.double() - maxima[:, :, None]).exp().sum(-1)
+        normalizers = torch.logsumexp(values.reshape(len(parents), -1).double(), dim=1).tolist()
+        top_ids[:, 1] += cols
+        vi, ti, mi = top_vals.tolist(), top_ids.tolist(), shard_mass.tolist()
+        following = {}
+        next_primary = None
+        for j, tok in enumerate(parents):
+            key = (level, tok)
+            queries[key] = [struct.pack("<4f4I2f2I", *vi[j][r], *ti[j][r], vi[j][r][0], mi[j][r], 0, 0)
+                            for r in range(2)]
+            top = sorted(zip(vi[j][0] + vi[j][1], ti[j][0] + ti[j][1]), key=lambda v: (-v[0], v[1]))[:4]
+            tokens = [x[1] for x in top]
+            probs = [math.exp(x[0] - normalizers[j]) for x in top]
+            reference[key] = tokens, probs
+            if tok == primary:
+                next_primary = tokens[0]
+            if tok in frontier:
+                for t, prob in zip(tokens, probs):
+                    score = frontier[tok] * prob
+                    if score >= tau - 1e-6 or (level == 0 and t == tokens[0]):
+                        following[t] = max(score, following.get(t, 0.0))
+        primary, frontier = next_primary, following
+    ref = ref_best_first(lambda d, t: reference[d, t], root, tau, 8, 3, 5)
+    mvt_ref = ref_best_first(lambda d, t: reference[d, t], root, tau, 8, 3, 5, root_branch=3)
+    return dict(root=root, target=target, dist=dist, queries=queries, ref=ref, mvt_ref=mvt_ref)
+
+
+def replay_built(driver, frames, delta, tau, work, roots, ranks, outputs):
+    streams = len(frames)
+    cap = min(8, 16 - streams if delta else 16 // streams - 1)
+    width = min(16, streams * (cap + 1))
+    stride = cap + 1
+    roots[:streams, 1] = 5
+    roots[:streams, 0] = torch.tensor([f["root"] for f in frames])
+    driver.run("mvt_init" if delta else "build_init", (streams, 1, 1), (32, 1, 1),
+               roots, work, 6, 14, stride)
+    for level in range(5):
+        w = width if level else streams
+        # Read the device-selected query keys solely to play back the simulated TP2
+        # all-gather. The captured production graph supplies them through markov_tiles_batch.
+        words = work.cpu()
+        tokens = words[:2*w].view(torch.int64).tolist()
+        if delta:
+            owners = words[32:32+w].tolist()
+        else:
+            wp = stride if level else 1
+            counts = [int(words[32 + 692*s + 32]) for s in range(streams)]
+            owners = [b // wp if b % wp < counts[b // wp] else -1 for b in range(w)]
+        raw = bytearray(2*w*48)
+        for b, (s, t) in enumerate(zip(owners, tokens)):
+            if s >= 0:
+                for rank, record in enumerate(frames[s]["queries"][level, t]):
+                    at = (rank*w + b)*48
+                    raw[at:at+48] = record
+        ranks[:len(raw)].copy_(torch.frombuffer(raw, dtype=torch.uint8))
+        if delta:
+            driver.run("mvt_step", (1, 1, 1), (32, 1, 1), ranks, work, roots, outputs,
+                       level, 6, streams, w, tau, cap, 3, 14, delta, int(level == 4))
+        else:
+            driver.run("build_step", (streams, 1, 1), (32, 1, 1), ranks, work, roots, outputs,
+                       level, 6, wp, stride, w, tau, cap, 3, 14, int(level == 4))
+    raw = outputs.cpu().numpy().tobytes()
+    refs = [f["mvt_ref" if delta else "ref"] for f in frames]
+    lengths = ref_mvt_prefixes(refs, tau, cap, delta) if delta else [min(cap + 1, len(r[0])) for r in refs]
+    trees = []
+    for s, ref in enumerate(refs):
+        t = PackedOut.from_buffer_copy(raw, s * ct.sizeof(PackedOut))
+        assert t.len == lengths[s], (s, t.len, lengths[s])
+        for field, column in zip(("tokens", "parents", "depths", "mask", "ranks"), (0, 1, 2, 3, 5)):
+            assert getattr(t, field)[:t.len] == ref[column][:t.len], (s, field)
+        assert all(abs(t.p_draft[i] - ref[4][i]) < 2e-6 for i in range(t.len))
+        trees.append(t)
+    return trees
+
+
+def replay_reward(t, frame):
+    """Greedy reward and bounds on T=.7 expected reward given the recorded conditionals."""
+    exact = [True]
+    for r in range(1, t.len):
+        exact.append(exact[t.parents[r]] and t.tokens[r] == frame["target"][t.depths[r]-1])
+    lo = [1.0] * t.len
+    hi = [1.0] * t.len
+    for r in reversed(range(t.len)):
+        children = [j for j in range(r+1, t.len) if t.parents[j] == r]
+        if not children:
+            continue
+        if not exact[r]:
+            hi[r] += max(hi[j] for j in children)
+            continue
+        probs, tail, cutoff = frame["dist"][t.depths[r]]
+        for j in children:
+            pr = probs.get(t.tokens[j])
+            lo[r] += (pr or 0) / (1 + tail) * lo[j]
+            hi[r] += (pr if pr is not None else min(tail, cutoff)) * hi[j]
+    return sum(exact), lo[0], hi[0]
+
+
+def run_replay(driver, replay, model):
+    manifest = json.loads((replay / "manifest.json").read_text())
+    weights = {}
+    for path in sorted(model.glob("*.safetensors")):
+        with path.open("rb") as f:
+            header = replay_tensor_header(f)
+            for name in ("head", "embed"):
+                key = "mtp.2.markov_head." + name + ".weight"
+                if key in header[0]:
+                    tensor = replay_tensor(f, header, key)
+                    assert hashlib.sha256(tensor.view(torch.uint8).numpy()).hexdigest() == manifest[name + "_sha256"]
+                    weights[name] = tensor.cuda()
+    tau = 0.15
+    groups = []
+    for split in ("train", "val"):
+        frames = []
+        for path in sorted((replay / split).glob("frame-*.safetensors")):
+            with path.open("rb") as f:
+                header = replay_tensor_header(f)
+                if replay_tensor(f, header, "valid_slots").item() == 5:
+                    frames.append(replay_frame(f, header, weights["head"], weights["embed"], tau))
+        random.Random(40).shuffle(frames)
+        groups.append(frames)
+    assert list(map(len, groups)) == [655, 76]
+    work = torch.empty(2800, dtype=torch.int32, device=D)
+    roots = torch.empty((4, 6), dtype=torch.int64, device=D)
+    ranks = torch.empty(32*48, dtype=torch.uint8, device=D)
+    outputs = torch.empty(4*216, dtype=torch.uint8, device=D)
+    measured = [30.14, 33.27, 37.56, 42.41, 43.65, 46.92, 51.4, 55.89,
+                57.75, 61.48, 65.35, 65.22, 70.4, 71.7, 75.41, 78.08]
+    for streams in range(1, 5):
+        for delta in (0, 313):
+            rows = elapsed = n = greedy = lower = upper = 0
+            for frames in groups:
+                # A circular deque of a seeded permutation gives every frame equal
+                # weight in every stream position without mixing train and validation.
+                for i in range(len(frames)):
+                    batch = [frames[(i+j) % len(frames)] for j in range(streams)]
+                    trees = replay_built(driver, batch, delta, tau, work, roots, ranks, outputs)
+                    r = sum(t.len for t in trees)
+                    rows += r
+                    elapsed += measured[r-1] + 4.20
+                    n += 1
+                    for t, frame in zip(trees, batch):
+                        g, lo, hi = replay_reward(t, frame)
+                        greedy += g
+                        lower += lo
+                        upper += hi
+            print(json.dumps(dict(S=streams, policy="mvt" if delta else "v3", batches=n, rows=rows/n,
+                                  greedy_tps=1000*greedy/elapsed, sampled_lower_tps=1000*lower/elapsed,
+                                  sampled_upper_tps=1000*upper/elapsed)), flush=True)
+
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("cubin", type=Path)
     parser.add_argument("kernel_source", type=Path, help="local stock deepseek_v41/cuda/kernels.py")
+    parser.add_argument("--replay", type=Path, help="directory containing the T=2 replay manifest and splits")
+    parser.add_argument("--weights", type=Path, help="read-only directory with the matching Markov weights")
     args = parser.parse_args()
+    if args.replay:
+        if not args.weights:
+            parser.error("--replay requires --weights")
+        assert torch.cuda.get_device_capability() == (7, 5)
+        with torch.inference_mode():
+            run_replay(Driver(args.cubin), args.replay, args.weights)
+        return
     sys.path.insert(0, str(args.kernel_source.resolve().parent))
     import kernels
 
@@ -896,6 +1174,8 @@ def main():
     torch.manual_seed(37)
     driver = Driver(args.cubin)
     test_draft_policies(driver)
+
+    test_mvt_graph_boundary(driver)
     n_build, lse_err = test_gpu_tree_builder(driver)
     torch.cuda.empty_cache()
     n_idx, idx_err = test_zero_copy_indexer(driver, kernels)
@@ -913,6 +1193,10 @@ def main():
     p_s3 = [-1, 0, 0, 1, 2]        # 5 rows (3*5 = 15 <= 16)
     p_s4 = [-1, 0, 0, 1]           # 4 rows (4*4 = 16 <= 16)
     multi_cases = [
+        [([-1], 143, 2, 32), (t3, 0, 0, 512)],
+        [([-1], 0, 1, 32), (t3, 143, 0, 400), (p_s3, 254, 2, 800)],
+        [([-1], 0, 3, 32), ([-1], 143, 1, 320), (t1, 144, 0, 640), (t3[:8], 255, 2, 960)],
+        [([-1], 0, 3, 32), ([-1], 143, 1, 320), ([-1], 144, 0, 640), ([-1], 255, 2, 960)],
         [(p_s2, 143, 0, 32), (p_s2, 0, 1, 512)],
         [(p_s2, 255, 2, 32), (t1, 144, 0, 640)],
         [(p_s3, 0, 0, 32), (p_s3, 143, 1, 400), (p_s3, 254, 2, 800)],

@@ -2240,6 +2240,79 @@ fn notPorted(src: std.builtin.SourceLocation) error{NotPortedYet} {
     return error.NotPortedYet;
 }
 
+test "Engram ahead hashes packed heterogeneous tree rows against serial branch histories" {
+    const config = @import("config.zig");
+    const a = std.testing.allocator;
+    var why: config.Why = .{};
+    var c = try config.parse(a, config.test_config, &why);
+    c.engram_vocab = 31;
+    c.engram_heads = 1;
+    c.engram_pad = 0;
+    var classes: [32]i32 = undefined;
+    for (&classes, 0..) |*id, i| id.* = @intCast(i);
+    const h = engram.Hasher.init(c, &classes, .{ .{ 3, 5, 7, 9 }, .{ 11, 13, 15, 17 } });
+    var tables: @import("engram_io.zig").Tables = .{ .gpa = a };
+    defer tables.layers.deinit(a);
+    for (c.engram_layers.slice()) |li| try tables.layers.put(a, li, .{
+        .fd_w = -1,
+        .base_w = 0,
+        .row_w = 1,
+        .fd_s = -1,
+        .base_s = 0,
+        .row_s = 1,
+        .rows = 256,
+    });
+    var hashes: [16 * 6]i64 = undefined;
+    var flat: [2 * max_rows * 3]i64 = undefined;
+    var host: prompt.EngramHost = .{
+        .hasher = h,
+        .tables = &tables,
+        .pool = undefined,
+        .lo = 0,
+        .hi = 3,
+        .hashes = &hashes,
+        .flat = &flat,
+        .w = &.{},
+        .s = &.{},
+        .rows = &.{},
+    };
+    var engine: Engine = undefined;
+    engine.c = &c;
+    var trees: [4]tree_spec.Tree = @splat(.{});
+    var windows: [4]Window = undefined;
+    var tr: TreeRows = .{ .count = 4, .storage = undefined };
+    var ids: [16]i64 = undefined;
+    var pos: [16]i64 = undefined;
+    var expected: [16 * 6]i64 = undefined;
+    const past = [4][2]i32{ .{ 2, 4 }, .{ 5, 6 }, .{ -1, 7 }, .{ 3, 1 } };
+    var row0: usize = 0;
+    for (&trees, [_]usize{ 1, 1, 6, 8 }, 0..) |*t, len, k| {
+        tr.trees[k] = t;
+        tr.row0s[k] = row0;
+        t.len = len;
+        windows[k] = .{ .row = row0, .n = len, .seq = &past[k] };
+        var sequences: [8][8]i32 = undefined;
+        var lengths: [8]usize = undefined;
+        for (0..len) |r| {
+            const parent = (r -| 1) / 2;
+            t.parents[r] = if (r == 0) -1 else @intCast(parent);
+            t.tokens[r] = @intCast(row0 + r + 8);
+            ids[row0 + r] = t.tokens[r];
+            const prefix = if (r == 0) &past[k] else sequences[parent][0..lengths[parent]];
+            @memcpy(sequences[r][0..prefix.len], prefix);
+            sequences[r][prefix.len] = @intCast(t.tokens[r]);
+            lengths[r] = prefix.len + 1;
+            pos[row0 + r] = @intCast(prefix.len);
+            h.hashes(&sequences[r], prefix.len, 1, expected[6 * (row0 + r) ..][0..6]);
+        }
+        row0 += len;
+    }
+    var ahead: Ahead = undefined;
+    try engramAhead(&engine, &host, &.{}, .{ .tree = tr, .ids = &ids, .pos = &pos, .windows = &windows }, &ahead);
+    try std.testing.expectEqualSlices(i64, &expected, &hashes);
+    try std.testing.expectEqual(@as(usize, 16), ahead.R);
+}
+
 test "CUDA graph Engram uploads use fresh pinned bytes and positional glue on every replay" {
     const path = getenv("TF_DS_TEST_OPS_FATBIN") orelse return error.SkipZigTest;
     const a = std.testing.allocator;

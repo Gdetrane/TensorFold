@@ -110,6 +110,12 @@ pub fn configuredLoop(args: cli.Args, environ: ?*const std.process.Environ.Map, 
     return cfg;
 }
 
+/// Also published by the native launcher so an explicit switch can reach this parser.
+pub const governor_env = [_][]const u8{
+    "TF_DS_THINK_BUDGET_GUARD", "TF_DS_THINK_RESERVE_MIN",      "TF_DS_THINK_RESERVE_FRAC_BPS", "TF_DS_THINK_MIN_MAX_TOKENS",
+    "TF_DS_STALL_EXCISION",     "TF_DS_STALL_MIN_THINK_TOKENS", "TF_DS_STALL_WINDOW",           "TF_DS_STALL_THRESH_PCT",
+};
+
 const GovernorEnv = struct {
     map: ?*const std.process.Environ.Map,
     key: []const u8 = "",
@@ -186,9 +192,9 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
         return 2;
     };
     if (prediction) log.line("OpenAI predicted outputs enabled (65536 tokens maximum)", .{});
-    var governor_env: GovernorEnv = .{ .map = s.environ };
-    const governor = governor_env.parse() catch |err| {
-        std.debug.print("tensorfold: invalid {s} ({s})\n", .{ governor_env.key, @errorName(err) });
+    var settings: GovernorEnv = .{ .map = s.environ };
+    const governor = settings.parse() catch |err| {
+        std.debug.print("tensorfold: invalid {s} ({s})\n", .{ settings.key, @errorName(err) });
         return 2;
     };
     const config: server_mod.Config = .{

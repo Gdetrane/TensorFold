@@ -221,6 +221,9 @@ pub fn main(init: std.process.Init) !u8 {
         @memcpy(want, host);
         try runRef(want, ref_call);
         try dev.upload(0, host);
+        // The pageable upload can return after staging. The nonblocking
+        // kernel stream has no implicit dependency on the default stream.
+        try ctx.synchronize();
         try runGpu(&port, stream, gpu_call);
         try stream.synchronize();
         try dev.download(0, got);

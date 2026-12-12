@@ -47,6 +47,40 @@ for n in (1024, 1025, 1151, 2048, 4095, 4096, 8192):
 
 residual = max(abs(37 * (x + y - max(x, y)) - 37 * min(x, y))
                for x, y in product((0, 1, 127, 4096, 10**9), repeat=2))
+# GB10 verify curves in 10 us. One DSpark pass plus the r39 tree overhead
+# per round, independent of the number of roots. Endpoint secants are the
+# affine approximation. Raw adjacent costs include negative increments.
+curves = (
+    (2280, 2523, 2770, 3116, 3321, 3617, 3750, 3887, 4296, 4987, 4913, 5263, 5506, 5988, 6185, 6400),
+    (2900, 3327, 3756, 4241, 4365, 4692, 5140, 5589, 5775, 6148, 6535, 6522, 7040, 7170, 7541, 7808),
+)
+prices = [(c[0] + 350 + 70, round(Fraction(c[-1] - c[0], 15))) for c in curves]
+assert prices == [(2700, 275), (3320, 327)]
+assert Fraction(12593, 12057) > Fraction(10444, 10000)
+scale = 2**35
+depth_cases = depth_errors = crossings = 0
+for s in range(1, 5):
+    for rows in range(s, 16):
+        for e in (s * scale, rows * scale - 1 if rows > s else s * scale, rows * scale):
+            thresholds = [Fraction(e * d, b + (rows - 1) * d)
+                          for b, d in prices + [(3434, 313)]]
+            depth_errors += not thresholds[2] < thresholds[1] < thresholds[0]
+            for t, off in product(thresholds, (-1, 0, 1)):
+                g = max(0, min(scale, int(t) + off))
+                decisions = []
+                for b, d in prices + [(3434, 313)]:
+                    c = b + (rows - 1) * d
+                    take = g * c > e * d
+                    depth_errors += take != (Fraction(e + g, c + d) > Fraction(e, c))
+                    decisions.append(take)
+                depth_errors += decisions != sorted(decisions)
+                crossings += decisions[1] and not decisions[0]
+                depth_cases += 1
+# The price domain covers all legacy deltas. A score below 2^-12 cannot win.
+assert 3434 + 15 < 4096 and 16 * scale * 1023 < 2**64 and scale * (3434 + 15 * 1023) < 2**64
+assert 0 < crossings < depth_cases
 print(json.dumps({"metrics": {"cases": cases, "policy_errors": failures,
                               "receipt_errors": int(wins != ["uniform", "uniform", "linear"]),
-                              "layout_errors": errors, "overlap_residual": residual}}))
+                              "layout_errors": errors, "overlap_residual": residual,
+                              "depth_cases": depth_cases, "depth_errors": depth_errors,
+                              "strict_crossings": crossings}}))

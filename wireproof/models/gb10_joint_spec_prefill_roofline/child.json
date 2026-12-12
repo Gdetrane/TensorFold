@@ -484,6 +484,34 @@
       "statement_lean": "∀ (n a d free : Rat), 0 ≤ a → a ≤ n → 0 ≤ d → 15360 ≤ free → let extra := 2 * a * d + 2 * (n - a) * d - 2 * n * d; extra = 0 ∧ extra ≤ 256 ∧ 15360 ≤ free - extra",
       "description": "MiB per row d. Reuse rank slots for ping-pong and assume 15 GiB available after communicator and stream initialization.",
       "required_assumptions": []
+    },
+    {
+      "id": "exact_mvt",
+      "name": "exact mvt",
+      "statement_lean": "∀ (e g c d : Rat), 0 < c → 0 < d → (e / c < (e + g) / (c + d) ↔ e * d < g * c)",
+      "description": "Total expected tokens and gain can both be scaled by 2^35. The strict comparison stops at ties.",
+      "required_assumptions": []
+    },
+    {
+      "id": "depth_threshold",
+      "name": "depth threshold",
+      "statement_lean": "∀ (b₁ b₂ d₁ d₂ k e : Rat), 0 < b₁ → b₁ < b₂ → 0 < d₁ → 0 < d₂ → 0 ≤ k → 0 < e → d₂ / b₂ < d₁ / b₁ → e * d₂ / (b₂ + k * d₂) < e * d₁ / (b₁ + k * d₁)",
+      "description": "At equal prefix k = S + K - 1 and reward e = S + hits the deeper threshold is strictly lower.",
+      "required_assumptions": []
+    },
+    {
+      "id": "depth_budget",
+      "name": "depth budget",
+      "statement_lean": "∀ (a b cap : Nat) (g t₁ t₂ : Nat → Rat), a ≤ cap → b ≤ cap → (∀ i, i < cap → t₂ i < t₁ i) → (∀ i, i < a → t₁ i < g i) → (∀ i, i < b → t₂ i < g i) → (b < cap → g b ≤ t₂ b) → a ≤ b ∧ (a < b ↔ a < cap ∧ t₂ a < g a)",
+      "description": "On the same ordered eligible frontier the deeper prefix cannot shrink. Strict growth requires a pass at the first shallow stop and space under the cap.",
+      "required_assumptions": []
+    },
+    {
+      "id": "gb10_prices",
+      "name": "gb10 prices",
+      "statement_lean": "327 / (3320 : Rat) < 275 / 2700 ∧ 313 / (3434 : Rat) < 327 / 3320 ∧ 12593 / (12057 : Rat) > 10444 / 10000",
+      "description": "Both depth prices are stricter than the legacy ratio. The measured four-stream tree needs over 4.44 percent to beat the two-stream gate on that mix.",
+      "required_assumptions": []
     }
   ],
   "parent_ids": []

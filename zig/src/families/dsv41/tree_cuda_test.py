@@ -1107,6 +1107,54 @@ def replay_built(driver, frames, delta, tau, work, roots, ranks, outputs):
     return trees
 
 
+def stress_mvt(driver):
+    """Cold and peaked TP2 frontiers with no captured weights or shared seed state."""
+    class Queries:
+        def __init__(self, seed):
+            self.seed = seed
+
+        def logits(self, depth, token):
+            rng = random.Random((self.seed * 1024 + depth) * 200000 + token)
+            # Absolute ids on separate vocabulary shards, varying which
+            # rank supplies the winner. The remaining vocabulary has zero mass.
+            shard = [(F(-rng.uniform(0.005, 14)).value, i)
+                     for base in (0, 64640) for i in rng.sample(range(base, base + 64640), 4)]
+            best = rng.randrange(8)
+            shard[best] = (0., shard[best][1])
+            return shard
+
+        def expand(self, depth, token):
+            items = sorted(self.logits(depth, token), key=lambda x: (-x[0], x[1]))
+            z = sum(math.exp(x) for x, _ in items)
+            return [i for _, i in items[:4]], [math.exp(x) / z for x, _ in items[:4]]
+
+        def __getitem__(self, key):
+            items = self.logits(*key)
+            for start in (0, 4):
+                local = sorted(items[start:start+4], key=lambda x: (-x[0], x[1]))
+                logits, ids = zip(*local)
+                mass = sum(math.exp(x - logits[0]) for x in logits)
+                yield struct.pack("<4f4I2f2I", *logits, *ids, logits[0], mass, 0, 0)
+
+    work = torch.empty(2800, dtype=torch.int32, device=D)
+    roots = torch.empty((4, 6), dtype=torch.int64, device=D)
+    ranks = torch.empty(32 * 48, dtype=torch.uint8, device=D)
+    outputs = torch.empty(4 * 216, dtype=torch.uint8, device=D)
+    rng = random.Random(52)
+    total = 0
+    for i in range(1024):
+        delta = rng.choice([1, 10, 202, 313, 1023])
+        tau = rng.choice([0.001, 0.02, 0.15, 0.5, 0.99])
+        frames = []
+        for j in range(i % 4 + 1):
+            q = Queries(4 * i + j)
+            ref = ref_best_first(q.expand, 42, tau, 8, 3, 5, root_branch=3)
+            frames.append(dict(root=42, queries=q, mvt_ref=ref))
+        trees = replay_built(driver, frames, delta, tau, work, roots, ranks, outputs)
+        total += sum(t.len for t in trees)
+    print(f"MVT stress: 1024 randomized frontiers, 2560 trees, {total} rows")
+
+
 def replay_reward(t, frame):
     """Greedy reward and bounds on T=.7 expected reward given the recorded conditionals."""
     exact = [True]
@@ -1237,9 +1285,13 @@ def main():
     parser.add_argument("kernel_source", type=Path, help="local stock deepseek_v41/cuda/kernels.py")
     parser.add_argument("--replay", type=Path, help="directory containing the T=2 replay manifest and splits")
     parser.add_argument("--weights", type=Path, help="read-only directory with the matching Markov weights")
+    parser.add_argument("--stress-mvt", action="store_true", help="compare synthetic TP2 frontiers against scalar search")
     parser.add_argument("--baseline-cubin", type=Path, help="byte-compare v3 tree and linear outputs with the control image")
     parser.add_argument("--shortlist-replay", type=Path, help="first-step K=1 ablation with no external weights")
     args = parser.parse_args()
+    if args.stress_mvt:
+        stress_mvt(Driver(args.cubin))
+        return
     if args.shortlist_replay:
         replay_shortlist(args.shortlist_replay)
         return

@@ -53,8 +53,8 @@ Full five-slot frames select for earlier successful proposals. On that subset K=
 
 ### Local results
 
-* Zig 0.17.0 ran 724 tests successfully, with 8 skips and 0 failures. The focused TP2 TBO binary passed all six tests under CUDA memcheck. The layout probe covered 6,150 combinations of rank, format and row count from 1024 through 2048. The 37-layer asynchronous loopback compared 32,763,648 words with zero stale values. It used real streams and events, row stamps and device copies in place of projection math and network transfers.
-* On a GeForce RTX 2070 SUPER (sm_75), the 10 v3 builder cases matched the base image byte for byte over 5,248 bytes. The 20 builder cases included heterogeneous, root-only and full budgets. The CUDA graph test checked a one-ULP boundary and a changing depth limit. Twelve indexer modes had maximum error 2.75e−4. The 64 attention/commit cases had maximum error 0.001557 against unrounded FP64, matching the BF16 rounding floor. Worst TP2 log-sum-exp error was 1.01e−7. CUDA memcheck reported zero errors and tree racecheck reported zero hazards before the additional differential asserts.
+* Zig 0.17.0 ran 724 tests successfully, with 8 skips and 0 failures. The 62/62 AArch64 build produced both tf-dsv41-lanes and tensorfold-native. The focused TP2 TBO binary passed all six tests under CUDA memcheck. The layout probe covered 6,150 combinations of rank, format and row count from 1024 through 2048. The 37-layer asynchronous loopback compared 32,763,648 words with zero stale values. It used real streams and events, row stamps and device copies in place of projection math and network transfers.
+* On a GeForce RTX 2070 SUPER (sm_75), the 10 v3 builder cases matched the base image byte for byte over 5,248 bytes. The 20 builder cases included heterogeneous, root-only and full budgets. A seeded CUDA stress run matched scalar search across 1,024 random TP2 frontiers (2,560 trees, 8,807 rows), with thresholds 0.001 through 0.99 and row prices 10 through 10,230 μs. The CUDA graph test checked a one-ULP boundary and a changing depth limit. Twelve indexer modes had maximum error 2.75e−4. The 64 attention/commit cases had maximum error 0.001557 against unrounded FP64, matching the BF16 rounding floor. Worst TP2 log-sum-exp error was 1.01e−7. CUDA memcheck reported zero errors and tree racecheck reported zero hazards before the additional differential asserts.
 * Running each packed x4 stream alone on identical inputs matched all 7,077,888 bytes of attention, rotated output and transformed inputs. The separate Zig serial reference matched 49,152 keyed token draws across S=1..4, including ties, ring wrap, 64 seeds and temperatures 0, 0.7 and 2. End-to-end GB10 token parity and lc15 remain open.
 * NVCC 13.5.37 compiled 19 sm_121 functions. Each used zero stack bytes and zero spill stores/loads. No LDL or STL in SASS. The Zig-installed and verbose-build disassemblies differ only in the ptxasOptions metadata. Installed fatbin SHA-256 `b2bf56c75d9cef84387864366b0c842bb08d91db79298ca1d57df50f60c21378`.
 
@@ -109,6 +109,7 @@ run_gpu() {
 }
 run_gpu --baseline-cubin "$T/control75.cubin"
 run_gpu --shortlist-replay "$R"
+run_gpu --stress-mvt
 for tool in memcheck racecheck
 do
   filter=()

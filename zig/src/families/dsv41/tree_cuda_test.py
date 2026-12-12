@@ -174,7 +174,7 @@ def ref_mvt_prefixes(trees, tau, cap, delta):
     return lengths
 
 
-def test_gpu_tree_builder(driver):
+def test_gpu_tree_builder(driver, uniform_only=False):
     """Verify multi-stream (S=1..4) zero-sync on-GPU batched tree builder against exact best-first reference."""
     cols = 64640
     vocab = 2 * cols
@@ -217,6 +217,9 @@ def test_gpu_tree_builder(driver):
     # Four medium-confidence streams compete for the last row; swap in a strong last stream too.
     cases.extend([((4, 0.01, 12, 4, 5, 15.0, [42, 55, 301, 888]), 1),
                   ((4, 0.02, 8, 4, 5, -16.0, [42, 55, 301, 888]), 10)])
+    if uniform_only:
+        cases = cases[:len(configs)]
+    uniform = []
     for (S, tau, max_draft, max_branch, steps, peak, pendings), delta in cases:
         base = [torch.randn(S * block_n, cols, device=D, dtype=torch.float32) + 300.0 for _ in range(2)]
         for s in range(S):
@@ -300,6 +303,8 @@ def test_gpu_tree_builder(driver):
         torch.cuda.synchronize()
         raw_bytes = tree_outs_dev.cpu().numpy().tobytes()
         sz = ct.sizeof(PackedOut)
+        if not delta:
+            uniform.append(raw_bytes + dr_out.cpu().numpy().tobytes())
 
         refs = []
         for s in range(S):
@@ -345,7 +350,7 @@ def test_gpu_tree_builder(driver):
                 assert abs(got.p_draft[i] - r_p[i]) < 1e-5, f"p_draft[{i}] {got.p_draft[i]} vs {r_p[i]}"
 
     assert worst_lse_err < 1e-5
-    return len(cases), worst_lse_err
+    return len(cases), worst_lse_err, uniform
 
 
 def test_mvt_graph_boundary(driver):
@@ -640,10 +645,6 @@ def topology_multi(driver, kernels, stream_specs, ratio, pass_no):
     history = (torch.randn((max_slot * ring, hd), device=D) * 0.07 + pass_no * 0.025).bfloat16()
     # Staged tree ring is compacted to R packed rows (wslot[r] = r, zero cross-stream collision!)
     tree = (torch.randn((R, hd), device=D) * 0.07).bfloat16()
-    view = torch.zeros((R, ring, hd), dtype=torch.bfloat16, device=D)
-    # Launch with grid.y = MAX_STREAMS (4) to test inactive-stream early exit (s >= leaves->num_streams)!
-    driver.run("window_leaves", (window + 6, MAX_STREAMS, 1), (64, 1, 1), history, tree, view, leaves_t, window, ring, hd // 8)
-
     width = 64
     max_live_comp = max((base + q0 + 80) // ratio for _, q0, _, base in stream_specs)
     live = byte_data(max_live_comp, hd // 2)
@@ -658,46 +659,75 @@ def topology_multi(driver, kernels, stream_specs, ratio, pass_no):
         chosen = older + recent
         picks[r, : len(chosen)] = torch.tensor(chosen, dtype=torch.long, device=D)
 
-    hist_picks = torch.empty_like(picks)
-    tail_nodes = torch.empty((R, 6), dtype=torch.int32, device=D)
-    tail_counts = torch.empty((R,), dtype=torch.int32, device=D)
-    driver.run("filter_picks", (R, 1, 1), (256, 1, 1), picks, hist_picks, tail_nodes, tail_counts, rows, width, ratio, 0)
-
     heads = 16
     qrows = torch.randn((R, heads, hd), device=D).bfloat16()
     sinks = torch.full((heads,), 0.23, device=D)
     positions = torch.tensor(pos, device=D)
     zeros = torch.zeros(R, device=D, dtype=torch.long)
-    wbase = torch.tensor([l * ring for l in leaf_of], device=D, dtype=torch.long)
-    cbase = torch.tensor([base // ratio for _, _, _, _, _, base, _ in row_info], device=D, dtype=torch.long)
-
     live_decoded = decode_e2m1_e4m3(live, scale)
-    sp = 8
-    hb = 16
-    groups_h = heads // hb
-    pm = torch.empty((R * groups_h * sp * hb,), dtype=torch.float32, device=D)
-    pl = torch.empty_like(pm)
-    po = torch.empty((R * groups_h * sp * hb * hd,), dtype=torch.float32, device=D)
-    output = torch.empty_like(qrows)
-    nblk = window // 32 + (width + 31) // 32
-    kernels._sparse_attn_part[(R, groups_h, sp)](
-        qrows, view.flatten(0, 1), zeros[:1], live_decoded, live_decoded, hist_picks, positions,
-        pm, pl, po, sinks, output, hd ** -0.5, ring, width, wbase, cbase,
-        H=heads, HD=hd, HB=hb, WIN=window, BN=32, RING=True, HAS_COMP=True, PACKED=False,
-        SPLITS=sp, NBLK=nblk, FINAL=False, HAS_BASE=True, num_warps=4, num_stages=1, WPF=False,
-    )
-    driver.run("attn_tail_comp", (R, groups_h, 1), (256, 1, 1), qrows, staged, staged_scale, tail_nodes, tail_counts, pm, pl, po, heads, float(hd ** -0.5))
-    kernels._sparse_attn_merge[(R, groups_h)](pm, pl, po, sinks, output, H=heads, HD=hd, HB=hb, SPLITS=sp, num_warps=8)
-
     last_pos = max(pos)
     angles = torch.arange((last_pos + 1) * 32, device=D).reshape(-1, 32).float() * 0.013
     suh = torch.randn((heads, hd), device=D).half()
-    xh = torch.empty_like(qrows, dtype=torch.half)
-    rotated = torch.empty_like(qrows)
-    kernels._sparse_attn_merge_rot2[(R, heads)](
-        pm, pl, po, sinks, rotated, angles.cos(), angles.sin(), positions, suh, xh, R,
-        H=heads, HD=hd, HB=hb, SPLITS=sp, RD=64, GH=heads, num_warps=4, DISCARD=False,
-    )
+
+    def attention(rows, leaves_t, leaf_of, row_info, start):
+        R = len(row_info)
+        stop = start + R
+        return run_attention(rows, leaves_t, leaf_of, row_info, tree[start:stop], picks[start:stop],
+                             qrows[start:stop], staged[start:stop], staged_scale[start:stop], positions[start:stop])
+
+    def run_attention(rows, leaves_t, leaf_of, row_info, tree, picks, qrows, staged, staged_scale, positions):
+        R = len(row_info)
+        view = torch.zeros((R, ring, hd), dtype=torch.bfloat16, device=D)
+        # Launch with grid.y = MAX_STREAMS (4) to test inactive-stream early exit (s >= leaves->num_streams)!
+        driver.run("window_leaves", (window + 6, MAX_STREAMS, 1), (64, 1, 1), history, tree, view, leaves_t, window, ring, hd // 8)
+
+        hist_picks = torch.empty_like(picks)
+        tail_nodes = torch.empty((R, 6), dtype=torch.int32, device=D)
+        tail_counts = torch.empty((R,), dtype=torch.int32, device=D)
+        driver.run("filter_picks", (R, 1, 1), (256, 1, 1), picks, hist_picks, tail_nodes, tail_counts, rows, width, ratio, 0)
+
+        wbase = torch.tensor([l * ring for l in leaf_of], device=D, dtype=torch.long)
+        cbase = torch.tensor([base // ratio for _, _, _, _, _, base, _ in row_info], device=D, dtype=torch.long)
+
+        sp = 8
+        hb = 16
+        groups_h = heads // hb
+        pm = torch.empty((R * groups_h * sp * hb,), dtype=torch.float32, device=D)
+        pl = torch.empty_like(pm)
+        po = torch.empty((R * groups_h * sp * hb * hd,), dtype=torch.float32, device=D)
+        output = torch.empty_like(qrows)
+        nblk = window // 32 + (width + 31) // 32
+        kernels._sparse_attn_part[(R, groups_h, sp)](
+            qrows, view.flatten(0, 1), zeros[:1], live_decoded, live_decoded, hist_picks, positions,
+            pm, pl, po, sinks, output, hd ** -0.5, ring, width, wbase, cbase,
+            H=heads, HD=hd, HB=hb, WIN=window, BN=32, RING=True, HAS_COMP=True, PACKED=False,
+            SPLITS=sp, NBLK=nblk, FINAL=False, HAS_BASE=True, num_warps=4, num_stages=1, WPF=False,
+        )
+        driver.run("attn_tail_comp", (R, groups_h, 1), (256, 1, 1), qrows, staged, staged_scale, tail_nodes, tail_counts, pm, pl, po, heads, float(hd ** -0.5))
+        kernels._sparse_attn_merge[(R, groups_h)](pm, pl, po, sinks, output, H=heads, HD=hd, HB=hb, SPLITS=sp, num_warps=8)
+
+        xh = torch.empty_like(qrows, dtype=torch.half)
+        rotated = torch.empty_like(qrows)
+        kernels._sparse_attn_merge_rot2[(R, heads)](
+            pm, pl, po, sinks, rotated, angles.cos(), angles.sin(), positions, suh, xh, R,
+            H=heads, HD=hd, HB=hb, SPLITS=sp, RD=64, GH=heads, num_warps=4, DISCARD=False,
+        )
+
+        return view, hist_picks, output, rotated, xh
+
+    view, hist_picks, output, rotated, xh = attention(rows, leaves_t, leaf_of, row_info, 0)
+    compared = 0
+    if S == 4:
+        # Rebuild metadata with local row indices, preserving the exact input
+        # bytes of each stream, including its physical ring and compressed KV.
+        start = 0
+        for spec in stream_specs:
+            one = attention(*build_multi_meta([spec], ring), start)
+            end = start + len(spec[0])
+            for packed, solo in zip((output, rotated, xh), one[2:]):
+                assert torch.equal(packed[start:end].view(torch.uint8), solo.view(torch.uint8)), (spec, ratio, pass_no)
+                compared += solo.numel() * solo.element_size()
+            start = end
 
     error = 0.0
     quantization_floor = 0.0
@@ -802,7 +832,7 @@ def topology_multi(driver, kernels, stream_specs, ratio, pass_no):
         for _, dst, ref in buffers:
             assert torch.equal(dst, ref)
 
-    return error, quantization_floor
+    return error, quantization_floor, compared
 
 
 def proposal_keys(driver, shards, k, previous=None, slots=None, caches=None, stages=None):
@@ -951,6 +981,7 @@ def test_draft_policies(driver):
         assert trees[1-greedy].p_draft[1] < 1.
         assert [x.tokens[0] for x in trees] == anchors[:,0].tolist()
     print("Draft GPU parity: K=1,7,64,256, dense/cached and sparse bias, keyed proposals, greedy and sampled trees", flush=True)
+
 
 def replay_tensor_header(f):
     n = int.from_bytes(f.read(8), "little")
@@ -1106,6 +1137,7 @@ def replay_shortlist(root):
     """
     for split in ("train", "val"):
         n = stock = narrow = lost = rescued = full = full_lost = 0
+        stock_prob = narrow_prob = 0.0
         for path in sorted((root / split).glob("frame-*.safetensors")):
             with path.open("rb") as f:
                 h = replay_tensor_header(f)
@@ -1116,6 +1148,23 @@ def replay_shortlist(root):
                 target = replay_tensor(f, h, "teacher_argmax")[0].item()
                 assert target >= 0
                 candidate = replay_tensor(f, h, "base")[0].argmax().item()
+                # Expected first hit under the target sampler at T=.7,
+                # k=20, p=.95. This is a counterfactual on fixed contexts.
+                ids = replay_tensor(f, h, "top_ids")[0].tolist()
+                logits = replay_tensor(f, h, "top_logits")[0].tolist()
+                top = sorted(zip(ids, logits), key=lambda x: (-x[1], x[0]))[:20]
+                assert len(top) == 20 and top[0][1] == max(logits)
+                weights = [math.exp((z - top[0][1]) / 0.7) for _, z in top]
+                cutoff = 0.95 * sum(weights)
+                mass = 0.0
+                probs = {}
+                for (token, _), weight in zip(top, weights):
+                    probs[token] = weight
+                    mass += weight
+                    if mass >= cutoff:
+                        break
+                stock_prob += probs.get(draft, 0) / mass
+                narrow_prob += probs.get(candidate, 0) / mass
                 n += 1
                 stock += draft == target
                 narrow += candidate == target
@@ -1125,7 +1174,8 @@ def replay_shortlist(root):
                 full_lost += valid == 5 and candidate != target
         assert n and stock - narrow == lost - rescued
         print(json.dumps(dict(split=split, frames=n, stock_hits=stock, k1_hits=narrow,
-                              lost=lost, rescued=rescued, full=full, full_lost=full_lost)))
+                              lost=lost, rescued=rescued, full=full, full_lost=full_lost,
+                              stock_hit_t07=stock_prob/n, k1_hit_t07=narrow_prob/n)))
 
 
 def run_replay(driver, replay, model):
@@ -1187,6 +1237,7 @@ def main():
     parser.add_argument("kernel_source", type=Path, help="local stock deepseek_v41/cuda/kernels.py")
     parser.add_argument("--replay", type=Path, help="directory containing the T=2 replay manifest and splits")
     parser.add_argument("--weights", type=Path, help="read-only directory with the matching Markov weights")
+    parser.add_argument("--baseline-cubin", type=Path, help="byte-compare v3 tree and linear outputs with the control image")
     parser.add_argument("--shortlist-replay", type=Path, help="first-step K=1 ablation with no external weights")
     args = parser.parse_args()
     if args.shortlist_replay:
@@ -1208,9 +1259,13 @@ def main():
     torch.manual_seed(37)
     driver = Driver(args.cubin)
     test_draft_policies(driver)
-
     test_mvt_graph_boundary(driver)
-    n_build, lse_err = test_gpu_tree_builder(driver)
+    if args.baseline_cubin:
+        _, _, control = test_gpu_tree_builder(Driver(args.baseline_cubin), uniform_only=True)
+    n_build, lse_err, uniform = test_gpu_tree_builder(driver)
+    if args.baseline_cubin:
+        assert uniform == control, "disabled MVT changed a packed tree or linear output"
+        print(f"OFF parity: {len(control)} uniform configurations, {sum(map(len, control))} bytes identical")
     torch.cuda.empty_cache()
     n_idx, idx_err = test_zero_copy_indexer(driver, kernels)
     torch.cuda.empty_cache()
@@ -1243,7 +1298,9 @@ def main():
         for ratio in (1, 2)
         for bank in (0, 1)
     ]
-    worst, floor = map(max, zip(*values))
+    errors, floors, compared = zip(*values)
+    worst, floor = max(errors), max(floors)
+    print(f"x1 == x4 attention, rotation and transformed inputs: {sum(compared)} identical bytes")
     print(
         torch.cuda.get_device_name(),
         f"{n_build} GPU tree-builder configs (S=1..4) + {n_idx} zero-copy indexer modes (S=1..4, max_err={idx_err:.2e}) +",

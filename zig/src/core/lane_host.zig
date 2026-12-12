@@ -482,7 +482,7 @@ pub const LaneHost = struct {
         h.gpa.free(job.marks);
         h.gpa.free(job.lineage);
         const s = &job.stream;
-        const stats: Stats = if (job.started) .{ .rounds = s.rounds, .drafted = s.drafted, .accepted = s.accepted, .min_rows = s.min_rows, .loop_period = s.loop_period, .prefill_seconds = if (job.prefilled) |done| @as(f64, @floatFromInt(@as(i64, @intCast(@max(0, done - job.began))))) / 1e9 else null } else .{};
+        const stats: Stats = if (job.started) .{ .rounds = s.rounds, .drafted = s.drafted, .accepted = s.accepted, .min_rows = s.min_rows, .loop_period = s.loop_period, .governor_fire = s.governor_fire, .prefill_seconds = if (job.prefilled) |done| @as(f64, @floatFromInt(@as(i64, @intCast(@max(0, done - job.began))))) / 1e9 else null } else .{};
         emit(job, .{ .finished = .{ .reason = reason, .stats = stats, .message = message } });
         if (job.started) {
             s.deinit(h.gpa);
@@ -654,6 +654,9 @@ pub const LaneHost = struct {
             .stop_check = if (r.stop) |s| .{ .ptr = s.ctx, .check = s.check } else null,
             .cancel_check = .{ .ptr = job, .check = cancelled },
             .think_budget = r.think_budget,
+            .budget_guard = r.budget_guard,
+            .stall = r.stall,
+            .hesitation = r.hesitation,
             .think_close = r.think_close,
             .think_end = if (r.think_end) |t| t else -1,
             .loop_guard = r.loop_guard,
@@ -814,7 +817,7 @@ pub const LaneHost = struct {
     fn loneFits(h: *LaneHost, job: *Job) bool {
         const r = job.request;
         const lone = h.lone orelse return false;
-        if ((r.sampling != null and !lone.sampled) or !r.drafts or r.think_budget > 0 or r.loop_guard or job.stream.think_collapse_guard or r.call != null or r.structure != null) return false;
+        if ((r.sampling != null and !lone.sampled) or !r.drafts or r.think_budget > 0 or r.loop_guard or job.stream.stall != null or job.stream.hesitation != null or job.stream.think_collapse_guard or r.call != null or r.structure != null) return false;
         h.lock();
         defer h.unlock();
         return h.admitted.items.len == 1 and h.queued.items.len == 0 and h.cancels.items.len == 0 and h.core.activeCount() == 0 and h.waitingCount() == 0;
@@ -1676,13 +1679,17 @@ test "a lane host serves the core's own tokens, in order, and cancels between ro
         mutex: std.Io.Mutex = .init,
         tokens: std.ArrayList(u32) = .empty,
         done: ?Reason = null,
+        fire: api.governor.Fire = .none,
         fn event(ctx: *anyopaque, _: Id, e: *const Event) void {
             const b: *@This() = @ptrCast(@alignCast(ctx));
             b.mutex.lockUncancelable(std.testing.io);
             defer b.mutex.unlock(std.testing.io);
             switch (e.*) {
                 .tokens => |t| b.tokens.appendSlice(gpa, t) catch {},
-                .finished => |f| b.done = f.reason,
+                .finished => |f| {
+                    b.done = f.reason;
+                    b.fire = f.stats.governor_fire;
+                },
                 else => {},
             }
         }
@@ -1777,6 +1784,24 @@ test "a lane host serves the core's own tokens, in order, and cancels between ro
     try e.submit(5, &guarded, .{ .ctx = &escaped, .event = Box.event });
     try std.testing.expectEqual(Reason.stop, escaped.wait());
     try std.testing.expectEqualSlices(u32, &.{ 90, 91, 92, 40, 41, 42, 96 }, escaped.tokens.items[320..]);
+    try std.testing.expectEqual(api.governor.Fire.none, escaped.fire);
+
+    var stalled: Box = .{};
+    defer stalled.tokens.deinit(gpa);
+    const stall: Request = .{ .prompt = &prompt, .max_tokens = 100, .stall = .{ .min_think_tokens = 32, .window = 16 }, .think_close = &.{ 90, 91, 92 }, .think_end = 91, .eos = &.{96} };
+    try e.submit(6, &stall, .{ .ctx = &stalled, .event = Box.event });
+    try std.testing.expectEqual(Reason.stop, stalled.wait());
+    try std.testing.expectEqual(api.governor.Fire.stall, stalled.fire);
+    try std.testing.expectEqualSlices(u32, &.{ 90, 91, 92, 40, 41, 42, 96 }, stalled.tokens.items[32..]);
+
+    var hesitant: Box = .{};
+    defer hesitant.tokens.deinit(gpa);
+    target.pattern = &.{ 11, 12, 13 };
+    const hesitation: Request = .{ .prompt = &prompt, .max_tokens = 100, .hesitation = .{ .min_think = 3, .window = 10, .count = 3, .cues = &.{&.{ 11, 12 }} }, .think_close = &.{ 90, 91, 92 }, .think_end = 91, .eos = &.{96} };
+    try e.submit(7, &hesitation, .{ .ctx = &hesitant, .event = Box.event });
+    try std.testing.expectEqual(Reason.stop, hesitant.wait());
+    try std.testing.expectEqual(api.governor.Fire.hesitation, hesitant.fire);
+    try std.testing.expectEqualSlices(u32, &.{ 90, 91, 92, 40, 41, 42, 96 }, hesitant.tokens.items[11..]);
 }
 
 test "prefill chunk contention requires eligible decode, independently of parked service" {

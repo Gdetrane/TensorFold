@@ -1,0 +1,21 @@
+{
+  "id": "gb10_cognitive_budget_governor_numeric",
+  "composition_digest": "3644ac13eccd95325e14c10bb804df64478bf25abbc93e3622598ceffe6e1eea",
+  "command": ["uv", "run", "--offline", "--no-cache", "--no-project", "--no-python-downloads", "python3", "-I", "-S", "-B", "check.py"],
+  "stage_files": ["check.py"],
+  "timeout_secs": 30,
+  "expectations": [
+    {"metric": "aime_caps", "min_bound": 4, "max_bound": 4},
+    {"metric": "gpqa_caps", "min_bound": 30, "max_bound": 30},
+    {"metric": "aime_passes_protected", "min_bound": 56, "max_bound": 56},
+    {"metric": "gpqa_passes_protected", "min_bound": 158, "max_bound": 158},
+    {"metric": "aime_margin", "min_bound": 3383, "max_bound": 3383},
+    {"metric": "gpqa_margin", "min_bound": 274, "max_bound": 274},
+    {"metric": "aime_cap_wall_share", "min_bound": 0.24625, "max_bound": 0.24626},
+    {"metric": "gpqa_cap_wall_share", "min_bound": 0.44672, "max_bound": 0.44673},
+    {"metric": "cases", "min_bound": 945, "max_bound": 945},
+    {"metric": "errors", "min_bound": 0, "max_bound": 0},
+    {"metric": "strict_scenarios", "min_bound": 8, "max_bound": 8},
+    {"metric": "one_lost_pass_net", "min_bound": -0.5, "max_bound": -0.5}
+  ]
+}

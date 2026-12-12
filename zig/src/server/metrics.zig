@@ -42,6 +42,10 @@ pub const Metrics = struct {
     accepted: u64 = 0,
     rounds: u64 = 0,
     disconnects: u64 = 0,
+    governor_enabled: bool = false,
+    think_budget_guard_fires: u64 = 0,
+    stall_excision_fires: u64 = 0,
+    hesitation_excision_fires: u64 = 0,
     latency: Histogram = .{},
     ttft: Histogram = .{},
     decode: Histogram = .{},
@@ -55,19 +59,25 @@ pub const Metrics = struct {
         m.* = undefined;
     }
 
-    pub fn note(m: *Metrics, io: std.Io, prompt: usize, cached: usize, generation: usize, drafted: u64, accepted: u64, rounds: u64, latency: f64, ttft: ?f64, decode: ?f64, prefill: ?f64, tpot: ?f64) void {
+    pub fn note(m: *Metrics, io: std.Io, prompt: usize, cached: usize, generation: usize, stats: api.Stats, latency: f64, ttft: ?f64, decode: ?f64, tpot: ?f64) void {
         m.mutex.lockUncancelable(io);
         defer m.mutex.unlock(io);
         m.prompt += prompt;
         m.cached += cached;
         m.generation += generation;
-        m.drafted += drafted;
-        m.accepted += accepted;
-        m.rounds += rounds;
+        m.drafted += stats.drafted;
+        m.accepted += stats.accepted;
+        m.rounds += stats.rounds;
+        switch (stats.governor_fire) {
+            .none => {},
+            .budget => m.think_budget_guard_fires += 1,
+            .stall => m.stall_excision_fires += 1,
+            .hesitation => m.hesitation_excision_fires += 1,
+        }
         m.latency.observe(latency);
         if (ttft) |t| m.ttft.observe(t);
         if (decode) |d| m.decode.observe(d);
-        if (prefill) |p| m.prefill.observe(p);
+        if (stats.prefill_seconds) |p| m.prefill.observe(p);
         if (tpot) |t| m.tpot.observe(t);
     }
 
@@ -134,6 +144,11 @@ pub const Metrics = struct {
         const keeps = engine.info().prompt_cache; // an engine that keeps no prompt states has no cached count to give
         if (keeps) try gauge(w, "prompt_tokens_cached_total", "counter", "Prompt tokens of finished requests restored from kept prompt states (counted in prompt_tokens_total too); the rest were computed.", snap.cached);
         try gauge(w, "generation_tokens_total", "counter", "Generated tokens of finished requests.", snap.generation);
+        if (snap.governor_enabled) {
+            try gauge(w, "think_budget_guard_fires", "counter", "Replies forced out of thinking at the automatic answer reserve.", snap.think_budget_guard_fires);
+            try gauge(w, "stall_excision_fires", "counter", "Replies forced out of thinking after four-gram novelty collapsed.", snap.stall_excision_fires);
+            try gauge(w, "hesitation_excision_fires", "counter", "Replies forced out of thinking after repeated hesitation cues.", snap.hesitation_excision_fires);
+        }
         const live = streams[0..@min(status.streams, streams.len)];
         try family(w, "kv_cache_usage_ratio", "gauge", "Tokens in a stream cache divided by that stream's context window.");
         try pools(w, "kv_cache_usage_ratio", "pool", live, window);
@@ -299,7 +314,7 @@ test "edges and numbers" {
 test "metrics record rounds prefill and per-token timing" {
     const gpa = std.testing.allocator;
     var m: Metrics = .{ .gpa = gpa };
-    m.note(std.testing.io, 10, 0, 3, 0, 0, 2, 1.0, null, null, 0.25, m.tpotValue(1_000_000_000, 1_024_000_000, 3));
+    m.note(std.testing.io, 10, 0, 3, .{ .rounds = 2, .prefill_seconds = 0.25 }, 1.0, null, null, m.tpotValue(1_000_000_000, 1_024_000_000, 3));
     try std.testing.expectEqual(@as(u64, 2), m.rounds);
     try std.testing.expectEqual(@as(u64, 1), m.prefill.n);
     try std.testing.expectEqual(@as(u64, 1), m.tpot.n);
@@ -340,8 +355,8 @@ const RenderStub = struct {
 test "render counts restored prompt tokens where the engine keeps prompt states, from the same totals as /health" {
     const gpa = std.testing.allocator;
     var m: Metrics = .{ .gpa = gpa };
-    m.note(std.testing.io, 100, 0, 3, 0, 0, 2, 1.0, null, null, null, null);
-    m.note(std.testing.io, 120, 96, 3, 0, 0, 2, 1.0, null, null, null, null);
+    m.note(std.testing.io, 100, 0, 3, .{ .rounds = 2 }, 1.0, null, null, null);
+    m.note(std.testing.io, 120, 96, 3, .{ .rounds = 2 }, 1.0, null, null, null);
     var stub: RenderStub = .{ .info_value = .{ .prompt_cache = true } };
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
@@ -359,7 +374,7 @@ test "render counts restored prompt tokens where the engine keeps prompt states,
 test "render exposes live counters, rounds, prefill and TPOT without cache family" {
     const gpa = std.testing.allocator;
     var m: Metrics = .{ .gpa = gpa };
-    m.note(std.testing.io, 10, 0, 3, 0, 0, 2, 1.0, null, null, 0.25, m.tpotValue(1_000_000_000, 3_000_000_000, 3));
+    m.note(std.testing.io, 10, 0, 3, .{ .rounds = 2, .prefill_seconds = 0.25 }, 1.0, null, null, m.tpotValue(1_000_000_000, 3_000_000_000, 3));
     var stub: RenderStub = .{};
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
@@ -400,7 +415,7 @@ test "metrics snapshot allocation failure releases the mutex" {
     try std.testing.expect(failing.has_induced_failure);
     failing.fail_index = std.math.maxInt(usize);
     m.httpRequest(io, "client", 200);
-    m.note(io, 10, 0, 3, 0, 0, 2, 1.0, null, null, 0.25, null);
+    m.note(io, 10, 0, 3, .{ .rounds = 2, .prefill_seconds = 0.25 }, 1.0, null, null, null);
     try m.render(io, &out.writer, stub.engine(), 4096);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "requests_total{key=\"client\",status=\"200\"} 2") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "prompt_tokens_total 10") != null);

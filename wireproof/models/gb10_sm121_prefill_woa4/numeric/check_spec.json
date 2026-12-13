@@ -1,0 +1,19 @@
+{
+  "id": "woa4_grid_and_deadlines",
+  "composition_digest": "8bdcb1771c1a60bc5e9d4dfb9d87ec24d5a3b2eba6800e0b18e78feb978ad11a",
+  "command": ["uv", "run", "--offline", "--no-project", "--no-cache", "python", "-ISB", "check.py"],
+  "stage_files": ["check.py"],
+  "timeout_secs": 30,
+  "expectations": [
+    {"metric": "grid_blocks", "min_bound": 12352, "max_bound": 12352},
+    {"metric": "scratch_end", "min_bound": 6297600, "max_bound": 6297600},
+    {"metric": "heights", "min_bound": 129, "max_bound": 129},
+    {"metric": "pad_64", "min_bound": 32, "max_bound": 32},
+    {"metric": "pad_96", "min_bound": 32, "max_bound": 32},
+    {"metric": "pad_128", "min_bound": 32, "max_bound": 32},
+    {"metric": "gap_cases", "min_bound": 118656, "max_bound": 118656},
+    {"metric": "stage_passes", "min_bound": 5400, "max_bound": 5400},
+    {"metric": "stage_ties", "min_bound": 6, "max_bound": 6},
+    {"metric": "stage_pass_but_gap_miss", "min_bound": 36896, "max_bound": 36896}
+  ]
+}

@@ -1,0 +1,105 @@
+{
+  "child_id": "gb10_sm121_prefill_woa4",
+  "child_name": "Four-view WO_A scheduling and contended decode deadlines",
+  "description": "Charge the service of both projection schedules to the poll interval across eligible layer visits.",
+  "ops": [
+    {
+      "op": "rewire",
+      "add": {
+        "from_node": "grid",
+        "from_port": "serial",
+        "to_node": "poll",
+        "to_port": "serial"
+      }
+    },
+    {
+      "op": "rewire",
+      "add": {
+        "from_node": "grid",
+        "from_port": "batched",
+        "to_node": "poll",
+        "to_port": "batched"
+      }
+    },
+    {
+      "op": "add_claim",
+      "id": "capacity",
+      "name": "Capacity of one grid",
+      "description": "At two blocks per SM, combining the views stays within 96 block slots for every admitted height.",
+      "statement_lean": "∀ m : Nat, 256 ≤ m → m ≤ 384 →\n8 * ((m + 127) / 128) ≤ 24 ∧ 4 * (8 * ((m + 127) / 128)) ≤ 48 * 2",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "slice",
+      "name": "Separate output columns",
+      "description": "The output row, group and within-group column are uniquely determined by the store address.",
+      "statement_lean": "∀ r s g h c d : Nat, g < 4 → h < 4 → c < 1024 → d < 1024 →\n4096*r + 1024*g + c = 4096*s + 1024*h + d → r = s ∧ g = h ∧ c = d",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "scratch",
+      "name": "Disjoint FP8 rotations and scales",
+      "description": "A full fixed-pitch slot fits its largest active payload and the fourth ends inside one existing FP16 weight workspace.",
+      "statement_lean": "∀ m g : Nat, m ≤ 384 → g < 4 →\ng * 1574400 + 4096*m + 4*m ≤ (g+1) * 1574400 ∧ (g+1) * 1574400 ≤ 2*4096*1024",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "ownership",
+      "name": "Column block and row tile",
+      "description": "Group size eight covers all row tiles, so each local CTA index decodes to one row tile and one column block.",
+      "statement_lean": "∀ p t : Nat, (t = 2 ∨ t = 3) → p < 8*t →\np % t < t ∧ p / t < 8 ∧ p / t * t + p % t = p",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "permutation",
+      "name": "Independence of group evaluation order",
+      "description": "For an arbitrary deterministic per-view operation the same output view is obtained under either schedule.",
+      "statement_lean": "∀ (f : Nat → Nat → Nat → Nat) (r g c : Nat), g < 4 → c < 1024 →\nf r ((1024*g+c) / 1024) ((1024*g+c) % 1024) = f r g c",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "saving",
+      "name": "Stage savings",
+      "description": "The launch reduction is separate from changes in rotation and product time.",
+      "statement_lean": "∀ a b c d l h : Rat, grid.serial a b c d l h - grid.batched a b c d l h =\n(4*a-c) + (4*b-d) + 6*l - h",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "stage_gate",
+      "name": "Ten percent stage gate",
+      "description": "Exact upper bound on the time of the joint product, accounting for all rotation and launch costs.",
+      "statement_lean": "∀ a b c d l h : Rat, 10 * grid.batched a b c d l h ≤ 9 * grid.serial a b c d l h ↔\n10*d ≤ 36*(a+b) + 52*l - 10*(c+h)",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "gap_gate",
+      "name": "Strict deadline",
+      "description": "A smaller stage is sufficient only if its cumulative saving exceeds the original deadline deficit and added delay.",
+      "statement_lean": "∀ a b n r j limit : Rat, poll.after a b n r j < limit ↔\npoll.before a b n r j - limit + j < n*(a-b)",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "floor",
+      "name": "Amdahl lower bound",
+      "description": "A ten percent stage win cannot by itself guarantee the end-to-end deadline when the remaining path already exceeds it.",
+      "statement_lean": "∀ a b n r j limit : Rat, 0 ≤ n → 0 ≤ b → 0 ≤ j → limit ≤ r → limit ≤ poll.after a b n r j",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "two_ranks",
+      "name": "Slower rank sets the deadline",
+      "description": "Both rank paths must pass the strict deadline even when the bottleneck switches.",
+      "statement_lean": "∀ a b n r j x y k s z limit : Rat,\nmax (poll.after a b n r j) (poll.after x y k s z) < limit ↔\npoll.after a b n r j < limit ∧ poll.after x y k s z < limit",
+      "required_assumptions": []
+    }
+  ]
+}

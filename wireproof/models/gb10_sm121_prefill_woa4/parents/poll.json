@@ -1,0 +1,147 @@
+{
+  "id": "poll_model",
+  "name": "Delay between decode polls",
+  "nodes": [
+    {
+      "instance_id": "poll",
+      "map_id": "poll",
+      "label": "Delay between decode polls"
+    }
+  ],
+  "maps": {
+    "poll": {
+      "id": "poll",
+      "version": "1.0.0",
+      "name": "Delay between decode polls",
+      "domain_tag": "real_time_polling",
+      "inputs": [
+        {
+          "name": "serial",
+          "symbol": "serial",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Serial work per layer visit"
+        },
+        {
+          "name": "batched",
+          "symbol": "batched",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Batched work per layer visit"
+        },
+        {
+          "name": "visits",
+          "symbol": "visits",
+          "dimension": {},
+          "unit_label": "1",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Number of eligible layer visits"
+        },
+        {
+          "name": "rest",
+          "symbol": "rest",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Other elapsed work on the path"
+        },
+        {
+          "name": "jitter",
+          "symbol": "jitter",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Added delay outside the projections"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "before",
+          "symbol": "before",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Original poll interval"
+        },
+        {
+          "name": "after",
+          "symbol": "after",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Candidate poll interval"
+        }
+      ],
+      "assumptions": [],
+      "lean_expr": "before := rest + visits * serial; after := rest + visits * batched + jitter",
+      "equation": "before = rest + visits * serial; after = rest + visits * batched + jitter",
+      "provenance": {
+        "document": "README.md",
+        "locator": "Delay between decode polls"
+      }
+    }
+  },
+  "wires": [],
+  "boundary_inputs": [
+    {
+      "node": "poll",
+      "port": "serial"
+    },
+    {
+      "node": "poll",
+      "port": "batched"
+    },
+    {
+      "node": "poll",
+      "port": "visits"
+    },
+    {
+      "node": "poll",
+      "port": "rest"
+    },
+    {
+      "node": "poll",
+      "port": "jitter"
+    }
+  ],
+  "boundary_outputs": [
+    {
+      "node": "poll",
+      "port": "before"
+    },
+    {
+      "node": "poll",
+      "port": "after"
+    }
+  ],
+  "claims": [],
+  "parent_ids": []
+}

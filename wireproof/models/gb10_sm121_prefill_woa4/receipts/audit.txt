@@ -1,0 +1,8 @@
+6be0cd4c5b8dfab2544d0577e46780af0c57fb77f84de858c3cb6c7a4f0988a3  17 exports, zero stack, spills, LOCAL, LDL and STL
+ae9b638286e028d2ea40b8ca4d96fc48331e7671201efd54b6238d183ea86306  19 exports, zero stack, spills, LOCAL, LDL and STL
+17/17 original instruction streams identical including scheduling bits
+dsv41_woa4_rot 36 registers, 456 static slots
+dsv41_woa4_v4 128 registers, 2048 static slots
+LDGSTS 3
+QMMA.16832.F32.E4M3.E4M3 32
+HMMA.16816.F32.BF16 236

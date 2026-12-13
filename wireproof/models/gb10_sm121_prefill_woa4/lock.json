@@ -1,0 +1,87 @@
+{
+  "format_version": 1,
+  "composition_id": "gb10_sm121_prefill_woa4",
+  "composition_digest": "8bdcb1771c1a60bc5e9d4dfb9d87ec24d5a3b2eba6800e0b18e78feb978ad11a",
+  "theorems": {
+    "Wireproof.gb10_sm121_prefill_woa4.capacity": {
+      "header": "theorem capacity : ∀ m : Nat, 256 ≤ m → m ≤ 384 → 8 * ((m + 127) / 128) ≤ 24 ∧ 4 * (8 * ((m + 127) / 128)) ≤ 48 * 2",
+      "header_digest": "140a36e74f8377f3372cfad0117adb5672248b0396ffe4cba1ebe86961ca0dd4"
+    },
+    "Wireproof.gb10_sm121_prefill_woa4.floor": {
+      "header": "theorem floor : ∀ a b n r j limit : Rat, 0 ≤ n → 0 ≤ b → 0 ≤ j → limit ≤ r → limit ≤ poll.after a b n r j",
+      "header_digest": "44ff1be326d8b4452aab2489eb1eddbe57fbfccf04fe6502835ab1db7d05ba2c"
+    },
+    "Wireproof.gb10_sm121_prefill_woa4.gap_gate": {
+      "header": "theorem gap_gate : ∀ a b n r j limit : Rat, poll.after a b n r j < limit ↔ poll.before a b n r j - limit + j < n*(a-b)",
+      "header_digest": "0d4eea6954f212f2ec9ff892cca2b1e93c33683f4ccee7f191b886f03449680b"
+    },
+    "Wireproof.gb10_sm121_prefill_woa4.ownership": {
+      "header": "theorem ownership : ∀ p t : Nat, (t = 2 ∨ t = 3) → p < 8*t → p % t < t ∧ p / t < 8 ∧ p / t * t + p % t = p",
+      "header_digest": "b7121591e67e615812f7ce47af98503752728e414c9240b9ccd63922ca93f720"
+    },
+    "Wireproof.gb10_sm121_prefill_woa4.permutation": {
+      "header": "theorem permutation : ∀ (f : Nat → Nat → Nat → Nat) (r g c : Nat), g < 4 → c < 1024 → f r ((1024*g+c) / 1024) ((1024*g+c) % 1024) = f r g c",
+      "header_digest": "b5c65c468b1f3d1ddd01a73dfaa165609425845f9716f1e0e3303c2f238cc8d7"
+    },
+    "Wireproof.gb10_sm121_prefill_woa4.saving": {
+      "header": "theorem saving : ∀ a b c d l h : Rat, grid.serial a b c d l h - grid.batched a b c d l h = (4*a-c) + (4*b-d) + 6*l - h",
+      "header_digest": "65ac9294fafb43fa880f7ebbea67ecd5bc37c213e2bf04f2612360abd8585217"
+    },
+    "Wireproof.gb10_sm121_prefill_woa4.scratch": {
+      "header": "theorem scratch : ∀ m g : Nat, m ≤ 384 → g < 4 → g * 1574400 + 4096*m + 4*m ≤ (g+1) * 1574400 ∧ (g+1) * 1574400 ≤ 2*4096*1024",
+      "header_digest": "bbdc0dedc9180d3d58817002d2cff9b625d4ccb1a8dd60433580508e64caa1db"
+    },
+    "Wireproof.gb10_sm121_prefill_woa4.slice": {
+      "header": "theorem slice : ∀ r s g h c d : Nat, g < 4 → h < 4 → c < 1024 → d < 1024 → 4096*r + 1024*g + c = 4096*s + 1024*h + d → r = s ∧ g = h ∧ c = d",
+      "header_digest": "e4575ac909a53272b93ab7100137864e5bd3902051336807099c153badc87b8c"
+    },
+    "Wireproof.gb10_sm121_prefill_woa4.stage_gate": {
+      "header": "theorem stage_gate : ∀ a b c d l h : Rat, 10 * grid.batched a b c d l h ≤ 9 * grid.serial a b c d l h ↔ 10*d ≤ 36*(a+b) + 52*l - 10*(c+h)",
+      "header_digest": "3f96137e2275317358b7fc3ccd25614d2861dec9fabf04f41f470c4e3c02a447"
+    },
+    "Wireproof.gb10_sm121_prefill_woa4.two_ranks": {
+      "header": "theorem two_ranks : ∀ a b n r j x y k s z limit : Rat, max (poll.after a b n r j) (poll.after x y k s z) < limit ↔ poll.after a b n r j < limit ∧ poll.after x y k s z < limit",
+      "header_digest": "97982444761feb4c2773d85c18f3b92b300d615ce486e2a6a155b584bcca8105"
+    }
+  },
+  "skeleton_digest": "e6102dcb44294f00b0caa61ee7a2c96016cdaea6d5b4ffcf9c361e15eb9c99f0",
+  "skeleton_commands": [
+    "f4971f2adedc32d83de43c75ac03cb186696ee6b58a4b5a9d93d062019b0980f",
+    "af972be4336e24af3be85001fe4a19643ba6da229d60ad898f5768829d43cf58",
+    "1476e6d14d8a2549ababeb8bd31e257b674948b9956ec0292c8ab56db7251307",
+    "d08091ae1ac62c67d0fe6ffa934da55321f295f6da6e1e6710efcad16b9e1621",
+    "1b66fd184cbc41698aa11d4f6939d201c725d4d8aebca0cf1057c5b898e03529",
+    "dd568a190e74ab0f420dd276d05c15292ba2b5fde39482779e9deff5f22c596b",
+    "16c19903658845661acb4db79c5f9a645a228882b557d76004bb4e05c3157068",
+    "f2b94ecc792fe0114146f19e6299879e7c0e386887e01aa5de5ee87998b0cd87",
+    "6ef5390a8403dfc8814b9aaa0931fb40a99133a71dbe787cb947a1eea776a57d",
+    "900eb7a1eed3d5d5d5a95afb2e65f876b7deac6ca2e9c3f925538dfe3b651284",
+    "02f52fe5024f4de04e86fe1110b81d034d7a7c9a674fd66edfddb1f7458fbd17",
+    "6c0b9a56f41c902b35e845a723edaa48f2c4ba39896879e9db617b8dd66ac7e0",
+    "25d1ad11aaaa5536a34af4acae378da9f2135b24409e0547caf9ab3de444a2b0",
+    "c08206c0ae3e2946157491c899314c98bd01c0afe1d20dfa792e904733134be3",
+    "348d0d438a2a48fd5be9dac1d530248add5823fffa53a9db3ad0fa42ac1f623e",
+    "a8c692b05b43fd7424bcd5498505ef245df7deb6becba67b112706afe8481e4c",
+    "93029d82bd14e1c4da3d1eac9ec7776478c9c4f6aa4d74c306fa8dc30a2bddc2",
+    "690e62f24f371ab15117c64babcbc2e45ee7ac6f1d98aa1b164652682a324409",
+    "1853bace7cc50cd1a2735a256790fe34a9a67d7d3fcee952cdfdd4aa91a58ad0",
+    "da9e825986363e8c3e27908832f558547811bc06c0f44401c4bea73219523979",
+    "fb0b8dcf75d1addb35d2a3d4cc9e67dedbcf2cfa4c99aef2c01c7bb06e20e9ee",
+    "91e580a311a8e6cb93b8e7788bdca9eb130d5396147b917079bd24306ed803e1",
+    "79702d6a46c7afc9f4d522e32204a14bc73955bcdb46cd1850a7f35cbd5cc9d4",
+    "3b9747da7d50a0f74019bbaaf8e1c4bf330bab5f5e1d756dda773adde4b0d453",
+    "c3bfb98083fb163807165c187ae98affe2af6f61b2996b546c69a3a5d8b5bc7e",
+    "111fe403aec255ad82332b38df248d997b56b1c4bbe9214214ed22381d094535",
+    "fc363b59a552ef0cc86d2ce3304f2b4d2da474fb377858cc431d9c296013dd80",
+    "af2affb4c08e9b8cd4b6d860a1ca08cda18b5153417847edb23d40536203555f",
+    "41b81e0cc84156cbfc40de449e7020921fd1c1ce31bfe613a133d8a5b467c3e2",
+    "bfd90ac2f4431ce6a792e9d940edb27312bb3022a0d704a4c47d550262de4d31",
+    "b2ed356dfb4d671bb306f7392a61d1db1010f9bdd39064cbbb54b0b78f65641d",
+    "5f63cf2fafbd5327993fab8bf17c89ea100f4ba2d999fda66475839886b4af72",
+    "5ce4558dfbabad4097e68fdbbfb46803914656844c6bd3acff9c9ed7fd13f4f0",
+    "b4a82e8564f9fb9bbd6073bc420d9034c33349c94e2afaf7cdb89433897bd0b2",
+    "971f5eafc9e011738c7c47fd5b3171c8a3cf2672b605c79330e285645ab64f87",
+    "af4d00a3712fc8d6aeb8426ab6c5fc6cd3a4412328abaef7d4692efb8ff9f9b9",
+    "9c4b3ab371f99d0626ebee2333facd3887e735bd9da564a9a6413a769b6d9e51"
+  ]
+}

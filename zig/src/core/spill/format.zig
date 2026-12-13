@@ -13,7 +13,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const Sha256 = std.crypto.hash.sha2.Sha256;
-const Crc32 = std.hash.Crc32;
+const CrcBackend = @import("crc32.zig").Backend;
 const Allocator = std.mem.Allocator;
 
 comptime {
@@ -348,7 +348,7 @@ pub fn compatDigest(common: Digest, layout: OwnerLayout, block_tokens: u32, bloc
     h.update("tf-spill/compat");
     h.update(std.mem.asBytes(&namespace_version));
     h.update(&common);
-    const l: u32 = @intFromEnum(layout);
+    const l: u32 = @backingInt(layout);
     h.update(std.mem.asBytes(&l));
     h.update(std.mem.asBytes(&block_tokens));
     h.update(std.mem.asBytes(&block_bytes));
@@ -367,7 +367,7 @@ pub fn parseHex(s: []const u8) ?Digest {
 }
 
 pub fn crc32(bytes: []const u8) u32 {
-    return Crc32.hash(bytes);
+    return CrcBackend.scalar.checksum(bytes);
 }
 
 pub fn sha256(bytes: []const u8) Digest {
@@ -453,6 +453,10 @@ pub const Manifest = struct {
 
     /// The manifest's bytes (gpa-owned).
     pub fn encode(m: *const Manifest, gpa: Allocator, compat: Digest) ![]u8 {
+        return encodeWithCrc(m, gpa, compat, .scalar);
+    }
+
+    pub fn encodeWithCrc(m: *const Manifest, gpa: Allocator, compat: Digest, backend: CrcBackend) ![]u8 {
         const out = try gpa.alloc(u8, @intCast(m.encodedLen()));
         @memset(out, 0);
         var w: Cursor = .{ .buf = out };
@@ -468,7 +472,7 @@ pub const Manifest = struct {
         w.int(u32, @intCast(m.blocks.len));
         w.int(u32, @intCast(m.sections.len));
         w.int(u32, @intCast(m.lineage.forks.len));
-        w.int(u32, @intFromEnum(m.owner_layout));
+        w.int(u32, @backingInt(m.owner_layout));
         w.int(u32, m.owner_epoch);
         w.int(u64, m.group);
         w.int(i64, m.created_ns);
@@ -510,7 +514,7 @@ pub const Manifest = struct {
             w.int(u32, s.crc);
             w.int(u32, s.name.len);
         }
-        w.int(u32, crc32(out[0..w.at]));
+        w.int(u32, backend.checksum(out[0..w.at]));
         w.int(u32, 0);
         std.debug.assert(w.at == out.len);
         return out;
@@ -522,6 +526,10 @@ pub const Manifest = struct {
     /// allocation, the trailer CRC, then every field's consistency. Foreign: another format, version, store or
     /// geometry. Corrupt: anything else that does not add up.
     pub fn parse(gpa: Allocator, raw: []const u8, compat: Digest, limits: Limits) ParseError!Manifest {
+        return parseWithCrc(gpa, raw, compat, limits, .scalar);
+    }
+
+    pub fn parseWithCrc(gpa: Allocator, raw: []const u8, compat: Digest, limits: Limits, backend: CrcBackend) ParseError!Manifest {
         if (raw.len < header_bytes + trailer_bytes or raw.len > limits.maxManifest()) return error.Corrupt;
         var r: Cursor = .{ .buf = @constCast(raw) };
         if (!std.mem.eql(u8, r.take(8), &magic)) return error.Foreign;
@@ -570,7 +578,7 @@ pub const Manifest = struct {
             @as(u64, n_blocks) * block_ref_bytes + @as(u64, n_sections) * section_bytes + trailer_bytes;
         if (raw.len != total) return error.Corrupt;
         const body = raw.len - trailer_bytes;
-        if (std.mem.readInt(u32, raw[body..][0..4], .little) != crc32(raw[0..body])) return error.Corrupt;
+        if (std.mem.readInt(u32, raw[body..][0..4], .little) != backend.checksum(raw[0..body])) return error.Corrupt;
         if (std.mem.readInt(u32, raw[body + 4 ..][0..4], .little) != 0) return error.Corrupt;
         if (has_part == 1) m.lineage.part = part;
         if (has_origin == 1) m.origin = .{ .key = origin_key, .at = origin_at };
@@ -811,9 +819,21 @@ fn sampleManifest(gpa: Allocator, l: Limits) !Manifest {
     const forks = try gpa.alloc(Fork, 1);
     forks[0] = .{ .name = @splat(4), .at = 16 };
     return .{
-        .key = @splat(1), .at = 37, .block_tokens = 16, .flags = .{ .shared = true, .has_raw = true }, .group = 99, .created_ns = 12345,
-        .lineage = .{ .root = @splat(2), .part = 1, .forks = forks }, .origin = .{ .key = @splat(8), .at = 32 },
-        .ids_bytes = 37 * 8, .ids_crc = 5, .small_bytes = 96, .small_crc = 6, .media = media, .blocks = blocks, .sections = sections,
+        .key = @splat(1),
+        .at = 37,
+        .block_tokens = 16,
+        .flags = .{ .shared = true, .has_raw = true },
+        .group = 99,
+        .created_ns = 12345,
+        .lineage = .{ .root = @splat(2), .part = 1, .forks = forks },
+        .origin = .{ .key = @splat(8), .at = 32 },
+        .ids_bytes = 37 * 8,
+        .ids_crc = 5,
+        .small_bytes = 96,
+        .small_crc = 6,
+        .media = media,
+        .blocks = blocks,
+        .sections = sections,
     };
 }
 
@@ -825,6 +845,9 @@ test "manifest round trip and bounded parse" {
     const compat: Digest = @splat(0xab);
     const raw = try m.encode(gpa, compat);
     defer gpa.free(raw);
+    const fast = try m.encodeWithCrc(gpa, compat, CrcBackend.detect());
+    defer gpa.free(fast);
+    try testing.expectEqualSlices(u8, raw, fast);
     var back = try Manifest.parse(gpa, raw, compat, l);
     defer back.deinit(gpa);
     try testing.expectEqual(m.at, back.at);

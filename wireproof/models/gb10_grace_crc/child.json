@@ -1,0 +1,363 @@
+{
+  "id": "gb10_grace_crc",
+  "name": "Four-stream IEEE folding at a spill deadline",
+  "nodes": [
+    {
+      "instance_id": "scan",
+      "map_id": "scan",
+      "label": "Reflected polynomial service"
+    },
+    {
+      "instance_id": "joiner",
+      "map_id": "joiner",
+      "label": "Exposed latency"
+    }
+  ],
+  "maps": {
+    "joiner": {
+      "id": "joiner",
+      "version": "1.0.0",
+      "name": "Exposed latency",
+      "inputs": [
+        {
+          "name": "base",
+          "symbol": "base",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "Control checksum service"
+        },
+        {
+          "name": "fast",
+          "symbol": "fast",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "Candidate checksum service"
+        },
+        {
+          "name": "rest",
+          "symbol": "rest",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "Other serial work"
+        },
+        {
+          "name": "peer",
+          "symbol": "peer",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "Competing I/O or rank deadline"
+        },
+        {
+          "name": "tax",
+          "symbol": "tax",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "Extra candidate overhead outside the join"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "before",
+          "symbol": "before",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "Control wall time"
+        },
+        {
+          "name": "after",
+          "symbol": "after",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "Candidate wall time"
+        }
+      ],
+      "assumptions": [],
+      "equation": "before = max (rest + base) peer; after = max (rest + fast) peer + tax",
+      "lean_expr": "before := max (rest + base) peer; after := max (rest + fast) peer + tax",
+      "provenance": {
+        "document": "README.md",
+        "locator": "Exposed latency"
+      },
+      "domain_tag": "gb10_nvme_paging"
+    },
+    "scan": {
+      "id": "scan",
+      "version": "1.0.0",
+      "name": "Reflected polynomial service",
+      "inputs": [
+        {
+          "name": "words",
+          "symbol": "words",
+          "dimension": {},
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "1",
+          "description": "Eight-byte words retained on the critical path"
+        },
+        {
+          "name": "extra",
+          "symbol": "extra",
+          "dimension": {},
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "1",
+          "description": "Repeated words charged only in the control"
+        },
+        {
+          "name": "oldCost",
+          "symbol": "oldCost",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "Control seconds per word"
+        },
+        {
+          "name": "newCost",
+          "symbol": "newCost",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "Candidate seconds per word including folds"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "base",
+          "symbol": "base",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "Control checksum service"
+        },
+        {
+          "name": "fast",
+          "symbol": "fast",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "Candidate checksum service"
+        }
+      ],
+      "assumptions": [],
+      "equation": "base = (words + extra) * oldCost; fast = words * newCost",
+      "lean_expr": "base := (words + extra) * oldCost; fast := words * newCost",
+      "provenance": {
+        "document": "README.md",
+        "locator": "Reflected polynomial service"
+      },
+      "domain_tag": "linear_codes"
+    }
+  },
+  "wires": [
+    {
+      "from_node": "scan",
+      "from_port": "base",
+      "to_node": "joiner",
+      "to_port": "base"
+    },
+    {
+      "from_node": "scan",
+      "from_port": "fast",
+      "to_node": "joiner",
+      "to_port": "fast"
+    }
+  ],
+  "boundary_inputs": [
+    {
+      "node": "scan",
+      "port": "words"
+    },
+    {
+      "node": "scan",
+      "port": "extra"
+    },
+    {
+      "node": "scan",
+      "port": "oldCost"
+    },
+    {
+      "node": "scan",
+      "port": "newCost"
+    },
+    {
+      "node": "joiner",
+      "port": "rest"
+    },
+    {
+      "node": "joiner",
+      "port": "peer"
+    },
+    {
+      "node": "joiner",
+      "port": "tax"
+    }
+  ],
+  "boundary_outputs": [
+    {
+      "node": "scan",
+      "port": "base"
+    },
+    {
+      "node": "scan",
+      "port": "fast"
+    },
+    {
+      "node": "joiner",
+      "port": "before"
+    },
+    {
+      "node": "joiner",
+      "port": "after"
+    }
+  ],
+  "claims": [
+    {
+      "id": "step_linear",
+      "name": "Step linear",
+      "statement_lean": "∀ (t : BitVec 64 → BitVec 64), (∀ x, t x = (x >>> 1) ^^^ (if x.getLsbD 0 then 3988292384 else 0)) →\n∀ a b, t (a ^^^ b) = t a ^^^ t b",
+      "description": "The reflected IEEE step on a 64-bit dividend is linear.",
+      "required_assumptions": []
+    },
+    {
+      "id": "advance_linear",
+      "name": "Advance linear",
+      "statement_lean": "∀ (t : BitVec 64 → BitVec 64), (∀ x, t x = (x >>> 1) ^^^ (if x.getLsbD 0 then 3988292384 else 0)) →\n∀ (n : Nat) (a b : BitVec 64), Nat.repeat t n (a ^^^ b) = Nat.repeat t n a ^^^ Nat.repeat t n b",
+      "description": "Any number of zero-bit steps preserves xor.",
+      "required_assumptions": []
+    },
+    {
+      "id": "advance_add",
+      "name": "Advance add",
+      "statement_lean": "∀ (t : BitVec 64 → BitVec 64) (a b : Nat) (x : BitVec 64),\nNat.repeat t (a + b) x = Nat.repeat t b (Nat.repeat t a x)",
+      "description": "Advances compose by adding their bit counts.",
+      "required_assumptions": []
+    },
+    {
+      "id": "residue_width",
+      "name": "Residue width",
+      "statement_lean": "∀ (t : BitVec 64 → BitVec 64), (∀ x, t x = (x >>> 1) ^^^ (if x.getLsbD 0 then 3988292384 else 0)) →\n∀ (n : Nat), (Nat.repeat t n 1) >>> 32 = 0",
+      "description": "The multiplier generated from one always fits in the low word.",
+      "required_assumptions": []
+    },
+    {
+      "id": "undo_shift",
+      "name": "Undo shift",
+      "statement_lean": "∀ (t : BitVec 64 → BitVec 64), (∀ x, t x = (x >>> 1) ^^^ (if x.getLsbD 0 then 3988292384 else 0)) →\n∀ (x : BitVec 64), x >>> 32 = 0 → ∀ i : Nat, i < 32 → Nat.repeat t i (x <<< i) = x",
+      "description": "The leading zero input bits undo a monomial shift without truncation.",
+      "required_assumptions": []
+    },
+    {
+      "id": "pmull_basis",
+      "name": "Pmull basis",
+      "statement_lean": "∀ (t : BitVec 64 → BitVec 64), (∀ x, t x = (x >>> 1) ^^^ (if x.getLsbD 0 then 3988292384 else 0)) →\n∀ n i : Nat, i < 32 →\nNat.repeat t 64 ((Nat.repeat t n 1) <<< i) = Nat.repeat t (n + 64) ((1 : BitVec 64) <<< i)",
+      "description": "Reduction of a shifted multiplier advances a basis bit by n plus 64 steps.",
+      "required_assumptions": []
+    },
+    {
+      "id": "pmull_reduce",
+      "name": "Pmull reduce",
+      "statement_lean": "∀ (t : BitVec 64 → BitVec 64), (∀ x, t x = (x >>> 1) ^^^ (if x.getLsbD 0 then 3988292384 else 0)) →\n∀ (n : Nat) (bits : List (Fin 32)),\nNat.repeat t 64 (bits.foldr (fun i r => ((Nat.repeat t n 1) <<< i.val) ^^^ r) 0) =\nNat.repeat t (n + 64) (bits.foldr (fun i r => ((1 : BitVec 64) <<< i.val) ^^^ r) 0)",
+      "description": "Carryless multiplication is the xor of shifted copies, indexed by the set bits of a 32-bit state.",
+      "required_assumptions": []
+    },
+    {
+      "id": "four_streams",
+      "name": "Four streams",
+      "statement_lean": "∀ (t : BitVec 64 → BitVec 64), (∀ x, t x = (x >>> 1) ^^^ (if x.getLsbD 0 then 3988292384 else 0)) →\n∀ (k : Nat) (a b c d p q r : BitVec 64),\nNat.repeat t 64 p = Nat.repeat t (k + k + k) a →\nNat.repeat t 64 q = Nat.repeat t (k + k) b →\nNat.repeat t 64 r = Nat.repeat t k c →\nNat.repeat t 64 (p ^^^ q ^^^ r) ^^^ d =\nNat.repeat t k (Nat.repeat t k (Nat.repeat t k a ^^^ b) ^^^ c) ^^^ d",
+      "description": "One reduction of three products combines four consecutive streams. Use k equal to 2048 bits.",
+      "required_assumptions": []
+    },
+    {
+      "id": "service_balance",
+      "name": "Service balance",
+      "statement_lean": "∀ w d a b : Rat, scan.base w d a b - scan.fast w d a b = d*a + w*(a-b)",
+      "description": "Separate eliminated scans from lower cost per word.",
+      "required_assumptions": []
+    },
+    {
+      "id": "service_nonincrease",
+      "name": "Service nonincrease",
+      "statement_lean": "∀ w d a b : Rat, 0 ≤ w → 0 ≤ d → 0 ≤ b → b ≤ a → scan.fast w d a b ≤ scan.base w d a b",
+      "description": "A faster scan with no extra work cannot increase service time.",
+      "required_assumptions": []
+    },
+    {
+      "id": "path_ceiling",
+      "name": "Path ceiling",
+      "statement_lean": "∀ a b r p h : Rat, b ≤ a →\njoiner.before a b r p h - joiner.after a b r p h ≤ a - b - h",
+      "description": "A competing bottleneck can hide part or all of a checksum improvement.",
+      "required_assumptions": []
+    },
+    {
+      "id": "deadline",
+      "name": "Deadline",
+      "statement_lean": "∀ a b r p h limit : Rat,\njoiner.after a b r p h ≤ limit ↔ r + b + h ≤ limit ∧ p + h ≤ limit",
+      "description": "Both the selected path and its competitor must clear the deadline.",
+      "required_assumptions": []
+    },
+    {
+      "id": "storage_bound",
+      "name": "Storage bound",
+      "statement_lean": "∀ a b r p h : Rat, 0 ≤ h → r + a ≤ p →\njoiner.before a b r p h ≤ joiner.after a b r p h",
+      "description": "An unchanged bottleneck prevents a speedup even if checksums become free.",
+      "required_assumptions": []
+    }
+  ],
+  "parent_ids": [
+    "scan_model",
+    "joiner_model"
+  ]
+}

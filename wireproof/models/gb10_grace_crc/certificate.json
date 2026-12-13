@@ -1,0 +1,86 @@
+{
+  "composition_id": "gb10_grace_crc",
+  "composition_digest": "f5e7289a7ca340fdebdd33d1afdd288bfe7eb4a57ee6a1a4d1da668682644b85",
+  "statement_lock_digest": "4eb3a8ecfa30ffc43956e988e5d3d243c04b392d2dc60328c81251d2744d9534",
+  "source_digest": "4a2d1183bb24d76775c403204d3a3eaf5a7fbb88e3abca500217412abb93fbb9",
+  "theorems": [
+    "Wireproof.gb10_grace_crc.advance_add",
+    "Wireproof.gb10_grace_crc.advance_linear",
+    "Wireproof.gb10_grace_crc.deadline",
+    "Wireproof.gb10_grace_crc.four_streams",
+    "Wireproof.gb10_grace_crc.path_ceiling",
+    "Wireproof.gb10_grace_crc.pmull_basis",
+    "Wireproof.gb10_grace_crc.pmull_reduce",
+    "Wireproof.gb10_grace_crc.residue_width",
+    "Wireproof.gb10_grace_crc.service_balance",
+    "Wireproof.gb10_grace_crc.service_nonincrease",
+    "Wireproof.gb10_grace_crc.step_linear",
+    "Wireproof.gb10_grace_crc.storage_bound",
+    "Wireproof.gb10_grace_crc.undo_shift"
+  ],
+  "lean_version": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)",
+  "verifier": "subprocess:lean",
+  "passed": true,
+  "diagnostics": [],
+  "axioms": {
+    "Wireproof.gb10_grace_crc.advance_add": [],
+    "Wireproof.gb10_grace_crc.advance_linear": [
+      "propext",
+      "Quot.sound"
+    ],
+    "Wireproof.gb10_grace_crc.deadline": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "Wireproof.gb10_grace_crc.four_streams": [
+      "propext",
+      "Quot.sound"
+    ],
+    "Wireproof.gb10_grace_crc.path_ceiling": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "Wireproof.gb10_grace_crc.pmull_basis": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "Wireproof.gb10_grace_crc.pmull_reduce": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "Wireproof.gb10_grace_crc.residue_width": [
+      "propext",
+      "Quot.sound"
+    ],
+    "Wireproof.gb10_grace_crc.service_balance": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "Wireproof.gb10_grace_crc.service_nonincrease": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "Wireproof.gb10_grace_crc.step_linear": [
+      "propext",
+      "Quot.sound"
+    ],
+    "Wireproof.gb10_grace_crc.storage_bound": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "Wireproof.gb10_grace_crc.undo_shift": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ]
+  },
+  "elapsed_ms": 629,
+  "verified_at_utc": "2026-12-13T01:53:16Z"
+}

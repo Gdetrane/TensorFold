@@ -1,0 +1,165 @@
+{
+  "id": "grid_model",
+  "name": "Four independent projection views",
+  "nodes": [
+    {
+      "instance_id": "grid",
+      "map_id": "grid",
+      "label": "Four independent projection views"
+    }
+  ],
+  "maps": {
+    "grid": {
+      "id": "grid",
+      "version": "1.0.0",
+      "name": "Four independent projection views",
+      "domain_tag": "gb10_prefill_roofline",
+      "inputs": [
+        {
+          "name": "rot",
+          "symbol": "rot",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Mean rotation time of one isolated view"
+        },
+        {
+          "name": "gemm",
+          "symbol": "gemm",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Mean matrix product time of one isolated view"
+        },
+        {
+          "name": "rotAll",
+          "symbol": "rotAll",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Joint rotation time of all four views"
+        },
+        {
+          "name": "gemmAll",
+          "symbol": "gemmAll",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Joint product time of all four views"
+        },
+        {
+          "name": "launch",
+          "symbol": "launch",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Unhidden cost of one launch"
+        },
+        {
+          "name": "tax",
+          "symbol": "tax",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Additional dispatch or cache cost"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "serial",
+          "symbol": "serial",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Four ordered pairs of launches"
+        },
+        {
+          "name": "batched",
+          "symbol": "batched",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Two grids spanning all views"
+        }
+      ],
+      "assumptions": [],
+      "lean_expr": "serial := 4 * (rot + gemm + 2 * launch); batched := rotAll + gemmAll + 2 * launch + tax",
+      "equation": "serial = 4 * (rot + gemm + 2 * launch); batched = rotAll + gemmAll + 2 * launch + tax",
+      "provenance": {
+        "document": "README.md",
+        "locator": "Four independent projection views"
+      }
+    }
+  },
+  "wires": [],
+  "boundary_inputs": [
+    {
+      "node": "grid",
+      "port": "rot"
+    },
+    {
+      "node": "grid",
+      "port": "gemm"
+    },
+    {
+      "node": "grid",
+      "port": "rotAll"
+    },
+    {
+      "node": "grid",
+      "port": "gemmAll"
+    },
+    {
+      "node": "grid",
+      "port": "launch"
+    },
+    {
+      "node": "grid",
+      "port": "tax"
+    }
+  ],
+  "boundary_outputs": [
+    {
+      "node": "grid",
+      "port": "serial"
+    },
+    {
+      "node": "grid",
+      "port": "batched"
+    }
+  ],
+  "claims": [],
+  "parent_ids": []
+}

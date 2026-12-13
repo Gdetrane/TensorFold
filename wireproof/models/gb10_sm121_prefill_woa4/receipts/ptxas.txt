@@ -1,0 +1,97 @@
+<jemalloc>: No THP support: thp:never
+ptxas info    : 0 bytes gmem
+ptxas info    : Compiling entry function 'dsv41_pfdense_v4_m128_k10' for 'sm_121'
+ptxas info    : Function properties for dsv41_pfdense_v4_m128_k10
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 127 registers, used 1 barriers
+ptxas info    : Compile time = 289.059 ms
+ptxas info    : Compiling entry function 'dsv41_pfdense_v4_m64_k10' for 'sm_121'
+ptxas info    : Function properties for dsv41_pfdense_v4_m64_k10
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 80 registers, used 1 barriers
+ptxas info    : Compile time = 180.138 ms
+ptxas info    : Compiling entry function 'dsv41_woa4_v4' for 'sm_121'
+ptxas info    : Function properties for dsv41_woa4_v4
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 128 registers, used 1 barriers
+ptxas info    : Compile time = 140.125 ms
+ptxas info    : Compiling entry function 'dsv41_woa4_rot' for 'sm_121'
+ptxas info    : Function properties for dsv41_woa4_rot
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 36 registers, used 1 barriers, 128 bytes smem
+ptxas info    : Compile time = 14.571 ms
+ptxas info    : Compiling entry function 'dsv41_rot_in_fp8' for 'sm_121'
+ptxas info    : Function properties for dsv41_rot_in_fp8
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 32 registers, used 1 barriers, 128 bytes smem
+ptxas info    : Compile time = 20.308 ms
+ptxas info    : Compiling entry function 'dsv41_pfdense_v3_m128_k10' for 'sm_121'
+ptxas info    : Function properties for dsv41_pfdense_v3_m128_k10
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 124 registers, used 1 barriers
+ptxas info    : Compile time = 292.746 ms
+ptxas info    : Compiling entry function 'dsv41_pfdense_v3_m64_k10' for 'sm_121'
+ptxas info    : Function properties for dsv41_pfdense_v3_m64_k10
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 80 registers, used 1 barriers
+ptxas info    : Compile time = 145.875 ms
+ptxas info    : Compiling entry function 'dsv41_prefill_topk512' for 'sm_121'
+ptxas info    : Function properties for dsv41_prefill_topk512
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 64 registers, used 1 barriers, 1152 bytes smem
+ptxas info    : Compile time = 133.122 ms
+ptxas info    : Compiling entry function 'dsv41_pfdense_lanes_k16' for 'sm_121'
+ptxas info    : Function properties for dsv41_pfdense_lanes_k16
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 132 registers, used 1 barriers
+ptxas info    : Compile time = 294.418 ms
+ptxas info    : Compiling entry function 'dsv41_pfdense_k16' for 'sm_121'
+ptxas info    : Function properties for dsv41_pfdense_k16
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 132 registers, used 1 barriers
+ptxas info    : Compile time = 301.253 ms
+ptxas info    : Compiling entry function 'dsv41_pfdense_lanes_k12' for 'sm_121'
+ptxas info    : Function properties for dsv41_pfdense_lanes_k12
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 128 registers, used 1 barriers
+ptxas info    : Compile time = 351.407 ms
+ptxas info    : Compiling entry function 'dsv41_pfdense_k12' for 'sm_121'
+ptxas info    : Function properties for dsv41_pfdense_k12
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 128 registers, used 1 barriers
+ptxas info    : Compile time = 298.472 ms
+ptxas info    : Compiling entry function 'dsv41_pfdense_lanes_k10' for 'sm_121'
+ptxas info    : Function properties for dsv41_pfdense_lanes_k10
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 124 registers, used 1 barriers
+ptxas info    : Compile time = 288.143 ms
+ptxas info    : Compiling entry function 'dsv41_pfdense_k10' for 'sm_121'
+ptxas info    : Function properties for dsv41_pfdense_k10
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 128 registers, used 1 barriers
+ptxas info    : Compile time = 287.198 ms
+ptxas info    : Compiling entry function 'dsv41_pfdense_lanes_k8' for 'sm_121'
+ptxas info    : Function properties for dsv41_pfdense_lanes_k8
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 128 registers, used 1 barriers
+ptxas info    : Compile time = 341.402 ms
+ptxas info    : Compiling entry function 'dsv41_pfdense_k8' for 'sm_121'
+ptxas info    : Function properties for dsv41_pfdense_k8
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 128 registers, used 1 barriers
+ptxas info    : Compile time = 414.933 ms
+ptxas info    : Compiling entry function 'dsv41_pfdense_lanes_k6' for 'sm_121'
+ptxas info    : Function properties for dsv41_pfdense_lanes_k6
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 124 registers, used 1 barriers
+ptxas info    : Compile time = 413.591 ms
+ptxas info    : Compiling entry function 'dsv41_pfdense_k6' for 'sm_121'
+ptxas info    : Function properties for dsv41_pfdense_k6
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 128 registers, used 1 barriers
+ptxas info    : Compile time = 402.723 ms
+ptxas info    : Compiling entry function 'dsv41_pfdense_abi_f16_s16' for 'sm_121'
+ptxas info    : Function properties for dsv41_pfdense_abi_f16_s16
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 4 registers, used 0 barriers
+ptxas info    : Compile time = 0.785 ms

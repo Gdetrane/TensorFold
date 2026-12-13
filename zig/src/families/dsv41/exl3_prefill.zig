@@ -12,6 +12,10 @@ const weights = @import("weights.zig");
 
 pub const DType = exl3_linear.DType;
 
+pub fn woa4Requested() bool {
+    return std.mem.eql(u8, std.mem.span(std.c.getenv("TF_DS_PF_WOA4") orelse "0"), "1");
+}
+
 /// Preserve every 64/128-row tile and keep both halves on the same
 /// >=256-row GEMM specialization. The final partial tile belongs to B.
 pub fn splitRows(n: usize) ?usize {
@@ -110,6 +114,7 @@ pub const Kernels = struct {
     fused_lanes: ?FusedFuncs = null,
     v3: ?struct { m64: cuda.Function, m128: cuda.Function } = null,
     v4: ?struct { rot_in_fp8: cuda.Function, m64: cuda.Function, m128: cuda.Function } = null,
+    woa4: ?struct { rot: cuda.Function, product: cuda.Function } = null,
     packed_fp8: ?struct { prepare: cuda.Function, m64: cuda.Function, m128: cuda.Function } = null,
     direct: ?struct { narrow: FusedFuncs, wide: FusedFuncs } = null,
     supports_f16_s16: bool = false,
@@ -171,6 +176,13 @@ pub const Kernels = struct {
                 .rot_in_fp8 = try module.function("dsv41_rot_in_fp8"),
                 .m64 = try module.function("dsv41_pfdense_v4_m64_k10"),
                 .m128 = try module.function("dsv41_pfdense_v4_m128_k10"),
+            };
+        }
+        if (woa4Requested()) {
+            if (!lanes or !v4 or ext) return error.Woa4NeedsLanesV4;
+            k.woa4 = .{
+                .rot = try module.function("dsv41_woa4_rot"),
+                .product = try module.function("dsv41_woa4_v4"),
             };
         }
         if (v3 and lanes) {
@@ -258,6 +270,50 @@ fn dtypeBytes(t: DType) usize {
 /// prefill.Workspace: one rotated input xh (fp16, at least M * K) and one W_q (fp16, at least K * N), each the
 /// largest call's, reused by every call on the stream, and the bf16 Hadamard (hadamard()).
 pub const Workspace = struct { xh: u64, w: u64, h: u64 };
+
+// Mirrors Woa4Args in pfdense_v4.cu. Pass each output view by address to
+// keep the epilogue inside the two-block register budget on sm_121.
+const Woa4Args = extern struct {
+    x: u64,
+    scratch: u64,
+    views: [4]extern struct { suh: u64, words: u64, svh: u64, out: u64 },
+    rows: c_int,
+
+    fn init(layers: []const weights.Linear, scratch: u64, x: u64, ldx: usize, out: u64, os: usize, m: usize) ?Woa4Args {
+        if (layers.len != 4 or ldx != 16384 or os != 4096 or m < 256 or m > 384) return null;
+        if (x % 16 != 0 or scratch % 16 != 0 or out % 4 != 0) return null;
+        var a: Woa4Args = .{ .x = x, .scratch = scratch, .views = undefined, .rows = @intCast(m) };
+        for (layers, 0..) |l, g| {
+            if (l.plain != 0 or !l.lanes or l.k != 4096 or l.n != 1024 or l.k2 != 10) return null;
+            if (l.words % 16 != 0 or l.suh % 8 != 0 or l.svh % 4 != 0) return null;
+            a.views[g] = .{ .suh = l.suh, .words = l.words, .svh = l.svh, .out = out + g * 1024 * 2 };
+        }
+        return a;
+    }
+};
+comptime {
+    std.debug.assert(@sizeOf(Woa4Args) == 152 and @offsetOf(Woa4Args, "rows") == 144);
+}
+
+/// One stream orders the four rotations before any products. The unused W_q
+/// workspace already fits at least one 4096x1024 FP16 weight (8 MiB).
+pub fn woa4(k: *const Kernels, stream: cuda.Stream, ws: Workspace, layers: []const weights.Linear, x: u64, ldx: usize, out: u64, os: usize, m: usize) !bool {
+    const f = k.woa4 orelse return false;
+    const a = Woa4Args.init(layers, ws.w, x, ldx, out, os, m) orelse return false;
+    var args: cuda.Args = .{};
+    args.add(a);
+    try cuda.launch.launch(f.rot, .{
+        .grid = .{ .x = @intCast(m), .y = 4 },
+        .block = .{ .x = 256 },
+        .shared = 4096 * 4,
+    }, stream, &args);
+    try cuda.launch.launch(f.product, .{
+        .grid = .{ .x = @intCast(((m + 127) / 128) * 8), .y = 4 },
+        .block = .{ .x = 256 },
+        .shared = 32768,
+    }, stream, &args);
+    return true;
+}
 
 /// rot_in_fp8: xh_fp8 [M, K] u8 + aligned x_scales [M] f32 packed inside ws.xh.
 pub fn rotInFp8(k: *const Kernels, stream: cuda.Stream, x: u64, x_dtype: DType, ldx: usize, suh: u64, xh: u64, m: usize, kdim: usize) !void {
@@ -444,4 +500,28 @@ test "packed FP8 prefill admits only checkpoint lanes, sizes and widths" {
     try std.testing.expectEqual(Tile.v3_m64, Tile.selectPacked(l, 256));
     l.lanes = false;
     try std.testing.expectEqual(Tile.legacy, Tile.selectPacked(l, 256));
+}
+
+test "WO_A batching requires four compatible views and a single 96-block grid" {
+    const l: weights.Linear = .{ .words = 16, .suh = 8, .svh = 4, .k = 4096, .n = 1024, .k2 = 10, .lanes = true };
+    var layers: [4]weights.Linear = @splat(l);
+    const k: Kernels = .{ .module = undefined, .rot_in = undefined };
+    try std.testing.expect(!try woa4(&k, undefined, .{ .w = 16, .xh = 32, .h = 64 }, &layers, 32, 16384, 64, 4096, 352));
+    for (0..2049) |m| {
+        const a = Woa4Args.init(&layers, 16, 32, 16384, 64, 4096, m);
+        try std.testing.expectEqual(m >= 256 and m <= 384, a != null);
+        if (a) |args| for (args.views, 0..) |v, g| {
+            try std.testing.expectEqual(64 + 2048 * g, v.out);
+        };
+    }
+    try std.testing.expect(Woa4Args.init(layers[0..3], 16, 32, 16384, 64, 4096, 352) == null);
+    try std.testing.expect(Woa4Args.init(&layers, 16, 32, 8192, 64, 4096, 352) == null);
+    try std.testing.expect(Woa4Args.init(&layers, 16, 32, 16384, 64, 2048, 352) == null);
+    inline for (.{ "plain", "k2", "k", "n", "suh", "words", "svh" }) |field| {
+        @field(layers[3], field) += 1;
+        try std.testing.expect(Woa4Args.init(&layers, 16, 32, 16384, 64, 4096, 352) == null);
+        layers[3] = l;
+    }
+    layers[1].lanes = false;
+    try std.testing.expect(Woa4Args.init(&layers, 16, 32, 16384, 64, 4096, 352) == null);
 }

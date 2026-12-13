@@ -1,0 +1,376 @@
+{
+  "id": "gb10_sm121_prefill_woa4",
+  "name": "Four-view WO_A scheduling and contended decode deadlines",
+  "nodes": [
+    {
+      "instance_id": "grid",
+      "map_id": "grid",
+      "label": "Four independent projection views"
+    },
+    {
+      "instance_id": "poll",
+      "map_id": "poll",
+      "label": "Delay between decode polls"
+    }
+  ],
+  "maps": {
+    "grid": {
+      "id": "grid",
+      "version": "1.0.0",
+      "name": "Four independent projection views",
+      "inputs": [
+        {
+          "name": "rot",
+          "symbol": "rot",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "Mean rotation time of one isolated view"
+        },
+        {
+          "name": "gemm",
+          "symbol": "gemm",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "Mean matrix product time of one isolated view"
+        },
+        {
+          "name": "rotAll",
+          "symbol": "rotAll",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "Joint rotation time of all four views"
+        },
+        {
+          "name": "gemmAll",
+          "symbol": "gemmAll",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "Joint product time of all four views"
+        },
+        {
+          "name": "launch",
+          "symbol": "launch",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "Unhidden cost of one launch"
+        },
+        {
+          "name": "tax",
+          "symbol": "tax",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "Additional dispatch or cache cost"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "serial",
+          "symbol": "serial",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "Four ordered pairs of launches"
+        },
+        {
+          "name": "batched",
+          "symbol": "batched",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "Two grids spanning all views"
+        }
+      ],
+      "assumptions": [],
+      "equation": "serial = 4 * (rot + gemm + 2 * launch); batched = rotAll + gemmAll + 2 * launch + tax",
+      "lean_expr": "serial := 4 * (rot + gemm + 2 * launch); batched := rotAll + gemmAll + 2 * launch + tax",
+      "provenance": {
+        "document": "README.md",
+        "locator": "Four independent projection views"
+      },
+      "domain_tag": "gb10_prefill_roofline"
+    },
+    "poll": {
+      "id": "poll",
+      "version": "1.0.0",
+      "name": "Delay between decode polls",
+      "inputs": [
+        {
+          "name": "serial",
+          "symbol": "serial",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "Serial work per layer visit"
+        },
+        {
+          "name": "batched",
+          "symbol": "batched",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "Batched work per layer visit"
+        },
+        {
+          "name": "visits",
+          "symbol": "visits",
+          "dimension": {},
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "1",
+          "description": "Number of eligible layer visits"
+        },
+        {
+          "name": "rest",
+          "symbol": "rest",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "Other elapsed work on the path"
+        },
+        {
+          "name": "jitter",
+          "symbol": "jitter",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "Added delay outside the projections"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "before",
+          "symbol": "before",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "Original poll interval"
+        },
+        {
+          "name": "after",
+          "symbol": "after",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "Candidate poll interval"
+        }
+      ],
+      "assumptions": [],
+      "equation": "before = rest + visits * serial; after = rest + visits * batched + jitter",
+      "lean_expr": "before := rest + visits * serial; after := rest + visits * batched + jitter",
+      "provenance": {
+        "document": "README.md",
+        "locator": "Delay between decode polls"
+      },
+      "domain_tag": "real_time_polling"
+    }
+  },
+  "wires": [
+    {
+      "from_node": "grid",
+      "from_port": "serial",
+      "to_node": "poll",
+      "to_port": "serial"
+    },
+    {
+      "from_node": "grid",
+      "from_port": "batched",
+      "to_node": "poll",
+      "to_port": "batched"
+    }
+  ],
+  "boundary_inputs": [
+    {
+      "node": "grid",
+      "port": "rot"
+    },
+    {
+      "node": "grid",
+      "port": "gemm"
+    },
+    {
+      "node": "grid",
+      "port": "rotAll"
+    },
+    {
+      "node": "grid",
+      "port": "gemmAll"
+    },
+    {
+      "node": "grid",
+      "port": "launch"
+    },
+    {
+      "node": "grid",
+      "port": "tax"
+    },
+    {
+      "node": "poll",
+      "port": "visits"
+    },
+    {
+      "node": "poll",
+      "port": "rest"
+    },
+    {
+      "node": "poll",
+      "port": "jitter"
+    }
+  ],
+  "boundary_outputs": [
+    {
+      "node": "grid",
+      "port": "serial"
+    },
+    {
+      "node": "grid",
+      "port": "batched"
+    },
+    {
+      "node": "poll",
+      "port": "before"
+    },
+    {
+      "node": "poll",
+      "port": "after"
+    }
+  ],
+  "claims": [
+    {
+      "id": "capacity",
+      "name": "Capacity of one grid",
+      "statement_lean": "∀ m : Nat, 256 ≤ m → m ≤ 384 →\n8 * ((m + 127) / 128) ≤ 24 ∧ 4 * (8 * ((m + 127) / 128)) ≤ 48 * 2",
+      "description": "At two blocks per SM, combining the views stays within 96 block slots for every admitted height.",
+      "required_assumptions": []
+    },
+    {
+      "id": "slice",
+      "name": "Separate output columns",
+      "statement_lean": "∀ r s g h c d : Nat, g < 4 → h < 4 → c < 1024 → d < 1024 →\n4096*r + 1024*g + c = 4096*s + 1024*h + d → r = s ∧ g = h ∧ c = d",
+      "description": "The output row, group and within-group column are uniquely determined by the store address.",
+      "required_assumptions": []
+    },
+    {
+      "id": "scratch",
+      "name": "Disjoint FP8 rotations and scales",
+      "statement_lean": "∀ m g : Nat, m ≤ 384 → g < 4 →\ng * 1574400 + 4096*m + 4*m ≤ (g+1) * 1574400 ∧ (g+1) * 1574400 ≤ 2*4096*1024",
+      "description": "A full fixed-pitch slot fits its largest active payload and the fourth ends inside one existing FP16 weight workspace.",
+      "required_assumptions": []
+    },
+    {
+      "id": "ownership",
+      "name": "Column block and row tile",
+      "statement_lean": "∀ p t : Nat, (t = 2 ∨ t = 3) → p < 8*t →\np % t < t ∧ p / t < 8 ∧ p / t * t + p % t = p",
+      "description": "Group size eight covers all row tiles, so each local CTA index decodes to one row tile and one column block.",
+      "required_assumptions": []
+    },
+    {
+      "id": "permutation",
+      "name": "Independence of group evaluation order",
+      "statement_lean": "∀ (f : Nat → Nat → Nat → Nat) (r g c : Nat), g < 4 → c < 1024 →\nf r ((1024*g+c) / 1024) ((1024*g+c) % 1024) = f r g c",
+      "description": "For an arbitrary deterministic per-view operation the same output view is obtained under either schedule.",
+      "required_assumptions": []
+    },
+    {
+      "id": "saving",
+      "name": "Stage savings",
+      "statement_lean": "∀ a b c d l h : Rat, grid.serial a b c d l h - grid.batched a b c d l h =\n(4*a-c) + (4*b-d) + 6*l - h",
+      "description": "The launch reduction is separate from changes in rotation and product time.",
+      "required_assumptions": []
+    },
+    {
+      "id": "stage_gate",
+      "name": "Ten percent stage gate",
+      "statement_lean": "∀ a b c d l h : Rat, 10 * grid.batched a b c d l h ≤ 9 * grid.serial a b c d l h ↔\n10*d ≤ 36*(a+b) + 52*l - 10*(c+h)",
+      "description": "Exact upper bound on the time of the joint product, accounting for all rotation and launch costs.",
+      "required_assumptions": []
+    },
+    {
+      "id": "gap_gate",
+      "name": "Strict deadline",
+      "statement_lean": "∀ a b n r j limit : Rat, poll.after a b n r j < limit ↔\npoll.before a b n r j - limit + j < n*(a-b)",
+      "description": "A smaller stage is sufficient only if its cumulative saving exceeds the original deadline deficit and added delay.",
+      "required_assumptions": []
+    },
+    {
+      "id": "floor",
+      "name": "Amdahl lower bound",
+      "statement_lean": "∀ a b n r j limit : Rat, 0 ≤ n → 0 ≤ b → 0 ≤ j → limit ≤ r → limit ≤ poll.after a b n r j",
+      "description": "A ten percent stage win cannot by itself guarantee the end-to-end deadline when the remaining path already exceeds it.",
+      "required_assumptions": []
+    },
+    {
+      "id": "two_ranks",
+      "name": "Slower rank sets the deadline",
+      "statement_lean": "∀ a b n r j x y k s z limit : Rat,\nmax (poll.after a b n r j) (poll.after x y k s z) < limit ↔\npoll.after a b n r j < limit ∧ poll.after x y k s z < limit",
+      "description": "Both rank paths must pass the strict deadline even when the bottleneck switches.",
+      "required_assumptions": []
+    }
+  ],
+  "parent_ids": [
+    "grid_model",
+    "poll_model"
+  ]
+}

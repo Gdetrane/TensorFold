@@ -1,0 +1,53 @@
+[
+  {
+    "tool": "lean",
+    "available": true,
+    "detail": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)"
+  },
+  {
+    "tool": "lake",
+    "available": false,
+    "detail": "No such file or directory (os error 2)"
+  },
+  {
+    "tool": "python3",
+    "available": true,
+    "detail": "Python 3.14.10"
+  }
+]
+VALID `readout_model` sha256:37872339c7cd026b9a6b39bed9dc108b4cf71c3fb82871a59e14c5645e5f6bd5: 0 error(s), 0 warning(s)
+VALID `roundTime_model` sha256:19d3c94b268d7a47f91bbc55ac08415caa42d300e64ad9915f0bdfa3f890d458: 0 error(s), 0 warning(s)
+VALID `gb10_sm121_decode_mapped_topk` sha256:03b3b38639dad83351fa7ac837462e8426643817bb581e9843bcdddeddce09e5: 0 error(s), 0 warning(s)
+fault detection 8/8 (100%), false positives 0% -> meets target
+  ok   DimensionMismatch: multiplied the dimension of consumer port roundTime.dense by length
+  ok   DisjointDomain: set producer readout.dense to [0, 1] and consumer roundTime.dense to [4, 5]
+  ok   DanglingPort: retargeted wire readout.dense -> roundTime.dense to a non-existent port
+  ok   MissingInput: removed the only driver wire readout.dense -> roundTime.dense
+  ok   DuplicateNodeId: duplicated node instance `readout`
+  ok   UndeclaredCycle: added undeclared back-edge roundTime.old -> readout.rows
+  ok   NanDomainBound: gave port readout.rows a NaN lower bound
+  ok   InvertedDomainInterval: gave port readout.rows the inverted interval [1, 0]
+  equivalent rewrite: accepted (renamed every node instance (suffix `__eq`) and reversed node/wire/boundary order)
+emitted namespace Wireproof.gb10_sm121_decode_mapped_topk with 7 locked theorem(s) -> SCRATCH/verified.lean (lock sha256:5ee5682e37c38e7f22dbc35a87b690b9b284c28f594391ebe9ccefa397cfc743)
+VERIFIED 7 theorem(s) of `gb10_sm121_decode_mapped_topk` [subprocess:lean; Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)] lock sha256:5ee5682e37c38e7f22dbc35a87b690b9b284c28f594391ebe9ccefa397cfc743
+  axioms Wireproof.gb10_sm121_decode_mapped_topk.bucket_prune: [propext, Classical.choice, Quot.sound]
+  axioms Wireproof.gb10_sm121_decode_mapped_topk.exact_prefix: [propext, Classical.choice, Quot.sound]
+  axioms Wireproof.gb10_sm121_decode_mapped_topk.packed_order: [propext, Classical.choice, Quot.sound]
+  axioms Wireproof.gb10_sm121_decode_mapped_topk.readout_gate: [propext, Classical.choice, Quot.sound]
+  axioms Wireproof.gb10_sm121_decode_mapped_topk.saving: [propext, Classical.choice, Quot.sound]
+  axioms Wireproof.gb10_sm121_decode_mapped_topk.throughput_gate: [propext, Classical.choice, Quot.sound]
+  axioms Wireproof.gb10_sm121_decode_mapped_topk.witness_count: [propext, Quot.sound]
+PASSED check `mapped_topk` in 172 ms (spec sha256:7cb2789252c738d2b229d435624cb441481b9f29af4ddbeb118bbeaabf3f8933)
+  ok   1_07_readout_pct             observed=70.62798568417942  within tolerance
+  ok   1_10_readout_pct             observed=70.37347042370686  within tolerance
+  ok   2_07_readout_pct             observed=76.77455934147271  within tolerance
+  ok   2_10_readout_pct             observed=76.66089029902933  within tolerance
+  ok   gates                        observed=320  within tolerance
+  ok   wins                         observed=160  within tolerance
+  ok   losses                       observed=158  within tolerance
+  ok   checks                       observed=19683  within tolerance
+  ok   overflows                    observed=1698  within tolerance
+  ok   peak_waves_at_16             observed=8  within tolerance
+  ok   collect_sms_at_16            observed=16  within tolerance
+  ok   footprint_bytes              observed=8413312  within tolerance
+  ok   residual_cycles              observed=87360  within tolerance

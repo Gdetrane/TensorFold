@@ -1,0 +1,133 @@
+{
+  "id": "roundTime_model",
+  "name": "Fixed reward renewal",
+  "nodes": [
+    {
+      "instance_id": "roundTime",
+      "map_id": "roundTime",
+      "label": "Fixed reward renewal"
+    }
+  ],
+  "maps": {
+    "roundTime": {
+      "id": "roundTime",
+      "version": "1.0.0",
+      "name": "Fixed reward renewal",
+      "domain_tag": "speculative_decoding",
+      "inputs": [
+        {
+          "name": "dense",
+          "symbol": "dense",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Full readout"
+        },
+        {
+          "name": "mapped",
+          "symbol": "mapped",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Bounded readout"
+        },
+        {
+          "name": "draw",
+          "symbol": "draw",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Common draw and path time"
+        },
+        {
+          "name": "rest",
+          "symbol": "rest",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "All other round time"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "old",
+          "symbol": "old",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Original round"
+        },
+        {
+          "name": "newTime",
+          "symbol": "newTime",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Candidate round"
+        }
+      ],
+      "assumptions": [],
+      "lean_expr": "old := rest + draw + dense; newTime := rest + draw + mapped",
+      "equation": "old = rest + draw + dense; newTime = rest + draw + mapped",
+      "provenance": {
+        "document": "README.md",
+        "locator": "Fixed reward renewal"
+      }
+    }
+  },
+  "wires": [],
+  "boundary_inputs": [
+    {
+      "node": "roundTime",
+      "port": "dense"
+    },
+    {
+      "node": "roundTime",
+      "port": "mapped"
+    },
+    {
+      "node": "roundTime",
+      "port": "draw"
+    },
+    {
+      "node": "roundTime",
+      "port": "rest"
+    }
+  ],
+  "boundary_outputs": [
+    {
+      "node": "roundTime",
+      "port": "old"
+    },
+    {
+      "node": "roundTime",
+      "port": "newTime"
+    }
+  ],
+  "claims": [],
+  "parent_ids": []
+}

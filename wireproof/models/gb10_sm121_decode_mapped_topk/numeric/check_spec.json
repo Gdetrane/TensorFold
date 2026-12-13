@@ -1,0 +1,86 @@
+{
+  "id": "mapped_topk",
+  "composition_digest": "03b3b38639dad83351fa7ac837462e8426643817bb581e9843bcdddeddce09e5",
+  "command": [
+    "uv",
+    "run",
+    "--offline",
+    "--no-project",
+    "--no-cache",
+    "python",
+    "-ISB",
+    "check.py"
+  ],
+  "stage_files": [
+    "check.py",
+    "cells.json"
+  ],
+  "timeout_secs": 30,
+  "expectations": [
+    {
+      "metric": "1_07_readout_pct",
+      "min_bound": 5,
+      "max_bound": 100
+    },
+    {
+      "metric": "1_10_readout_pct",
+      "min_bound": 5,
+      "max_bound": 100
+    },
+    {
+      "metric": "2_07_readout_pct",
+      "min_bound": 5,
+      "max_bound": 100
+    },
+    {
+      "metric": "2_10_readout_pct",
+      "min_bound": 5,
+      "max_bound": 100
+    },
+    {
+      "metric": "gates",
+      "min_bound": 320,
+      "max_bound": 320
+    },
+    {
+      "metric": "wins",
+      "min_bound": 160,
+      "max_bound": 160
+    },
+    {
+      "metric": "losses",
+      "min_bound": 158,
+      "max_bound": 158
+    },
+    {
+      "metric": "checks",
+      "min_bound": 19683,
+      "max_bound": 19683
+    },
+    {
+      "metric": "overflows",
+      "min_bound": 1698,
+      "max_bound": 1698
+    },
+    {
+      "metric": "peak_waves_at_16",
+      "min_bound": 8,
+      "max_bound": 8
+    },
+    {
+      "metric": "collect_sms_at_16",
+      "min_bound": 16,
+      "max_bound": 16
+    },
+    {
+      "metric": "footprint_bytes",
+      "min_bound": 8413312,
+      "max_bound": 8413312
+    },
+    {
+      "metric": "residual_cycles",
+      "min_bound": 87360,
+      "max_bound": 87360
+    }
+  ]
+}

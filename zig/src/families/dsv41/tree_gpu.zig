@@ -206,6 +206,45 @@ pub const ProposalKernels = struct {
     }
 };
 
+pub const TargetRow = extern struct {
+    count: u64,
+    items: [64]extern struct { value: f32, id: u32 },
+
+    pub fn valid(row: *const TargetRow) bool {
+        return row.count >= 20 and row.count <= row.items.len;
+    }
+};
+
+const TargetKernels = struct { peaks: cuda.Function, collect: cuda.Function };
+
+/// One rank-zero buffer reused after verification, outside graph capture.
+pub const TargetBuffer = struct {
+    host: cuda.HostBuffer,
+    device: u64,
+
+    pub fn init(d: *const cuda.Driver) !TargetBuffer {
+        comptime std.debug.assert(@sizeOf(TargetRow) == 520 and @offsetOf(TargetRow, "items") == 8);
+        var host = try cuda.HostBuffer.allocMapped(d, rows_max * @sizeOf(TargetRow));
+        errdefer host.free();
+        return .{ .host = host, .device = try host.device() };
+    }
+
+    pub fn read(b: TargetBuffer, storage: *const Storage, s: cuda.Stream, logits: u64, vocab: usize, n: usize) !?[]const TargetRow {
+        if (n == 0 or n > storage.r_cap or n > rows_max) return error.BadTreeFrame;
+        if (vocab < 20 * 128 or vocab > 1024 * 128) return null;
+        const k = storage.k.target orelse return null;
+        // The previous draft has completed. Its 256 Stats per row are dead
+        // until the next draft and cover the 1024 temporary peak keys.
+        comptime std.debug.assert(256 * @sizeOf(Stats) >= 1024 * @sizeOf(u64));
+        try run(k.peaks, s, .{ .x = 128, .y = @intCast(n) }, .{ .x = 256 }, .{ logits, int(vocab), storage.partials });
+        try run(k.collect, s, .{ .x = @intCast(n) }, .{ .x = 256 }, .{ logits, int(vocab), storage.partials, b.device });
+        try s.synchronize();
+        const rows = b.host.slice(TargetRow)[0..n];
+        for (rows) |*row| if (!row.valid()) return null;
+        return rows;
+    }
+};
+
 pub const Kernels = struct {
     module: cuda.Module,
     window_leaves: cuda.Function,
@@ -221,8 +260,9 @@ pub const Kernels = struct {
     mvt_step: ?cuda.Function,
     pairs: cuda.Function,
     commit: cuda.Function,
+    target: ?TargetKernels = null,
 
-    pub fn load(d: *const cuda.Driver, image: []const u8, mvt: bool, depth: bool, keyed: bool) !Kernels {
+    pub fn load(d: *const cuda.Driver, image: []const u8, mvt: bool, depth: bool, keyed: bool, mapped: bool) !Kernels {
         var m = try cuda.Module.load(d, image);
         errdefer m.unload();
         return .{
@@ -240,6 +280,10 @@ pub const Kernels = struct {
             .mvt_step = if (mvt) try m.function(if (keyed) "tf_tree_mvt_keyed_step" else "tf_tree_mvt_step") else null,
             .pairs = try m.function("tf_tree_pairs"),
             .commit = try m.function("tf_tree_commit"),
+            .target = if (mapped) .{
+                .peaks = try m.function("tf_tree_target_peaks"),
+                .collect = try m.function("tf_tree_target_collect"),
+            } else null,
         };
     }
 };

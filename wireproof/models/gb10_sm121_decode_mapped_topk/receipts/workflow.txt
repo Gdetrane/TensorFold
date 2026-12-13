@@ -1,0 +1,23 @@
+[validated] composition `gb10_sm121_decode_mapped_topk` sha256:03b3b38639dad83351fa7ac837462e8426643817bb581e9843bcdddeddce09e5 valid (0 warning(s))
+[lean_emitted] 7 theorem(s) locked (lock sha256:5ee5682e37c38e7f22dbc35a87b690b9b284c28f594391ebe9ccefa397cfc743), candidate from proofs.lean
+[lean_verified] 7 theorem(s) verified by subprocess:lean (Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release))
+[numeric_verified] check `mapped_topk` passed: 1_07_readout_pct=70.62798568417942 (ok), 1_10_readout_pct=70.37347042370686 (ok), 2_07_readout_pct=76.77455934147271 (ok), 2_10_readout_pct=76.66089029902933 (ok), gates=320 (ok), wins=160 (ok), losses=158 (ok), checks=19683 (ok), overflows=1698 (ok), peak_waves_at_16=8 (ok), collect_sms_at_16=16 (ok), footprint_bytes=8413312 (ok), residual_cycles=87360 (ok)
+[registered] 5 object(s) stored in SCRATCH/verified/registry
+run `gb10_sm121_decode_mapped_topk`: COMPLETED
+  run dir: SCRATCH/verified
+  composition sha256:03b3b38639dad83351fa7ac837462e8426643817bb581e9843bcdddeddce09e5
+  PASS validated        composition `gb10_sm121_decode_mapped_topk` sha256:03b3b38639dad83351fa7ac837462e8426643817bb581e9843bcdddeddce09e5 valid (0 warning(s))
+  PASS lean_verified    7 theorem(s) verified by subprocess:lean (Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release))
+  PASS numeric_verified check `mapped_topk` passed: 1_07_readout_pct=70.62798568417942 (ok), 1_10_readout_pct=70.37347042370686 (ok), 2_07_readout_pct=76.77455934147271 (ok), 2_10_readout_pct=76.66089029902933 (ok), gates=320 (ok), wins=160 (ok), losses=158 (ok), checks=19683 (ok), overflows=1698 (ok), peak_waves_at_16=8 (ok), collect_sms_at_16=16 (ok), footprint_bytes=8413312 (ok), residual_cycles=87360 (ok)
+  artifact candidate_lean   candidate.lean sha256:34054654bcb7b53774424324d8f4c69d638c8658fb919614d4fc4bac71482e8c
+  artifact certificate      certificate.json sha256:d2372e265703eee03f207c09db59a6e33ed66f62237e1db0684d3824a4acb376
+  artifact composition      composition.json sha256:7c355f5243aa5eeb44f0d6df8e5d7eace099aea470955a1237a493c4b53dda98
+  artifact diagram          diagram.svg sha256:c7dfd1219651c0625536ef772c72cc7232968a904bfdb35c48b24421e6b5e4bf
+  artifact diff             diff.json sha256:aaeec10a98af7d5ab48ffd97c47556fb9abd4e8bcaf81fc0b1f8d1ad1ed388e7
+  artifact emitted_lean     emitted.lean sha256:3ce1fae46ade443abd65c774b40eddbbbd53c88947e51700c142f4d6ddeec2f4
+  artifact lock             lock.json sha256:e7b4a08423a1bba1cede83ec79d8894ae10ad023626deb056af63b9ea7b3b4a2
+  artifact numeric_stderr   numeric_stderr.txt sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+  artifact numeric_stdout   numeric_stdout.txt sha256:c01cf3b95190c8085994f7963e37feb06208e7e124f04dd85975397f00aa2a38
+  artifact receipt          receipt.json sha256:cb5338fddcd101c86f38a46328a728c5a271dc9d4cedf7badf38ae9621b7648f
+  artifact registered       registered.json sha256:240c5de875d1c44bc5e421a57828d069e39bb2c3c2026e92b2190c635ab02628
+  artifact validation       validation.json sha256:1578c36053fad9982af4cb71af7e5338d58871090268de3b468cfc842383afc9

@@ -505,7 +505,8 @@ pub const Model = struct {
             // Shortlist and temperature kernels index uniform stream strides only.
             const pooled = cfg != null and cfg.?.mvt_delta != 0;
             if (pooled and policy.active()) break :blk error.IncompatibleTreeProposal;
-            var kernels = tree_gpu.Kernels.load(d, image, pooled, pooled and cfg.?.prices != null, pooled and cfg.?.keyed) catch |err| break :blk err;
+            const mapped = o.rank == 0 and std.mem.eql(u8, envOf("TF_DS_TREE_MAPPED_TOPK") orelse "0", "1");
+            var kernels = tree_gpu.Kernels.load(d, image, pooled, pooled and cfg.?.prices != null, pooled and cfg.?.keyed, mapped) catch |err| break :blk err;
             if (policy.active()) proposal_kernels = tree_gpu.ProposalKernels.load(kernels.module) catch |err| {
                 kernels.module.unload();
                 break :blk err;

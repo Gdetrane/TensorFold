@@ -1206,3 +1206,80 @@ extern "C" __global__ void tf_tree_commit(const TreePlane* __restrict__ planes, 
         }
     }
 }
+
+// Target readout after verification, independent of the draft sampler. One
+// warp per 128 adjacent tokens, 1024 buckets per row (pad with the null key).
+// Nonfinite logits force the dense host path, even in a losing bucket.
+__device__ __forceinline__ unsigned target_max(unsigned x) {
+#if __CUDA_ARCH__ >= 800
+    return __reduce_max_sync(~0u, x);
+#else
+    for (int d = 16; d; d >>= 1) x = max(x, __shfl_xor_sync(~0u, x, d));
+    return x;
+#endif
+}
+
+extern "C" __global__ void tf_tree_target_peaks(
+    const float* __restrict__ logits, int vocab, Key* __restrict__ peaks) {
+    int bucket = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    const float* row = logits + blockIdx.y * vocab;
+    Key best = 0;
+    #pragma unroll
+    for (int j = 0; j < 128; j += 32) {
+        int i = bucket * 128 + j + lane;
+        if (i < vocab) {
+            float x = row[i];
+            best = max(best, isfinite(x) ? rank_key(x, i) : ~0ull);
+        }
+    }
+    unsigned high = target_max(static_cast<unsigned>(best >> 32));
+    unsigned low = target_max((best >> 32) == high ? static_cast<unsigned>(best) : 0u);
+    if (!lane) peaks[blockIdx.y * 1024 + bucket] = (Key(high) << 32) | low;
+}
+
+struct TargetRow {
+    Key count;
+    uint2 items[64]; // original FP32 bits and token id, consumed only after stream sync
+};
+static_assert(sizeof(TargetRow) == 520);
+
+// The twentieth best bucket maximum witnesses twenty distinct tokens at
+// least that good. Only those twenty buckets can contain qualifying keys.
+// Compact in shared memory so no global atomic targets the mapped host page.
+extern "C" __global__ void tf_tree_target_collect(
+    const float* __restrict__ logits, int vocab, const Key* __restrict__ peaks,
+    TargetRow* __restrict__ out) {
+    using Sort = cub::BlockRadixSort<Key, 256, 4>;
+    __shared__ typename Sort::TempStorage tmp;
+    __shared__ Key top[20];
+    __shared__ uint2 items[64];
+    __shared__ unsigned count;
+    int t = threadIdx.x, r = blockIdx.x;
+    Key keys[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) keys[j] = peaks[r * 1024 + j * 256 + t];
+    Sort(tmp).SortDescendingBlockedToStriped(keys);
+    if (t < 20) top[t] = keys[0];
+    if (!t) count = 0;
+    __syncthreads();
+    if (top[0] == ~0ull || !top[19]) {
+        if (!t) out[r].count = 0;
+        return;
+    }
+    const float* row = logits + r * vocab;
+    for (int j = t; j < 20 * 128; j += 256) {
+        unsigned winner = ~static_cast<unsigned>(top[j / 128]);
+        unsigned i = (winner & ~127u) + j % 128;
+        if (i < vocab) {
+            float x = row[i];
+            if (rank_key(x, i) >= top[19]) {
+                unsigned n = atomicAdd(&count, 1u);
+                if (n < 64) items[n] = make_uint2(__float_as_uint(x), i);
+            }
+        }
+    }
+    __syncthreads();
+    // Overflow invalidates the entire batch. Never sample a truncated set.
+    if (!t) out[r].count = count;
+    if (count <= 64 && t < count) out[r].items[t] = items[t];
+}

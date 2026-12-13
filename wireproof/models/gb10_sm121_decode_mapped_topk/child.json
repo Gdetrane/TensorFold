@@ -1,0 +1,357 @@
+{
+  "id": "gb10_sm121_decode_mapped_topk",
+  "name": "Exact bounded top-k readout and fixed reward throughput",
+  "nodes": [
+    {
+      "instance_id": "readout",
+      "map_id": "readout",
+      "label": "Bounded top-k transfer"
+    },
+    {
+      "instance_id": "roundTime",
+      "map_id": "roundTime",
+      "label": "Fixed reward renewal"
+    }
+  ],
+  "maps": {
+    "readout": {
+      "id": "readout",
+      "version": "1.0.0",
+      "name": "Bounded top-k transfer",
+      "inputs": [
+        {
+          "name": "rows",
+          "symbol": "rows",
+          "dimension": {},
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "1",
+          "description": "Physical verification rows"
+        },
+        {
+          "name": "path",
+          "symbol": "path",
+          "dimension": {},
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "1",
+          "description": "Realized draws"
+        },
+        {
+          "name": "copyTime",
+          "symbol": "copyTime",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "Full row readback time"
+        },
+        {
+          "name": "scan",
+          "symbol": "scan",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "Full row host selection time"
+        },
+        {
+          "name": "attempt",
+          "symbol": "attempt",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "GPU selection and mapped handoff per batch"
+        },
+        {
+          "name": "small",
+          "symbol": "small",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "Host shortlist preparation per realized draw"
+        },
+        {
+          "name": "fallback",
+          "symbol": "fallback",
+          "dimension": {},
+          "domain": {
+            "kind": "interval",
+            "value": {
+              "min": 0.0,
+              "max": 1.0,
+              "min_inclusive": true,
+              "max_inclusive": true
+            }
+          },
+          "unit_label": "1",
+          "description": "Fraction of equal-work batches requiring dense recovery"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "dense",
+          "symbol": "dense",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "Dense transfer and host selection"
+        },
+        {
+          "name": "mapped",
+          "symbol": "mapped",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "Mapped readout with whole-batch fallback"
+        }
+      ],
+      "assumptions": [],
+      "equation": "dense = rows * copyTime + path * scan; mapped = attempt + (1 - fallback) * path * small + fallback * (rows * copyTime + path * scan)",
+      "lean_expr": "dense := rows * copyTime + path * scan; mapped := attempt + (1 - fallback) * path * small + fallback * (rows * copyTime + path * scan)",
+      "provenance": {
+        "document": "README.md",
+        "locator": "Bounded top-k transfer"
+      },
+      "domain_tag": "gpu_memory_hierarchy"
+    },
+    "roundTime": {
+      "id": "roundTime",
+      "version": "1.0.0",
+      "name": "Fixed reward renewal",
+      "inputs": [
+        {
+          "name": "dense",
+          "symbol": "dense",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "Full readout"
+        },
+        {
+          "name": "mapped",
+          "symbol": "mapped",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "Bounded readout"
+        },
+        {
+          "name": "draw",
+          "symbol": "draw",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "Common draw and path time"
+        },
+        {
+          "name": "rest",
+          "symbol": "rest",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "All other round time"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "old",
+          "symbol": "old",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "Original round"
+        },
+        {
+          "name": "newTime",
+          "symbol": "newTime",
+          "dimension": {
+            "time": 1
+          },
+          "domain": {
+            "kind": "non_negative"
+          },
+          "unit_label": "s",
+          "description": "Candidate round"
+        }
+      ],
+      "assumptions": [],
+      "equation": "old = rest + draw + dense; newTime = rest + draw + mapped",
+      "lean_expr": "old := rest + draw + dense; newTime := rest + draw + mapped",
+      "provenance": {
+        "document": "README.md",
+        "locator": "Fixed reward renewal"
+      },
+      "domain_tag": "speculative_decoding"
+    }
+  },
+  "wires": [
+    {
+      "from_node": "readout",
+      "from_port": "dense",
+      "to_node": "roundTime",
+      "to_port": "dense"
+    },
+    {
+      "from_node": "readout",
+      "from_port": "mapped",
+      "to_node": "roundTime",
+      "to_port": "mapped"
+    }
+  ],
+  "boundary_inputs": [
+    {
+      "node": "readout",
+      "port": "rows"
+    },
+    {
+      "node": "readout",
+      "port": "path"
+    },
+    {
+      "node": "readout",
+      "port": "copyTime"
+    },
+    {
+      "node": "readout",
+      "port": "scan"
+    },
+    {
+      "node": "readout",
+      "port": "attempt"
+    },
+    {
+      "node": "readout",
+      "port": "small"
+    },
+    {
+      "node": "readout",
+      "port": "fallback"
+    },
+    {
+      "node": "roundTime",
+      "port": "draw"
+    },
+    {
+      "node": "roundTime",
+      "port": "rest"
+    }
+  ],
+  "boundary_outputs": [
+    {
+      "node": "readout",
+      "port": "dense"
+    },
+    {
+      "node": "readout",
+      "port": "mapped"
+    },
+    {
+      "node": "roundTime",
+      "port": "old"
+    },
+    {
+      "node": "roundTime",
+      "port": "newTime"
+    }
+  ],
+  "claims": [
+    {
+      "id": "packed_order",
+      "name": "Stable integer comparison",
+      "statement_lean": "∀ (x y i j : Nat), i < 4294967296 → j < 4294967296 →\n(x * 4294967296 + (4294967295 - i) > y * 4294967296 + (4294967295 - j) ↔ x > y ∨ (x = y ∧ i < j))",
+      "description": "Ordered float words have priority over complemented ids.",
+      "required_assumptions": []
+    },
+    {
+      "id": "bucket_prune",
+      "name": "Dropping losing buckets is exact",
+      "statement_lean": "∀ (key bucket pivot : Nat), key ≤ bucket →\n(pivot ≤ key ↔ pivot ≤ bucket ∧ pivot ≤ key)",
+      "description": "A key above or at the pivot must belong to a qualifying bucket.",
+      "required_assumptions": []
+    },
+    {
+      "id": "witness_count",
+      "name": "Distinct maxima witness a full prefix",
+      "statement_lean": "∀ (xs winners : List Nat) (p : Nat), winners.Sublist xs → (∀ w ∈ winners, p ≤ w) →\nwinners.length ≤ (xs.filter (fun x => decide (p ≤ x))).length",
+      "description": "In descending key order the winning maxima are a sublist of the row and all meet the pivot.",
+      "required_assumptions": []
+    },
+    {
+      "id": "exact_prefix",
+      "name": "Thresholding preserves every requested rank",
+      "statement_lean": "∀ (xs : List Nat) (p k : Nat), xs.Pairwise (· > ·) → k ≤ (xs.filter (fun x => decide (p ≤ x))).length →\n(xs.filter (fun x => decide (p ≤ x))).take k = xs.take k",
+      "description": "On sorting the survivors by the same strict keys, any prefix up to the number of survivors is identical.",
+      "required_assumptions": []
+    },
+    {
+      "id": "saving",
+      "name": "Expected exposed saving",
+      "statement_lean": "∀ (r v c s a b f : Rat), readout.dense r v c s a b f - readout.mapped r v c s a b f =\n(1 - f) * (r * c + v * (s - b)) - a",
+      "description": "Charge the attempt even on fallback and keep host preparation on successful batches only.",
+      "required_assumptions": []
+    },
+    {
+      "id": "readout_gate",
+      "name": "Five percent subsystem gate",
+      "statement_lean": "∀ (r v c s a b f d : Rat),\n20 * (readout.mapped r v c s a b f + d) ≤ 19 * (readout.dense r v c s a b f + d) ↔\n20 * (a + (1 - f) * v * b) + d ≤ (19 - 20 * f) * (r * c + v * s)",
+      "description": "Include common draw time in both arms.",
+      "required_assumptions": []
+    },
+    {
+      "id": "throughput_gate",
+      "name": "Two percent throughput gate",
+      "statement_lean": "∀ (x y d t : Rat), 51 * roundTime.newTime x y d t ≤ 50 * roundTime.old x y d t ↔\nroundTime.old x y d t ≤ 51 * (x - y)",
+      "description": "For unchanged positive reward and times use the cross multiplied 51 to 50 rate gate.",
+      "required_assumptions": []
+    }
+  ],
+  "parent_ids": [
+    "readout_model",
+    "roundTime_model"
+  ]
+}

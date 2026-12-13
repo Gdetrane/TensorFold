@@ -1661,9 +1661,13 @@ pub fn attentionImpl(comptime adapted: bool, e: *const Engine, ch: *Chunk, cs: *
     const uw = groups * lay.wo_a[0].n;
     var col: usize = 0;
     if (prompt_rows.denseOnGemm(n, e.gemm_rows)) {
-        for (lay.wo_a[0..groups], 0..) |wo, g| {
-            try mm(e, ch, wo, ch.o + g * gk * 2, hl * hd, ch.u + col * 2, .bf16, uw);
-            col += wo.n;
+        const views = lay.wo_a[0..groups];
+        const batched = if (e.pf_lanes) |pf| try exl3_prefill.woa4(pf, e.s, ch.ws, views, ch.o, hl * hd, ch.u, uw, n) else false;
+        if (!batched) {
+            for (views, 0..) |wo, g| {
+                try mm(e, ch, wo, ch.o + g * gk * 2, hl * hd, ch.u + col * 2, .bf16, uw);
+                col += wo.n;
+            }
         }
     } else {
         // one group: the column blocks of o read in place, written into u's column blocks

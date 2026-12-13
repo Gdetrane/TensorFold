@@ -1,0 +1,13 @@
+name = "gb10_sm121_prefill_woa4"
+
+[composition]
+parents = ["parents/grid.json", "parents/poll.json"]
+mutation = "mutation.json"
+
+[lean]
+source = "proofs.lean"
+command = ["lean"]
+timeout_secs = 120
+
+[numeric]
+spec = "numeric/check_spec.json"

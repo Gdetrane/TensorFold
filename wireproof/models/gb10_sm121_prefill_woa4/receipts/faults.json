@@ -1,0 +1,99 @@
+{
+  "composition_id": "gb10_sm121_prefill_woa4",
+  "composition_digest": "8bdcb1771c1a60bc5e9d4dfb9d87ec24d5a3b2eba6800e0b18e78feb978ad11a",
+  "baseline_valid": true,
+  "equivalent_rewrite": {
+    "description": "renamed every node instance (suffix `__eq`) and reversed node/wire/boundary order",
+    "passed_validation": true,
+    "reported_codes": []
+  },
+  "faults": [
+    {
+      "kind": "dimension_mismatch",
+      "applicable": true,
+      "description": "multiplied the dimension of consumer port poll.serial by length",
+      "expected_code": "dimension_mismatch",
+      "reported_codes": [
+        "dimension_mismatch"
+      ],
+      "detected": true
+    },
+    {
+      "kind": "disjoint_domain",
+      "applicable": true,
+      "description": "set producer grid.serial to [0, 1] and consumer poll.serial to [4, 5]",
+      "expected_code": "domain_disjoint",
+      "reported_codes": [
+        "domain_disjoint"
+      ],
+      "detected": true
+    },
+    {
+      "kind": "dangling_port",
+      "applicable": true,
+      "description": "retargeted wire grid.serial -> poll.serial to a non-existent port",
+      "expected_code": "unknown_port",
+      "reported_codes": [
+        "unknown_port",
+        "missing_required_input"
+      ],
+      "detected": true
+    },
+    {
+      "kind": "missing_input",
+      "applicable": true,
+      "description": "removed the only driver wire grid.serial -> poll.serial",
+      "expected_code": "missing_required_input",
+      "reported_codes": [
+        "missing_required_input"
+      ],
+      "detected": true
+    },
+    {
+      "kind": "duplicate_node_id",
+      "applicable": true,
+      "description": "duplicated node instance `grid`",
+      "expected_code": "duplicate_node_id",
+      "reported_codes": [
+        "duplicate_node_id"
+      ],
+      "detected": true
+    },
+    {
+      "kind": "undeclared_cycle",
+      "applicable": true,
+      "description": "added undeclared back-edge poll.before -> grid.rot",
+      "expected_code": "undeclared_cycle",
+      "reported_codes": [
+        "conflicting_input_driver",
+        "undeclared_cycle"
+      ],
+      "detected": true
+    },
+    {
+      "kind": "nan_domain_bound",
+      "applicable": true,
+      "description": "gave port grid.rot a NaN lower bound",
+      "expected_code": "invalid_domain",
+      "reported_codes": [
+        "invalid_domain"
+      ],
+      "detected": true
+    },
+    {
+      "kind": "inverted_domain_interval",
+      "applicable": true,
+      "description": "gave port grid.rot the inverted interval [1, 0]",
+      "expected_code": "invalid_domain",
+      "reported_codes": [
+        "invalid_domain"
+      ],
+      "detected": true
+    }
+  ],
+  "total_faults": 8,
+  "detected": 8,
+  "detection_rate": 1.0,
+  "false_positive_rate": 0.0,
+  "meets_target": true
+}

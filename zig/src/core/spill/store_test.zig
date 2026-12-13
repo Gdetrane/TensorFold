@@ -155,6 +155,7 @@ const H = struct {
     rows: std.AutoHashMapUnmanaged(u64, []u8) = .empty,
     hk: Hk,
     opened: bool = false,
+    stage_attempts: usize = 5000,
 
     fn init(gpa: Allocator, o: Opts) !*H {
         const h = try gpa.create(H);
@@ -302,7 +303,7 @@ fn pump(h: *H) void {
 /// The engine until nothing waits on it: blocks staged as write slots come back, then a drain.
 fn settle(h: *H) store.Store.Drain {
     var i: usize = 0;
-    while (i < 5000) : (i += 1) {
+    while (i < h.stage_attempts) : (i += 1) {
         pump(h);
         if (h.s.pendingStage() == 0) break;
         std.Io.sleep(io, .fromMilliseconds(1), .awake) catch {};
@@ -2113,32 +2114,37 @@ fn benchRestore(readers: u32, size: usize) !void {
 test "sliced CRC accepts persisted partial blocks and checks every snapshot CRC independently" {
     const single = [_]store.SectionSpec{.{ .name = "dsv41.small", .len = 503 }};
     for ([_][]const store.SectionSpec{ &single, &secs }) |sections| {
-        const h = try H.init(testing.allocator, .{ .tag = "sliced-crc", .read_slots = 2 });
-        defer h.deinit();
-        const ids = try idsOf(testing.allocator, 4 * block_tokens + 3, 54);
-        defer testing.allocator.free(ids);
-        const key = try write(h, ids, .{ .lineage = lin(54), .source = 54, .sections = sections });
-        const want = h.src(54)[0 .. ids.len * bpt];
-        for ([_]bool{ false, true }) |on| {
-            h.cfg.sliced_crc = on;
+        for ([_]bool{ false, true }) |fast_write| {
+            const h = try H.init(testing.allocator, .{ .tag = "sliced-crc", .read_slots = 2 });
+            defer h.deinit();
+            const ids = try idsOf(testing.allocator, 4 * block_tokens + 3, 54);
+            defer testing.allocator.free(ids);
+            h.cfg.arm_crc = fast_write;
             try h.reopen();
-            try checkRestored(h, key, want);
-            // Change one expected CRC before starting the readers, then reopen
-            // from the unmodified manifest for each independent fault.
-            for (0..sections.len + 2) |fault| {
+            const key = try write(h, ids, .{ .lineage = lin(54), .source = 54, .sections = sections });
+            const want = h.src(54)[0 .. ids.len * bpt];
+            for (0..3) |mode| {
+                h.cfg.sliced_crc = mode == 1;
+                h.cfg.arm_crc = mode == 2;
                 try h.reopen();
-                const p = h.s.points.get(key).?;
-                if (fault == 0) {
-                    p.small_crc ^= 1;
-                } else if (fault == 1) {
-                    p.blocks[p.blocks.len - 1].crc ^= 1;
-                } else {
-                    p.sections[fault - 2].crc ^= 1;
+                try checkRestored(h, key, want);
+                // Change one expected CRC before starting the readers, then reopen
+                // from the unmodified manifest for each independent fault.
+                for (0..sections.len + 2) |fault| {
+                    try h.reopen();
+                    const p = h.s.points.get(key).?;
+                    if (fault == 0) {
+                        p.small_crc ^= 1;
+                    } else if (fault == 1) {
+                        p.blocks[p.blocks.len - 1].crc ^= 1;
+                    } else {
+                        p.sections[fault - 2].crc ^= 1;
+                    }
+                    const out = try testing.allocator.alloc(u8, want.len);
+                    defer testing.allocator.free(out);
+                    try testing.expect(!restoreInto(h, key, out));
+                    try testing.expectEqual(1, h.s.counts().crc_errors);
                 }
-                const out = try testing.allocator.alloc(u8, want.len);
-                defer testing.allocator.free(out);
-                try testing.expect(!restoreInto(h, key, out));
-                try testing.expectEqual(1, h.s.counts().crc_errors);
             }
         }
     }
@@ -2150,10 +2156,10 @@ test "sliced CRC direct restore benchmark" {
     const flag = c.getenv("TF_SPILL_TEST_SLICED_CRC") orelse return;
     if (!std.mem.eql(u8, std.mem.span(flag), "1")) return;
     if (c.getenv("TF_SPILL_TEST_DIR") == null) return error.NeedScratchDirectory;
-    for ([_]u32{ 4, 22, 32, 44, 164 }) |blocks| try benchSlicedCrc(blocks);
+    for ([_]u32{ 4, 22, 32, 44, 164 }) |blocks| try benchRestoreCrc(blocks, false);
 }
 
-fn benchSlicedCrc(blocks: u32) !void {
+fn benchRestoreCrc(blocks: u32, grace: bool) !void {
     const gpa = testing.allocator;
     const tokens = 2048 * blocks;
     const block_size = 2048 * 890;
@@ -2173,6 +2179,9 @@ fn benchSlicedCrc(blocks: u32) !void {
     defer h.deinit();
     const ids = try idsOf(gpa, tokens, 54);
     defer gpa.free(ids);
+    // The untimed 164-block prime can take >5 s under AArch64 emulation.
+    // Keep staging until the writer has all the input it needs before drain.
+    if (grace) h.stage_attempts = 30_000;
     const key = try write(h, ids, .{
         .lineage = lin(54),
         .source = 54,
@@ -2193,7 +2202,9 @@ fn benchSlicedCrc(blocks: u32) !void {
     for (expected, 0..) |*b, i| b.* = smallByte(54, tokens, i);
     for (0..10) |round| {
         for (0..2) |arm| {
-            h.cfg.sliced_crc = (round + arm) % 2 == 1;
+            const on = (round + arm) % 2 == 1;
+            h.cfg.sliced_crc = grace or on;
+            h.cfg.arm_crc = grace and on;
             try h.reopen();
             for (0..2) |rep| {
                 @memset(out, 0);
@@ -2204,8 +2215,86 @@ fn benchSlicedCrc(blocks: u32) !void {
                 try testing.expectEqualSlices(u8, want, out);
                 try testing.expectEqualSlices(u8, expected, snap);
                 try testing.expect(readsDrained(h));
-                if (rep == 1) std.debug.print("spill_crc blocks={d} round={d} sliced={} ns={d}\n", .{ blocks, round, h.cfg.sliced_crc, ns });
+                if (rep == 0) continue;
+                if (grace) {
+                    std.debug.print("grace_restore blocks={d} round={d} arm={} ns={d}\n", .{ blocks, round, on, ns });
+                } else std.debug.print("spill_crc blocks={d} round={d} sliced={} ns={d}\n", .{ blocks, round, on, ns });
             }
         }
     }
+}
+
+// Standalone, GPU-free. Keep r54 sliced restores enabled on both arms. Every
+// timed write gets a fresh store, so neither arm can reuse the other's blocks.
+test "Grace CRC direct write and restore benchmark" {
+    const flag = c.getenv("TF_SPILL_TEST_GRACE_CRC") orelse return;
+    if (!std.mem.eql(u8, std.mem.span(flag), "1")) return;
+    if (c.getenv("TF_SPILL_TEST_DIR") == null) return error.NeedScratchDirectory;
+    const Backend = @import("crc32.zig").Backend;
+    const best = Backend.detect();
+    const snap = try testing.allocator.alloc(u8, 6_684_672);
+    defer testing.allocator.free(snap);
+    var rng = std.Random.DefaultPrng.init(55);
+    rng.random().bytes(snap);
+    const want = format.crc32(snap);
+    const modes = [_]Backend{ .sliced, best, .crc32 };
+    const count: usize = if (best == .pmull) 3 else 2;
+    for (0..11) |round| {
+        for (0..count) |arm| {
+            const index = (round + arm) % count;
+            const mode = modes[index];
+            const start = std.Io.Clock.awake.now(io);
+            const got = mode.checksum(snap);
+            const ns = start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds();
+            try testing.expectEqual(want, got);
+            if (round > 0) std.debug.print("grace_scan backend={t} round={d} index={d} ns={d}\n", .{ mode, round - 1, index, ns });
+        }
+    }
+    for ([_]u32{ 22, 32 }) |blocks| {
+        for (0..10) |round| {
+            for (0..2) |arm| try benchWriteCrc(blocks, round, (round + arm) % 2 == 1);
+        }
+    }
+    for ([_]u32{ 4, 22, 32, 44, 164 }) |blocks| try benchRestoreCrc(blocks, true);
+}
+
+fn benchWriteCrc(blocks: u32, round: usize, on: bool) !void {
+    const gpa = testing.allocator;
+    const tokens = 2048 * blocks;
+    const block_size = 2048 * 890;
+    const small_size = 6_684_672;
+    const plan = try slots.plan(128 << 20, block_size, small_size, 4, 2);
+    const h = try H.init(gpa, .{
+        .tag = "grace-write",
+        .tokens_per_block = 2048,
+        .token_limit = tokens,
+        .block_size = block_size,
+        .small_size = small_size,
+        .write_slots = plan.write,
+        .read_slots = plan.read,
+        .readers = 4,
+        .cap = 512 << 20,
+    });
+    defer h.deinit();
+    h.cfg.sliced_crc = true;
+    h.cfg.arm_crc = on;
+    try h.reopen();
+    const ids = try idsOf(gpa, tokens, 55);
+    defer gpa.free(ids);
+    const want = h.src(55);
+    @memset(h.bufs[0], 0);
+    @memset(h.bufs[2], 0);
+    const start = std.Io.Clock.awake.now(io);
+    const key = try write(h, ids, .{
+        .lineage = lin(55),
+        .source = 55,
+        .sections = &.{.{ .name = "dsv41.small", .len = small_size }},
+    });
+    const ns = start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds();
+    try testing.expectEqual(blocks, h.s.counts().written_blocks);
+    if (!h.s.writer.direct.load(.monotonic)) return error.NeedDirectIO;
+    h.cfg.arm_crc = !on;
+    try h.reopen();
+    try checkRestored(h, key, want);
+    std.debug.print("grace_write blocks={d} round={d} arm={} ns={d}\n", .{ blocks, round, on, ns });
 }

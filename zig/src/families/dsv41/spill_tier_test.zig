@@ -656,15 +656,18 @@ test "follower settings: flags over the environment, off without a directory or 
             if (std.mem.eql(u8, n, "TF_DS_SPILL_GATE_MIN_REUSE_HITS")) return "3";
             if (std.mem.eql(u8, n, "TF_DS_SPILL_URING")) return "1";
             if (std.mem.eql(u8, n, "TF_DS_SPILL_SLICED_CRC")) return "1";
+            if (std.mem.eql(u8, n, "TF_DS_SPILL_ARM_CRC")) return "1";
             return on(n) orelse env(n);
         }
     };
     const s = (try tier.Settings.follower(Env.flagSome, Env.env)).?;
     try testing.expect(!s.uring_reads);
     try testing.expect(!s.sliced_crc);
-    try testing.expect(!try tier.Settings.slicedCrc("0"));
-    try testing.expectError(error.BadSpillSetting, tier.Settings.slicedCrc("2"));
+    try testing.expect(!s.arm_crc);
+    try testing.expect(!try tier.Settings.crcFlag("0"));
+    try testing.expectError(error.BadSpillSetting, tier.Settings.crcFlag("2"));
     try testing.expect((try tier.Settings.follower(Env.flagNone, Env.tuned)).?.sliced_crc);
+    try testing.expect((try tier.Settings.follower(Env.flagNone, Env.tuned)).?.arm_crc);
     try testing.expect(!try tier.Settings.uringReads("0"));
     try testing.expectError(error.BadSpillUring, tier.Settings.uringReads("2"));
     try testing.expect((try tier.Settings.follower(Env.flagNone, Env.tuned)).?.uring_reads);
@@ -988,7 +991,7 @@ const Pair = struct {
     a: fingerprint.Agreement = undefined,
 
     /// How the follower's store scans at the agreement (tests of rank 0's awaitFollowers), and rank 0's hello bound.
-    const Scan = struct { strays: usize = 0, scan_ns: u64 = 0, stall_ns: u64 = 0, hello_ns: ?u64 = null, min_tokens: u32 = bt, sliced_crc: bool = false };
+    const Scan = struct { strays: usize = 0, scan_ns: u64 = 0, stall_ns: u64 = 0, hello_ns: ?u64 = null, min_tokens: u32 = bt, sliced_crc: bool = false, arm_crc: bool = false };
 
     fn start(tag: []const u8, staging_bytes: u64, epoch: u64) !*Pair {
         return startWith(tag, staging_bytes, epoch, try testLayout());
@@ -1020,7 +1023,9 @@ const Pair = struct {
         p.r0.settings.min_tokens = scan.min_tokens;
         p.r1.settings.min_tokens = scan.min_tokens;
         p.r0.settings.sliced_crc = scan.sliced_crc;
+        p.r0.settings.arm_crc = scan.arm_crc;
         p.r1.settings.sliced_crc = scan.sliced_crc;
+        p.r1.settings.arm_crc = scan.arm_crc;
         p.peer.* = .{ .port = port, .rank = p.r1 };
         errdefer p.deinit();
         if (scan.strays > 0) try p.r1.strays(1, scan.strays);
@@ -1084,12 +1089,13 @@ const Pair = struct {
 };
 
 test "two ranks: written on both, restored on both after every rank says present; damage on either rank aborts everywhere" {
-    try checkPairRestore(false);
-    try checkPairRestore(true);
+    try checkPairRestore(.{});
+    try checkPairRestore(.{ .sliced_crc = true });
+    try checkPairRestore(.{ .sliced_crc = true, .arm_crc = true });
 }
 
-fn checkPairRestore(sliced_crc: bool) !void {
-    const pr = try Pair.startScan("pair", 0, 77, try testLayout(), .{ .sliced_crc = sliced_crc });
+fn checkPairRestore(scan: Pair.Scan) !void {
+    const pr = try Pair.startScan("pair", 0, 77, try testLayout(), scan);
     defer pr.deinit();
     const r0 = pr.r0;
     const w = &pr.w;
@@ -2217,7 +2223,7 @@ test "same ids at the same cut recover independent stock and looped states after
 }
 
 // Exercise the serving copies, including the read-slot event handoff. No
-// weights or GPU kernels needed. Write once and reopen the same point twice.
+// weights or GPU kernels needed. Exercise all three readers on a fast write.
 test "CUDA spill CRC restores all 16 planes and the snapshot from disk" {
     const flag = std.c.getenv("TF_DS_TEST_SPILL_CUDA") orelse return error.SkipZigTest;
     if (!std.mem.eql(u8, std.mem.span(flag), "1")) return error.SkipZigTest;
@@ -2280,8 +2286,9 @@ test "CUDA spill CRC restores all 16 planes and the snapshot from disk" {
     var ids: [tokens]u32 = undefined;
     testIds(&ids, 54);
     const key = format.pointKey(&ids, block, &.{});
-    for (0..3) |leg| {
+    for (0..4) |leg| {
         settings.sliced_crc = leg == 2;
+        settings.arm_crc = leg == 0 or leg == 3;
         var gens = try state.Generations.init(gpa, tokens, block);
         const side = Side.create(gpa, io, .{ .m = m }, layout, gens, settings, 0, @splat(54), tokens, @alignCast(stage.bytes), events, .{}) catch |err| {
             gens.deinit(gpa);

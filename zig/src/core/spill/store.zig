@@ -29,6 +29,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const c = std.c;
 const format = @import("format.zig");
+const CrcBackend = @import("crc32.zig").Backend;
 const fsio = @import("fsio.zig");
 const slots_mod = @import("slots.zig");
 const direct_io = @import("../direct_io.zig");
@@ -85,6 +86,8 @@ pub const Config = struct {
     uring_reads: bool = false,
     /// Accelerate payload verification on restore only. The stored CRC is unchanged.
     sliced_crc: bool = false,
+    /// Accelerate reads and writes using ARM CRC32/PMULL or slicing on other CPUs.
+    arm_crc: bool = false,
     /// Restores at once (each holds a restore slot for its small state).
     max_reads: u32 = 4,
     direct: bool = true,
@@ -360,6 +363,8 @@ pub const Store = struct {
     gpa: Allocator,
     io: std.Io,
     cfg: Config,
+    write_crc: CrcBackend,
+    read_crc: CrcBackend,
     hooks: Hooks,
     root_fd: c.fd_t = -1,
     top_fd: c.fd_t = -1,
@@ -420,11 +425,14 @@ pub const Store = struct {
         if (l.block_tokens == 0 or l.block_bytes == 0 or l.max_tokens == 0 or cfg.cap_bytes == 0) return error.BadConfig;
         if (l.foreign_block_bytes > l.block_bytes or (l.foreign_block_bytes != 0 and cfg.owner_layout != .owner_sharded)) return error.BadConfig;
         if (!std.math.isFinite(cfg.quota) or cfg.quota < 0 or cfg.quota > 1) return error.BadConfig;
+        const write_crc: CrcBackend = if (cfg.arm_crc) CrcBackend.detect() else .scalar;
         const s = try gpa.create(Store);
         s.* = .{
             .gpa = gpa,
             .io = io,
             .cfg = cfg,
+            .write_crc = write_crc,
+            .read_crc = if (cfg.sliced_crc and !cfg.arm_crc) .sliced else write_crc,
             .hooks = cfg.hooks,
             .block_slot = std.mem.alignForward(usize, @intCast(l.block_bytes), fsio.alignment),
             .small_slot = std.mem.alignForward(usize, @intCast(@max(l.max_small_bytes, 1)), fsio.alignment),
@@ -720,7 +728,7 @@ pub const Store = struct {
         var nb: [80]u8 = undefined;
         const raw = try fsio.readSmall(gpa, s.points_fd, pointName(&nb, &key, ".man"), l.maxManifest());
         defer gpa.free(raw);
-        var m = try format.Manifest.parse(gpa, raw, s.cfg.compat, l);
+        var m = try format.Manifest.parseWithCrc(gpa, raw, s.cfg.compat, l, s.write_crc);
         defer {
             gpa.free(m.media);
             gpa.free(m.blocks);
@@ -732,7 +740,7 @@ pub const Store = struct {
         const man_st = try fsio.statAt(s.points_fd, pointName(&nb, &key, ".man"));
         const ids_raw = try fsio.readSmall(gpa, s.points_fd, pointName(&nb, &key, ".ids"), m.ids_bytes);
         defer gpa.free(ids_raw);
-        if (ids_raw.len != m.ids_bytes or format.crc32(ids_raw) != m.ids_crc) return error.Corrupt;
+        if (ids_raw.len != m.ids_bytes or s.write_crc.checksum(ids_raw) != m.ids_crc) return error.Corrupt;
         const small_st = try fsio.statAt(s.points_fd, pointName(&nb, &key, ".st"));
         if (small_st.size != m.small_bytes) return error.Corrupt;
         const keyed = try gpa.alloc(u32, m.at);
@@ -2036,7 +2044,7 @@ pub const Store = struct {
         const data = s.slots.bytes(slot);
         const len: usize = @intCast(b.bytes);
         s.unlockS();
-        const crc = format.crc32(data[0..len]);
+        const crc = s.write_crc.checksum(data[0..len]);
         const sha = format.sha256(data[0..len]);
         s.lockS();
         var same: ?Digest = null;
@@ -2071,7 +2079,7 @@ pub const Store = struct {
             } else |_| {} // gone meanwhile: written below instead
         }
         if (!linked and !crashed) {
-            _ = s.writer.put(s.blocks_fd, name, .{ .aligned = .{ .buf = data, .len = len } }) catch |e| {
+            s.writer.putForStore(s.blocks_fd, name, .{ .aligned = .{ .buf = data, .len = len } }, s.cfg.arm_crc) catch |e| {
                 if (e == error.Crashed) {
                     s.lockS();
                     s.crashed = true;
@@ -2140,9 +2148,14 @@ pub const Store = struct {
         var nb2: [80]u8 = undefined;
         var nb3: [80]u8 = undefined;
         var man_bytes: u64 = 0;
-        p.ids_crc = format.crc32(j.ids);
-        for (p.sections) |*sec| sec.crc = format.crc32(small[@intCast(sec.offset)..][0..@intCast(sec.len)]);
-        p.small_crc = format.crc32(small[0..@intCast(p.small_bytes)]);
+        p.ids_crc = s.write_crc.checksum(j.ids);
+        p.small_crc = s.write_crc.checksum(small[0..@intCast(p.small_bytes)]);
+        for (p.sections) |*sec| {
+            sec.crc = if (s.cfg.arm_crc and sec.offset == 0 and sec.len == p.small_bytes)
+                p.small_crc
+            else
+                s.write_crc.checksum(small[@intCast(sec.offset)..][0..@intCast(sec.len)]);
+        }
         publish: {
             fsio.syncDir(&s.hooks, s.blocks_fd, "blocks") catch {
                 why = .io;
@@ -2153,7 +2166,7 @@ pub const Store = struct {
                 break :publish;
             }
             var m = manifestOf(p, shared, s.cfg.limits.block_tokens, s.cfg.owner_layout);
-            const raw = m.encode(gpa, s.cfg.compat) catch {
+            const raw = m.encodeWithCrc(gpa, s.cfg.compat, s.write_crc) catch {
                 why = .io;
                 break :publish;
             };
@@ -2176,7 +2189,7 @@ pub const Store = struct {
                         break :publish;
                     }
                 }
-                _ = s.writer.put(s.points_fd, files[fi].name, files[fi].src) catch |e| {
+                s.writer.putForStore(s.points_fd, files[fi].name, files[fi].src, s.cfg.arm_crc) catch |e| {
                     if (e == error.Crashed) crashed = true else why = if (e == error.NoSpace) .no_space else .io;
                     break :publish;
                 };
@@ -2258,7 +2271,7 @@ pub const Store = struct {
         const gpa = s.gpa;
         const p = s.points.get(key) orelse return;
         var m = manifestOf(p, p.shared, s.cfg.limits.block_tokens, s.cfg.owner_layout);
-        const raw = m.encode(gpa, s.cfg.compat) catch return;
+        const raw = m.encodeWithCrc(gpa, s.cfg.compat, s.write_crc) catch return;
         defer gpa.free(raw);
         var nb: [80]u8 = undefined;
         const name = pointName(&nb, &key, ".man");
@@ -2270,7 +2283,7 @@ pub const Store = struct {
                 if (fd < 0) break :blk false;
                 fsio.pwriteAll(&s.hooks, fd, raw, 0) catch {};
                 _ = c.close(fd);
-            } else _ = s.writer.put(s.points_fd, name, .{ .parts = &.{raw} }) catch |e| {
+            } else s.writer.putForStore(s.points_fd, name, .{ .parts = &.{raw} }, s.cfg.arm_crc) catch |e| {
                 crashed = e == error.Crashed;
                 break :blk false;
             };
@@ -2675,13 +2688,9 @@ pub const Store = struct {
         return if (e == error.EndOfFile) error.Damaged else error.Io;
     }
 
-    fn restoreCrc(s: *const Store, bytes: []const u8) u32 {
-        return if (s.cfg.sliced_crc) @import("crc32.zig").hash(bytes) else format.crc32(bytes);
-    }
-
     fn checkBlock(s: *Store, f: direct_io.File, b: format.BlockRef, buf: slots_mod.Buffer) BlockReadError!void {
         if (!f.direct) fsio.dropPages(&s.hooks, f.fd, "block");
-        if (s.restoreCrc(buf[0..@intCast(b.bytes)]) != b.crc) return error.Damaged;
+        if (s.read_crc.checksum(buf[0..@intCast(b.bytes)]) != b.crc) return error.Damaged;
     }
 
     fn readBlock(s: *Store, b: format.BlockRef, buf: slots_mod.Buffer) BlockReadError!void {
@@ -2698,18 +2707,18 @@ pub const Store = struct {
         const st = fsio.statFd(f.fd) catch return false;
         if (st.size != p.small_bytes) return false;
         const len: usize = @intCast(p.small_bytes);
-        if (len == 0) return p.small_crc == format.crc32(&.{});
+        if (len == 0) return p.small_crc == s.read_crc.checksum(&.{});
         _ = f.read(buf, 0, len) catch return false;
         if (!f.direct) fsio.dropPages(&s.hooks, f.fd, "small");
-        const whole = s.restoreCrc(buf[0..len]);
+        const whole = s.read_crc.checksum(buf[0..len]);
         if (whole != p.small_crc) return false;
         for (p.sections) |sec| {
             // dsv41.small covers the whole snapshot. Reuse that scan, but still
             // check both recorded CRCs independently. Other ranges need their own scan.
-            const crc = if (s.cfg.sliced_crc and sec.offset == 0 and sec.len == len)
+            const crc = if (s.read_crc != .scalar and sec.offset == 0 and sec.len == len)
                 whole
             else
-                s.restoreCrc(buf[@intCast(sec.offset)..][0..@intCast(sec.len)]);
+                s.read_crc.checksum(buf[@intCast(sec.offset)..][0..@intCast(sec.len)]);
             if (crc != sec.crc) return false;
         }
         return true;

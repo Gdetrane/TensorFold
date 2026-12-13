@@ -1,0 +1,149 @@
+{
+  "id": "joiner_model",
+  "name": "Exposed latency",
+  "nodes": [
+    {
+      "instance_id": "joiner",
+      "map_id": "joiner",
+      "label": "Exposed latency"
+    }
+  ],
+  "maps": {
+    "joiner": {
+      "id": "joiner",
+      "version": "1.0.0",
+      "name": "Exposed latency",
+      "domain_tag": "gb10_nvme_paging",
+      "inputs": [
+        {
+          "name": "base",
+          "symbol": "base",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Control checksum service"
+        },
+        {
+          "name": "fast",
+          "symbol": "fast",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Candidate checksum service"
+        },
+        {
+          "name": "rest",
+          "symbol": "rest",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Other serial work"
+        },
+        {
+          "name": "peer",
+          "symbol": "peer",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Competing I/O or rank deadline"
+        },
+        {
+          "name": "tax",
+          "symbol": "tax",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Extra candidate overhead outside the join"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "before",
+          "symbol": "before",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Control wall time"
+        },
+        {
+          "name": "after",
+          "symbol": "after",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Candidate wall time"
+        }
+      ],
+      "assumptions": [],
+      "lean_expr": "before := max (rest + base) peer; after := max (rest + fast) peer + tax",
+      "equation": "before = max (rest + base) peer; after = max (rest + fast) peer + tax",
+      "provenance": {
+        "document": "README.md",
+        "locator": "Exposed latency"
+      }
+    }
+  },
+  "wires": [],
+  "boundary_inputs": [
+    {
+      "node": "joiner",
+      "port": "base"
+    },
+    {
+      "node": "joiner",
+      "port": "fast"
+    },
+    {
+      "node": "joiner",
+      "port": "rest"
+    },
+    {
+      "node": "joiner",
+      "port": "peer"
+    },
+    {
+      "node": "joiner",
+      "port": "tax"
+    }
+  ],
+  "boundary_outputs": [
+    {
+      "node": "joiner",
+      "port": "before"
+    },
+    {
+      "node": "joiner",
+      "port": "after"
+    }
+  ],
+  "claims": [],
+  "parent_ids": []
+}

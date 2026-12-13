@@ -563,6 +563,7 @@ pub const Model = struct {
                 try readKit(a, io, o.kit_dir, "dsv41_pfdense.fatbin");
             try m.pf.loadFused(img, dense_mode.lanes);
         }
+        if (exl3_prefill.woa4Requested() and m.pf.woa4 == null) return error.Woa4NeedsLanesV4;
         m.mhc_dec = null;
         m.mhc_pf = null;
         const mhc_shape = o.world == 2 and c.hidden == 5120 and c.hc == 4;
@@ -966,7 +967,8 @@ pub const Model = struct {
             if (want_pool) |x| x else |_| 0,
             if (want_window) |x| x orelse 0 else |_| bad_setting,
             o.round_rows | (copy_bits << 32) | (@as(u64, draft_window catch 0xffff) << 48),
-            engram.LocalGate.agreement(base4, local_gate),
+            // PrefillCommFlags uses bits 33..37. Include WO_A batching before the optional image hash.
+            engram.LocalGate.agreement(base4 | (@as(u64, @intFromBool(exl3_prefill.woa4Requested())) << 38), local_gate),
             prompt_word catch std.math.maxInt(u64),
             @backingInt(identity.state),
             identity.digest,

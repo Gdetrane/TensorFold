@@ -1,0 +1,75 @@
+{
+  "composition_id": "gb10_sm121_prefill_woa4",
+  "composition_digest": "8bdcb1771c1a60bc5e9d4dfb9d87ec24d5a3b2eba6800e0b18e78feb978ad11a",
+  "statement_lock_digest": "46a0d2a2d77cc82f2b18d57b81c202b92dd61cd8c2398d656c118b49a959503f",
+  "source_digest": "2790a2e834c56ebdf87ed1defe6bbe7404d8d1fccb2b2bf1e709002e7911e9bd",
+  "theorems": [
+    "Wireproof.gb10_sm121_prefill_woa4.capacity",
+    "Wireproof.gb10_sm121_prefill_woa4.floor",
+    "Wireproof.gb10_sm121_prefill_woa4.gap_gate",
+    "Wireproof.gb10_sm121_prefill_woa4.ownership",
+    "Wireproof.gb10_sm121_prefill_woa4.permutation",
+    "Wireproof.gb10_sm121_prefill_woa4.saving",
+    "Wireproof.gb10_sm121_prefill_woa4.scratch",
+    "Wireproof.gb10_sm121_prefill_woa4.slice",
+    "Wireproof.gb10_sm121_prefill_woa4.stage_gate",
+    "Wireproof.gb10_sm121_prefill_woa4.two_ranks"
+  ],
+  "lean_version": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)",
+  "verifier": "subprocess:lean",
+  "passed": true,
+  "diagnostics": [],
+  "axioms": {
+    "Wireproof.gb10_sm121_prefill_woa4.capacity": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "Wireproof.gb10_sm121_prefill_woa4.floor": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "Wireproof.gb10_sm121_prefill_woa4.gap_gate": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "Wireproof.gb10_sm121_prefill_woa4.ownership": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "Wireproof.gb10_sm121_prefill_woa4.permutation": [
+      "propext",
+      "Quot.sound"
+    ],
+    "Wireproof.gb10_sm121_prefill_woa4.saving": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "Wireproof.gb10_sm121_prefill_woa4.scratch": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "Wireproof.gb10_sm121_prefill_woa4.slice": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "Wireproof.gb10_sm121_prefill_woa4.stage_gate": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "Wireproof.gb10_sm121_prefill_woa4.two_ranks": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ]
+  },
+  "elapsed_ms": 507,
+  "verified_at_utc": "2026-12-13T01:40:08Z"
+}

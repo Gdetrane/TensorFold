@@ -1,0 +1,34 @@
+Base 3ec641014d20d1489bf487435a91bfea62ce1030
+Zig 0.17.0, wireproof 0.1.0
+Cuda compilation tools, release 13.5, V13.5.37
+Build cuda_13.5.r13.5/compiler.39125733_0
+Version 2026.4.0.0 (build 39022338) (public-release)
+name, compute_cap, driver_version
+NVIDIA GeForce RTX 2070 SUPER, 7.5, 615.78.08
+zig fmt --check on all four Zig sources passed
+Build Summary: 25/25 steps succeeded; 746/755 tests passed (9 skipped)
+Build Summary: 62/62 steps succeeded
+   +- compile exe tensorfold-native safe aarch64-linux-gnu.2.39 success 2m MaxRSS:3G
+|  +- compile exe tensorfold fast aarch64-linux-gnu.2.39 success 44s MaxRSS:1G
+|  +- compile exe tf-cuda-test fast aarch64-linux-gnu.2.39 cached 14ms MaxRSS:42M
+|  +- compile exe tf-dsv41-check fast aarch64-linux-gnu.2.39 cached 8ms MaxRSS:42M
+|  +- compile exe tf-dsv41-load fast aarch64-linux-gnu.2.39 cached 18ms MaxRSS:41M
+|  +- compile exe tf-dsv41-tfq3-check fast aarch64-linux-gnu.2.39 success 48s MaxRSS:1G
+|  +- compile exe tf-dsv41-comm fast aarch64-linux-gnu.2.39 cached 14ms MaxRSS:42M
+|  +- compile exe tf-dsv41-layer fast aarch64-linux-gnu.2.39 cached 9ms MaxRSS:42M
+|  +- compile exe tf-dsv41-rdma-bench fast aarch64-linux-gnu.2.39 success 21s MaxRSS:667M
+|  +- compile exe tf-dsv41-engram-check fast aarch64-linux-gnu.2.39 cached 8ms MaxRSS:42M
+|  +- compile exe tf-dsv41-picture fast aarch64-linux-gnu.2.39 cached 13ms MaxRSS:42M
+|  +- compile exe tf-dsv41-vit fast aarch64-linux-gnu.2.39 success 20s MaxRSS:700M
+|  +- compile exe tf-dsv41-ring2d-check fast aarch64-linux-gnu.2.39 success 23s MaxRSS:680M
+|  +- compile exe tf-dsv41-lanes fast aarch64-linux-gnu.2.39 cached 9ms MaxRSS:42M
+   +- compile exe tf-dsv41-port fast aarch64-linux-gnu.2.39 cached 12ms MaxRSS:42M
+Local toggle probes
+baseline == candidate unset == candidate OFF
+candidate ON == OFF after normalizing batch_launches
+candidate ON with base image rejected
+error: cuModuleGetFunction: CUDA_ERROR_NOT_FOUND (500) named symbol not found
+error: kernel symbol not in module: dsv41_woa4_rot
+error: NotFound
+candidate ON without V4 rejected
+error: Woa4NeedsLanesV4

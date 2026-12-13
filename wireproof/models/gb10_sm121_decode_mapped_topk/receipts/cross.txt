@@ -1,0 +1,26 @@
+Base archive 3ec641014d20d1489bf487435a91bfea62ce1030
+Build Summary: 51/51 steps succeeded
+Candidate
+0.17.0
+Cuda compilation tools, release 13.5, V13.5.37
+Build cuda_13.5.r13.5/compiler.39125733_0
+zig build install native fatbins dsv41-tree-fatbin --cache-dir .zig-cache/r55-final --prefix zig-out/r55 -j4 -Dtarget=aarch64-linux-gnu.2.39 -Doptimize=ReleaseFast -Dnvcc=/opt/cuda/bin/nvcc -Dtree-nvcc=/opt/cuda/bin/nvcc -Dsm=121 --summary all
+Build Summary: 86/86 steps succeeded
++- install generated to fatbin/dsv41_tree_attn.fatbin success
+   +- compile exe tensorfold-native safe aarch64-linux-gnu.2.39 success 2m MaxRSS:3G
+|  +- compile exe tensorfold fast aarch64-linux-gnu.2.39 success 42s MaxRSS:1G
+|  +- compile exe tf-cuda-test fast aarch64-linux-gnu.2.39 success 33s MaxRSS:862M
+|  +- compile exe tf-dsv41-check fast aarch64-linux-gnu.2.39 success 20s MaxRSS:642M
+|  +- compile exe tf-dsv41-load fast aarch64-linux-gnu.2.39 success 30s MaxRSS:794M
+|  +- compile exe tf-dsv41-tfq3-check fast aarch64-linux-gnu.2.39 success 45s MaxRSS:1G
+|  +- compile exe tf-dsv41-comm fast aarch64-linux-gnu.2.39 success 22s MaxRSS:638M
+|  +- compile exe tf-dsv41-layer fast aarch64-linux-gnu.2.39 success 52s MaxRSS:1G
+|  +- compile exe tf-dsv41-rdma-bench fast aarch64-linux-gnu.2.39 success 22s MaxRSS:675M
+|  +- compile exe tf-dsv41-engram-check fast aarch64-linux-gnu.2.39 success 16s MaxRSS:580M
+|  +- compile exe tf-dsv41-picture fast aarch64-linux-gnu.2.39 success 14s MaxRSS:533M
+|  +- compile exe tf-dsv41-vit fast aarch64-linux-gnu.2.39 success 20s MaxRSS:690M
+|  +- compile exe tf-dsv41-ring2d-check fast aarch64-linux-gnu.2.39 success 21s MaxRSS:680M
+|  +- compile exe tf-dsv41-lanes fast aarch64-linux-gnu.2.39 success 1m MaxRSS:2G
+   +- compile exe tf-dsv41-port fast aarch64-linux-gnu.2.39 success 21s MaxRSS:674M
+zig-out/r55/bin/tf-dsv41-lanes:           ELF 64-bit LSB executable, ARM aarch64, version 1 (SYSV), dynamically linked, interpreter /lib/ld-linux-aarch64.so.1, for GNU/Linux 2.0.0, with debug_info, not stripped
+zig-out/r55/native/bin/tensorfold-native: ELF 64-bit LSB executable, ARM aarch64, version 1 (SYSV), dynamically linked, interpreter /lib/ld-linux-aarch64.so.1, for GNU/Linux 2.0.0, with debug_info, not stripped

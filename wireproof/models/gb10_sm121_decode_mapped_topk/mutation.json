@@ -1,0 +1,81 @@
+{
+  "child_id": "gb10_sm121_decode_mapped_topk",
+  "child_name": "Exact bounded top-k readout and fixed reward throughput",
+  "description": "Connect GPU readout service to fixed-reward speculative rounds.",
+  "ops": [
+    {
+      "op": "rewire",
+      "add": {
+        "from_node": "readout",
+        "from_port": "dense",
+        "to_node": "roundTime",
+        "to_port": "dense"
+      }
+    },
+    {
+      "op": "rewire",
+      "add": {
+        "from_node": "readout",
+        "from_port": "mapped",
+        "to_node": "roundTime",
+        "to_port": "mapped"
+      }
+    },
+    {
+      "op": "add_claim",
+      "id": "packed_order",
+      "name": "Stable integer comparison",
+      "description": "Ordered float words have priority over complemented ids.",
+      "statement_lean": "∀ (x y i j : Nat), i < 4294967296 → j < 4294967296 →\n(x * 4294967296 + (4294967295 - i) > y * 4294967296 + (4294967295 - j) ↔ x > y ∨ (x = y ∧ i < j))",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "bucket_prune",
+      "name": "Dropping losing buckets is exact",
+      "description": "A key above or at the pivot must belong to a qualifying bucket.",
+      "statement_lean": "∀ (key bucket pivot : Nat), key ≤ bucket →\n(pivot ≤ key ↔ pivot ≤ bucket ∧ pivot ≤ key)",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "witness_count",
+      "name": "Distinct maxima witness a full prefix",
+      "description": "In descending key order the winning maxima are a sublist of the row and all meet the pivot.",
+      "statement_lean": "∀ (xs winners : List Nat) (p : Nat), winners.Sublist xs → (∀ w ∈ winners, p ≤ w) →\nwinners.length ≤ (xs.filter (fun x => decide (p ≤ x))).length",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "exact_prefix",
+      "name": "Thresholding preserves every requested rank",
+      "description": "On sorting the survivors by the same strict keys, any prefix up to the number of survivors is identical.",
+      "statement_lean": "∀ (xs : List Nat) (p k : Nat), xs.Pairwise (· > ·) → k ≤ (xs.filter (fun x => decide (p ≤ x))).length →\n(xs.filter (fun x => decide (p ≤ x))).take k = xs.take k",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "saving",
+      "name": "Expected exposed saving",
+      "description": "Charge the attempt even on fallback and keep host preparation on successful batches only.",
+      "statement_lean": "∀ (r v c s a b f : Rat), readout.dense r v c s a b f - readout.mapped r v c s a b f =\n(1 - f) * (r * c + v * (s - b)) - a",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "readout_gate",
+      "name": "Five percent subsystem gate",
+      "description": "Include common draw time in both arms.",
+      "statement_lean": "∀ (r v c s a b f d : Rat),\n20 * (readout.mapped r v c s a b f + d) ≤ 19 * (readout.dense r v c s a b f + d) ↔\n20 * (a + (1 - f) * v * b) + d ≤ (19 - 20 * f) * (r * c + v * s)",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "throughput_gate",
+      "name": "Two percent throughput gate",
+      "description": "For unchanged positive reward and times use the cross multiplied 51 to 50 rate gate.",
+      "statement_lean": "∀ (x y d t : Rat), 51 * roundTime.newTime x y d t ≤ 50 * roundTime.old x y d t ↔\nroundTime.old x y d t ≤ 51 * (x - y)",
+      "required_assumptions": []
+    }
+  ]
+}

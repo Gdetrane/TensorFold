@@ -1,0 +1,93 @@
+ptxas info    : 26 bytes gmem
+ptxas info    : Compiling entry function 'tf_tree_target_collect' for 'sm_121'
+ptxas info    : Function properties for tf_tree_target_collect
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 47 registers, used 1 barriers, 9956 bytes smem
+ptxas info    : Compiling entry function 'tf_tree_target_peaks' for 'sm_121'
+ptxas info    : Function properties for tf_tree_target_peaks
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 15 registers, used 0 barriers
+ptxas info    : Compiling entry function 'tf_tree_commit' for 'sm_121'
+ptxas info    : Function properties for tf_tree_commit
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 30 registers, used 0 barriers
+ptxas info    : Compiling entry function 'tf_tree_pairs' for 'sm_121'
+ptxas info    : Function properties for tf_tree_pairs
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 32 registers, used 0 barriers
+ptxas info    : Compiling entry function 'tf_tree_mvt_keyed_step' for 'sm_121'
+ptxas info    : Function properties for tf_tree_mvt_keyed_step
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 40 registers, used 0 barriers, 1024 bytes smem
+ptxas info    : Compiling entry function 'tf_tree_mvt_step' for 'sm_121'
+ptxas info    : Function properties for tf_tree_mvt_step
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 38 registers, used 0 barriers, 1024 bytes smem
+ptxas info    : Compiling entry function 'tf_tree_build_step' for 'sm_121'
+ptxas info    : Function properties for tf_tree_build_step
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 40 registers, used 0 barriers
+ptxas info    : Compiling entry function 'tf_tree_markov_rank_batch' for 'sm_121'
+ptxas info    : Function properties for tf_tree_markov_rank_batch
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 32 registers, used 1 barriers, 100 bytes smem
+ptxas info    : Compiling entry function 'tf_tree_draft_point' for 'sm_121'
+ptxas info    : Function properties for tf_tree_draft_point
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 18 registers, used 0 barriers
+ptxas info    : Compiling entry function 'tf_tree_draft_scaled_tiles' for 'sm_121'
+ptxas info    : Function properties for tf_tree_draft_scaled_tiles
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 30 registers, used 1 barriers, 100 bytes smem
+ptxas info    : Compiling entry function 'tf_tree_draft_choose' for 'sm_121'
+ptxas info    : Function properties for tf_tree_draft_choose
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 38 registers, used 1 barriers, 11328 bytes smem
+ptxas info    : Compiling entry function 'tf_tree_draft_bias' for 'sm_121'
+ptxas info    : Function properties for tf_tree_draft_bias
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 37 registers, used 0 barriers
+ptxas info    : Compiling entry function 'tf_tree_draft_merge' for 'sm_121'
+ptxas info    : Function properties for tf_tree_draft_merge
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 18 registers, used 0 barriers
+ptxas info    : Compiling entry function 'tf_tree_draft_select' for 'sm_121'
+ptxas info    : Function properties for tf_tree_draft_select
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 46 registers, used 1 barriers, 9280 bytes smem
+ptxas info    : Compiling entry function 'tf_tree_markov_tiles_batch' for 'sm_121'
+ptxas info    : Function properties for tf_tree_markov_tiles_batch
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 30 registers, used 1 barriers, 100 bytes smem
+ptxas info    : Compiling entry function 'tf_tree_mvt_depth_init' for 'sm_121'
+ptxas info    : Function properties for tf_tree_mvt_depth_init
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 16 registers, used 0 barriers
+ptxas info    : Compiling entry function 'tf_tree_mvt_init' for 'sm_121'
+ptxas info    : Function properties for tf_tree_mvt_init
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 16 registers, used 0 barriers
+ptxas info    : Compiling entry function 'tf_tree_build_init' for 'sm_121'
+ptxas info    : Function properties for tf_tree_build_init
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 24 registers, used 0 barriers
+ptxas info    : Compiling entry function 'tf_tree_attn_tail_comp' for 'sm_121'
+ptxas info    : Function properties for tf_tree_attn_tail_comp
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 40 registers, used 1 barriers, 12672 bytes smem
+ptxas info    : Compiling entry function 'tf_tree_filter_picks' for 'sm_121'
+ptxas info    : Function properties for tf_tree_filter_picks
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 26 registers, used 1 barriers, 4 bytes smem
+ptxas info    : Compiling entry function 'tf_tree_index_tail_cand' for 'sm_121'
+ptxas info    : Function properties for tf_tree_index_tail_cand
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 36 registers, used 1 barriers, 688 bytes smem
+ptxas info    : Compiling entry function 'tf_tree_index_tail' for 'sm_121'
+ptxas info    : Function properties for tf_tree_index_tail
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 40 registers, used 1 barriers, 640 bytes smem
+ptxas info    : Compiling entry function 'tf_tree_window_leaves' for 'sm_121'
+ptxas info    : Function properties for tf_tree_window_leaves
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 40 registers, used 0 barriers

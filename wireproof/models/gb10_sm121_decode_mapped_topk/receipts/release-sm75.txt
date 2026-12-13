@@ -1,0 +1,6 @@
+1/5 dsv41.test_0...OK
+2/5 prompt.test_0...OK
+3/5 lanes.test.mapped target chooser retains keyed draws and tree paths...OK
+4/5 lanes.test.mapped target CUDA readout after graph replay matches dense FP32 and rejects overflow...OK
+5/5 spill_tier.test_0...OK
+All 5 tests passed.

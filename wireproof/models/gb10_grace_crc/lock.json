@@ -1,0 +1,100 @@
+{
+  "format_version": 1,
+  "composition_id": "gb10_grace_crc",
+  "composition_digest": "f5e7289a7ca340fdebdd33d1afdd288bfe7eb4a57ee6a1a4d1da668682644b85",
+  "theorems": {
+    "Wireproof.gb10_grace_crc.advance_add": {
+      "header": "theorem advance_add : ∀ (t : BitVec 64 → BitVec 64) (a b : Nat) (x : BitVec 64), Nat.repeat t (a + b) x = Nat.repeat t b (Nat.repeat t a x)",
+      "header_digest": "8b2edc4c14c6f9e393dff41378a371df6ae51b0bed786d15bdf424c2572b1d96"
+    },
+    "Wireproof.gb10_grace_crc.advance_linear": {
+      "header": "theorem advance_linear : ∀ (t : BitVec 64 → BitVec 64), (∀ x, t x = (x >>> 1) ^^^ (if x.getLsbD 0 then 3988292384 else 0)) → ∀ (n : Nat) (a b : BitVec 64), Nat.repeat t n (a ^^^ b) = Nat.repeat t n a ^^^ Nat.repeat t n b",
+      "header_digest": "be87dabc7127cdf23787341b9b1dfa1d6020be845c38bc4bf26ade7639996f24"
+    },
+    "Wireproof.gb10_grace_crc.deadline": {
+      "header": "theorem deadline : ∀ a b r p h limit : Rat, joiner.after a b r p h ≤ limit ↔ r + b + h ≤ limit ∧ p + h ≤ limit",
+      "header_digest": "aa0521a77bfd20bc114c8ef91efb8de5824e7014fde370a67604141b675bb259"
+    },
+    "Wireproof.gb10_grace_crc.four_streams": {
+      "header": "theorem four_streams : ∀ (t : BitVec 64 → BitVec 64), (∀ x, t x = (x >>> 1) ^^^ (if x.getLsbD 0 then 3988292384 else 0)) → ∀ (k : Nat) (a b c d p q r : BitVec 64), Nat.repeat t 64 p = Nat.repeat t (k + k + k) a → Nat.repeat t 64 q = Nat.repeat t (k + k) b → Nat.repeat t 64 r = Nat.repeat t k c → Nat.repeat t 64 (p ^^^ q ^^^ r) ^^^ d = Nat.repeat t k (Nat.repeat t k (Nat.repeat t k a ^^^ b) ^^^ c) ^^^ d",
+      "header_digest": "f2cffa3fd192e4978d62177afff9626b6e8259a7ffd4d81f22b8b040aabd985b"
+    },
+    "Wireproof.gb10_grace_crc.path_ceiling": {
+      "header": "theorem path_ceiling : ∀ a b r p h : Rat, b ≤ a → joiner.before a b r p h - joiner.after a b r p h ≤ a - b - h",
+      "header_digest": "8438c6187e2eb63fc140918fc2990b7f8ab43b9253360cd39e06a67fb1aad3eb"
+    },
+    "Wireproof.gb10_grace_crc.pmull_basis": {
+      "header": "theorem pmull_basis : ∀ (t : BitVec 64 → BitVec 64), (∀ x, t x = (x >>> 1) ^^^ (if x.getLsbD 0 then 3988292384 else 0)) → ∀ n i : Nat, i < 32 → Nat.repeat t 64 ((Nat.repeat t n 1) <<< i) = Nat.repeat t (n + 64) ((1 : BitVec 64) <<< i)",
+      "header_digest": "a4eb58b2cfb45f33ba16423ab2ce57a1d8147432a0549b428b54288f0bf3fefb"
+    },
+    "Wireproof.gb10_grace_crc.pmull_reduce": {
+      "header": "theorem pmull_reduce : ∀ (t : BitVec 64 → BitVec 64), (∀ x, t x = (x >>> 1) ^^^ (if x.getLsbD 0 then 3988292384 else 0)) → ∀ (n : Nat) (bits : List (Fin 32)), Nat.repeat t 64 (bits.foldr (fun i r => ((Nat.repeat t n 1) <<< i.val) ^^^ r) 0) = Nat.repeat t (n + 64) (bits.foldr (fun i r => ((1 : BitVec 64) <<< i.val) ^^^ r) 0)",
+      "header_digest": "e16be14ccfe77159f4d42758ff5aff800cf471b333248dbdaa3aa5009b9a71a8"
+    },
+    "Wireproof.gb10_grace_crc.residue_width": {
+      "header": "theorem residue_width : ∀ (t : BitVec 64 → BitVec 64), (∀ x, t x = (x >>> 1) ^^^ (if x.getLsbD 0 then 3988292384 else 0)) → ∀ (n : Nat), (Nat.repeat t n 1) >>> 32 = 0",
+      "header_digest": "629c6429b12b9445b2954d4ddb84b1f980d4fede873763c593a43a78ec71fab2"
+    },
+    "Wireproof.gb10_grace_crc.service_balance": {
+      "header": "theorem service_balance : ∀ w d a b : Rat, scan.base w d a b - scan.fast w d a b = d*a + w*(a-b)",
+      "header_digest": "552815f512b75df69d932b607d0e81c4ccb14a20a35a9f16719c9f337087dfd8"
+    },
+    "Wireproof.gb10_grace_crc.service_nonincrease": {
+      "header": "theorem service_nonincrease : ∀ w d a b : Rat, 0 ≤ w → 0 ≤ d → 0 ≤ b → b ≤ a → scan.fast w d a b ≤ scan.base w d a b",
+      "header_digest": "83b236c5b4f5cafcd36707a285068c81568c3a3753290a096cec4ab148cea149"
+    },
+    "Wireproof.gb10_grace_crc.step_linear": {
+      "header": "theorem step_linear : ∀ (t : BitVec 64 → BitVec 64), (∀ x, t x = (x >>> 1) ^^^ (if x.getLsbD 0 then 3988292384 else 0)) → ∀ a b, t (a ^^^ b) = t a ^^^ t b",
+      "header_digest": "6020fc9e802441a7c177e865ff09e39e92971c57813e1456d5b7a2d901533bfc"
+    },
+    "Wireproof.gb10_grace_crc.storage_bound": {
+      "header": "theorem storage_bound : ∀ a b r p h : Rat, 0 ≤ h → r + a ≤ p → joiner.before a b r p h ≤ joiner.after a b r p h",
+      "header_digest": "d0f78d4d1705b1060ddb49995bff3ffcf718eb1a99a640a86ca3949c90555b60"
+    },
+    "Wireproof.gb10_grace_crc.undo_shift": {
+      "header": "theorem undo_shift : ∀ (t : BitVec 64 → BitVec 64), (∀ x, t x = (x >>> 1) ^^^ (if x.getLsbD 0 then 3988292384 else 0)) → ∀ (x : BitVec 64), x >>> 32 = 0 → ∀ i : Nat, i < 32 → Nat.repeat t i (x <<< i) = x",
+      "header_digest": "d26e3119788be6fc59ff24806d5eb732989bcf64bd28ee4b2a2c2e2e9bb25047"
+    }
+  },
+  "skeleton_digest": "9bee73f94cb3868e1c51295e664194382338a94f38a95fe255003473e86a3e9a",
+  "skeleton_commands": [
+    "223bd445ff510051d56c3c2e51160a3d2c441be716a417a7527102e3e6b329c6",
+    "277c6ac10c0210bf0bb775ca8d8b42bb24002096b607f9fefbf1dcded3fc362d",
+    "d5214c3308aa3e572b4356885123a8dc00a3c4dbae4053d6f3c00d8850d34d13",
+    "d6e8fc0c6798f6ff1fc9362e4ffa1b63c9b1c4c650df65ecb2d1070945bd5c83",
+    "416bf3a9bef69f7b4ec454ef1d3699f2a0fa989543549f18eb2b4a2fd90c426f",
+    "7866446584ef26138736b4ce8fde816ae17cad9dcbb55ffce16af3910ebd62f2",
+    "b91d4e78590b18a191276b3ed69190d24867b45a644e667086e25effa6c48caf",
+    "300e15cbdb637edb91a533badd4218be037ce03df6cf030224807d603231b7ab",
+    "6af01d4c398761bfb63d07d33613c72546958e173a318f281d29a2456d22f8d2",
+    "744d83467a991d76adb183862a7271ab515684d2c949fc5bd660b468fe73f645",
+    "654e9b2c77df7737fd502e773805c07d4985afadbb4f087f1a0d14ff7e160a26",
+    "819d06681313d34b227378b4527aef92c5481b26629bedf1894f2c910a808c06",
+    "dd887bcfa8573f56918f94c3c4424dba74db96dfbca02d147cdf9e01de5a42aa",
+    "d86ba9c1ef371b676bd08aa93c867bc1f9443e7873b78da3dae6737d5e65afc2",
+    "0ab471fec6fb47d7c25182bc495a8bfb266b046f13d68060d9b6a5590da88694",
+    "a6190cb84bffb28e570ded8ef27ccadac6589c6dfa2ed4c739f87a7d52bf995a",
+    "2cc7104435acf10640cce8d69ba9202315b77e85a4006c5feed55e233dea7922",
+    "d51709424731a4dcd78d1b91fbada04c4e3a14aecd5d904a8e6d7440e38e2d68",
+    "33889d512aa733206030f4d36288b0b539ddd00f1109524941586a1b410604dd",
+    "3bb8f218276e9f7e983cbd0947ee83e5e8be1b5c535481f47ea6952f33f4beb8",
+    "d2b67a319e7910c4a27420e665f1d7bccf4193661cd277a837bb6a204dc40599",
+    "a5cad19cc74f45822c0eeb61653756481bee4c0bc247701d279de9ccd17a4753",
+    "08c4911e1e11e254fc4c4490da0177eb534116ede4e8d44dd69293d4d7aea6e3",
+    "a247235e31d5761c40e0bdf49dd8c9c30cef54554727dfc6123b99ee4a92ac27",
+    "62614604e8277463c37ad596043c3a251946da8016430d07f58172cd4ad51cd0",
+    "4c050ca8c376290720aae9390afe7fd796658b86afda13e23b650ed7e6dff002",
+    "af9472b6c1c1e0faf7a02ff65d3d543926c5b1e3a252f4862ac0e10dcb1aef19",
+    "fcf963a9c2186f2c06c2fe882008aa303a0882e89f8f60e48d3c2e1150f89d6a",
+    "1d344013cbcf9f49b899d3c8ba823643f1cbe59aadb415116362d9fcb6f43f24",
+    "95fe1f1b4a6f871009bf71706dd1afa67998f4ee1e96cc7b45be845006b2b17d",
+    "147e990f6d4ec7a5e5b34b98e243ced4d57f8843b88b9866da8d7e5d2d1a4e46",
+    "11f16cd22b6066b77d7b87a8735dde768f03e13481da0598d999af131a234f38",
+    "2566d594ab37c933c43c6c45386603d9c1b20ebabb7b7dbf5b7d983e01fcbd53",
+    "79aee85d4903c993f48fe17db2782eeb3090950d1e5a2914d62bab2fc2b43757",
+    "c117b01138e05af33cd1c37cbff760e1fe00aae44c9d86c07ff932ae56cc1ae2",
+    "1c6ad85dd5403bd9c9f1c1399a0e28432e11d93654aa7d8c5342f866e59f0cb7",
+    "9370f3c974768e9e97e612e0c59f43c10628948b0f8cc1b6db8c5fae931f6442",
+    "94f6d61fb7917302e1696bfd49f6e01f9c3afdebcf39e19687c576cec18a012f"
+  ]
+}

@@ -1,0 +1,13 @@
+name = "gb10_grace_crc"
+
+[composition]
+parents = ["parents/scan.json", "parents/joiner.json"]
+mutation = "mutation.json"
+
+[lean]
+source = "proofs.lean"
+command = ["lean"]
+timeout_secs = 120
+
+[numeric]
+spec = "numeric/check_spec.json"

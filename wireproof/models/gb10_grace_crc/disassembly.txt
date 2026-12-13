@@ -1,0 +1,51 @@
+zig-out/bin/grace-crc-aarch64:	file format elf64-littleaarch64
+00000000010b67ac <spill.crc32.armHash>:
+ 10b67f8: 9ac84c00     	crc32x	w0, w0, x8
+ 10b680c: 1ac84000     	crc32b	w0, w0, w8
+00000000010b69ec <spill.crc32.foldGroups>:
+ 10b6a3c: 9acf4d08     	crc32x	w8, w8, x15
+ 10b6a40: 9ad14d8c     	crc32x	w12, w12, x17
+ 10b6a48: 9ad04d6b     	crc32x	w11, w11, x16
+ 10b6a4c: 9ad24d4a     	crc32x	w10, w10, x18
+ 10b6a58: 9ac24d08     	crc32x	w8, w8, x2
+ 10b6a5c: 9acf4d6b     	crc32x	w11, w11, x15
+ 10b6a60: 9ad04d8c     	crc32x	w12, w12, x16
+ 10b6a64: 9ace4d4a     	crc32x	w10, w10, x14
+ 10b6a8c: 0ee0e063     	pmull	v3.1q, v3.1d, v0.1d
+ 10b6a90: 0ee1e084     	pmull	v4.1q, v4.1d, v1.1d
+ 10b6a9c: 0ee2e0a4     	pmull	v4.1q, v5.1d, v2.1d
+ 10b6aa8: 9ac84d28     	crc32x	w8, w9, x8
+zig-out/bin/tf-dsv41-lanes:	file format elf64-littleaarch64
+000000000132acf0 <spill.crc32.armHash>:
+ 132ad3c: 9ac84c00     	crc32x	w0, w0, x8
+ 132ad50: 1ac84000     	crc32b	w0, w0, w8
+000000000132ad68 <spill.crc32.foldGroups>:
+ 132adb8: 9acf4d08     	crc32x	w8, w8, x15
+ 132adbc: 9ad14d8c     	crc32x	w12, w12, x17
+ 132adc4: 9ad04d6b     	crc32x	w11, w11, x16
+ 132adc8: 9ad24d4a     	crc32x	w10, w10, x18
+ 132add4: 9ac24d08     	crc32x	w8, w8, x2
+ 132add8: 9acf4d6b     	crc32x	w11, w11, x15
+ 132addc: 9ad04d8c     	crc32x	w12, w12, x16
+ 132ade0: 9ace4d4a     	crc32x	w10, w10, x14
+ 132ae08: 0ee0e063     	pmull	v3.1q, v3.1d, v0.1d
+ 132ae0c: 0ee1e084     	pmull	v4.1q, v4.1d, v1.1d
+ 132ae18: 0ee2e0a4     	pmull	v4.1q, v5.1d, v2.1d
+ 132ae24: 9ac84d28     	crc32x	w8, w9, x8
+zig-out/native/bin/tensorfold-native:	file format elf64-littleaarch64
+000000000151feb8 <spill.crc32.armHash>:
+ 151ff04: 9ac84c00     	crc32x	w0, w0, x8
+ 151ff18: 1ac84000     	crc32b	w0, w0, w8
+000000000151ff30 <spill.crc32.foldGroups>:
+ 151ff80: 9acf4d08     	crc32x	w8, w8, x15
+ 151ff84: 9ad14d8c     	crc32x	w12, w12, x17
+ 151ff8c: 9ad04d6b     	crc32x	w11, w11, x16
+ 151ff90: 9ad24d4a     	crc32x	w10, w10, x18
+ 151ff9c: 9ac24d08     	crc32x	w8, w8, x2
+ 151ffa0: 9acf4d6b     	crc32x	w11, w11, x15
+ 151ffa4: 9ad04d8c     	crc32x	w12, w12, x16
+ 151ffa8: 9ace4d4a     	crc32x	w10, w10, x14
+ 151ffd0: 0ee0e063     	pmull	v3.1q, v3.1d, v0.1d
+ 151ffd4: 0ee1e084     	pmull	v4.1q, v4.1d, v1.1d
+ 151ffe0: 0ee2e0a4     	pmull	v4.1q, v5.1d, v2.1d
+ 151ffec: 9ac84d28     	crc32x	w8, w9, x8

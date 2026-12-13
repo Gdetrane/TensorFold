@@ -1,0 +1,129 @@
+{
+  "child_id": "gb10_grace_crc",
+  "child_name": "Four-stream IEEE folding at a spill deadline",
+  "description": "Connect reflected polynomial arithmetic to exposed checksum time on a writer or reader path.",
+  "ops": [
+    {
+      "op": "rewire",
+      "add": {
+        "from_node": "scan",
+        "from_port": "base",
+        "to_node": "joiner",
+        "to_port": "base"
+      }
+    },
+    {
+      "op": "rewire",
+      "add": {
+        "from_node": "scan",
+        "from_port": "fast",
+        "to_node": "joiner",
+        "to_port": "fast"
+      }
+    },
+    {
+      "op": "add_claim",
+      "id": "step_linear",
+      "name": "Step linear",
+      "description": "The reflected IEEE step on a 64-bit dividend is linear.",
+      "statement_lean": "∀ (t : BitVec 64 → BitVec 64), (∀ x, t x = (x >>> 1) ^^^ (if x.getLsbD 0 then 3988292384 else 0)) →\n∀ a b, t (a ^^^ b) = t a ^^^ t b",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "advance_linear",
+      "name": "Advance linear",
+      "description": "Any number of zero-bit steps preserves xor.",
+      "statement_lean": "∀ (t : BitVec 64 → BitVec 64), (∀ x, t x = (x >>> 1) ^^^ (if x.getLsbD 0 then 3988292384 else 0)) →\n∀ (n : Nat) (a b : BitVec 64), Nat.repeat t n (a ^^^ b) = Nat.repeat t n a ^^^ Nat.repeat t n b",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "advance_add",
+      "name": "Advance add",
+      "description": "Advances compose by adding their bit counts.",
+      "statement_lean": "∀ (t : BitVec 64 → BitVec 64) (a b : Nat) (x : BitVec 64),\nNat.repeat t (a + b) x = Nat.repeat t b (Nat.repeat t a x)",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "residue_width",
+      "name": "Residue width",
+      "description": "The multiplier generated from one always fits in the low word.",
+      "statement_lean": "∀ (t : BitVec 64 → BitVec 64), (∀ x, t x = (x >>> 1) ^^^ (if x.getLsbD 0 then 3988292384 else 0)) →\n∀ (n : Nat), (Nat.repeat t n 1) >>> 32 = 0",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "undo_shift",
+      "name": "Undo shift",
+      "description": "The leading zero input bits undo a monomial shift without truncation.",
+      "statement_lean": "∀ (t : BitVec 64 → BitVec 64), (∀ x, t x = (x >>> 1) ^^^ (if x.getLsbD 0 then 3988292384 else 0)) →\n∀ (x : BitVec 64), x >>> 32 = 0 → ∀ i : Nat, i < 32 → Nat.repeat t i (x <<< i) = x",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "pmull_basis",
+      "name": "Pmull basis",
+      "description": "Reduction of a shifted multiplier advances a basis bit by n plus 64 steps.",
+      "statement_lean": "∀ (t : BitVec 64 → BitVec 64), (∀ x, t x = (x >>> 1) ^^^ (if x.getLsbD 0 then 3988292384 else 0)) →\n∀ n i : Nat, i < 32 →\nNat.repeat t 64 ((Nat.repeat t n 1) <<< i) = Nat.repeat t (n + 64) ((1 : BitVec 64) <<< i)",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "pmull_reduce",
+      "name": "Pmull reduce",
+      "description": "Carryless multiplication is the xor of shifted copies, indexed by the set bits of a 32-bit state.",
+      "statement_lean": "∀ (t : BitVec 64 → BitVec 64), (∀ x, t x = (x >>> 1) ^^^ (if x.getLsbD 0 then 3988292384 else 0)) →\n∀ (n : Nat) (bits : List (Fin 32)),\nNat.repeat t 64 (bits.foldr (fun i r => ((Nat.repeat t n 1) <<< i.val) ^^^ r) 0) =\nNat.repeat t (n + 64) (bits.foldr (fun i r => ((1 : BitVec 64) <<< i.val) ^^^ r) 0)",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "four_streams",
+      "name": "Four streams",
+      "description": "One reduction of three products combines four consecutive streams. Use k equal to 2048 bits.",
+      "statement_lean": "∀ (t : BitVec 64 → BitVec 64), (∀ x, t x = (x >>> 1) ^^^ (if x.getLsbD 0 then 3988292384 else 0)) →\n∀ (k : Nat) (a b c d p q r : BitVec 64),\nNat.repeat t 64 p = Nat.repeat t (k + k + k) a →\nNat.repeat t 64 q = Nat.repeat t (k + k) b →\nNat.repeat t 64 r = Nat.repeat t k c →\nNat.repeat t 64 (p ^^^ q ^^^ r) ^^^ d =\nNat.repeat t k (Nat.repeat t k (Nat.repeat t k a ^^^ b) ^^^ c) ^^^ d",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "service_balance",
+      "name": "Service balance",
+      "description": "Separate eliminated scans from lower cost per word.",
+      "statement_lean": "∀ w d a b : Rat, scan.base w d a b - scan.fast w d a b = d*a + w*(a-b)",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "service_nonincrease",
+      "name": "Service nonincrease",
+      "description": "A faster scan with no extra work cannot increase service time.",
+      "statement_lean": "∀ w d a b : Rat, 0 ≤ w → 0 ≤ d → 0 ≤ b → b ≤ a → scan.fast w d a b ≤ scan.base w d a b",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "path_ceiling",
+      "name": "Path ceiling",
+      "description": "A competing bottleneck can hide part or all of a checksum improvement.",
+      "statement_lean": "∀ a b r p h : Rat, b ≤ a →\njoiner.before a b r p h - joiner.after a b r p h ≤ a - b - h",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "deadline",
+      "name": "Deadline",
+      "description": "Both the selected path and its competitor must clear the deadline.",
+      "statement_lean": "∀ a b r p h limit : Rat,\njoiner.after a b r p h ≤ limit ↔ r + b + h ≤ limit ∧ p + h ≤ limit",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "storage_bound",
+      "name": "Storage bound",
+      "description": "An unchanged bottleneck prevents a speedup even if checksums become free.",
+      "statement_lean": "∀ a b r p h : Rat, 0 ≤ h → r + a ≤ p →\njoiner.before a b r p h ≤ joiner.after a b r p h",
+      "required_assumptions": []
+    }
+  ]
+}

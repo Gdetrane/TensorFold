@@ -1,0 +1,129 @@
+{
+  "id": "scan_model",
+  "name": "Reflected polynomial service",
+  "nodes": [
+    {
+      "instance_id": "scan",
+      "map_id": "scan",
+      "label": "Reflected polynomial service"
+    }
+  ],
+  "maps": {
+    "scan": {
+      "id": "scan",
+      "version": "1.0.0",
+      "name": "Reflected polynomial service",
+      "domain_tag": "linear_codes",
+      "inputs": [
+        {
+          "name": "words",
+          "symbol": "words",
+          "dimension": {},
+          "unit_label": "1",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Eight-byte words retained on the critical path"
+        },
+        {
+          "name": "extra",
+          "symbol": "extra",
+          "dimension": {},
+          "unit_label": "1",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Repeated words charged only in the control"
+        },
+        {
+          "name": "oldCost",
+          "symbol": "oldCost",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Control seconds per word"
+        },
+        {
+          "name": "newCost",
+          "symbol": "newCost",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Candidate seconds per word including folds"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "base",
+          "symbol": "base",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Control checksum service"
+        },
+        {
+          "name": "fast",
+          "symbol": "fast",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Candidate checksum service"
+        }
+      ],
+      "assumptions": [],
+      "lean_expr": "base := (words + extra) * oldCost; fast := words * newCost",
+      "equation": "base = (words + extra) * oldCost; fast = words * newCost",
+      "provenance": {
+        "document": "README.md",
+        "locator": "Reflected polynomial service"
+      }
+    }
+  },
+  "wires": [],
+  "boundary_inputs": [
+    {
+      "node": "scan",
+      "port": "words"
+    },
+    {
+      "node": "scan",
+      "port": "extra"
+    },
+    {
+      "node": "scan",
+      "port": "oldCost"
+    },
+    {
+      "node": "scan",
+      "port": "newCost"
+    }
+  ],
+  "boundary_outputs": [
+    {
+      "node": "scan",
+      "port": "base"
+    },
+    {
+      "node": "scan",
+      "port": "fast"
+    }
+  ],
+  "claims": [],
+  "parent_ids": []
+}

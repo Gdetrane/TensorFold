@@ -1,0 +1,113 @@
+{
+  "id": "grace_crc",
+  "composition_digest": "f5e7289a7ca340fdebdd33d1afdd288bfe7eb4a57ee6a1a4d1da668682644b85",
+  "command": [
+    "uv",
+    "run",
+    "--offline",
+    "--no-project",
+    "--no-cache",
+    "python",
+    "-ISB",
+    "check.py"
+  ],
+  "stage_files": [
+    "check.py",
+    "paired.csv",
+    "repeat.csv",
+    "verified.csv"
+  ],
+  "timeout_secs": 45,
+  "expectations": [
+    {
+      "metric": "crc_cases",
+      "min_bound": 132164,
+      "max_bound": 132164
+    },
+    {
+      "metric": "crc_errors",
+      "min_bound": 0,
+      "max_bound": 0
+    },
+    {
+      "metric": "basis_errors",
+      "min_bound": 0,
+      "max_bound": 0
+    },
+    {
+      "metric": "corpus_match",
+      "min_bound": 1,
+      "max_bound": 1
+    },
+    {
+      "metric": "k768",
+      "min_bound": 493291680,
+      "max_bound": 493291680
+    },
+    {
+      "metric": "k512",
+      "min_bound": 204535069,
+      "max_bound": 204535069
+    },
+    {
+      "metric": "k256",
+      "min_bound": 3915125361,
+      "max_bound": 3915125361
+    },
+    {
+      "metric": "scenarios",
+      "min_bound": 1134,
+      "max_bound": 1134
+    },
+    {
+      "metric": "deadline_errors",
+      "min_bound": 0,
+      "max_bound": 0
+    },
+    {
+      "metric": "gate_passes",
+      "min_bound": 865,
+      "max_bound": 865
+    },
+    {
+      "metric": "switches",
+      "min_bound": 255,
+      "max_bound": 255
+    },
+    {
+      "metric": "floor_vetoes",
+      "min_bound": 21,
+      "max_bound": 21
+    },
+    {
+      "metric": "write_22_ppm",
+      "min_bound": 100000,
+      "max_bound": 1000000
+    },
+    {
+      "metric": "write_32_ppm",
+      "min_bound": 100000,
+      "max_bound": 1000000
+    },
+    {
+      "metric": "repeat_write_22_ppm",
+      "min_bound": 100000,
+      "max_bound": 1000000
+    },
+    {
+      "metric": "repeat_write_32_ppm",
+      "min_bound": 100000,
+      "max_bound": 1000000
+    },
+    {
+      "metric": "verified_write_22_ppm",
+      "min_bound": 100000,
+      "max_bound": 1000000
+    },
+    {
+      "metric": "verified_write_32_ppm",
+      "min_bound": 100000,
+      "max_bound": 1000000
+    }
+  ]
+}

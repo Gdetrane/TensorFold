@@ -225,6 +225,16 @@ pub const Writer = struct {
     /// The directory is not synced here (callers batch that). On any failure no temporary file is left behind.
     /// Returns the CRC-32 of the bytes (computed from the source as written).
     pub fn put(w: *Writer, dirfd: c.fd_t, name: [:0]const u8, src: Source) (Error || error{Crashed})!u32 {
+        return w.putImpl(dirfd, name, src, true);
+    }
+
+    /// The store has already computed all persisted checksums. Its callers never
+    /// consume the additional file CRC returned by put, including for manifests.
+    pub fn putForStore(w: *Writer, dirfd: c.fd_t, name: [:0]const u8, src: Source, skip_extra_crc: bool) (Error || error{Crashed})!void {
+        _ = try w.putImpl(dirfd, name, src, !skip_extra_crc);
+    }
+
+    fn putImpl(w: *Writer, dirfd: c.fd_t, name: [:0]const u8, src: Source, want_crc: bool) (Error || error{Crashed})!u32 {
         var tb: [160]u8 = undefined;
         const tmp = w.tmpName(&tb, name);
         var crc: u32 = 0;
@@ -249,14 +259,14 @@ pub const Writer = struct {
                 var h = std.hash.Crc32.init();
                 for (ps) |p| {
                     try pwriteAll(w.hooks, fd, p, off);
-                    h.update(p);
+                    if (want_crc) h.update(p);
                     off += p.len;
                 }
-                crc = h.final();
+                if (want_crc) crc = h.final();
             },
             .aligned => |a| {
                 std.debug.assert(a.buf.len >= std.mem.alignForward(usize, a.len, alignment));
-                crc = std.hash.Crc32.hash(a.buf[0..a.len]);
+                if (want_crc) crc = std.hash.Crc32.hash(a.buf[0..a.len]);
                 if (opened.direct) {
                     const whole = std.mem.alignForward(usize, a.len, alignment);
                     var done: usize = 0;

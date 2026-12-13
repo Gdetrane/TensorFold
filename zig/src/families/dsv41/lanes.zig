@@ -27,6 +27,7 @@ const parts = @import("parts.zig");
 const kv_lanes = @import("kv_lanes.zig");
 const shard = @import("shard.zig");
 const tree_spec = @import("tree_spec.zig");
+const tree_gpu = @import("tree_gpu.zig");
 const rank_wire = @import("rank_wire.zig");
 const fingerprint = @import("fingerprint.zig");
 
@@ -870,13 +871,43 @@ test "changing draft support preserves every keyed target pick including the rej
     }
 }
 
+fn targetEligible(sm: ?lanes.Sampling) bool {
+    const s = sm orelse return false;
+    return s.temperature > 0 and s.top_k > 0 and s.top_k <= 20;
+}
+
+// The core chooser sorts by value and global id, then uses the same FP64
+// pairwise sum and keyed Gumbel draws as sampling.sampleRow. Only its first
+// top_k entries matter. The device may return those entries in any order.
+fn drawTarget(row: *const tree_gpu.TargetRow, position: u64, sm: lanes.Sampling) !u32 {
+    std.debug.assert(row.valid() and targetEligible(sm));
+    var values: [64]f64 = undefined;
+    var ids: [64]u64 = undefined;
+    for (row.items[0..row.count], 0..) |item, i| {
+        values[i] = item.value;
+        ids[i] = item.id;
+    }
+    // At most 64 sorted (value,id) pairs and two vectors of 20 doubles.
+    var scratch: [2048]u8 align(8) = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&scratch);
+    return @intCast(try lanes.sampling.choose(fixed.allocator(), values[0..row.count], ids[0..row.count], position, sm));
+}
+
+const TargetRows = union(enum) {
+    dense: struct { logits: []const f32, vocab: usize },
+    mapped: []const tree_gpu.TargetRow,
+};
+
 // sampleRow is keyed by seed, absolute position and token id. No RNG
 // state advances for a sibling. Only realized picks are read by verify.
-fn sampleTreePath(t: *const tree_spec.Tree, logits: []const f32, vocab: usize, sm: ?lanes.Sampling, limit: usize, picks: []u32) !tree_spec.Path {
+fn sampleTreePath(t: *const tree_spec.Tree, rows: TargetRows, sm: ?lanes.Sampling, limit: usize, picks: []u32) !tree_spec.Path {
     var path: tree_spec.Path = .{};
     var r: u8 = 0;
     while (true) {
-        picks[r] = try draw(logits[r * vocab ..][0..vocab], t.pos[r] + 1, sm);
+        picks[r] = switch (rows) {
+            .dense => |d| try draw(d.logits[r * d.vocab ..][0..d.vocab], t.pos[r] + 1, sm),
+            .mapped => |targets| try drawTarget(&targets[r], t.pos[r] + 1, sm.?),
+        };
         r = path.advance(t, r, picks[r], limit) orelse break;
     }
     return path;
@@ -897,7 +928,7 @@ test "sampled tree visits only realized rows with eager keyed picks, cuts and bo
             for (&eager, 0..) |*x, r| x.* = try draw(logits[r * 4 ..][0..4], t.pos[r] + 1, sm);
             for (1..4) |limit| {
                 var picks: [7]u32 = @splat(99);
-                const path = try sampleTreePath(&t, &logits, 4, sm, limit, &picks);
+                const path = try sampleTreePath(&t, .{ .dense = .{ .logits = &logits, .vocab = 4 } }, sm, limit, &picks);
                 const ref = t.walk(&eager, limit);
                 try std.testing.expectEqualSlices(u8, ref.rows[0..ref.len], path.rows[0..path.len]);
                 try std.testing.expectEqual(ref.bonus, path.bonus);
@@ -1092,6 +1123,8 @@ pub const Lanes = struct {
     vision: ?*@import("vision.zig").Vision = null, // rank 0's tower (a vision checkpoint served with its kit's vision/)
     loop_max_depth: u8 = 1,
     tree_path_sample: bool = false, // rank 0 only, no graph or wire change
+    target_buffer: ?tree_gpu.TargetBuffer = null,
+    target_profile: struct { rounds: u64 = 0, rows: u64 = 0, mapped: u64 = 0, ns: u64 = 0 } = .{},
     loop_think_only: bool = false, // TF_DS_LOOP_THINK_ONLY=1: downshift T>=2 -> T=1 once </think> closes
     loop_min_think_tokens: u32 = 0, // TF_DS_LOOP_MIN_THINK_TOKENS=N: stay T=1 until emitted >= N inside <think>
     step: u64 = 0,
@@ -1169,6 +1202,10 @@ pub const Lanes = struct {
 
     /// Tells rank 1 to stop, then frees the host state (the model is the caller's).
     pub fn deinit(self: *Lanes) void {
+        if (self.target_buffer) |*b| b.host.free();
+        const tp = self.target_profile;
+        if (tp.rounds != 0) std.log.info("r55_target_rounds={d} rows={d} mapped={d} readout_ns={d}", .{ tp.rounds, tp.rows, tp.mapped, tp.ns });
+        if (self.prof != null) reportGraphCache(self.m);
         self.stopKv();
         for (self.snaps.items) |sn| {
             sn.buf.free();
@@ -1863,20 +1900,34 @@ pub const Lanes = struct {
         try tb.forward(m, self.gpa, &self.seqs, wins, pendings[0..ns], params);
         var total_rows: usize = 0;
         var all_greedy = true;
+        var eligible = self.tree_path_sample;
         for (windows, 0..) |window, k| {
             total_rows += m.proposals[tb.rounds[k].slot].?.len;
             if (streamSampled(window.stream)) all_greedy = false;
+            if (!targetEligible(window.stream.sampling)) eligible = false;
+        }
+        const storage = &m.tree_storage.?;
+        const measure = eligible and self.prof != null;
+        const start = if (measure) m.now() else 0;
+        var mapped: ?[]const tree_gpu.TargetRow = null;
+        if (eligible and storage.k.target != null) {
+            if (self.target_buffer == null) self.target_buffer = try tree_gpu.TargetBuffer.init(m.stream.d);
+            mapped = try self.target_buffer.?.read(storage, m.stream, m.rd.logits, m.vocab, total_rows);
         }
         const greedy_picks: []const u32 = if (all_greedy) try m.roundArgmax(total_rows) else &.{};
-        const logits: []const f32 = if (all_greedy) &.{} else try m.roundLogits(total_rows);
+        const logits: []const f32 = if (all_greedy or mapped != null) &.{} else try m.roundLogits(total_rows);
         for (windows, out, 0..) |window, *o, k| {
             const tr = tb.rounds[k];
             const t = &m.proposals[tr.slot].?;
             var picks: [tree_spec.max_rows]u32 = undefined;
             const limit = @min(tree_spec.max_commit, window.rows());
-            const path = if (!all_greedy and self.tree_path_sample)
-                try sampleTreePath(t, logits[tr.row0 * m.vocab ..], m.vocab, window.stream.sampling, limit, picks[0..t.len])
-            else blk: {
+            const path = if (!all_greedy and self.tree_path_sample) blk: {
+                const rows: TargetRows = if (mapped) |targets|
+                    .{ .mapped = targets[tr.row0..][0..t.len] }
+                else
+                    .{ .dense = .{ .logits = logits[tr.row0 * m.vocab ..], .vocab = m.vocab } };
+                break :blk try sampleTreePath(t, rows, window.stream.sampling, limit, picks[0..t.len]);
+            } else blk: {
                 if (all_greedy) {
                     @memcpy(picks[0..t.len], greedy_picks[tr.row0..][0..t.len]);
                 } else {
@@ -1899,6 +1950,12 @@ pub const Lanes = struct {
             l.tree_ready = false;
             l.nheld = 0;
             l.suffix_count = 0;
+        }
+        if (measure) {
+            self.target_profile.ns += m.now() - start;
+            self.target_profile.rounds += 1;
+            self.target_profile.rows += total_rows;
+            self.target_profile.mapped += @intFromBool(mapped != null);
         }
         self.pending_trees = tb;
         self.tree_rounds += 1;
@@ -2982,6 +3039,10 @@ pub fn followWith(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower) !vo
     return followPair(gpa, m, spill, null);
 }
 
+fn reportGraphCache(m: *const Model) void {
+    if (m.graphs) |*g| std.log.info("r55_graph_rank={d} cap={d} kept={d} evicted={d}", .{ m.rank, g.lru.cap, g.lru.count(), g.lru.evicted });
+}
+
 /// followWith, with `fx` for the pair's one rank_wire Follower's hello instead of its default: the spill side's full
 /// fingerprint when the tier is on, else (TF_DS_KV_SHARD alone) round 2's shard-only hello (kv_lanes.Follower.exchange).
 pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx: ?fingerprint.Exchange) !void {
@@ -2997,6 +3058,7 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
         g.captures = 0;
     };
     defer if (m.prof) {
+        reportGraphCache(m);
         if (m.graphs) |*g| {
             std.log.info("rank {d} verify graphs: {d}/{d} rounds fully replayed, {d} stretch captures ({d:.2} ms total), warm enqueue {d:.2} ms/round", .{
                 m.rank,                                                                                      warm_rounds, graph_rounds, g.captures, @as(f64, @floatFromInt(g.capture_ns)) / 1e6,
@@ -5210,4 +5272,134 @@ test "adaptive boundaries use the calibrated draft count bucket without probing"
         try std.testing.expectEqual(@as(usize, 24), bucket.rounds);
         try ln.streams.put(a, &streams[1], .{ .slot = 1, .base = 128, .end = 256 });
     }
+}
+
+test "mapped target chooser retains keyed draws and tree paths" {
+    try std.testing.expect(!targetEligible(null));
+    try std.testing.expect(!targetEligible(.{ .seed = 1, .temperature = 0 }));
+    try std.testing.expect(!targetEligible(.{ .seed = 1, .top_k = 0 }));
+    try std.testing.expect(!targetEligible(.{ .seed = 1, .top_k = 21 }));
+    const vocab = 64;
+    var logits: [vocab * 3]f32 = undefined;
+    var compact: [3]tree_gpu.TargetRow = undefined;
+    var tree: tree_spec.Tree = .{ .len = 3 };
+    tree.pos[0..3].* = .{ 8191, 8192, 8192 };
+    tree.parents[0..3].* = .{ -1, 0, 0 };
+    tree.ranks[0..3].* = .{ 0, 0, 1 };
+    tree.tokens[0..3].* = .{ 389, 0, 1 };
+    var rng = std.Random.DefaultPrng.init(55);
+    for (&compact, 0..) |*row, r| {
+        row.count = vocab;
+        for (&row.items, 0..) |*item, i| {
+            const v: f32 = if (i < 2) 3 else @as(f32, @floatFromInt(i % 7)) / 3;
+            logits[r * vocab + i] = v;
+            item.* = .{ .value = v, .id = @intCast(i) };
+        }
+        rng.random().shuffle(@TypeOf(row.items[0]), &row.items);
+    }
+    for (0..256) |seed| {
+        for ([_]u32{ 1, 7, 8, 19, 20 }) |k| {
+            const sm: lanes.Sampling = .{
+                .seed = std.math.maxInt(u64) - seed,
+                .top_k = k,
+                .temperature = ([_]f64{ 1e-8, 0.7, 1, 2 })[seed % 4],
+                .top_p = ([_]f64{ 0, 0.5, 0.95, 1 })[(seed / 4) % 4],
+                .min_p = if (seed % 3 == 0) 0.4 else 0,
+            };
+            var a: [3]u32 = @splat(999);
+            var b = a;
+            const dense = try sampleTreePath(&tree, .{ .dense = .{ .logits = &logits, .vocab = vocab } }, sm, 2, &a);
+            const mapped = try sampleTreePath(&tree, .{ .mapped = &compact }, sm, 2, &b);
+            try std.testing.expectEqualSlices(u32, &a, &b);
+            try std.testing.expectEqualSlices(u8, dense.rows[0..dense.len], mapped.rows[0..mapped.len]);
+            try std.testing.expectEqual(dense.bonus, mapped.bonus);
+            try std.testing.expectEqual(dense.branch_hits, mapped.branch_hits);
+        }
+    }
+}
+
+test "mapped target CUDA readout after graph replay matches dense FP32 and rejects overflow" {
+    const file = getenv("TF_DS_TEST_TREE_TARGET_IMAGE") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const image = try std.Io.Dir.cwd().readFileAllocOptions(std.testing.io, file, a, .limited(8 << 20), .@"16", null);
+    defer a.free(image);
+    var driver = try cuda.Driver.open();
+    defer driver.close();
+    var ctx = try cuda.Context.init(&driver, 0);
+    defer ctx.deinit();
+    var stream = try cuda.Stream.init(&driver, true);
+    defer stream.deinit();
+    var storage: tree_gpu.Storage = undefined;
+    storage.r_cap = tree_spec.max_rows;
+    storage.k = try tree_gpu.Kernels.load(&driver, image, true, false, true, true);
+    defer storage.k.module.unload();
+    var partials = try cuda.DeviceBuffer.alloc(&driver, storage.r_cap * 256 * @sizeOf(tree_gpu.Stats));
+    defer partials.free();
+    storage.partials = partials.ptr;
+    var buffer = try tree_gpu.TargetBuffer.init(&driver);
+    defer buffer.host.free();
+    const max_vocab = 131072;
+    const logits = try a.alloc(f32, storage.r_cap * max_vocab);
+    defer a.free(logits);
+    var device = try cuda.DeviceBuffer.alloc(&driver, logits.len * 4);
+    defer device.free();
+
+    // A prior captured draft can clobber all scratch on every replay.
+    try cuda.graph.beginCapture(stream, .thread_local);
+    try partials.fill32(0xffffffff, stream.handle);
+    var graph = try cuda.graph.endCapture(stream);
+    defer graph.deinit();
+    var exec = try graph.instantiate();
+    defer exec.deinit();
+    var rng = std.Random.DefaultPrng.init(121);
+    for ([_]usize{ 1, 2, 4, 7, 9, 16, 3, 1 }, 0..) |n, batch| {
+        const vocab: usize = if (batch == 1) 129279 else if (batch == 2) max_vocab else 129280;
+        for (logits[0 .. n * vocab]) |*x| x.* = rng.random().float(f32) * 2 - 1;
+        for (0..n) |r| {
+            const row = logits[r * vocab ..][0..vocab];
+            if (r % 2 == 0) {
+                for (0..24) |j| row[j * 128 + r] = 2;
+            }
+            row[vocab - 1] = 3;
+        }
+        try device.uploadAsync(0, std.mem.sliceAsBytes(logits[0 .. n * vocab]), stream.handle);
+        try exec.launchOn(stream);
+        const targets = (try buffer.read(&storage, stream, device.ptr, vocab, n)) orelse return error.UnexpectedFallback;
+        for (targets, 0..) |*target, r| {
+            const row = logits[r * vocab ..][0..vocab];
+            var values: [20]f32 = undefined;
+            var ids: [20]i64 = undefined;
+            _ = sampling.topCandidates(row, 20, &values, &ids);
+            var found: u32 = 0;
+            for (target.items[0..target.count]) |item| {
+                try std.testing.expectEqual(@as(u32, @bitCast(row[item.id])), @as(u32, @bitCast(item.value)));
+                for (ids, 0..) |id, j| if (id == item.id) {
+                    found |= @as(u32, 1) << @intCast(j);
+                };
+            }
+            try std.testing.expectEqual(0xfffff, found);
+            const sm: lanes.Sampling = .{ .seed = 42 + r, .temperature = if (r % 2 == 0) 0.7 else 1 };
+            try std.testing.expectEqual(try draw(row, batch, sm), try drawTarget(target, batch, sm));
+        }
+    }
+    const v = 129280;
+    @memset(logits[0 .. 2 * v], -10);
+    for (0..2) |r| {
+        for (0..20) |j| logits[r * v + j * 128] = if (j % 2 == 0) -0.0 else 0.0;
+    }
+    @memset(logits[v + 1 .. v + 45], 1); // 44 extra plus 20 maxima
+    try device.uploadAsync(0, std.mem.sliceAsBytes(logits[0 .. 2 * v]), stream.handle);
+    const boundary = (try buffer.read(&storage, stream, device.ptr, v, 2)) orelse return error.UnexpectedFallback;
+    try std.testing.expectEqual(20, boundary[0].count);
+    try std.testing.expectEqual(64, boundary[1].count);
+    for ([_]f32{ 1, std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }) |bad| {
+        logits[v + 45] = bad;
+        try device.uploadAsync(0, std.mem.sliceAsBytes(logits[0 .. 2 * v]), stream.handle);
+        const rejected = try buffer.read(&storage, stream, device.ptr, v, 2);
+        try std.testing.expectEqual(@as(u64, if (std.math.isFinite(bad)) 65 else 0), buffer.host.slice(tree_gpu.TargetRow)[1].count);
+        try std.testing.expect(rejected == null);
+    }
+    try std.testing.expect(try buffer.read(&storage, stream, device.ptr, max_vocab + 1, 2) == null);
+    try std.testing.expectError(error.BadTreeFrame, buffer.read(&storage, stream, device.ptr, v, 17));
+    try std.testing.expectEqual(1, try graph.nodeCount());
 }

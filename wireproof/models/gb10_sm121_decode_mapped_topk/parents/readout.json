@@ -1,0 +1,181 @@
+{
+  "id": "readout_model",
+  "name": "Bounded top-k transfer",
+  "nodes": [
+    {
+      "instance_id": "readout",
+      "map_id": "readout",
+      "label": "Bounded top-k transfer"
+    }
+  ],
+  "maps": {
+    "readout": {
+      "id": "readout",
+      "version": "1.0.0",
+      "name": "Bounded top-k transfer",
+      "domain_tag": "gpu_memory_hierarchy",
+      "inputs": [
+        {
+          "name": "rows",
+          "symbol": "rows",
+          "dimension": {},
+          "unit_label": "1",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Physical verification rows"
+        },
+        {
+          "name": "path",
+          "symbol": "path",
+          "dimension": {},
+          "unit_label": "1",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Realized draws"
+        },
+        {
+          "name": "copyTime",
+          "symbol": "copyTime",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Full row readback time"
+        },
+        {
+          "name": "scan",
+          "symbol": "scan",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Full row host selection time"
+        },
+        {
+          "name": "attempt",
+          "symbol": "attempt",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "GPU selection and mapped handoff per batch"
+        },
+        {
+          "name": "small",
+          "symbol": "small",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Host shortlist preparation per realized draw"
+        },
+        {
+          "name": "fallback",
+          "symbol": "fallback",
+          "dimension": {},
+          "unit_label": "1",
+          "domain": {
+            "kind": "interval",
+            "value": {
+              "min": 0.0,
+              "max": 1.0,
+              "min_inclusive": true,
+              "max_inclusive": true
+            }
+          },
+          "description": "Fraction of equal-work batches requiring dense recovery"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "dense",
+          "symbol": "dense",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Dense transfer and host selection"
+        },
+        {
+          "name": "mapped",
+          "symbol": "mapped",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Mapped readout with whole-batch fallback"
+        }
+      ],
+      "assumptions": [],
+      "lean_expr": "dense := rows * copyTime + path * scan; mapped := attempt + (1 - fallback) * path * small + fallback * (rows * copyTime + path * scan)",
+      "equation": "dense = rows * copyTime + path * scan; mapped = attempt + (1 - fallback) * path * small + fallback * (rows * copyTime + path * scan)",
+      "provenance": {
+        "document": "README.md",
+        "locator": "Bounded top-k transfer"
+      }
+    }
+  },
+  "wires": [],
+  "boundary_inputs": [
+    {
+      "node": "readout",
+      "port": "rows"
+    },
+    {
+      "node": "readout",
+      "port": "path"
+    },
+    {
+      "node": "readout",
+      "port": "copyTime"
+    },
+    {
+      "node": "readout",
+      "port": "scan"
+    },
+    {
+      "node": "readout",
+      "port": "attempt"
+    },
+    {
+      "node": "readout",
+      "port": "small"
+    },
+    {
+      "node": "readout",
+      "port": "fallback"
+    }
+  ],
+  "boundary_outputs": [
+    {
+      "node": "readout",
+      "port": "dense"
+    },
+    {
+      "node": "readout",
+      "port": "mapped"
+    }
+  ],
+  "claims": [],
+  "parent_ids": []
+}

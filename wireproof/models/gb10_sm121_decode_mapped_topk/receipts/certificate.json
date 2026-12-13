@@ -1,0 +1,57 @@
+{
+  "composition_id": "gb10_sm121_decode_mapped_topk",
+  "composition_digest": "03b3b38639dad83351fa7ac837462e8426643817bb581e9843bcdddeddce09e5",
+  "statement_lock_digest": "5ee5682e37c38e7f22dbc35a87b690b9b284c28f594391ebe9ccefa397cfc743",
+  "source_digest": "34054654bcb7b53774424324d8f4c69d638c8658fb919614d4fc4bac71482e8c",
+  "theorems": [
+    "Wireproof.gb10_sm121_decode_mapped_topk.bucket_prune",
+    "Wireproof.gb10_sm121_decode_mapped_topk.exact_prefix",
+    "Wireproof.gb10_sm121_decode_mapped_topk.packed_order",
+    "Wireproof.gb10_sm121_decode_mapped_topk.readout_gate",
+    "Wireproof.gb10_sm121_decode_mapped_topk.saving",
+    "Wireproof.gb10_sm121_decode_mapped_topk.throughput_gate",
+    "Wireproof.gb10_sm121_decode_mapped_topk.witness_count"
+  ],
+  "lean_version": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)",
+  "verifier": "subprocess:lean",
+  "passed": true,
+  "diagnostics": [],
+  "axioms": {
+    "Wireproof.gb10_sm121_decode_mapped_topk.bucket_prune": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "Wireproof.gb10_sm121_decode_mapped_topk.exact_prefix": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "Wireproof.gb10_sm121_decode_mapped_topk.packed_order": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "Wireproof.gb10_sm121_decode_mapped_topk.readout_gate": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "Wireproof.gb10_sm121_decode_mapped_topk.saving": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "Wireproof.gb10_sm121_decode_mapped_topk.throughput_gate": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "Wireproof.gb10_sm121_decode_mapped_topk.witness_count": [
+      "propext",
+      "Quot.sound"
+    ]
+  },
+  "elapsed_ms": 431,
+  "verified_at_utc": "2026-12-13T01:48:08Z"
+}

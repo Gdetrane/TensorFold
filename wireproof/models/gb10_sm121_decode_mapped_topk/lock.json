@@ -1,0 +1,72 @@
+{
+  "format_version": 1,
+  "composition_id": "gb10_sm121_decode_mapped_topk",
+  "composition_digest": "03b3b38639dad83351fa7ac837462e8426643817bb581e9843bcdddeddce09e5",
+  "theorems": {
+    "Wireproof.gb10_sm121_decode_mapped_topk.bucket_prune": {
+      "header": "theorem bucket_prune : ∀ (key bucket pivot : Nat), key ≤ bucket → (pivot ≤ key ↔ pivot ≤ bucket ∧ pivot ≤ key)",
+      "header_digest": "39e2677a5a597cd3ef44afa388af4f8782cea8762c801dc076c20f312a23adb6"
+    },
+    "Wireproof.gb10_sm121_decode_mapped_topk.exact_prefix": {
+      "header": "theorem exact_prefix : ∀ (xs : List Nat) (p k : Nat), xs.Pairwise (· > ·) → k ≤ (xs.filter (fun x => decide (p ≤ x))).length → (xs.filter (fun x => decide (p ≤ x))).take k = xs.take k",
+      "header_digest": "efd9c5b95a27d3fe37093e1f2896152bb14ddb76b5b99a473238d812cf15a732"
+    },
+    "Wireproof.gb10_sm121_decode_mapped_topk.packed_order": {
+      "header": "theorem packed_order : ∀ (x y i j : Nat), i < 4294967296 → j < 4294967296 → (x * 4294967296 + (4294967295 - i) > y * 4294967296 + (4294967295 - j) ↔ x > y ∨ (x = y ∧ i < j))",
+      "header_digest": "999904991e3100cb3e4c8ab30481b3cfdba532e76f6a6788653c2a2e329546a1"
+    },
+    "Wireproof.gb10_sm121_decode_mapped_topk.readout_gate": {
+      "header": "theorem readout_gate : ∀ (r v c s a b f d : Rat), 20 * (readout.mapped r v c s a b f + d) ≤ 19 * (readout.dense r v c s a b f + d) ↔ 20 * (a + (1 - f) * v * b) + d ≤ (19 - 20 * f) * (r * c + v * s)",
+      "header_digest": "8e51fcb86141c830dbbd95af18b38bff6c3b5442d9f46080e891382144ab73d7"
+    },
+    "Wireproof.gb10_sm121_decode_mapped_topk.saving": {
+      "header": "theorem saving : ∀ (r v c s a b f : Rat), readout.dense r v c s a b f - readout.mapped r v c s a b f = (1 - f) * (r * c + v * (s - b)) - a",
+      "header_digest": "eaa02f3d20af28f77a06b24072c4291481fcea2e11ef606f0b3e6173bae7e302"
+    },
+    "Wireproof.gb10_sm121_decode_mapped_topk.throughput_gate": {
+      "header": "theorem throughput_gate : ∀ (x y d t : Rat), 51 * roundTime.newTime x y d t ≤ 50 * roundTime.old x y d t ↔ roundTime.old x y d t ≤ 51 * (x - y)",
+      "header_digest": "4c725493068737598c41e793ff2dd59c0070dbfd13411dfad163e11f8bac28d2"
+    },
+    "Wireproof.gb10_sm121_decode_mapped_topk.witness_count": {
+      "header": "theorem witness_count : ∀ (xs winners : List Nat) (p : Nat), winners.Sublist xs → (∀ w ∈ winners, p ≤ w) → winners.length ≤ (xs.filter (fun x => decide (p ≤ x))).length",
+      "header_digest": "b4a5aba92fe178545803829ec93d1fdb1b2868a51e91161c46a576e7fa11d2cc"
+    }
+  },
+  "skeleton_digest": "1e37e0fb4314146631d6742aee98e4e4d20a8b303daa2621968f94e48b92c9ff",
+  "skeleton_commands": [
+    "c7ab1803e71a95b8d214936099aa2353866f3341396658e2a069553d929ef27d",
+    "7ef88cef69b1b04700648a3bbb9749d8b095dce70e8bb8dea438c9470595f1cc",
+    "d5f41622681c43d672ebefc17b90e6588edce76f1abae4a85998889667b0c4e1",
+    "3a8791e995af192517f37dd6116104d4a6b5eaadc28deed1a32ca6066851d896",
+    "6cbddda03e5d625a987d111a852b8729c152b49255f914a969c5f6c076e69900",
+    "6d6863d058a3da31e0afc0bbf11fe10da7075f310186fdc6899b187cbf68767e",
+    "f708d06092cb704ad7c26cf02ae337307db4c31a3f839f112c694c17530c66fd",
+    "554c754a657008fa6e7b1f94ec35da4f604ed2ab60b0577e4e23e082791be54b",
+    "1a1d2c76eb752a4f21c08ebb67a638df5948f3f3cb170d0ff8f5c8f526310d52",
+    "4437ff284864b971412228c15a221d3dd319f75545c2938e75fa75e287aaec32",
+    "4fbce489083649f81510af573892a3feb3e5f3b4c0395b09d592285defc53de4",
+    "706177a9085df247dc6f307a053f2e4ac1c3841c85b8fc10963fdb98e50d385b",
+    "6ae7e03416b0bac897d83885593a9da079deb35a17befbd2ab9ad742cbaabe11",
+    "88bd97ce0163abc0437755457844093f0fc52563673c21bf76bfd34376b75fa3",
+    "d7294770d3b3c19ea75e788edb548a0f834e529d3fdbc0e5bd620ca8cef026ee",
+    "1b9357a93a079dafb20b5757c0dbc050d7f2c932fd8e2730aa0866fcb7035dd9",
+    "3822b69652bf75fe6965421c4492c2236fb2392a19a69ba359b8df6d30ff4709",
+    "431ff6c7192c78259a8e3f02a11741fb77dcad2d1e14fe1ea0f2cb2607151750",
+    "bdec2808375c658d0d628fbea1e4293ce67761086f44d4bbee2ab4f95c14cc92",
+    "07e1e72bb631c52a7d4c87c9cc8bfa069b65e67b18637f0ddd8587a301306e1f",
+    "e48efa1811dbaead7a5528927965e758121d15959a60d156855072a8700c7169",
+    "b25e377e770506fd1fa5d20b4ac56102ed2ff0771a5c36ee32a002eb795a8b69",
+    "eb389f67e60b440a964e0129178120091f9a0cb7b1c4dcd4356d0fb8de1573c7",
+    "2f3d48c5a9b625f474cf79afc3eeab1970b849908aa45ba22a34d87e4f5c1ffa",
+    "a4bf31c8d693f7e8a1839b7ba5779edcf177e704bf4e99ca89c9fbf805e37b84",
+    "5129e598b6bb35e2b3eaf2ded88dcdff2c29cafbe0fa6b08ab1fab5d543a5442",
+    "c35b5c0d24007909285f68f4b29a0e27069facb64afc31f7b9a315f8ff3d3a89",
+    "9976ffb8412fe0746e673f04ec09705ee69ca22aec8c011b66fcdfe5f3124ba4",
+    "1716fd19df2efa6a99a74219832448b216bceec722547ac0e703d4541e1479c0",
+    "aeed432d303b58ffeeb7af7419bcf365e47f38d62c2a127197ef9a5fbddde519",
+    "90c04b4362c973b9a2f5842cffef8f375c504ea93c2b8169940520bc40640dfa",
+    "7b084132c487dd5f021713103d09ada79dd3f92f7d5226eeb594dd7d68a50f1a",
+    "319cbd68ce89e4dc6d059ebf3e169778cc38316aed8a32a081ee7924f7c375bd",
+    "8f5af877297003cceff56ae75c9d7dbf3b453050045b7394139387b5471ee99a"
+  ]
+}

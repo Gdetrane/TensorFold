@@ -202,11 +202,16 @@ pub const HfText = struct {
             .template_source = sourceFn,
             .special = specialFn,
             .mask = maskFn,
+            .mask_except = maskExceptFn,
         } };
     }
 
     fn maskFn(ctx: *anyopaque, a: Allocator, s: []const u8) Allocator.Error!?[]u8 {
         return self(ctx).tok.maskAdded(a, s);
+    }
+
+    fn maskExceptFn(ctx: *anyopaque, a: Allocator, s: []const u8, keep: []const []const u8) Allocator.Error!?[]u8 {
+        return self(ctx).tok.maskAddedExcept(a, s, keep);
     }
 
     fn specialFn(ctx: *anyopaque, id: u32) bool {

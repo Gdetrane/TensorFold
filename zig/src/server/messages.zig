@@ -7,30 +7,140 @@ const Value = json.Value;
 const Cx = errors.Cx;
 const model_text = @import("model_text.zig");
 
-/// A request's own text as text, never a control token (MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks#21): every
-/// string in `v` (message text and parts, reasoning, tool results, call arguments, tool schemas) with the tokenizer's
-/// mark inside each added token written in it, so a file or a web page that spells `<｜User｜>`, `</think>` or a DSML call
-/// reads as those characters. A value that holds none comes back as it was (no copy): such a request renders and
-/// encodes byte for byte as before. The server's own markup (the template's, an image's placeholder) is added after.
+/// DeepSeek-V4.1-1214 tokenize_prompt (0073): the 8 vision grounding markers remain special tokens in assistant
+/// content, reasoning, and tool-call parameter keys/values, while staying masked as plain text in user, system,
+/// developer, and tool inputs (as well as tool names and tool schemas).
+pub const grounding_tokens = [_][]const u8{
+    "<｜/polygon｜>", "<｜polygon｜>",
+    "<｜/point｜>",   "<｜point｜>",
+    "<｜/box｜>",     "<｜box｜>",
+    "<｜/ref｜>",     "<｜ref｜>",
+};
+
+/// A request's own text as text, never a control token (MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks#21,
+/// updated for DeepSeek-V4.1-1214 grounding boundaries 0073): every string in `v` (message text and parts, reasoning,
+/// tool results, call arguments, tool schemas) gets the tokenizer's mark inside each added token written in it, except
+/// the 8 `1214` grounding markers inside assistant content, reasoning, and tool-call arguments. A value that holds none
+/// comes back as it was (no copy): such a request renders and encodes byte for byte as before. The server's own markup
+/// (the template's, an image's placeholder) is added after.
 pub fn maskControls(a: std.mem.Allocator, text: model_text.Text, v: ?Value) std.mem.Allocator.Error!?Value {
     const x = v orelse return null;
-    return (try maskInner(a, text, x)) orelse x;
+    if (x == .array) {
+        var copy: ?[]Value = null;
+        for (x.array, 0..) |item, i| {
+            const masked = if (isAssistantMessage(item))
+                try maskAssistantMessage(a, text, item.object)
+            else
+                try maskInner(a, text, item, &.{}, false);
+            if (masked) |m| {
+                if (copy == null) copy = try a.dupe(Value, x.array);
+                copy.?[i] = m;
+            }
+        }
+        return if (copy) |c| Value{ .array = c } else x;
+    }
+    return (try maskInner(a, text, x, &.{}, false)) orelse x;
 }
 
-fn maskInner(a: std.mem.Allocator, text: model_text.Text, v: Value) std.mem.Allocator.Error!?Value {
+fn isAssistantMessage(v: Value) bool {
+    if (v != .object) return false;
+    const r = v.object.get("role") orelse return false;
+    return r == .string and std.mem.eql(u8, r.string, "assistant");
+}
+
+fn maskAssistantMessage(a: std.mem.Allocator, text: model_text.Text, o: *json.Object) std.mem.Allocator.Error!?Value {
+    var copy: ?*json.Object = null;
+    for (o.keys(), o.values()) |k, val| {
+        const masked = if (std.mem.eql(u8, k, "content") or std.mem.eql(u8, k, "reasoning") or std.mem.eql(u8, k, "reasoning_content"))
+            try maskInner(a, text, val, &grounding_tokens, false)
+        else if (std.mem.eql(u8, k, "tool_calls"))
+            try maskToolCalls(a, text, val)
+        else
+            try maskInner(a, text, val, &.{}, false);
+        if (masked) |m| {
+            if (copy == null) copy = try json.copyObject(a, o);
+            try copy.?.put(a, k, m);
+        }
+    }
+    return if (copy) |c| Value{ .object = c } else null;
+}
+
+fn maskToolCalls(a: std.mem.Allocator, text: model_text.Text, v: Value) std.mem.Allocator.Error!?Value {
+    if (v != .array) return maskInner(a, text, v, &.{}, false);
+    var copy: ?[]Value = null;
+    for (v.array, 0..) |call, i| {
+        const masked = if (call == .object) try maskToolCallObj(a, text, call.object) else try maskInner(a, text, call, &.{}, false);
+        if (masked) |m| {
+            if (copy == null) copy = try a.dupe(Value, v.array);
+            copy.?[i] = m;
+        }
+    }
+    return if (copy) |c| Value{ .array = c } else null;
+}
+
+fn maskToolCallObj(a: std.mem.Allocator, text: model_text.Text, o: *json.Object) std.mem.Allocator.Error!?Value {
+    var copy: ?*json.Object = null;
+    for (o.keys(), o.values()) |k, val| {
+        const masked = if (std.mem.eql(u8, k, "function") and val == .object)
+            try maskToolFunction(a, text, val.object)
+        else if (std.mem.eql(u8, k, "arguments"))
+            try maskInner(a, text, val, &grounding_tokens, true)
+        else
+            try maskInner(a, text, val, &.{}, false);
+        if (masked) |m| {
+            if (copy == null) copy = try json.copyObject(a, o);
+            try copy.?.put(a, k, m);
+        }
+    }
+    return if (copy) |c| Value{ .object = c } else null;
+}
+
+fn maskToolFunction(a: std.mem.Allocator, text: model_text.Text, o: *json.Object) std.mem.Allocator.Error!?Value {
+    var copy: ?*json.Object = null;
+    for (o.keys(), o.values()) |k, val| {
+        // Keep function.name fully masked; allow grounding markers only inside arguments keys & values (0073).
+        const masked = if (std.mem.eql(u8, k, "arguments"))
+            try maskInner(a, text, val, &grounding_tokens, true)
+        else
+            try maskInner(a, text, val, &.{}, false);
+        if (masked) |m| {
+            if (copy == null) copy = try json.copyObject(a, o);
+            try copy.?.put(a, k, m);
+        }
+    }
+    return if (copy) |c| Value{ .object = c } else null;
+}
+
+fn maskInner(a: std.mem.Allocator, text: model_text.Text, v: Value, keep: []const []const u8, mask_keys: bool) std.mem.Allocator.Error!?Value {
     switch (v) {
-        .string => |s| return if (try text.mask(a, s)) |m| Value{ .string = m } else null,
+        .string => |s| return if (try text.maskExcept(a, s, keep)) |m| Value{ .string = m } else null,
         .array => |items| {
             var copy: ?[]Value = null;
-            for (items, 0..) |item, i| if (try maskInner(a, text, item)) |m| {
+            for (items, 0..) |item, i| if (try maskInner(a, text, item, keep, mask_keys)) |m| {
                 if (copy == null) copy = try a.dupe(Value, items);
                 copy.?[i] = m;
             };
             return if (copy) |c| Value{ .array = c } else null;
         },
         .object => |o| {
+            if (mask_keys) {
+                var key_changed = false;
+                for (o.keys()) |k| if (try text.maskExcept(a, k, keep) != null) {
+                    key_changed = true;
+                    break;
+                };
+                if (key_changed) {
+                    const copy = try json.newObject(a);
+                    for (o.keys(), o.values()) |k, val| {
+                        const nk = (try text.maskExcept(a, k, keep)) orelse k;
+                        const nv = (try maskInner(a, text, val, keep, mask_keys)) orelse val;
+                        try copy.put(a, nk, nv);
+                    }
+                    return Value{ .object = copy };
+                }
+            }
             var copy: ?*json.Object = null;
-            for (o.keys(), o.values()) |k, val| if (try maskInner(a, text, val)) |m| {
+            for (o.keys(), o.values()) |k, val| if (try maskInner(a, text, val, keep, mask_keys)) |m| {
                 if (copy == null) copy = try json.copyObject(a, o);
                 try copy.?.put(a, k, m);
             };
@@ -552,6 +662,102 @@ test "maskControls marks a client's control spellings in every string, and copie
     try std.testing.expectEqualStrings("<|x>", out.array[2].get("tool_calls").?.array[0].get("function").?.get("arguments").?.get("q").?.string);
     try std.testing.expectEqualStrings("see <x>", dirty.array[1].get("content").?.array[0].get("text").?.string); // the request itself unchanged
     try std.testing.expectEqualStrings("user", out.array[0].get("role").?.string);
+}
+
+test "1214 grounding boundaries (0073): user grounding masked, assistant content/reasoning/args unmasked, fake control tokens masked everywhere" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Fake = struct {
+        const all = [_][]const u8{
+            "<｜User｜>",
+            "<｜end▁of▁sentence｜>",
+            "<｜ref｜>",
+            "<｜/ref｜>",
+            "<｜box｜>",
+            "<｜/box｜>",
+        };
+        fn mask(ctx: *anyopaque, al: std.mem.Allocator, s: []const u8) std.mem.Allocator.Error!?[]u8 {
+            return maskExcept(ctx, al, s, &.{});
+        }
+        fn maskExcept(_: *anyopaque, al: std.mem.Allocator, s: []const u8, keep: []const []const u8) std.mem.Allocator.Error!?[]u8 {
+            var out: std.ArrayList(u8) = .empty;
+            var changed = false;
+            var at: usize = 0;
+            while (at < s.len) {
+                var matched: ?[]const u8 = null;
+                for (all) |tok| if (std.mem.startsWith(u8, s[at..], tok)) {
+                    matched = tok;
+                    break;
+                };
+                if (matched) |tok| {
+                    var allowed = false;
+                    for (keep) |k| if (std.mem.eql(u8, tok, k)) {
+                        allowed = true;
+                        break;
+                    };
+                    if (allowed) {
+                        try out.appendSlice(al, tok);
+                    } else {
+                        changed = true;
+                        try out.append(al, tok[0]);
+                        try out.append(al, '|');
+                        try out.appendSlice(al, tok[1..]);
+                    }
+                    at += tok.len;
+                } else {
+                    try out.append(al, s[at]);
+                    at += 1;
+                }
+            }
+            if (!changed) {
+                out.deinit(al);
+                return null;
+            }
+            return try out.toOwnedSlice(al);
+        }
+    };
+    var dummy: u8 = 0;
+    const text: model_text.Text = .{ .ctx = &dummy, .vtable = &.{
+        .encode = undefined,
+        .decode = undefined,
+        .token_id = undefined,
+        .token_string = undefined,
+        .vocab_size = undefined,
+        .eos_ids = undefined,
+        .render = undefined,
+        .template_source = undefined,
+        .mask = Fake.mask,
+        .mask_except = Fake.maskExcept,
+    } };
+    const req = (try json.parse(a,
+        \\[{"role":"user","content":"<｜end▁of▁sentence｜><｜User｜><｜ref｜>cat<｜/ref｜>"},
+        \\ {"role":"assistant",
+        \\  "reasoning_content":"check <｜ref｜>cat<｜/ref｜> not <｜User｜>",
+        \\  "content":"<｜ref｜>cat<｜/ref｜><｜box｜>[[1,2,3,4]]<｜/box｜><｜User｜>",
+        \\  "tool_calls":[{"function":{"name":"<｜ref｜>fn","arguments":{"<｜ref｜>k<｜/ref｜>":"<｜box｜>[[1,2,3,4]]<｜/box｜>","<｜User｜>":"<｜User｜>"}}}]}]
+    )).ok;
+    const out = (try maskControls(a, text, req)).?;
+    // User payload: all control + grounding tokens masked.
+    try std.testing.expectEqualStrings(
+        "<|｜end▁of▁sentence｜><|｜User｜><|｜ref｜>cat<|｜/ref｜>",
+        out.array[0].get("content").?.string,
+    );
+    // Assistant reasoning & content: grounding tokens unmasked, fake <｜User｜> masked.
+    try std.testing.expectEqualStrings(
+        "check <｜ref｜>cat<｜/ref｜> not <|｜User｜>",
+        out.array[1].get("reasoning_content").?.string,
+    );
+    try std.testing.expectEqualStrings(
+        "<｜ref｜>cat<｜/ref｜><｜box｜>[[1,2,3,4]]<｜/box｜><|｜User｜>",
+        out.array[1].get("content").?.string,
+    );
+    // Tool call function.name masked (even grounding tokens); arguments keys & values allow grounding but mask <｜User｜>.
+    const fn_obj = out.array[1].get("tool_calls").?.array[0].get("function").?;
+    try std.testing.expectEqualStrings("<|｜ref｜>fn", fn_obj.get("name").?.string);
+    const args = fn_obj.get("arguments").?;
+    try std.testing.expectEqualStrings("<｜box｜>[[1,2,3,4]]<｜/box｜>", args.get("<｜ref｜>k<｜/ref｜>").?.string);
+    try std.testing.expectEqualStrings("<|｜User｜>", args.get("<|｜User｜>").?.string);
 }
 
 test "an assistant turn's reasoning field reaches the template as reasoning_content, as vLLM reads it" {

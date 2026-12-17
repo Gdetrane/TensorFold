@@ -2340,12 +2340,12 @@ pub const Lanes = struct {
                     if (std.math.isPowerOfTwo(count)) std.log.info("r54_keyed_streams={d} r54_keyed_passes={d}", .{ n, count });
                 }
             } else {
-                if (cfg.hedge_weight > 0) {
+                if (cfg.hedge_weight > 0 or cfg.litetree) {
                     const active = hedgeRows(requests, m.dr.?.sampling_rows[0..n], cfg.hedge_weight);
                     if (active > 0) {
                         self.keyed_passes[n - 1] += 1;
                         const count = self.keyed_passes[n - 1];
-                        if (std.math.isPowerOfTwo(count)) std.log.info("r66_hedge_streams={d} r66_hedge_active={d} r66_hedge_passes={d} w={d:.2}", .{ n, active, count, cfg.hedge_weight });
+                        if (std.math.isPowerOfTwo(count)) std.log.info("r66_hedge_streams={d} r66_hedge_active={d} r66_hedge_passes={d} w={d:.2} litetree={}", .{ n, active, count, cfg.hedge_weight, cfg.litetree });
                     }
                 }
                 if (cfg.mvt_delta != 0 and cfg.prices != null) {
@@ -5432,7 +5432,7 @@ test "mapped target CUDA readout after graph replay matches dense FP32 and rejec
     defer stream.deinit();
     var storage: tree_gpu.Storage = undefined;
     storage.r_cap = tree_spec.max_rows;
-    storage.k = try tree_gpu.Kernels.load(&driver, image, true, false, true, false, true, false);
+    storage.k = try tree_gpu.Kernels.load(&driver, image, true, false, true, false, true, false, false);
     defer storage.k.module.unload();
     var partials = try cuda.DeviceBuffer.alloc(&driver, storage.r_cap * 256 * @sizeOf(tree_gpu.Stats));
     defer partials.free();

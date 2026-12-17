@@ -221,6 +221,10 @@ pub const MarkovQ8Kernels = struct {
     bias: cuda.Function,
     fused: cuda.Function,
 };
+pub const LiteTreeKernels = struct {
+    ctx_gate: cuda.Function,
+    score_level: cuda.Function,
+};
 
 /// One rank-zero buffer reused after verification, outside graph capture.
 pub const TargetBuffer = struct {
@@ -267,8 +271,9 @@ pub const Kernels = struct {
     commit: cuda.Function,
     target: ?TargetKernels = null,
     markov_q8: ?MarkovQ8Kernels = null,
+    litetree: ?LiteTreeKernels = null,
 
-    pub fn load(d: *const cuda.Driver, image: []const u8, mvt: bool, depth: bool, keyed: bool, hedge: bool, mapped: bool, markov_q8: bool) !Kernels {
+    pub fn load(d: *const cuda.Driver, image: []const u8, mvt: bool, depth: bool, keyed: bool, hedge: bool, mapped: bool, markov_q8: bool, litetree: bool) !Kernels {
         var m = try cuda.Module.load(d, image);
         errdefer m.unload();
         return .{
@@ -283,7 +288,7 @@ pub const Kernels = struct {
             .rank_batch = try m.function("tf_tree_markov_rank_batch"),
             .build_step = try m.function("tf_tree_build_step"),
             .mvt_init = if (mvt) try m.function(if (depth) "tf_tree_mvt_depth_init" else "tf_tree_mvt_init") else null,
-            .mvt_step = if (mvt) try m.function(if (hedge) "tf_tree_mvt_hedge_step" else if (keyed) "tf_tree_mvt_keyed_step" else "tf_tree_mvt_step") else null,
+            .mvt_step = if (mvt) try m.function(if (litetree) "tf_tree_mvt_litetree_step" else if (hedge) "tf_tree_mvt_hedge_step" else if (keyed) "tf_tree_mvt_keyed_step" else "tf_tree_mvt_step") else null,
             .pairs = try m.function("tf_tree_pairs"),
             .commit = try m.function("tf_tree_commit"),
             .target = if (mapped) .{
@@ -294,6 +299,10 @@ pub const Kernels = struct {
                 .pack = try m.function("tf_markov_pack_q8"),
                 .bias = try m.function("tf_markov_bias_q8"),
                 .fused = try m.function("tf_tree_markov_fused_q8"),
+            } else null,
+            .litetree = if (litetree) .{
+                .ctx_gate = try m.function("tf_litetree_ctx_gate"),
+                .score_level = try m.function("tf_litetree_score_level"),
             } else null,
         };
     }

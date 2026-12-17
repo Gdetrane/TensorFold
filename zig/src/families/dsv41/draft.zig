@@ -79,7 +79,7 @@ pub const ProposalRow = extern struct {
     /// Greedy streams (`T == 0`) or null sampling yield zero temperature (bypass).
     pub fn forHedge(s: ?@import("lanes").Sampling, q0: u64, hedge_w: f32) ProposalRow {
         const sm = s orelse return .{};
-        if (!(sm.temperature > 0) or !(hedge_w > 0) or sm.min_p > 0) return .{};
+        if (!(sm.temperature > 0) or !(hedge_w >= 0) or sm.min_p > 0) return .{};
         return .{
             .seed = sm.seed,
             .position = q0 + 1,
@@ -306,8 +306,18 @@ const TreePassShape = struct {
         }
         // Per-replay data, never a graph key or a captured kernel constant.
         if (cfg.mvt_delta != 0 and cfg.prices != null) {
+            const tspec = @import("tree_spec.zig");
             const price = cfg.priceFor(depth_limits);
             ho[1] |= @as(i64, price.packedWord()) << 32;
+            if (cfg.litetree) {
+                const loop_depth: u64 = if (cfg.t3 != null and depth_limits & tspec.t3_tag != 0)
+                    3
+                else if (depth_limits & tspec.t2_tag != 0)
+                    2
+                else
+                    1;
+                ho[1] |= @as(i64, @intCast(loop_depth)) << 56;
+            }
         }
         return .{
             .streams = @intCast(tokens.len),
@@ -513,9 +523,17 @@ pub const MarkovQ8 = struct {
     }
 };
 
+pub const LiteTreeState = struct {
+    weights: u64,
+    ctx_h: u64, // fp32 [max_tree_streams * max_depth, 16]
+    ctx_gate: u64, // fp32 [max_tree_streams * max_depth, 256]
+    k: gpu.LiteTreeKernels,
+};
+
 pub const Drafter = struct {
     proposal: ?ProposalPass = null,
     q8: ?MarkovQ8 = null,
+    litetree: ?LiteTreeState = null,
     sampling_rows: [max_streams]ProposalRow = @splat(.{}),
     ds: weights.DSpark,
     n: usize, // a stream's block rows: [token, noise x (n - 1)]
@@ -608,6 +626,7 @@ pub const Drafter = struct {
         var dr: Drafter = undefined;
         dr.proposal = null;
         dr.q8 = null;
+        dr.litetree = null;
         dr.sampling_rows = @splat(.{});
         dr.ds = ds;
         dr.n = c.dspark_block;
@@ -736,6 +755,16 @@ pub const Drafter = struct {
         });
         dr.q8 = .{ .head = head, .scales = scales, .n_tiles = n_tiles, .k = k };
         return q8_bytes + scale_bytes;
+    }
+
+    /// Enable Wave r66 Track C Stage 2 LiteTree-DSpark rescorer with preloaded BF16 weights.
+    pub fn enableLiteTree(dr: *Drafter, e: *const Engine, a: *prompt.Arena, weights_ptr: u64, k: gpu.LiteTreeKernels) !void {
+        if (e.c.hidden != 5120 or dr.mk.rank_dim != 256) return error.BadLiteTreeWeights;
+        const tspec = @import("tree_spec.zig");
+        const max_slots = tspec.max_tree_streams * tspec.max_depth;
+        const ctx_h = try a.take(max_slots * 16 * 4);
+        const ctx_gate = try a.take(max_slots * 256 * 4);
+        dr.litetree = .{ .weights = weights_ptr, .ctx_h = ctx_h, .ctx_gate = ctx_gate, .k = k };
     }
 
     fn row(dr: *const Drafter, i: usize) u64 {
@@ -1057,6 +1086,11 @@ pub const Drafter = struct {
         try gpu.run(if (mvt) st.k.mvt_init.? else st.k.build_init, e.s, .{ .x = @intCast(N) }, .{ .x = 32 }, .{
             dr.out, st.build_work, gpu.int(ts), pad_tok, gpu.int(w_per_next),
         });
+        if (mvt) if (dr.litetree) |lt| {
+            try gpu.run(lt.k.ctx_gate, e.s, .{ .x = @intCast(steps), .y = @intCast(N) }, .{ .x = 256 }, .{
+                dr.xn, lt.weights, gpu.int(n), gpu.int(steps), lt.ctx_h, lt.ctx_gate,
+            });
+        };
         for (0..steps) |level| {
             const w_per_cur: usize = if (level == 0) 1 else w_per_next;
             const w_tot_cur: usize = if (mvt and level != 0) pooled_width else N * w_per_cur;
@@ -1120,6 +1154,12 @@ pub const Drafter = struct {
                 if (dr.proposal) |p| try gpu.run(p.k.point, e.s, .{ .x = @intCast(w_tot_cur) }, .{ .x = 32 }, .{ st.ranks, p.params, st.build_work, stride });
             }
             if (mvt) {
+                if (dr.litetree) |lt| {
+                    try gpu.run(lt.k.score_level, e.s, .{ .x = @intCast(w_tot_cur) }, .{ .x = 256 }, .{
+                        st.ranks, st.build_work, mk.emb, lt.weights, lt.ctx_h, lt.ctx_gate,
+                        gpu.int(level), gpu.int(steps), gpu.int(w_tot_cur),
+                    });
+                }
                 try gpu.run(st.k.mvt_step.?, e.s, .{ .x = 1 }, .{ .x = 32 }, .{
                     st.ranks,                                                  st.build_work,                              dr.out,                   st.tree_outs,
                     gpu.int(level),                                            gpu.int(ts),                                gpu.int(N),               gpu.int(w_tot_cur),
@@ -1543,6 +1583,7 @@ pub const Capture = struct {
     count: u64 = 0,
     session: u64 = 0,
     active: bool = false,
+    all_depths: bool = false,
     staged: usize = 0,
     pass_step: u64 = 0,
     q: i64 = 0,
@@ -1600,7 +1641,8 @@ pub const Capture = struct {
     pub fn begin(c: *Capture, slot: usize, depth_value: u8, step: u64, ids: []const i32) void {
         if (slot != 0) return;
         c.staged = 0;
-        c.active = depth_value == 2 and c.count < c.limit;
+        const depth_ok = if (c.all_depths) (depth_value >= 1 and depth_value <= 3) else (depth_value == 2);
+        c.active = depth_ok and c.count < c.limit;
         if (c.active) {
             c.session = step;
             Sha.hash(std.mem.sliceAsBytes(ids), &c.prompt_sha, .{});
@@ -1630,7 +1672,8 @@ pub const Capture = struct {
         if (slot != 0 or c.staged == 0) return;
         const n = @min(c.staged, ids.len);
         c.staged = 0; // the first verify of this slot consumes its pass, even a different window
-        if (params.depth != 2 or c.q != q) return;
+        const depth_ok = if (c.all_depths) (params.depth >= 1 and params.depth <= 3) else (params.depth == 2);
+        if (!depth_ok or c.q != q) return;
         var rows: usize = 0;
         while (rows < n and ids[rows] == c.inputs[rows]) rows += 1;
         if (rows == 0) return;
@@ -1876,5 +1919,14 @@ test "MVT prices vary per replay without increasing the tree pass graph count" {
             }
         }
         try std.testing.expectEqual(n * 5, graphs.count());
+    }
+    // LiteTree packs loop depth (1..3) in bits 56..57 without altering stock price words when off.
+    const t3 = try priced.withThird("1", "3848", "600");
+    const lt = try t3.withLiteTree(true);
+    var lbuf: [24]i64 = @splat(0);
+    for ([_]struct { tag: u16, want_d: i64 }{ .{ .tag = 0, .want_d = 1 }, .{ .tag = tree.t2_tag, .want_d = 2 }, .{ .tag = tree.t3_tag, .want_d = 3 } }) |tc| {
+        _ = TreePassShape.stage(lt, roots[0..1], 5, 8, 5 | tc.tag, &lbuf);
+        try std.testing.expectEqual(@as(i64, lt.priceFor(5 | tc.tag).packedWord()), (lbuf[1] >> 32) & 0x3fffff);
+        try std.testing.expectEqual(tc.want_d, (lbuf[1] >> 56) & 3);
     }
 }

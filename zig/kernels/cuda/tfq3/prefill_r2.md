@@ -73,8 +73,8 @@ Run from the candidate worktree. The base export sources can be extracted from t
 set -euo pipefail
 out="$PWD/build/r30-10-tfq3"
 src=zig/kernels/cuda/tfq3
-tables=/home/giorgio/work/r25-wt/track-d-imatrix-per-expert/r23/pw_v3_tables_r23.bin
-zig=/home/giorgio/work/spark-tfq3-20261125/ext/zig-x86_64-linux-0.17.0.unpack/zig-x86_64-linux-0.17.0/zig
+tables="${TABLES_BIN:-/path/to/pw_v3_tables_r23.bin}"
+zig="${ZIG:-zig}"
 mkdir -p "$out/base"
 git archive ffe11e04b zig/kernels/cuda | tar -x -C "$out/base"
 export NVCC=/opt/cuda/bin/nvcc TFQ3_PF_ATOMICS=0

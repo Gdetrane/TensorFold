@@ -1,14 +1,24 @@
-# TensorFold
+# TensorFold (`v1214-spark` Fork)
 
-> **This is a fork of TensorFold 1.0.2** by Bertholomus AI, not the upstream project. It adds the `dsv41` family:
-> DeepSeek-V4.1-Flash (EXL3), with image input, on TensorFold 1.0's native Zig engine, tensor-parallel over two NVIDIA
-> GB10 (DGX Spark) nodes. The family is in `zig/src/families/dsv41/`, its tools and attribution in `tools/dsv41-zig/`
-> (`ATTRIBUTION.md`). `NOTICE` lists every upstream file this fork changes. Upstream TensorFold is at
-> https://github.com/ashhart/TensorFold; the text below is upstream's README, unchanged, and its install commands
-> install upstream, not this fork.
+> **2× DGX Spark `DeepSeek-V4.1-Flash-1214` Release Fork** (tag `v1214-spark-rc1`): builds on Bertholomus AI's
+> TensorFold 1.0.2 `dsv41` fork (`fbbc97132`) and Mia-AiLab's `0001`–`0068` stability series with our audited
+> `bin-r55` Direct-FP8 / Blackwell `sm_121` / Grace ARMv9 acceleration stack (`f8cd3e014`), opt-in Wave `r63-B`
+> multi-depth `D = 1, 2, 3` tree verification (`TF_DS_R63B_TREE3=1`), `1214` grounding token boundaries (`0073`),
+> and a 100% source-built Podman/Docker [`Containerfile`](Containerfile) (compiling `tensorfold-native`,
+> `tf-dsv41-lanes`, `tf-dsv41-rank-cache`, `tf-dsv41-tfq3-check`, and all 11 external `sm_121` runtime fatbins into
+> `/opt/tensorfold/kernels/`).
 >
-> Weights: [Mia-AiLab/DeepSeek-V4.1-Flash-EXL3-2.9bpw](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-EXL3-2.9bpw)
-> (MIT), an EXL3 quant of [deepseek-ai/DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash).
+> - **Full provenance, feature-flag reference & upstream `v1.4`–`v1.4.2` stability audit:**
+>   [`docs/PROVENANCE_AND_UPSTREAM_AUDIT.md`](docs/PROVENANCE_AND_UPSTREAM_AUDIT.md)
+> - **Reproducible container build (Podman default, Docker compatible):**
+>   `podman build -f Containerfile -t localhost/tensorfold-dsv41:v1214-spark-rc1 .`
+>
+> ---
+>
+> **Upstream heritage:** This repository descends from TensorFold 1.0.2 by Ash Hart
+> (https://github.com/ashhart/TensorFold) and Bertholomus AI's `deepseek-v41-zig` branch (`zig/src/families/dsv41/`,
+> attribution in `tools/dsv41-zig/ATTRIBUTION.md`, `NOTICE`, and `THIRD_PARTY_NOTICES.md`). The upstream README
+> follows below for reference.
 
 TensorFold 1.0.0 serves language models from a Zig binary on Apple Silicon and NVIDIA GPUs.
 The engine reads checkpoints, tokenizes requests and runs Metal or CUDA kernels directly.

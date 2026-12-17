@@ -1,0 +1,77 @@
+---
+name: ci
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    env:
+      ZIG_VERSION: "0.17.0"
+      ZIG_X86_64_SHA256: "1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026"
+    steps:
+      - name: Checkout
+        uses: https://gitea.com/actions/checkout@v4
+
+      - name: Install pinned Zig 0.17.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          ok=0
+          for base in "https://zig.linus.dev/zig" "https://ziglang.org/download/${ZIG_VERSION}"; do
+            url="${base%/}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+            if curl --connect-timeout 20 --max-time 300 --retry 3 -fsSL -o /tmp/zig.tar.xz "$url" && \
+               echo "${ZIG_X86_64_SHA256}  /tmp/zig.tar.xz" | sha256sum -c -; then
+              ok=1
+              break
+            fi
+            rm -f /tmp/zig.tar.xz
+          done
+          [ "$ok" = 1 ] || { echo "Failed to fetch verified Zig ${ZIG_VERSION}" >&2; exit 1; }
+          mkdir -p /tmp/zig-bin
+          tar -xJf /tmp/zig.tar.xz -C /tmp/zig-bin --strip-components=1
+          rm -f /tmp/zig.tar.xz
+          echo "/tmp/zig-bin" >> "$GITHUB_PATH"
+          /tmp/zig-bin/zig version
+
+      - name: Run Zig host unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          zig build test -j4
+          ZIG=zig zig/tests/server/zig_test.sh
+          zig test -lc -j4 zig/src/families/dsv41/tree_spec.zig
+          zig test -lc -j4 zig/src/families/dsv41/graph_cache.zig
+
+      - name: Shell, Containerfile, and hygiene checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n tools/dsv41-zig/build_spark_kernels.sh
+          bash -n tools/dsv41-zig/inputs/node_inputs.sh
+          python3 -m py_compile tools/dsv41-zig/inputs/make_token_map.py
+          test -s Containerfile
+          test -s AGENTS.md
+          test -s CLAUDE.md
+          test -s OWNERS
+          test "$(wc -c < AGENTS.md)" -le 3000
+          # Ensure no workstation home paths or media mounts leaked into tracked files
+          if git grep -nE '(/home/[a-zA-Z0-9._-]+/|/run/media/)' -- ':!zig/src/server/testdata/dsml_stream_golden.json' ':!.gitea/workflows/ci.yaml'; then
+            echo "Workstation path leak detected!" >&2
+            exit 1
+          fi
+
+      - name: Secret scan (gitleaks)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v gitleaks >/dev/null 2>&1; then
+            GITLEAKS_VER=8.30.1
+            curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VER}/gitleaks_${GITLEAKS_VER}_linux_x64.tar.gz" \
+              | tar -xz -C /usr/local/bin gitleaks
+          fi
+          gitleaks dir --redact --no-banner --verbose .

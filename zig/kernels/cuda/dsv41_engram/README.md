@@ -59,8 +59,8 @@ With gate weights resident, counting each large input once per stage gives 760 M
 Run these commands from the repository root. The optional module is built separately from Zig's embedded kernels.
 
 ```bash
-export ZIG=/home/giorgio/work/spark-tfq3-20261125/ext/zig-x86_64-linux-0.17.0.unpack/zig-x86_64-linux-0.17.0/zig
-export NVCC=/opt/cuda/bin/nvcc
+export ZIG="${ZIG:-zig}"
+export NVCC="${NVCC:-/opt/cuda/bin/nvcc}"
 src=zig/kernels/cuda/dsv41_engram
 out=build/r30-11-engram
 mkdir -p "$out"

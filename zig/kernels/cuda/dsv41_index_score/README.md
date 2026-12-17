@@ -20,15 +20,15 @@ Run from the worktree root. The shipping build and audit use Python 3.12 stdlib,
 set -eu
 P=build/r30-10-idx
 X=zig/kernels/cuda/dsv41_index_score
-Z=/home/giorgio/work/spark-tfq3-20261125/ext/zig-x86_64-linux-0.17.0.unpack/zig-x86_64-linux-0.17.0/zig
-KIT=/home/giorgio/work/r30-8/track-b-attn-mla/build/track-b/kit
+Z="${ZIG:-zig}"
+KIT="${KIT_DIR:-build/track-b/kit}"
 AOT=$KIT/9a847a94c0176ab44101f5dd471e4b381b86c67be9817942c17da75286cf4c58.cubin
 TOP=$KIT/../sm75/dsv41_pfdense_topk.fatbin
 uv run --no-project --python 3.12 python "$X/build.py" --local --baseline "$AOT"
 uv run --no-project --python 3.12 python "$X/replay_ptx.py" "$AOT"
 
-SOURCE=/home/giorgio/work/spark-tfq3-20261125/ext/fork-py-tp2/src/tensorfold/families/deepseek_v41/cuda/kernels.py
-TRITON_PY=/home/giorgio/ComfyUI/.venv/bin/python
+SOURCE="${TF_PY_KERNELS:-/path/to/tensorfold/families/deepseek_v41/cuda/kernels.py}"
+TRITON_PY="${TRITON_PY:-python3}"
 export TRITON_CACHE_DIR="$PWD/$P/ref75" PYTHONDONTWRITEBYTECODE=1
 uv run --no-project --python "$TRITON_PY" -m triton.tools.compile "$SOURCE" -n _fp4_store -w 4 -s '*bf16:16,i32,*u8:16,*u8:16,*i64:16,128,32,0,0' -g '1,1,1' -o "$P/writer-stub"
 uv run --no-project --python "$TRITON_PY" -m triton.tools.compile "$SOURCE" -n _index_score_rows -w 1 -s '*bf16:16,*u8:16,*u8:16,*bf16:16,*i64:16,*i64:16,i32,i32,*i64:16,i32,32,128,64,1,1,1,1,1' -g '1,1,1' -o "$P/score-stub"

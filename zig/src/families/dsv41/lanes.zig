@@ -977,7 +977,7 @@ const TreeBatch = struct {
         const cfg = m.tree_config orelse return error.BadTreeFrame;
         const st = &(m.tree_storage orelse return error.BadTreeFrame);
         const ns = wins.len;
-        if (ns == 0 or ns > cfg.max_streams or ns > tree_spec.max_tree_streams or pendings.len != ns or params.depth > 2) return error.BadTreeFrame;
+        if (ns == 0 or ns > cfg.max_streams or ns > tree_spec.max_tree_streams or pendings.len != ns or params.depth > cfg.maxLoop()) return error.BadTreeFrame;
         var seen: [max_streams]bool = @splat(false);
         var total_rows: usize = 0;
         for (wins, pendings) |w, pending| {
@@ -1122,6 +1122,7 @@ pub const Lanes = struct {
     peer: ?link.Link, // rank 1 (null: one rank); every follower gets each frame (Model.followers)
     vision: ?*@import("vision.zig").Vision = null, // rank 0's tower (a vision checkpoint served with its kit's vision/)
     loop_max_depth: u8 = 1,
+    r63b: bool = false,
     tree_path_sample: bool = false, // rank 0 only, no graph or wire change
     target_buffer: ?tree_gpu.TargetBuffer = null,
     target_profile: struct { rounds: u64 = 0, rows: u64 = 0, mapped: u64 = 0, ns: u64 = 0 } = .{},
@@ -1179,6 +1180,7 @@ pub const Lanes = struct {
             std.log.warn("invalid TF_DS_PREFILL_INTERLEAVE_CHUNK (expected 0 or an even decimal integer from 2 through {d}); chunk capping disabled", .{model.chunk_rows});
             break :blk 0;
         };
+        ln.r63b = std.mem.eql(u8, getenv("TF_DS_R63B_PROFILE") orelse "0", "1");
         ln.capture = m.capture;
         ln.solo_copy = m.copy_config;
         ln.suffix_fill = SuffixFill.parse(getenv("TF_DS_FILL_LANES"), getenv("TF_DS_FILL_MATCH")) catch blk: {
@@ -1866,7 +1868,7 @@ pub const Lanes = struct {
         for (windows, wins) |window, w| {
             if (window.indexed_copy or window.tokens.len != 0) return false;
             if (cfg.temp_only and !streamSampled(window.stream)) return false;
-            if (w.loop_params.depth > 2 or !std.meta.eql(w.loop_params, wins[0].loop_params)) return false;
+            if (w.loop_params.depth > cfg.maxLoop() or !std.meta.eql(w.loop_params, wins[0].loop_params)) return false;
             const l = self.streams.getPtr(window.stream) orelse return false;
             if (!l.tree_ready) return false;
             const t = self.m.proposals[w.slot] orelse return false;
@@ -1885,6 +1887,7 @@ pub const Lanes = struct {
         const ns = wins.len;
         const params = wins[0].loop_params;
         var pendings: [tree_spec.max_tree_streams]u32 = undefined;
+        const before = try self.startProbe();
         if (try self.begin(.tree_verify)) {
             try self.wire.int(self.gpa, u8, @intCast(ns));
             for (wins) |w| {
@@ -1898,6 +1901,7 @@ pub const Lanes = struct {
         for (windows, 0..) |window, k| pendings[k] = window.pending;
         var tb: TreeBatch = .{};
         try tb.forward(m, self.gpa, &self.seqs, wins, pendings[0..ns], params);
+        self.endProbe(before, params.depth, ns, true);
         var total_rows: usize = 0;
         var all_greedy = true;
         var eligible = self.tree_path_sample;
@@ -1945,6 +1949,7 @@ pub const Lanes = struct {
             }
             if (path.len < window.rows()) o.drafts[path.len - 1] = (path.bonus + 1) % @as(u32, @intCast(m.vocab));
             self.tree_paths[k] = path;
+            if (self.r63b) std.log.info("r63b path {d} {d} {d} {d}", .{ params.depth, ns, t.len, path.len - 1 });
             const l = self.streams.getPtr(window.stream).?;
             if (self.split_cal) |*cal| cal.observe(streamSampled(window.stream), l.confs[0..l.nheld], l.held[0..l.nheld], o.sampled[0..path.len]);
             l.tree_ready = false;
@@ -2005,6 +2010,27 @@ pub const Lanes = struct {
         try self.commitTreesLocal(lens);
     }
 
+    fn startProbe(self: *Lanes) !u64 {
+        if (!self.r63b) return 0;
+        const g = &(self.m.graphs orelse return error.BadGraphCap);
+        const cfg = self.m.tree_config orelse return error.BadTreeConfig;
+        const ad = &(self.m.loop_adapter orelse return error.BadLoopConfig);
+        if (cfg.prices == null or ad.control or ad.passes != 3 or self.loop_think_only or
+            self.loop_min_think_tokens != 0) return error.BadTreeConfig;
+        self.m.prof = true;
+        return g.lru.count() + g.lru.evicted;
+    }
+
+    fn endProbe(self: *Lanes, before: u64, depth: u8, streams: usize, tree: bool) void {
+        if (!self.r63b) return;
+        const m = self.m;
+        const lru = &m.graphs.?.lru;
+        std.log.info("r63b verify {d} {d} {d} {d} {d} {d} {d} {d} {d} {d}", .{
+            depth, streams, @intFromBool(tree), m.rd.r, m.rd.bucket, m.t_forward,
+            lru.count() + lru.evicted - before, lru.count(), lru.evicted, lru.cap,
+        });
+    }
+
     fn verifyGroup(self: *Lanes, params: LoopRunParams, windows: []const be.Window, wins: *[max_streams]Win, out: []be.Verified) !void {
         const m = self.m;
         const gpa = self.gpa;
@@ -2017,6 +2043,7 @@ pub const Lanes = struct {
         }
         const t0 = m.now();
         const copying = windows[0].indexed_copy;
+        const before = try self.startProbe();
         if (try self.begin(if (copying) .copy_verify else .verify)) {
             try self.wire.int(gpa, u32, @intCast(physical));
             for (wins[0..physical]) |w| try writeWin(&self.wire, gpa, w, self.kv != null);
@@ -2029,6 +2056,7 @@ pub const Lanes = struct {
         rows.copy_exact = copying;
         const logical_rows = if (physical == windows.len) rows.ids.len else self.built.wins[windows.len].row;
         try verify(m, rows, self.built.absorb[0..physical], params);
+        self.endProbe(before, params.depth, windows.len, false);
         const t2 = m.now();
         // every row greedy: the device's argmax (R tokens back); else the logits for the host's draws
         var greedy = true;
@@ -2266,7 +2294,18 @@ pub const Lanes = struct {
             self.capture == null and (m.tree_config.?.mvt_delta == 0 or steps <= tree_spec.max_depth);
         const choice = if (eligible and m.tree_config.?.adaptive) self.adaptiveChoice(n, requests) else null;
         const arm: tree_spec.Arm = if (choice) |c| c.arm else if (eligible) .pooled else .linear;
-        const tree_pass = arm != .linear;
+        var probe_price: u32 = 0;
+        var tree_pass = arm != .linear;
+        if (self.r63b or (m.tree_config != null and m.tree_config.?.t3 != null)) {
+            for (asked[0..n]) |l| {
+                if (!std.meta.eql(l.loop_params, asked[0].loop_params) or
+                    (m.tree_config != null and l.loop_params.depth > m.tree_config.?.maxLoop())) tree_pass = false;
+            }
+            if (self.r63b) for (requests) |r| {
+                if (r.depth == 0) continue;
+                if (r.stream.sampling == null or r.stream.sampling.?.r63b != 2) tree_pass = false;
+            };
+        }
         if (choice != null and choice.?.single_step) {
             steps = 1;
             @memset(depths[0..n], 1);
@@ -2296,12 +2335,13 @@ pub const Lanes = struct {
                     if (r.depth == 0) continue;
                     const first: ?u32 = if (r.rows == null) @intCast(tokens[i]) else null;
                     if (self.needsLoop(asked[i], r.stream, first)) {
-                        limits |= tree_spec.t2_tag;
+                        limits |= if (cfg.t3 != null and asked[i].loop_params.depth == 3) tree_spec.t3_tag else tree_spec.t2_tag;
                         break;
                     }
                     i += 1;
                 }
             }
+            if (self.r63b) probe_price = cfg.priceFor(limits).packedWord();
             if (pending_n > 0) {
                 var cpaths: [tree_spec.max_tree_streams][]const u8 = undefined;
                 for (0..pending_n) |k| {
@@ -2337,6 +2377,7 @@ pub const Lanes = struct {
             try m.pass(tokens[0..n], q0[0..n], slots[0..n], steps);
             if (self.capture) |c| try c.stage(m, self.step - 1, slots[0..n], q0[0..n], tokens[0..n]);
         }
+        if (self.r63b) std.log.info("r63b pass {d} {d} {d} {d} {d}", .{ asked[0].loop_params.depth, n, @intFromBool(tree_pass), m.now() - t0, probe_price });
         if (choice != null and choice.?.measure) {
             var t: Trial = .{ .arm = arm, .n = n, .pass_ns = m.now() - t0 };
             for (0..n) |i| {
@@ -2369,6 +2410,12 @@ pub const Lanes = struct {
         const self = of(ptr);
         const l = self.streams.getPtr(s) orelse return false;
         if (out.len > l.nheld + l.suffix_count) return false;
+        if (self.r63b) if (s.sampling) |sm| {
+            if (sm.r63b >= 20 and sm.r63b <= 25) {
+                for (out, 0..) |*o, j| o.* = if (j < sm.r63b - 20) 1.0 else 0.0;
+                return true;
+            }
+        };
         if (self.fix_k) |k| {
             for (out, 0..) |*o, j| o.* = if (j < k) 1.0 else 0.0;
             return true;
@@ -5402,4 +5449,45 @@ test "mapped target CUDA readout after graph replay matches dense FP32 and rejec
     try std.testing.expect(try buffer.read(&storage, stream, device.ptr, max_vocab + 1, 2) == null);
     try std.testing.expectError(error.BadTreeFrame, buffer.read(&storage, stream, device.ptr, v, 17));
     try std.testing.expectEqual(1, try graph.nodeCount());
+}
+
+test "r63b reject bad profiles before starting either TP2 verify frame" {
+    const gpa = std.testing.allocator;
+    var pair: [2]std.c.fd_t = undefined;
+    if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &pair) != 0) return error.SocketPair;
+    var leader: link.Link = .{ .fd = pair[0] };
+    defer leader.close();
+    var follower: link.Link = .{ .fd = pair[1] };
+    defer follower.close();
+    var m: Model = undefined;
+    var ln = testLanes(&m);
+    ln.peer = leader;
+    ln.r63b = true;
+    defer ln.wire.deinit(gpa);
+    m.world = 2;
+    m.fan = .{ .links = .{ leader, null, null } };
+    m.graphs = null;
+    defer if (m.graphs) |*g| g.deinit();
+    m.tree_config = null;
+    m.loop_adapter = null;
+    var wins: [max_streams]Win = undefined;
+    wins[0] = .{ .slot = 0, .base = 0, .end = 64, .start = 0, .absorb = false, .ids = &.{1} };
+    var windows: [1]be.Window = undefined;
+    windows[0].pending = 1;
+    var out: [1]be.Verified = undefined;
+    for ([_]anyerror{ error.BadGraphCap, error.BadTreeConfig, error.BadLoopConfig }) |err| {
+        try std.testing.expectError(err, ln.verifyTreeBatch(wins[0..1], &windows, &out));
+        try std.testing.expect(!try follower.readable(0));
+        for ([_]bool{ false, true }) |copying| {
+            windows[0].indexed_copy = copying;
+            try std.testing.expectError(err, ln.verifyGroup(.{}, &windows, &wins, &out));
+        }
+        try std.testing.expectEqual(@as(u64, 0), ln.step);
+        try std.testing.expectEqual(@as(usize, 0), ln.wire.buf.items.len);
+        try std.testing.expect(!try follower.readable(0));
+        if (err == error.BadGraphCap) {
+            m.graphs = round.Graphs.init(gpa, 384);
+            m.graphs.?.x4_opt = false;
+        } else m.tree_config = .{};
+    }
 }

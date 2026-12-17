@@ -289,10 +289,10 @@ const TreePassShape = struct {
             if (cfg.mvt_delta != 0) ho[i * ts + 1] = (cfg.untag(depth_limits) >> @intCast(4 * i)) & 15;
         }
         // Per-replay data, never a graph key or a captured kernel constant.
-        if (cfg.mvt_delta != 0) if (cfg.prices) |prices| {
-            const price = if (depth_limits & @import("tree_spec.zig").t2_tag != 0) prices.t2 else prices.t1;
+        if (cfg.mvt_delta != 0 and cfg.prices != null) {
+            const price = cfg.priceFor(depth_limits);
             ho[1] |= @as(i64, price.packedWord()) << 32;
-        };
+        }
         return .{
             .streams = @intCast(tokens.len),
             .steps = steps,

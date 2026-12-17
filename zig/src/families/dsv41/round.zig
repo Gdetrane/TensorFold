@@ -860,7 +860,15 @@ fn attention(comptime adapted: bool, e: *const Engine, rd: *Round, ch: *const Ch
     const st = rd.tree_storage;
     const tree_write = if (rd.tree_read_row == null) st else null;
     const writes = if (tree_write) |s| &s.cs else cs;
-    const write_ring = if (tree_write) |s| (if (pass == 0) s.rings[li] else s.extra[li]) else ring;
+    const write_ring = if (tree_write) |s| blk: {
+        std.debug.assert(pass <= 2);
+        break :blk switch (pass) {
+            0 => s.rings[li],
+            1 => s.extra[li],
+            2 => s.second[li],
+            else => unreachable,
+        };
+    } else ring;
     // attn_in: wq_a, wkv and (a kv source of a compressed layer) the compressor's, one group
     const has_comp = ratio != 0 and lay.comp_wkv != null;
     const ck_dt: exl3_linear.DType = if (ratio == 1) .bf16 else .f32;

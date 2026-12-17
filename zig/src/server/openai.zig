@@ -160,6 +160,7 @@ fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value) errors.Refused!Plan {
     };
     const sampling = try json.newObject(cx.a);
     for ([_][]const u8{ "temperature", "top_p", "top_k", "min_p", "seed", "priority", "draft", "thinking_budget", "ignore_eos", "stop", "chat_template_kwargs" } ++ grammar.fields ++ @import("server.zig").loop_fields) |k| if (body.get(k)) |v| try sampling.put(cx.a, k, v);
+    if (body.get("r63b")) |v| try sampling.put(cx.a, "r63b", v);
     try grammar.refusal(cx, body);
     if (input.tools.len > 0 and try tool_specs.choiceRequiresCall(cx.a, body.get("tool_choice"))) try sampling.put(cx.a, "tool_call_required", .{ .bool = true });
     const thinking = try fields.thinkingFields(cx, body, srv.effort_levels);

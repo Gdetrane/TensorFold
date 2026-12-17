@@ -262,7 +262,7 @@ pub const Kernels = struct {
     commit: cuda.Function,
     target: ?TargetKernels = null,
 
-    pub fn load(d: *const cuda.Driver, image: []const u8, mvt: bool, depth: bool, keyed: bool, mapped: bool) !Kernels {
+    pub fn load(d: *const cuda.Driver, image: []const u8, mvt: bool, depth: bool, keyed: bool, hedge: bool, mapped: bool) !Kernels {
         var m = try cuda.Module.load(d, image);
         errdefer m.unload();
         return .{
@@ -277,7 +277,7 @@ pub const Kernels = struct {
             .rank_batch = try m.function("tf_tree_markov_rank_batch"),
             .build_step = try m.function("tf_tree_build_step"),
             .mvt_init = if (mvt) try m.function(if (depth) "tf_tree_mvt_depth_init" else "tf_tree_mvt_init") else null,
-            .mvt_step = if (mvt) try m.function(if (keyed) "tf_tree_mvt_keyed_step" else "tf_tree_mvt_step") else null,
+            .mvt_step = if (mvt) try m.function(if (hedge) "tf_tree_mvt_hedge_step" else if (keyed) "tf_tree_mvt_keyed_step" else "tf_tree_mvt_step") else null,
             .pairs = try m.function("tf_tree_pairs"),
             .commit = try m.function("tf_tree_commit"),
             .target = if (mapped) .{

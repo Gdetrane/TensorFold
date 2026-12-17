@@ -14,6 +14,8 @@ pub const t2_tag: u16 = 8;
 // Second nibble's high bit is also free, including single-stream frames.
 pub const t3_tag: u16 = 0x80;
 pub const tree3_bit: u64 = 1 << 13;
+// Bit 14 selects Wave r66 Track C lossless Keyed Gumbel Hedge across D=1..3 and C=1..4.
+pub const hedge_bit: u64 = 1 << 14;
 
 pub const Price = struct {
     base: u12,
@@ -56,6 +58,22 @@ pub const Config = struct {
     prices: ?Prices = null,
     keyed: bool = false,
     t3: ?Price = null,
+    hedge_weight: f32 = 0,
+
+    pub fn usesKeys(c: Config) bool {
+        return c.keyed or c.hedge_weight > 0;
+    }
+
+    pub fn withHedge(c: Config, flag: ?[]const u8, weight: ?[]const u8) !Config {
+        const mode = flag orelse return c;
+        if (std.mem.eql(u8, mode, "0")) return c;
+        if (!std.mem.eql(u8, mode, "1") or c.mvt_delta == 0 or c.adaptive or c.keyed) return error.BadTreeConfig;
+        const w_f64 = if (weight) |v| std.fmt.parseFloat(f64, v) catch return error.BadTreeConfig else 0.5;
+        if (!std.math.isFinite(w_f64) or !(w_f64 > 0.0 and w_f64 <= 1.0)) return error.BadTreeConfig;
+        var cfg = c;
+        cfg.hedge_weight = @floatCast(w_f64);
+        return cfg;
+    }
 
     pub fn withThird(c: Config, flag: ?[]const u8, base: ?[]const u8, delta: ?[]const u8) !Config {
         const mode = flag orelse return c;
@@ -173,12 +191,13 @@ pub const Config = struct {
     /// Keep the full fp32 threshold, so adjacent representable settings disagree.
     /// Bits 48..51 encode `max_streams - 1` (0 when default `1`, preserving v2 word 9 verbatim).
     /// Bit 7 selects depth pricing. Bit 12 selects keyed frames (max_draft fits in bits 8..11).
+    /// Bit 13 selects r63b D=3 tree pricing. Bit 14 selects r66 Keyed Gumbel Hedge.
     /// Bits 52..61 carry the MVT cost in 10 us units (zero selects v3).
     /// `temp_only` is a rank-0 request-routing policy (rank 1 follows wire frames) and does not alter word 9.
     pub fn agreement(setting: anyerror!?Config) u64 {
         const c = (setting catch return @as(u64, 1) << 63) orelse return 0;
         return @as(u64, @intFromBool(c.prices != null)) << 7 | @as(u64, @intFromBool(c.adaptive)) << 3 | @as(u64, c.mvt_delta) << 52 | @as(u64, c.max_streams - 1) << 48 | @as(u64, @as(u32, @bitCast(c.tau))) << 16 |
-            @as(u64, @intFromBool(c.t3 != null)) << 13 | @as(u64, @intFromBool(c.keyed)) << 12 | @as(u64, c.max_draft) << 8 | @as(u64, c.max_branch) << 4 | 4;
+            @as(u64, @intFromBool(c.hedge_weight > 0)) << 14 | @as(u64, @intFromBool(c.t3 != null)) << 13 | @as(u64, @intFromBool(c.keyed)) << 12 | @as(u64, c.max_draft) << 8 | @as(u64, c.max_branch) << 4 | 4;
     }
 
     pub fn check(local: u64, remote: u64) !void {
@@ -202,6 +221,26 @@ test "r63b third price preserves every limit and startup agreement" {
         try std.testing.expectEqual(@as(u12, 4000), k.priceFor(limits | t3_tag).base);
         try std.testing.expect(k.untag(limits | t2_tag | t3_tag) & 15 > 5);
     }
+}
+
+test "r66 keyed Gumbel hedge composes with D=1..3, C=1..4, and fails closed on mismatch" {
+    const c: Config = .{ .prices = .{}, .mvt_delta = 313, .max_streams = 4 };
+    const t3 = try c.withThird("1", "3848", "600");
+    try std.testing.expectEqual(t3, try t3.withHedge(null, null));
+    try std.testing.expectEqual(t3, try t3.withHedge("0", "0.75"));
+    const h = try t3.withHedge("1", null);
+    try std.testing.expectEqual(@as(f32, 0.5), h.hedge_weight);
+    try std.testing.expect(h.usesKeys());
+    try std.testing.expectEqual(hedge_bit, Config.agreement(h) ^ Config.agreement(t3));
+    try std.testing.expectError(error.TreeConfigMismatch, Config.check(Config.agreement(h), Config.agreement(t3)));
+    const h7 = try t3.withHedge("1", "0.75");
+    try std.testing.expectEqual(@as(f32, 0.75), h7.hedge_weight);
+    for ([_][]const u8{ "0", "-0.1", "1.01", "nan", "inf", "" }) |bad_w| {
+        try std.testing.expectError(error.BadTreeConfig, t3.withHedge("1", bad_w));
+    }
+    var bad_keyed = c;
+    bad_keyed.keyed = true;
+    try std.testing.expectError(error.BadTreeConfig, bad_keyed.withHedge("1", null));
 }
 
 test "keyed frontier requires the calibrated pooled policy and both TP ranks" {

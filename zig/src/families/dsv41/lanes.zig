@@ -1116,7 +1116,7 @@ pub const Lanes = struct {
     tree_rows: u64 = 0,
     tree_accepted: u64 = 0,
     tree_branch_hits: u64 = 0,
-    keyed_passes: [2]u64 = .{ 0, 0 },
+    keyed_passes: [tree_spec.max_tree_streams]u64 = @splat(0),
     gpa: std.mem.Allocator,
     m: *Model,
     peer: ?link.Link, // rank 1 (null: one rank); every follower gets each frame (Model.followers)
@@ -2216,6 +2216,18 @@ pub const Lanes = struct {
         return .{ .arm = arm, .measure = measure, .single_step = decode and arm == .linear };
     }
 
+    fn hedgeRows(requests: []const be.DraftRequest, rows: []draft.ProposalRow, hedge_w: f32) usize {
+        var i: usize = 0;
+        var active: usize = 0;
+        for (requests) |r| {
+            if (r.depth == 0) continue;
+            rows[i] = draft.ProposalRow.forHedge(r.stream.sampling, r.position - 1, hedge_w);
+            if (rows[i].temperature > 0) active += 1;
+            i += 1;
+        }
+        return active;
+    }
+
     // Both ranks must choose the same policy for the whole pooled pass.
     // Reset every key on a mixed cohort, including any already staged.
     fn keyedRows(self: *const Lanes, requests: []const be.DraftRequest, asked: []const *Lane, tokens: []const i64, rows: []draft.ProposalRow) bool {
@@ -2327,18 +2339,28 @@ pub const Lanes = struct {
                     const count = self.keyed_passes[n - 1];
                     if (std.math.isPowerOfTwo(count)) std.log.info("r54_keyed_streams={d} r54_keyed_passes={d}", .{ n, count });
                 }
-            } else if (cfg.mvt_delta != 0 and cfg.prices != null) {
-                // Depth pricing follows roundWins. One active thinker
-                // keeps the entire batch deep, even in a mixed cohort.
-                var i: usize = 0;
-                for (requests) |r| {
-                    if (r.depth == 0) continue;
-                    const first: ?u32 = if (r.rows == null) @intCast(tokens[i]) else null;
-                    if (self.needsLoop(asked[i], r.stream, first)) {
-                        limits |= if (cfg.t3 != null and asked[i].loop_params.depth == 3) tree_spec.t3_tag else tree_spec.t2_tag;
-                        break;
+            } else {
+                if (cfg.hedge_weight > 0) {
+                    const active = hedgeRows(requests, m.dr.?.sampling_rows[0..n], cfg.hedge_weight);
+                    if (active > 0) {
+                        self.keyed_passes[n - 1] += 1;
+                        const count = self.keyed_passes[n - 1];
+                        if (std.math.isPowerOfTwo(count)) std.log.info("r66_hedge_streams={d} r66_hedge_active={d} r66_hedge_passes={d} w={d:.2}", .{ n, active, count, cfg.hedge_weight });
                     }
-                    i += 1;
+                }
+                if (cfg.mvt_delta != 0 and cfg.prices != null) {
+                    // Depth pricing follows roundWins. One active thinker
+                    // keeps the entire batch deep, even in a mixed cohort.
+                    var i: usize = 0;
+                    for (requests) |r| {
+                        if (r.depth == 0) continue;
+                        const first: ?u32 = if (r.rows == null) @intCast(tokens[i]) else null;
+                        if (self.needsLoop(asked[i], r.stream, first)) {
+                            limits |= if (cfg.t3 != null and asked[i].loop_params.depth == 3) tree_spec.t3_tag else tree_spec.t2_tag;
+                            break;
+                        }
+                        i += 1;
+                    }
                 }
             }
             if (self.r63b) probe_price = cfg.priceFor(limits).packedWord();
@@ -2349,14 +2371,14 @@ pub const Lanes = struct {
                     cpaths[k] = self.tree_paths[k].rows[0..commit_lens[k]];
                 }
                 if (try self.begin(.tree_commit_pass)) {
-                    if (cfg.keyed or m.proposal.active()) try writeProposalRows(&self.wire, gpa, m.dr.?.sampling_rows[0..n]);
+                    if (cfg.usesKeys() or m.proposal.active()) try writeProposalRows(&self.wire, gpa, m.dr.?.sampling_rows[0..n]);
                     try writeTreeCommit(&self.wire, gpa, cpaths[0..pending_n]);
                     try writeTreePass(&self.wire, gpa, budget, steps, limits, tokens[0..n], q0[0..n], slots[0..n]);
                     try self.flush();
                 }
                 try self.commitTreesLocal(commit_lens[0..pending_n]);
             } else if (try self.begin(.tree_pass)) {
-                if (cfg.keyed or m.proposal.active()) try writeProposalRows(&self.wire, gpa, m.dr.?.sampling_rows[0..n]);
+                if (cfg.usesKeys() or m.proposal.active()) try writeProposalRows(&self.wire, gpa, m.dr.?.sampling_rows[0..n]);
                 try writeTreePass(&self.wire, gpa, budget, steps, limits, tokens[0..n], q0[0..n], slots[0..n]);
                 try self.flush();
             }
@@ -3309,7 +3331,7 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
             },
             .tree_pass => {
                 const cfg = m.tree_config orelse return error.BadTreeFrame;
-                const pn = if (cfg.keyed or m.proposal.active()) try readProposalRows(&r, &m.dr.?.sampling_rows) else null;
+                const pn = if (cfg.usesKeys() or m.proposal.active()) try readProposalRows(&r, &m.dr.?.sampling_rows) else null;
                 const f = try decodeTreePass(&r, cfg);
                 if (pn != null and pn.? != f.n) return error.BadTreeFrame;
                 m.passTrees(f.tokens[0..f.n], f.q0[0..f.n], f.slots[0..f.n], f.steps, f.budget, f.depth_limits) catch |err| {
@@ -3320,7 +3342,7 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
             .tree_commit_pass => {
                 const cfg = m.tree_config orelse return error.BadTreeFrame;
                 if (pending_trees.count == 0) return error.BadTreeFrame;
-                const pn = if (cfg.keyed or m.proposal.active()) try readProposalRows(&r, &m.dr.?.sampling_rows) else null;
+                const pn = if (cfg.usesKeys() or m.proposal.active()) try readProposalRows(&r, &m.dr.?.sampling_rows) else null;
                 const f = try decodeTreeCommitPass(&r, pending_trees.count, cfg);
                 if (pn != null and pn.? != f.pass.n) return error.BadTreeFrame;
                 var cpaths: [tree_spec.max_tree_streams][]const u8 = undefined;
@@ -4761,6 +4783,38 @@ test "keyed proposals skip absorb rows and clear the whole cohort on a depth or 
     try std.testing.expectEqual(idle, rows);
 }
 
+test "r66 hedge proposals support C=1..4 streams and bypass greedy peers cleanly" {
+    var m: Model = undefined;
+    const ln = testLanes(&m);
+    try std.testing.expectEqual(@as(usize, tree_spec.max_tree_streams), ln.keyed_passes.len);
+    var streams: [4]lanes.Stream = undefined;
+    const temps = [_]f64{ 0.7, 1.0, 0.0, 0.7 };
+    for (0..4) |i| {
+        streams[i] = try lanes.Stream.init(ln.gpa, .{
+            .id = "s",
+            .prompt = &.{@intCast(i + 1)},
+            .max_new = 32,
+            .sampling = .{ .seed = 100 + i, .temperature = temps[i], .top_k = 20, .top_p = 0.95 },
+        });
+    }
+    defer for (&streams) |*s| s.deinit(ln.gpa);
+    const reqs = [_]be.DraftRequest{
+        .{ .stream = &streams[0], .follow = &.{}, .rows = null, .start = 0, .position = 10, .depth = 5 },
+        .{ .stream = &streams[1], .follow = &.{}, .rows = null, .start = 0, .position = 20, .depth = 5 },
+        .{ .stream = &streams[2], .follow = &.{}, .rows = null, .start = 0, .position = 30, .depth = 5 },
+        .{ .stream = &streams[3], .follow = &.{}, .rows = null, .start = 0, .position = 40, .depth = 5 },
+    };
+    var rows: [4]draft.ProposalRow = undefined;
+    const active = Lanes.hedgeRows(&reqs, &rows, 0.5);
+    try std.testing.expectEqual(@as(usize, 3), active);
+    try std.testing.expectEqual(@as(u64, 100), rows[0].seed);
+    try std.testing.expectEqual(@as(u64, 10), rows[0].position);
+    try std.testing.expectEqual(@as(f32, 0.5), rows[0].min_p);
+    try std.testing.expectEqual(@as(f32, 0.0), rows[2].temperature); // greedy stream bypassed
+    try std.testing.expectEqual(@as(u64, 103), rows[3].seed);
+    try std.testing.expectEqual(@as(u64, 40), rows[3].position);
+}
+
 test "the stock frame carries no loop bytes and recurrent frames round trip the full tuple" {
     const gpa = std.testing.allocator;
     var w: Wire = .{};
@@ -5378,7 +5432,7 @@ test "mapped target CUDA readout after graph replay matches dense FP32 and rejec
     defer stream.deinit();
     var storage: tree_gpu.Storage = undefined;
     storage.r_cap = tree_spec.max_rows;
-    storage.k = try tree_gpu.Kernels.load(&driver, image, true, false, true, true);
+    storage.k = try tree_gpu.Kernels.load(&driver, image, true, false, true, false, true);
     defer storage.k.module.unload();
     var partials = try cuda.DeviceBuffer.alloc(&driver, storage.r_cap * 256 * @sizeOf(tree_gpu.Stats));
     defer partials.free();

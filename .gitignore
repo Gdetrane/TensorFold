@@ -15,3 +15,13 @@ venv/
 .zig-toolchain
 .zig-cache/
 zig-out/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.fatbin
+*.cubin
+*.ptx
+*.sass

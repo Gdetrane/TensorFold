@@ -76,7 +76,7 @@ From the worktree root on the workstation, with the original TopK baseline built
 
 ```bash
 export PATH=/opt/cuda/bin:$PATH
-ZIG=$WORK_DIR/ext/zig-x86_64-linux-0.17.0.unpack/zig-x86_64-linux-0.17.0/zig
+ZIG="${ZIG:-zig}"
 k=zig/kernels/cuda/dsv41_exl3_opt
 d=build/r30-9-pfdense
 ARCH=sm_121 bash "$k/build.sh" "$d" pfdense_topk

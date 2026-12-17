@@ -74,13 +74,35 @@ build_kernel() {
   if [[ "$AUDIT" == "1" && "$ARCH" != "sm_75" ]]; then
     "$CUOBJDUMP_BIN" --dump-resource-usage "$image" >"$res_log"
     "$CUOBJDUMP_BIN" --dump-sass "$image" >"$sass_log"
+    local fp64_re='^\s*/\*[[:xdigit:]]+\*/\s+(@!?P[0-9]+ )?(DADD|DMUL|DFMA|DMMA|DSET|DSETP|DMNMX|DCHK|D2[FDI]|[FI]2D|MUFU\.(RCP64H|RSQ64H)|[A-Z0-9.]*\.F64)\b'
+    local spill_re='^\s*/\*[[:xdigit:]]+\*/\s+(@!?P[0-9]+ )?(LDL|STL)\b'
+    local audit_failed=0
     if grep -Eq '[1-9][0-9]* bytes (stack frame|spill stores|spill loads)' "$ptxas_log" ||
        grep -Eq '(LOCAL|STACK):[1-9]' "$res_log" ||
-       grep -Eq '^\s*/\*[[:xdigit:]]+\*/\s+(@!?P[0-9]+ )?(LDL|STL|DADD|DMUL|DFMA|DMMA|DSET|DSETP|DMNMX|DCHK|D2[FDI]|[FI]2D|MUFU\.(RCP64H|RSQ64H)|[A-Z0-9.]*\.F64)\b' "$sass_log"; then
+       grep -Eq "$spill_re" "$sass_log"; then
+      audit_failed=1
+    fi
+    if [[ "$out_name" == "dsv41_tree_attn.fatbin" ]]; then
+      # Wave r66 hedge_children / LiteTree decision kernels intentionally use IEEE FP64
+      # 53-bit Gumbel/logsumexp to match the CPU verifier. Enforce zero FP64 strictly on
+      # the hot 253-CTA MARKOV_Q8 and ctx_gate kernels.
+      for fn in tf_tree_markov_fused_q8 tf_markov_bias_q8 tf_markov_pack_q8 tf_litetree_ctx_gate; do
+        if "$CUOBJDUMP_BIN" --dump-sass -fun "$fn" "$image" | grep -Eq "$fp64_re"; then
+          echo "build_spark_kernels.sh: unexpected FP64 in hot kernel ${fn} (${out_name})" >&2
+          audit_failed=1
+        fi
+      done
+    elif grep -Eq "$fp64_re" "$sass_log"; then
+      audit_failed=1
+    fi
+    if [[ "$audit_failed" == "1" ]]; then
       echo "build_spark_kernels.sh: SASS/resource audit FAILED for ${out_name}:" >&2
       grep -En '[1-9][0-9]* bytes (stack frame|spill stores|spill loads)' "$ptxas_log" >&2 || true
       grep -En '(LOCAL|STACK):[1-9]' "$res_log" >&2 || true
-      grep -En '^\s*/\*[[:xdigit:]]+\*/\s+(@!?P[0-9]+ )?(LDL|STL|DADD|DMUL|DFMA|DMMA|DSET|DSETP|DMNMX|DCHK|D2[FDI]|[FI]2D|MUFU\.(RCP64H|RSQ64H)|[A-Z0-9.]*\.F64)\b' "$sass_log" | head -n 20 >&2 || true
+      grep -En "$spill_re" "$sass_log" | head -n 20 >&2 || true
+      if [[ "$out_name" != "dsv41_tree_attn.fatbin" ]]; then
+        grep -En "$fp64_re" "$sass_log" | head -n 20 >&2 || true
+      fi
       exit 1
     fi
   fi

@@ -506,7 +506,7 @@ pub const Model = struct {
             const pooled = cfg != null and cfg.?.mvt_delta != 0;
             if (pooled and policy.active()) break :blk error.IncompatibleTreeProposal;
             const mapped = o.rank == 0 and std.mem.eql(u8, envOf("TF_DS_TREE_MAPPED_TOPK") orelse "0", "1");
-            var kernels = tree_gpu.Kernels.load(d, image, pooled, pooled and cfg.?.prices != null, pooled and cfg.?.keyed, mapped) catch |err| break :blk err;
+            var kernels = tree_gpu.Kernels.load(d, image, pooled, pooled and cfg.?.prices != null, pooled and cfg.?.keyed, pooled and cfg.?.hedge_weight > 0, mapped) catch |err| break :blk err;
             if (policy.active()) proposal_kernels = tree_gpu.ProposalKernels.load(kernels.module) catch |err| {
                 kernels.module.unload();
                 break :blk err;
@@ -904,7 +904,8 @@ pub const Model = struct {
         if (std.mem.eql(u8, envOf("TF_DS_R63B_PROFILE") orelse "0", "1") and
             (keyed.prices == null or keyed.adaptive or keyed.keyed or keyed.max_streams != 4 or
                 !keyed.temp_only or envOf("TF_DS_FIX_K") != null)) return error.BadTreeConfig;
-        return try keyed.withThird(envOf("TF_DS_R63B_TREE3"), envOf("TF_DS_TREE_MVT_T3_BASE"), envOf("TF_DS_TREE_MVT_T3_DELTA"));
+        const third = try keyed.withThird(envOf("TF_DS_R63B_TREE3"), envOf("TF_DS_TREE_MVT_T3_BASE"), envOf("TF_DS_TREE_MVT_T3_DELTA"));
+        return try third.withHedge(envOf("TF_DS_R66_HEDGE"), envOf("TF_DS_R66_HEDGE_W"));
     }
 
     fn envOf(name: [:0]const u8) ?[]const u8 {
@@ -1014,6 +1015,18 @@ pub const Model = struct {
                 try dev.download(8, std.mem.sliceAsBytes(words[0..o.world]));
                 for (words[0..o.world]) |word| if (word != third) return error.TreeConfigMismatch;
             }
+        }
+        // Wave r66 Track C Keyed Gumbel Hedge exact f32 weight agreement across ranks.
+        for (all[0..o.world]) |r| {
+            if (r[9] & tree.hedge_bit == 0) break;
+        } else {
+            const hedge_w: u64 = @as(u32, @bitCast((try tree_config).?.hedge_weight));
+            try dev.upload(0, std.mem.asBytes(&hedge_w));
+            try m.comm.allGather(dev.ptr, dev.ptr + 8, 1, .u64, m.stream);
+            try m.stream.synchronize();
+            var hwords: [4]u64 = undefined;
+            try dev.download(8, std.mem.sliceAsBytes(hwords[0..o.world]));
+            for (hwords[0..o.world]) |word| if (word != hedge_w) return error.TreeConfigMismatch;
         }
         // this rank's own parse errors first (each rank names what it could not read), then any other rank's
         const mode = try want_mode;

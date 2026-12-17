@@ -74,6 +74,22 @@ pub const ProposalRow = extern struct {
         return of(sm, q0, 1);
     }
 
+    /// Wave r66 Track C Keyed Gumbel Hedge row: carries exact verifier key and
+    /// validated hedge weight `w` in `min_p` for any sampled stream (`T > 0`).
+    /// Greedy streams (`T == 0`) or null sampling yield zero temperature (bypass).
+    pub fn forHedge(s: ?@import("lanes").Sampling, q0: u64, hedge_w: f32) ProposalRow {
+        const sm = s orelse return .{};
+        if (!(sm.temperature > 0) or !(hedge_w > 0) or sm.min_p > 0) return .{};
+        return .{
+            .seed = sm.seed,
+            .position = q0 + 1,
+            .temperature = @floatCast(@max(1e-6, sm.temperature)),
+            .top_k = sm.top_k,
+            .top_p = @floatCast(if (sm.top_p > 0 and sm.top_p <= 1) sm.top_p else 1.0),
+            .min_p = hedge_w,
+        };
+    }
+
     // At identity, top-K alone changes support. r39 uses argmax for its linear
     // chain and unit-temperature softmax masses for best-first tree expansion.
     pub fn forPass(s: ?@import("lanes").Sampling, q0: u64, scale: f32, tree: bool) ProposalRow {
@@ -896,10 +912,11 @@ pub const Drafter = struct {
         try prompt.upload(e, dr.rows, &hv, hv.len * 8);
         try prompt.upload(e, dr.bidx, &hb, R * bw * 8);
         const ts = steps + 1;
-        var ho: [tspec.max_tree_streams * (max_block + 1)]i64 = @splat(0);
+        // Reserve stack space for max_tree_streams (4) token rows + 4 ProposalRows (320 B <= max_result_bytes).
+        var ho: [tspec.max_tree_streams * (max_block + 1) + tspec.max_tree_streams * (@sizeOf(ProposalRow) / 8)]i64 = @splat(0);
         const tree_shape = TreePassShape.stage(cfg, tokens, steps, budget, depth_limits, &ho);
         const token_bytes = N * ts * 8;
-        const bytes = if (cfg.keyed) stageKeys(&ho, token_bytes, dr.sampling_rows[0..N]) else token_bytes;
+        const bytes = if (cfg.usesKeys()) stageKeys(&ho, token_bytes, dr.sampling_rows[0..N]) else token_bytes;
         try prompt.upload(e, dr.out, &ho, bytes);
 
         const shape: PassShape = .{ .streams = N, .steps = steps };

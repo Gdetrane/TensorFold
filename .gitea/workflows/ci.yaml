@@ -42,10 +42,29 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          zig build test -j4
-          ZIG=zig zig/tests/server/zig_test.sh
-          zig test -lc -j4 zig/src/families/dsv41/tree_spec.zig
-          zig test -lc -j4 zig/src/families/dsv41/graph_cache.zig
+          # spill/store_test.zig checks chmod(0) transient-I/O recovery, which root bypasses.
+          # Drop to an unprivileged user when the runner container executes as uid 0.
+          if [ "$(id -u)" = "0" ]; then
+            id -u ciuser >/dev/null 2>&1 || useradd -m -d /tmp/ciuser -s /bin/bash ciuser
+            mkdir -p .zig-cache zig-out /tmp/ciuser
+            chown -R ciuser:ciuser .zig-cache zig-out /tmp/ciuser
+            chmod a+rx /tmp/zig-bin
+            su -s /bin/bash ciuser -c '
+              set -euo pipefail
+              export PATH="/tmp/zig-bin:$PATH"
+              export HOME="/tmp/ciuser"
+              zig build test -j4
+              ZIG=zig zig/tests/server/zig_test.sh
+              zig test -lc -j4 zig/src/families/dsv41/tree_spec.zig
+              zig test -lc -j4 zig/src/families/dsv41/graph_cache.zig
+            '
+          else
+            zig build test -j4
+            ZIG=zig zig/tests/server/zig_test.sh
+            zig test -lc -j4 zig/src/families/dsv41/tree_spec.zig
+            zig test -lc -j4 zig/src/families/dsv41/graph_cache.zig
+          fi
+          rm -rf .zig-cache zig-out
 
       - name: Shell, Containerfile, and hygiene checks
         shell: bash

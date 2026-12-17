@@ -1,0 +1,11 @@
+# Audited false positives in upstream TensorFold kernel/tensor names matching
+# gitleaks' generic-api-key heuristic on variables named `key` (zero secrets).
+tools/zig/capture_qwen35.py:generic-api-key:176
+tools/zig/gen_glm_kernels.py:generic-api-key:118
+zig/kernels/metal/glm/kernels.zig:generic-api-key:9
+zig/kernels/metal/glm/kernels.zig:generic-api-key:14
+zig/kernels/metal/glm/kernels.zig:generic-api-key:19
+zig/src/families/glm/kernels.zig:generic-api-key:109
+zig/src/families/glm/kernels.zig:generic-api-key:114
+zig/src/families/glm/kernels.zig:generic-api-key:118
+zig/src/families/dsv41/tree_cuda_test.py:generic-api-key:1265

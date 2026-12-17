@@ -40,6 +40,8 @@ pub const Text = struct {
         special: ?*const fn (ctx: *anyopaque, id: u32) bool = null,
         /// A client's text with every added token written in it made plain (null: none in it, or no such tokenizer).
         mask: ?*const fn (ctx: *anyopaque, a: Allocator, s: []const u8) Allocator.Error!?[]u8 = null,
+        /// Like `mask`, leaving added tokens listed in `keep` unmasked (null: falls back to `mask`).
+        mask_except: ?*const fn (ctx: *anyopaque, a: Allocator, s: []const u8, keep: []const []const u8) Allocator.Error!?[]u8 = null,
     };
 
     pub fn encode(t: Text, a: Allocator, text: []const u8, add_special: bool) Error![]u32 {
@@ -81,6 +83,12 @@ pub const Text = struct {
     pub fn mask(t: Text, a: Allocator, s: []const u8) Allocator.Error!?[]u8 {
         const f = t.vtable.mask orelse return null;
         return f(t.ctx, a, s);
+    }
+
+    /// Like `mask`, keeping exact added tokens in `keep` unmasked when supported by the tokenizer.
+    pub fn maskExcept(t: Text, a: Allocator, s: []const u8, keep: []const []const u8) Allocator.Error!?[]u8 {
+        if (keep.len > 0) if (t.vtable.mask_except) |f| return f(t.ctx, a, s, keep);
+        return t.mask(a, s);
     }
 
     pub fn templateSource(t: Text) []const u8 {

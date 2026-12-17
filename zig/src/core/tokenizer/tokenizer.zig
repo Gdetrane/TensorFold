@@ -165,13 +165,27 @@ pub const Tokenizer = struct {
     /// `s` with `plain_mark` after the first character of every added token written in it (either trie), so a client's
     /// text cannot become a control token; null when it holds none (then `s` encodes as before, byte for byte).
     pub fn maskAdded(t: *const Tokenizer, a: Allocator, s: []const u8) Allocator.Error!?[]u8 {
+        return t.maskAddedExcept(a, s, &.{});
+    }
+
+    /// Like `maskAdded`, leaving added tokens whose exact spelling is in `keep` unmasked so they still encode as
+    /// special tokens (e.g. DeepSeek-V4.1-1214 grounding markers in assistant turns).
+    pub fn maskAddedExcept(t: *const Tokenizer, a: Allocator, s: []const u8, keep: []const []const u8) Allocator.Error!?[]u8 {
         var marks: std.ArrayList(usize) = .empty;
         defer marks.deinit(a);
         for ([_]*const Trie{ &t.raw, &t.normalized }) |trie| {
             var at: usize = 0;
             while (trie.next(s, at)) |hit| {
-                const first = hit.start + unicode.decodeAt(s, hit.start).len;
-                if (first < hit.end) try marks.append(a, first); // a one-character token has no inside to mark
+                const piece = s[hit.start..hit.end];
+                var skip = false;
+                for (keep) |allowed| if (std.mem.eql(u8, piece, allowed)) {
+                    skip = true;
+                    break;
+                };
+                if (!skip) {
+                    const first = hit.start + unicode.decodeAt(s, hit.start).len;
+                    if (first < hit.end) try marks.append(a, first); // a one-character token has no inside to mark
+                }
                 at = hit.end;
             }
         }
@@ -454,6 +468,39 @@ test "a masked spelling of an added token encodes as its text; text without one 
     defer a.free(plain);
     try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2, 3, 0, 1, 2, 3 }, plain);
     try std.testing.expectEqual(@as(?[]u8, null), try t.maskAdded(a, "a<>x a"));
+}
+
+test "maskAddedExcept preserves allowlisted grounding tokens while still masking other control tokens" {
+    const json =
+        \\{"added_tokens":[
+        \\  {"id":5,"content":"<x>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},
+        \\  {"id":6,"content":"<g>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}
+        \\ ],
+        \\ "normalizer":{"type":"NFC"},
+        \\ "pre_tokenizer":{"type":"Sequence","pretokenizers":[{"type":"Split","pattern":{"Regex":" ?\\S+|\\s+"},"behavior":"Isolated","invert":false},{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false}]},
+        \\ "decoder":{"type":"ByteLevel"},
+        \\ "model":{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":"","end_of_word_suffix":"","fuse_unk":false,"byte_fallback":false,"ignore_merges":false,
+        \\  "vocab":{"a":0,"<":1,"x":2,">":3,"g":4},"merges":[]}}
+    ;
+    const a = std.testing.allocator;
+    var t = try parse(a, json);
+    defer t.deinit();
+    const keep = [_][]const u8{"<g>"};
+    // Only allowlisted tokens -> untouched (null, zero copy).
+    try std.testing.expectEqual(@as(?[]u8, null), try t.maskAddedExcept(a, "a<g>a", &keep));
+    // Mixed allowlisted + control token -> <g> stays special (id 6), <x> becomes plain BPE (1, 2, 3).
+    const masked = (try t.maskAddedExcept(a, "<g>a<x>", &keep)).?;
+    defer a.free(masked);
+    try std.testing.expectEqualStrings("<g>a<" ++ Tokenizer.plain_mark ++ "x>", masked);
+    const ids = try t.encode(a, masked);
+    defer a.free(ids);
+    try std.testing.expectEqualSlices(u32, &.{ 6, 0, 1, 2, 3 }, ids);
+    // Without allowlist, both <g> and <x> are masked into their plain characters.
+    const both = (try t.maskAdded(a, "<g>a<x>")).?;
+    defer a.free(both);
+    const both_ids = try t.encode(a, both);
+    defer a.free(both_ids);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 4, 3, 0, 1, 2, 3 }, both_ids);
 }
 
 test "sentencepiece-style BPE with byte fallback" {

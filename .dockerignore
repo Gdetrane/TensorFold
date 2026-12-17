@@ -1,0 +1,12 @@
+.git
+.gitea
+.zig-cache
+zig-out
+build
+*.log
+*.ptxas
+*.sass
+*.resources
+.env
+*.pem
+*.key

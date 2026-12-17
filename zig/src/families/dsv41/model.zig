@@ -135,6 +135,28 @@ fn hybridAgreement(value: ?[]const u8) u64 {
     return @as(u64, 1) << 63; // existing startup error sentinel, checked by both ranks
 }
 
+fn markovQ8Agreement(value: ?[]const u8) u64 {
+    const v = value orelse return 0;
+    if (std.mem.eql(u8, v, "0")) return 0;
+    if (std.mem.eql(u8, v, "1")) return tree.markov_q8_bit;
+    return @as(u64, 1) << 63; // existing startup error sentinel, checked by both ranks
+}
+
+test "MARKOV_Q8 preserves stock startup words, composes with hedge, and fails closed on mismatch" {
+    const base = tree.Config.agreement(@as(?tree.Config, .{ .prices = .{}, .mvt_delta = 313, .max_streams = 4, .hedge_weight = 0.5 })) | 1;
+    for ([_]?[]const u8{ null, "0" }) |off| try std.testing.expectEqual(base, base | markovQ8Agreement(off));
+    const on = base | markovQ8Agreement("1");
+    try std.testing.expectEqual(tree.markov_q8_bit, on ^ base);
+    try tree.Config.check(on, on);
+    try std.testing.expectError(error.TreeConfigMismatch, tree.Config.check(base, on));
+    try std.testing.expectError(error.TreeConfigMismatch, tree.Config.check(on, base));
+    try std.testing.expectError(error.BadTreeConfig, tree.Config.check(base, base | markovQ8Agreement("yes")));
+    // Independent of hybrid_word_bit and hedge_bit.
+    const both = on | hybridAgreement("1");
+    try std.testing.expectEqual(hybrid_word_bit, both ^ on);
+    try tree.Config.check(both, both);
+}
+
 test "Hybrid Spark preserves stock startup words and fails closed on mixed ranks" {
     const t = tree.Config.agreement(@as(?tree.Config, .{})) | 1;
     for ([_]?[]const u8{ null, "0" }) |off| try std.testing.expectEqual(t, t | hybridAgreement(off));
@@ -464,6 +486,8 @@ pub const Model = struct {
         m.copy_config = copying catch .{};
         const hybrid_word = hybridAgreement(envOf("TF_DS_HYBRID_SPARK"));
         m.hybrid_spark = hybrid_word == hybrid_word_bit;
+        const markov_q8_word = markovQ8Agreement(envOf("TF_DS_MARKOV_Q8"));
+        const use_markov_q8 = markov_q8_word == tree.markov_q8_bit;
         m.batch_rows = o.round_rows;
         const copy_bits: u64 = if (copying) |cfg| (if (cfg.rows == 0) 0 else @as(u64, cfg.rows) | (@as(u64, cfg.match) << 8)) else |_| 0xffff;
         const replay_config: anyerror!LoopReplay = if (o.loop_replay) |v| v else LoopReplay.parse(envOf("TF_DS_LOOP_REPLAY_CUT"), envOf("TF_DS_LOOP_REPLAY_WINDOW"));
@@ -495,9 +519,9 @@ pub const Model = struct {
                 const v = envOf("TF_DS_SAMPLED_CAL") orelse "0";
                 if (!std.mem.eql(u8, v, "0") and !std.mem.eql(u8, v, "1")) break :blk error.BadSampledCal;
             }
-            if (cfg == null and !policy.active()) break :blk null;
+            if (cfg == null and !policy.active() and !use_markov_q8) break :blk null;
             if (o.world != 2 or !o.drafts) break :blk error.BadTreeLayout;
-            if ((want_mode catch |err| break :blk err) != .off and !policy.active()) break :blk null;
+            if ((want_mode catch |err| break :blk err) != .off and !policy.active() and !use_markov_q8) break :blk null;
             const image = if (envOf("TF_DS_TREE_FATBIN")) |p|
                 std.Io.Dir.cwd().readFileAllocOptions(io, p, a, .limited(1 << 26), .@"16", null) catch |err| break :blk err
             else
@@ -506,7 +530,7 @@ pub const Model = struct {
             const pooled = cfg != null and cfg.?.mvt_delta != 0;
             if (pooled and policy.active()) break :blk error.IncompatibleTreeProposal;
             const mapped = o.rank == 0 and std.mem.eql(u8, envOf("TF_DS_TREE_MAPPED_TOPK") orelse "0", "1");
-            var kernels = tree_gpu.Kernels.load(d, image, pooled, pooled and cfg.?.prices != null, pooled and cfg.?.keyed, pooled and cfg.?.hedge_weight > 0, mapped) catch |err| break :blk err;
+            var kernels = tree_gpu.Kernels.load(d, image, pooled, pooled and cfg.?.prices != null, pooled and cfg.?.keyed, pooled and cfg.?.hedge_weight > 0, mapped, use_markov_q8) catch |err| break :blk err;
             if (policy.active()) proposal_kernels = tree_gpu.ProposalKernels.load(kernels.module) catch |err| {
                 kernels.module.unload();
                 break :blk err;
@@ -520,7 +544,7 @@ pub const Model = struct {
         m.tree_storage = null;
         m.proposals = @splat(null);
         m.retained_bases = @splat(null);
-        const ag = agree(m, o, want_mode, want_pool, want_window, loop_error, copy_bits, wide, replay_config, combined, local_gate, tree_config, proposal, hybrid_word) catch |err| {
+        const ag = agree(m, o, want_mode, want_pool, want_window, loop_error, copy_bits, wide, replay_config, combined, local_gate, tree_config, proposal, hybrid_word | markov_q8_word) catch |err| {
             _ = try local_gate;
             _ = try idx;
             return err;
@@ -803,6 +827,10 @@ pub const Model = struct {
         if (o.drafts) {
             m.dpool = try draft.Pool.init(&m.eng, &m.arena, m.streams);
             m.dr = try draft.Drafter.init(&m.eng, &m.arena, sp);
+            if (use_markov_q8) {
+                const q8_bytes = try m.dr.?.enableMarkovQ8(&m.eng, &m.arena, tree_kernels.?.markov_q8.?);
+                if (m.rank == 0) std.log.info("dsv41: MARKOV_Q8 enabled (int8 fused Tensor-Core scorer, {d:.2} MiB/rank)", .{@as(f64, @floatFromInt(q8_bytes)) / (1 << 20)});
+            }
             if (proposal_kernels) |k| m.dr.?.proposal = try draft.ProposalPass.init(&m.arena, k, m.proposal, m.dr.?.mk.cols);
             if (m.rank == 0 and m.eng.draft_window != 0) {
                 const p = &m.dpool.?;

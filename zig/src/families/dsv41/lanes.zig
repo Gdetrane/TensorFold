@@ -5432,7 +5432,7 @@ test "mapped target CUDA readout after graph replay matches dense FP32 and rejec
     defer stream.deinit();
     var storage: tree_gpu.Storage = undefined;
     storage.r_cap = tree_spec.max_rows;
-    storage.k = try tree_gpu.Kernels.load(&driver, image, true, false, true, false, true);
+    storage.k = try tree_gpu.Kernels.load(&driver, image, true, false, true, false, true, false);
     defer storage.k.module.unload();
     var partials = try cuda.DeviceBuffer.alloc(&driver, storage.r_cap * 256 * @sizeOf(tree_gpu.Stats));
     defer partials.free();

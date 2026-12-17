@@ -16,6 +16,8 @@ pub const t3_tag: u16 = 0x80;
 pub const tree3_bit: u64 = 1 << 13;
 // Bit 14 selects Wave r66 Track C lossless Keyed Gumbel Hedge across D=1..3 and C=1..4.
 pub const hedge_bit: u64 = 1 << 14;
+// Bit 15 selects Wave r66 MARKOV_Q8 rank-local INT8 fused Tensor-Core Markov scoring.
+pub const markov_q8_bit: u64 = 1 << 15;
 
 pub const Price = struct {
     base: u12,

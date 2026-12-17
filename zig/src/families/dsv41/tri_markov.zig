@@ -108,11 +108,18 @@ pub const Markov = struct {
     /// Markov.local_best: step i of out [N, steps + 1] int64 (row stride ts) on this rank's columns: out[:, i + 1], or the returned send [N, 4] (split).
     pub fn localBest(m: Markov, t: Tri, lg: u64, out: u64, ts: usize, n: usize, block: usize, i: usize, sc: Scratch) !?u64 {
         if (n > np) return error.TooManyRows;
+        const tok = out + 8 * i;
+        try m.bias(t, tok, ts, m.slot, sc.stage, m.cols, n);
+        return m.localBestStaged(t, lg, out, ts, n, block, i, sc);
+    }
+
+    /// Score and finish step i when `sc.stage` has already been populated (e.g. by MARKOV_Q8).
+    pub fn localBestStaged(m: Markov, t: Tri, lg: u64, out: u64, ts: usize, n: usize, block: usize, i: usize, sc: Scratch) !?u64 {
+        if (n > np) return error.TooManyRows;
         const nc = m.n_cols;
         const lw = if (m.lg_w != 0) m.lg_w else nc; // the logits' row width
         const l_seg = if (m.lg_w != 0) nc else n * block * nc; // a segment's offset in them
         const tok = out + 8 * i;
-        try m.bias(t, tok, ts, m.slot, sc.stage, m.cols, n);
         try t.run("_score", .{ u(m.s_tiles), u(m.segs), 1 }, &.{
             p("LG", "*fp32", lg + 4 * i * lw), int("l_seg", l_seg),       int("l_row", block * lw),     p("TOK", "*i64", tok),
             int("t_stride", ts),               p("SLOT", "*i32", m.slot), p("CACHE", "*fp16", m.cache), int("c_row", m.cols),

@@ -490,7 +490,9 @@ pub const ProposalPass = struct {
             if (p.width > 0) {
                 try p.bias(dr, e, previous, ts, N, 1, level);
             } else {
-                try dr.mk.bias(e.t, previous, ts, dr.mk.slot, dr.msc.stage, dr.mk.cols, N);
+                if (dr.q8) |q| {
+                    try q.bias(e.s, dr.mk, previous, ts, dr.msc.stage, N);
+                } else try dr.mk.bias(e.t, previous, ts, dr.mk.slot, dr.msc.stage, dr.mk.cols, N);
                 try p.select(dr, e, N, level, ts, true);
             }
             try p.choose(dr, e, N, 1, level, ts, 0);
@@ -498,8 +500,22 @@ pub const ProposalPass = struct {
     }
 };
 
+pub const MarkovQ8 = struct {
+    head: u64, // pre-swizzled int8 [n_tiles * 65536]
+    scales: u64, // fp32 [n_tiles * 256]
+    n_tiles: usize,
+    k: gpu.MarkovQ8Kernels,
+
+    pub fn bias(q: MarkovQ8, s: cuda.Stream, mk: tri_markov.Markov, tok: u64, t_stride: usize, out: u64, n_rows: usize) !void {
+        try gpu.run(q.k.bias, s, .{ .x = @intCast(q.n_tiles) }, .{ .x = 256 }, .{
+            tok, gpu.int(t_stride), mk.slot, mk.emb, q.head, q.scales, out, gpu.int(mk.cols), gpu.int(n_rows), gpu.int(mk.cols),
+        });
+    }
+};
+
 pub const Drafter = struct {
     proposal: ?ProposalPass = null,
+    q8: ?MarkovQ8 = null,
     sampling_rows: [max_streams]ProposalRow = @splat(.{}),
     ds: weights.DSpark,
     n: usize, // a stream's block rows: [token, noise x (n - 1)]
@@ -591,6 +607,7 @@ pub const Drafter = struct {
         const hl = b0.wq_b.n / hd; // the blocks' heads (TP2's on a 2D node too: TP2 inside the pair)
         var dr: Drafter = undefined;
         dr.proposal = null;
+        dr.q8 = null;
         dr.sampling_rows = @splat(.{});
         dr.ds = ds;
         dr.n = c.dspark_block;
@@ -700,6 +717,25 @@ pub const Drafter = struct {
         dr.apos = try a.take((ring_stride + ring) * 8);
         dr.arows = dr.apos + ring_stride * 8;
         return dr;
+    }
+
+    /// Pack this rank's FP16 markov_head into pre-swizzled INT8 + FP32 scales once at load.
+    pub fn enableMarkovQ8(dr: *Drafter, e: *const Engine, a: *prompt.Arena, k: gpu.MarkovQ8Kernels) !usize {
+        if (dr.mk.rank_dim != 256 or dr.mk.segs != 1 or dr.mk.lg_w != 0) return error.BadMarkovQ8;
+        const n_tiles = (dr.mk.cols + 255) / 256;
+        const q8_bytes = n_tiles * 65536;
+        const scale_bytes = n_tiles * 256 * 4;
+        const head = try a.take(q8_bytes);
+        const scales = try a.take(scale_bytes);
+        try gpu.run(k.pack, e.s, .{ .x = @intCast(n_tiles) }, .{ .x = 256 }, .{
+            dr.mk.head,
+            gpu.int(dr.mk.seg0 * dr.mk.n_cols),
+            gpu.int(dr.mk.cols),
+            head,
+            scales,
+        });
+        dr.q8 = .{ .head = head, .scales = scales, .n_tiles = n_tiles, .k = k };
+        return q8_bytes + scale_bytes;
     }
 
     fn row(dr: *const Drafter, i: usize) u64 {
@@ -1031,25 +1067,48 @@ pub const Drafter = struct {
                 try p.bias(dr, e, st.build_work, 1, w_tot_cur, w_per_cur, level);
                 try p.choose(dr, e, w_tot_cur, w_per_cur, level, ts, st.ranks);
             } else {
-                try mk.bias(e.t, st.build_work, 1, mk.slot, dr.msc.stage, mk.cols, w_tot_cur);
-                const tiles_args = .{
-                    dr.local,
-                    dr.msc.stage,
-                    mk.cache,
-                    mk.slot,
-                    st.build_work,
-                    gpu.int(level),
-                    gpu.int(n),
-                    stride,
-                    gpu.int(mk.cols),
-                    gpu.int(mk.seg0 * mk.n_cols),
-                    st.partials,
-                    gpu.int(n_tiles),
-                };
-                const grid: cuda.launch.Dim3 = .{ .x = @intCast(n_tiles), .y = @intCast(w_tot_cur) };
-                if (dr.proposal) |p| {
-                    try gpu.run(p.k.scaled_tiles, e.s, grid, .{ .x = 256 }, tiles_args ++ .{p.params});
-                } else try gpu.run(st.k.tiles_batch, e.s, grid, .{ .x = 256 }, tiles_args);
+                if (dr.proposal == null and dr.q8 != null) {
+                    const q = dr.q8.?;
+                    try gpu.run(q.k.fused, e.s, .{ .x = @intCast(n_tiles) }, .{ .x = 256 }, .{
+                        dr.local,
+                        mk.emb,
+                        q.head,
+                        q.scales,
+                        mk.cache,
+                        mk.slot,
+                        st.build_work,
+                        gpu.int(w_tot_cur),
+                        gpu.int(level),
+                        gpu.int(n),
+                        stride,
+                        gpu.int(mk.cols),
+                        gpu.int(mk.seg0 * mk.n_cols),
+                        st.partials,
+                        gpu.int(n_tiles),
+                    });
+                } else {
+                    if (dr.q8) |q| {
+                        try q.bias(e.s, mk, st.build_work, 1, dr.msc.stage, w_tot_cur);
+                    } else try mk.bias(e.t, st.build_work, 1, mk.slot, dr.msc.stage, mk.cols, w_tot_cur);
+                    const tiles_args = .{
+                        dr.local,
+                        dr.msc.stage,
+                        mk.cache,
+                        mk.slot,
+                        st.build_work,
+                        gpu.int(level),
+                        gpu.int(n),
+                        stride,
+                        gpu.int(mk.cols),
+                        gpu.int(mk.seg0 * mk.n_cols),
+                        st.partials,
+                        gpu.int(n_tiles),
+                    };
+                    const grid: cuda.launch.Dim3 = .{ .x = @intCast(n_tiles), .y = @intCast(w_tot_cur) };
+                    if (dr.proposal) |p| {
+                        try gpu.run(p.k.scaled_tiles, e.s, grid, .{ .x = 256 }, tiles_args ++ .{p.params});
+                    } else try gpu.run(st.k.tiles_batch, e.s, grid, .{ .x = 256 }, tiles_args);
+                }
                 try gpu.run(st.k.rank_batch, e.s, .{ .x = 1, .y = @intCast(w_tot_cur) }, .{ .x = 256 }, .{
                     st.partials,
                     st.build_work,
@@ -1110,7 +1169,15 @@ pub const Drafter = struct {
         const ts = steps + 1;
         var g: MarkovGather = .{ .e = e, .dst = dr.mg };
         // A zero scale is exactly stock argmax on the full vocabulary.
-        if (dr.proposal != null and !dr.proposal.?.stock_linear) try dr.proposal.?.linear(dr, e, shape) else try dr.mk.steps(t, dr.local, dr.out, ts, N, n, steps, dr.msc, .{ .ctx = &g, .run = MarkovGather.run });
+        if (dr.proposal != null and !dr.proposal.?.stock_linear) {
+            try dr.proposal.?.linear(dr, e, shape);
+        } else if (dr.q8) |q| {
+            for (0..steps) |i| {
+                try q.bias(e.s, dr.mk, dr.out + 8 * i, ts, dr.msc.stage, N);
+                const send = try dr.mk.localBestStaged(t, dr.local, dr.out, ts, N, n, i, dr.msc) orelse continue;
+                try dr.mk.pick(t, try MarkovGather.run(&g, send, N), dr.mk.world, dr.out, ts, N, i);
+            }
+        } else try dr.mk.steps(t, dr.local, dr.out, ts, N, n, steps, dr.msc, .{ .ctx = &g, .run = MarkovGather.run });
         const S = dr.ds.blocks.len;
         try Probe.check(probe, .markov, S, dr.out);
         var args: cuda.Args = .{};

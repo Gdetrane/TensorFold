@@ -43,6 +43,7 @@ const pool_mod = @import("pool.zig");
 const shard = @import("shard.zig");
 const tree = @import("tree_spec.zig");
 const tree_gpu = @import("tree_gpu.zig");
+const litetree = @import("litetree.zig");
 const shard_ops = @import("shard_ops.zig");
 const prompt_rows = @import("prompt_rows.zig");
 const tfq3 = @import("tfq3.zig");
@@ -172,6 +173,7 @@ pub const Model = struct {
     tree_module: ?cuda.Module = null,
     tree_config: ?tree.Config = null,
     tree_storage: ?tree_gpu.Storage = null,
+    litetree: ?litetree.Head = null,
     proposals: [max_streams]?tree.Tree = @splat(null),
     retained_bases: [max_streams]?RetainedBase = @splat(null),
     loop_replay: LoopReplay = .{},
@@ -507,7 +509,18 @@ pub const Model = struct {
         errdefer if (m.engram_local) |*k| k.module.unload();
         const wide = draft.parseWindow(envOf("TF_DS_DRAFT_WINDOW"));
         const combined = IndexScore.promptAgreement(prompt_word, idx);
-        const parsed_tree = readTreeConfig();
+        const loaded_litetree = litetree.Head.loadOptional(gpa, io, d, envOf("TF_DS_R66_LITETREE_PATH"));
+        m.litetree = loaded_litetree catch null;
+        errdefer if (m.litetree) |*lt| lt.deinit();
+        const parsed_tree: anyerror!?tree.Config = blk: {
+            const base_cfg = readTreeConfig() catch |err| break :blk err;
+            const lt_head = loaded_litetree catch |err| break :blk err;
+            if (lt_head != null) {
+                const c0 = base_cfg orelse break :blk error.BadTreeConfig;
+                break :blk try c0.withLiteTree(true);
+            }
+            break :blk base_cfg;
+        };
         const proposal = draft.Proposal.parse(envOf("TF_DS_DRAFT_TEMP_SCALE"), envOf("TF_DS_MARKOV_TOPK"));
         m.proposal = proposal catch .{};
         m.tree_module = null;
@@ -530,7 +543,8 @@ pub const Model = struct {
             const pooled = cfg != null and cfg.?.mvt_delta != 0;
             if (pooled and policy.active()) break :blk error.IncompatibleTreeProposal;
             const mapped = o.rank == 0 and std.mem.eql(u8, envOf("TF_DS_TREE_MAPPED_TOPK") orelse "0", "1");
-            var kernels = tree_gpu.Kernels.load(d, image, pooled, pooled and cfg.?.prices != null, pooled and cfg.?.keyed, pooled and cfg.?.hedge_weight > 0, mapped, use_markov_q8) catch |err| break :blk err;
+            const use_lt = cfg != null and cfg.?.litetree;
+            var kernels = tree_gpu.Kernels.load(d, image, pooled, pooled and cfg.?.prices != null, pooled and cfg.?.keyed, pooled and cfg.?.hedge_weight > 0, mapped, use_markov_q8, use_lt) catch |err| break :blk err;
             if (policy.active()) proposal_kernels = tree_gpu.ProposalKernels.load(kernels.module) catch |err| {
                 kernels.module.unload();
                 break :blk err;
@@ -831,6 +845,10 @@ pub const Model = struct {
                 const q8_bytes = try m.dr.?.enableMarkovQ8(&m.eng, &m.arena, tree_kernels.?.markov_q8.?);
                 if (m.rank == 0) std.log.info("dsv41: MARKOV_Q8 enabled (int8 fused Tensor-Core scorer, {d:.2} MiB/rank)", .{@as(f64, @floatFromInt(q8_bytes)) / (1 << 20)});
             }
+            if (m.tree_config != null) if (m.litetree) |lt| {
+                try m.dr.?.enableLiteTree(&m.eng, &m.arena, lt.weights.ptr, tree_kernels.?.litetree.?);
+                if (m.rank == 0) std.log.info("dsv41: LiteTree-DSpark enabled (457.7 KiB BF16, sha256={s})", .{std.fmt.bytesToHex(lt.sha256[0..8], .lower)});
+            };
             if (proposal_kernels) |k| m.dr.?.proposal = try draft.ProposalPass.init(&m.arena, k, m.proposal, m.dr.?.mk.cols);
             if (m.rank == 0 and m.eng.draft_window != 0) {
                 const p = &m.dpool.?;
@@ -908,7 +926,9 @@ pub const Model = struct {
         const dir = envOf("TF_DS_MTP_CAPTURE_DIR") orelse return null;
         if (dir.len == 0 or std.mem.eql(u8, dir, "0")) return null;
         const options = try captureOptions(envOf("TF_DS_MTP_CAPTURE_MAX_FRAMES"), envOf("TF_DS_MTP_CAPTURE_BASE")) orelse return null;
-        return try draft.Capture.open(m, dir, options.limit, options.base);
+        const c = try draft.Capture.open(m, dir, options.limit, options.base);
+        c.all_depths = std.mem.eql(u8, envOf("TF_DS_MTP_CAPTURE_ALL_DEPTHS") orelse "0", "1");
+        return c;
     }
 
     /// The environment variable `name` (null when unset).
@@ -1055,6 +1075,18 @@ pub const Model = struct {
             var hwords: [4]u64 = undefined;
             try dev.download(8, std.mem.sliceAsBytes(hwords[0..o.world]));
             for (hwords[0..o.world]) |word| if (word != hedge_w) return error.TreeConfigMismatch;
+        }
+        // Wave r66 Track C Stage 2 LiteTree-DSpark exact 64-bit payload digest agreement across ranks.
+        for (all[0..o.world]) |r| {
+            if (r[9] & tree.litetree_bit == 0) break;
+        } else {
+            const lt_dig: u64 = (m.litetree orelse return error.TreeConfigMismatch).digest;
+            try dev.upload(0, std.mem.asBytes(&lt_dig));
+            try m.comm.allGather(dev.ptr, dev.ptr + 8, 1, .u64, m.stream);
+            try m.stream.synchronize();
+            var lwords: [4]u64 = undefined;
+            try dev.download(8, std.mem.sliceAsBytes(lwords[0..o.world]));
+            for (lwords[0..o.world]) |word| if (word != lt_dig) return error.TreeConfigMismatch;
         }
         // this rank's own parse errors first (each rank names what it could not read), then any other rank's
         const mode = try want_mode;
@@ -1232,6 +1264,7 @@ pub const Model = struct {
             side.deinit();
         }
         if (m.tree_module) |*module| module.unload();
+        if (m.litetree) |*lt| lt.deinit();
         if (m.img_buf) |*b| b.free();
         m.spans.deinit(m.gpa);
         if (m.graphs) |*g| g.deinit();

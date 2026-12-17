@@ -18,6 +18,8 @@ pub const tree3_bit: u64 = 1 << 13;
 pub const hedge_bit: u64 = 1 << 14;
 // Bit 15 selects Wave r66 MARKOV_Q8 rank-local INT8 fused Tensor-Core Markov scoring.
 pub const markov_q8_bit: u64 = 1 << 15;
+// Bit 50 (unused above max_streams-1 in bits 48..49) selects Wave r66 Track C Stage 2 LiteTree-DSpark.
+pub const litetree_bit: u64 = 1 << 50;
 
 pub const Price = struct {
     base: u12,
@@ -61,9 +63,18 @@ pub const Config = struct {
     keyed: bool = false,
     t3: ?Price = null,
     hedge_weight: f32 = 0,
+    litetree: bool = false,
 
     pub fn usesKeys(c: Config) bool {
-        return c.keyed or c.hedge_weight > 0;
+        return c.keyed or c.hedge_weight > 0 or c.litetree;
+    }
+
+    pub fn withLiteTree(c: Config, enabled: bool) !Config {
+        if (!enabled) return c;
+        if (c.mvt_delta == 0 or c.adaptive or c.keyed) return error.BadTreeConfig;
+        var cfg = c;
+        cfg.litetree = true;
+        return cfg;
     }
 
     pub fn withHedge(c: Config, flag: ?[]const u8, weight: ?[]const u8) !Config {
@@ -198,7 +209,7 @@ pub const Config = struct {
     /// `temp_only` is a rank-0 request-routing policy (rank 1 follows wire frames) and does not alter word 9.
     pub fn agreement(setting: anyerror!?Config) u64 {
         const c = (setting catch return @as(u64, 1) << 63) orelse return 0;
-        return @as(u64, @intFromBool(c.prices != null)) << 7 | @as(u64, @intFromBool(c.adaptive)) << 3 | @as(u64, c.mvt_delta) << 52 | @as(u64, c.max_streams - 1) << 48 | @as(u64, @as(u32, @bitCast(c.tau))) << 16 |
+        return @as(u64, @intFromBool(c.litetree)) << 50 | @as(u64, @intFromBool(c.prices != null)) << 7 | @as(u64, @intFromBool(c.adaptive)) << 3 | @as(u64, c.mvt_delta) << 52 | @as(u64, c.max_streams - 1) << 48 | @as(u64, @as(u32, @bitCast(c.tau))) << 16 |
             @as(u64, @intFromBool(c.hedge_weight > 0)) << 14 | @as(u64, @intFromBool(c.t3 != null)) << 13 | @as(u64, @intFromBool(c.keyed)) << 12 | @as(u64, c.max_draft) << 8 | @as(u64, c.max_branch) << 4 | 4;
     }
 
@@ -243,6 +254,12 @@ test "r66 keyed Gumbel hedge composes with D=1..3, C=1..4, and fails closed on m
     var bad_keyed = c;
     bad_keyed.keyed = true;
     try std.testing.expectError(error.BadTreeConfig, bad_keyed.withHedge("1", null));
+    // Stage 2 LiteTree composes cleanly with Hedge, D=1..3, C=1..4, and uses bit 50 without colliding with max_streams-1 (bits 48..49).
+    const lt = try h.withLiteTree(true);
+    try std.testing.expect(lt.usesKeys());
+    try std.testing.expectEqual(litetree_bit, Config.agreement(lt) ^ Config.agreement(h));
+    try std.testing.expectError(error.TreeConfigMismatch, Config.check(Config.agreement(lt), Config.agreement(h)));
+    try std.testing.expectError(error.BadTreeConfig, bad_keyed.withLiteTree(true));
 }
 
 test "keyed frontier requires the calibrated pooled policy and both TP ranks" {

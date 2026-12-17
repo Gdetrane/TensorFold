@@ -57,6 +57,13 @@ struct TreeBuildWork {
     TreeBuildState states[TREE_MAX_STREAMS];
 };
 
+// Wave r66 Track C Stage 2 LiteTree-DSpark calibrated per-parent output (40 B).
+struct LiteTreeOut {
+    float scores[5];
+    unsigned ids[4];
+    int active;
+};
+
 // MVT reuses the v3 allocation and the bias kernel's token vector at byte zero.
 // Pool indices are permanent for a round. A primary-only lane has parent -2.
 struct MvtWork {
@@ -65,6 +72,10 @@ struct MvtWork {
     PoolNode pool[5 * 15];
     int local_row[5 * 15];
     unsigned price;
+    unsigned depth_tag;
+    float prev_logp[16][4];
+    float cur_logp[16][4];
+    LiteTreeOut lt[16];
 };
 static_assert(sizeof(MvtWork) <= sizeof(TreeBuildWork));
 static_assert(offsetof(MvtWork, batch_tokens) == 0);
@@ -581,7 +592,12 @@ __device__ __forceinline__ void mvt_init(
     work->parent[lane] = -1;
     work->batch_tokens[lane] = lane < streams ? dr_out[lane * ts] : pad_tok;
     if (lane < streams) work->depth_limit[lane] = dr_out[lane * ts + 1];
-    if (!lane) work->count = 0;
+    for (int c = 0; c < 4; ++c) work->prev_logp[lane][c] = 0.0f;
+    work->lt[lane].active = 0;
+    if (!lane) {
+        work->count = 0;
+        work->depth_tag = 1u;
+    }
 }
 
 extern "C" __global__ void tf_tree_mvt_init(
@@ -594,7 +610,12 @@ extern "C" __global__ void tf_tree_mvt_init(
 extern "C" __global__ void tf_tree_mvt_depth_init(
     const long long* dr_out, MvtWork* work, int ts, int pad_tok, int /*unused*/) {
     mvt_init(dr_out, work, ts, pad_tok);
-    if (!blockIdx.x && !threadIdx.x) work->price = static_cast<unsigned long long>(dr_out[1]) >> 32;
+    if (!blockIdx.x && !threadIdx.x) {
+        const unsigned long long word = static_cast<unsigned long long>(dr_out[1]);
+        work->price = static_cast<unsigned>((word >> 32) & 0x3fffffull);
+        const unsigned dt = static_cast<unsigned>((word >> 56) & 3ull);
+        work->depth_tag = (dt >= 1u && dt <= 3u) ? dt : 1u;
+    }
 }
 
 __device__ __forceinline__ int batch_owner(const TreeBuildWork* work, int row, int stride) {
@@ -1084,7 +1105,8 @@ __device__ __forceinline__ void hedge_children(
 // subject to each stream's cap. A pruned node already has K higher-priority
 // competitors (or a full stream) at this depth. Its descendants cannot outrank
 // it. Defer the MVT decision until all depths are visible.
-// Mode: 0 = Stock unkeyed MVT, 1 = Legacy r54 keyed T2, 2 = Wave r66 Track C Hedge.
+// Mode: 0 = Stock unkeyed MVT, 1 = Legacy r54 keyed T2, 2 = Wave r66 Track C Hedge,
+//       3 = Wave r66 Track C Stage 2 LiteTree-DSpark + Temperature-Aware Hedge.
 template<int Mode>
 __device__ __forceinline__ void mvt_step(
     const TreeStats* ranks, MvtWork* work, long long* dr_out, TreePackedOut* outs,
@@ -1097,8 +1119,8 @@ __device__ __forceinline__ void mvt_step(
     const auto* params = reinterpret_cast<const DraftRow*>(dr_out + streams * ts);
     const bool legacy_keyed = (Mode == 1) && params[0].temperature > 0;
     int s = lane < width ? work->owner[lane] : -1;
-    const bool lane_hedge = (Mode == 2) && (s >= 0) && params[s].temperature > 0.f && params[s].min_p > 0.f;
-    const bool reordered = (Mode == 1) ? legacy_keyed : (Mode == 2);
+    const bool lane_hedge = (Mode == 2 || Mode == 3) && (s >= 0) && params[s].temperature > 0.f && params[s].min_p > 0.f;
+    const bool reordered = (Mode == 1) ? legacy_keyed : (Mode == 2 || Mode == 3);
     int parent = s >= 0 && level < work->depth_limit[s] ? work->parent[lane] : -2;
     float path = parent >= 0 ? work->pool[parent].score : 1.0f;
     int count = work->count;
@@ -1106,25 +1128,64 @@ __device__ __forceinline__ void mvt_step(
     __shared__ PoolNode candidates[16][4];
     unsigned primary = 0;
     if (s >= 0) {
-        const TreeStats& a = ranks[lane];
-        const TreeStats& b = ranks[width + lane];
-        float m = fmaxf(a.maximum, b.maximum);
-        float mass = a.mass * expf(a.maximum - m) + b.mass * expf(b.maximum - m);
-        float inv = mass > 0 ? 1.0f / mass : 0.0f;
-        int ia = 0, ib = 0;
         float raw_logits[4] = {0.f, 0.f, 0.f, 0.f};
-        const int merge_k = (legacy_keyed || Mode == 2) ? 4 : children;
-        for (int j = 0; j < merge_k; ++j) {
-            bool second = b.val[ib] > a.val[ia] || (a.val[ia] == b.val[ib] && b.id[ib] < a.id[ia]);
-            unsigned token = second ? b.id[ib] : a.id[ia];
-            float logit = second ? b.val[ib++] : a.val[ia++];
-            raw_logits[j] = logit;
-            float prob = inv > 0 ? fminf(1.0f, expf(logit - m) * inv) : 0.0f;
-            candidates[lane][j] = {path * prob, prob, token, pack_meta(parent, level + 1, j) | (s << 24)};
-            if (!j) primary = token;
+        float m = 0.f;
+        if constexpr (Mode == 3) {
+            const LiteTreeOut& lr = work->lt[lane];
+            primary = lr.ids[0];
+            const double T = params[s].temperature > 0.f ? static_cast<double>(params[s].temperature) : 0.0;
+            const double inv_t = T > 0.0 ? (1.0 / fmax(T, 1e-6)) : 1.0;
+            double sc5[5];
+            double peak5 = -1e300;
+            for (int j = 0; j < 5; ++j) {
+                sc5[j] = static_cast<double>(lr.scores[j]) * inv_t;
+                if (sc5[j] > peak5) peak5 = sc5[j];
+            }
+            double denom5 = 0.0;
+            for (int j = 0; j < 5; ++j) denom5 += exp(sc5[j] - peak5);
+            const double inv5 = denom5 > 0.0 ? 1.0 / denom5 : 0.0;
+            for (int j = 0; j < 4; ++j) {
+                const float prob = static_cast<float>(fmin(1.0, exp(sc5[j] - peak5) * inv5));
+                candidates[lane][j] = {path * prob, prob, lr.ids[j], pack_meta(parent, level + 1, j) | (s << 24)};
+                raw_logits[j] = lr.scores[j];
+            }
+            // Sort by calibrated probability descending (tie-break smaller token ID)
+            // keeping raw_logits in lockstep for temperature-aware hedge_children.
+            for (int j = 1; j < 4; ++j) {
+                PoolNode cur = candidates[lane][j];
+                float cur_l = raw_logits[j];
+                int i = j;
+                while (i > 0 && (cur.prob > candidates[lane][i - 1].prob ||
+                       (cur.prob == candidates[lane][i - 1].prob && cur.token < candidates[lane][i - 1].token))) {
+                    candidates[lane][i] = candidates[lane][i - 1];
+                    raw_logits[i] = raw_logits[i - 1];
+                    --i;
+                }
+                candidates[lane][i] = cur;
+                raw_logits[i] = cur_l;
+            }
+            m = raw_logits[0];
+            if (lane_hedge) hedge_children(candidates[lane], raw_logits, m, params[s], level, path);
+        } else {
+            const TreeStats& a = ranks[lane];
+            const TreeStats& b = ranks[width + lane];
+            m = fmaxf(a.maximum, b.maximum);
+            float mass = a.mass * expf(a.maximum - m) + b.mass * expf(b.maximum - m);
+            float inv = mass > 0 ? 1.0f / mass : 0.0f;
+            int ia = 0, ib = 0;
+            const int merge_k = (legacy_keyed || Mode == 2) ? 4 : children;
+            for (int j = 0; j < merge_k; ++j) {
+                bool second = b.val[ib] > a.val[ia] || (a.val[ia] == b.val[ib] && b.id[ib] < a.id[ia]);
+                unsigned token = second ? b.id[ib] : a.id[ia];
+                float logit = second ? b.val[ib++] : a.val[ia++];
+                raw_logits[j] = logit;
+                float prob = inv > 0 ? fminf(1.0f, expf(logit - m) * inv) : 0.0f;
+                candidates[lane][j] = {path * prob, prob, token, pack_meta(parent, level + 1, j) | (s << 24)};
+                if (!j) primary = token;
+            }
+            if (legacy_keyed) keyed_children(candidates[lane], params[s], level, path);
+            else if (lane_hedge) hedge_children(candidates[lane], raw_logits, m, params[s], level, path);
         }
-        if (legacy_keyed) keyed_children(candidates[lane], params[s], level, path);
-        else if (lane_hedge) hedge_children(candidates[lane], raw_logits, m, params[s], level, path);
     }
     __syncwarp();
     if (lane < 16) {
@@ -1158,6 +1219,9 @@ __device__ __forceinline__ void mvt_step(
             work->owner[dst] = s;
             work->parent[dst] = count;
             work->batch_tokens[dst] = node.token;
+            if constexpr (Mode == 3) {
+                for (int c = 0; c < 4; ++c) work->prev_logp[dst][c] = work->cur_logp[lane][c];
+            }
         }
         taken += owner == s;
         ++count;
@@ -1255,6 +1319,13 @@ extern "C" __global__ void tf_tree_mvt_hedge_step(
     int level, int ts, int streams, int width, float tau, int cap, int branch,
     int pad_tok, int delta, int finalize) {
     mvt_step<2>(ranks, work, dr_out, outs, level, ts, streams, width, tau, cap, branch, pad_tok, delta, finalize);
+}
+
+extern "C" __global__ void tf_tree_mvt_litetree_step(
+    const TreeStats* ranks, MvtWork* work, long long* dr_out, TreePackedOut* outs,
+    int level, int ts, int streams, int width, float tau, int cap, int branch,
+    int pad_tok, int delta, int finalize) {
+    mvt_step<3>(ranks, work, dr_out, outs, level, ts, streams, width, tau, cap, branch, pad_tok, delta, finalize);
 }
 
 // ---------------------------------------------------------------------------
@@ -1724,5 +1795,208 @@ extern "C" __global__ void tf_tree_markov_fused_q8(
             nullptr, cols, prefix, score,
             out + static_cast<size_t>(w) * n_tiles + tile);
         __syncthreads();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Wave r66 Track C Stage 2 LiteTree-DSpark (228,870 BF16 params = 457.7 KiB):
+//    Depth-conditioned residual rescorer over the existing 4 Markov candidates
+//    plus outside class, gathering directly from frozen BF16 markov_embed.
+// ---------------------------------------------------------------------------
+// Payload offsets in BF16 elements (matches litetree.zig / train_litetree_dspark.py;
+// gate_w, parent_w, child_w, mlp1_w stored transposed [in_dim, 256] for coalesced warp loads):
+//   context_w [16, 5120]   :      0
+//   gate_w_t  [16, 256]    :  81920
+//   gate_b    [256]        :  86016
+//   parent_wt [256, 256]   :  86272
+//   child_wt  [256, 256]   : 151808
+//   mlp1_w_t  [38, 256]    : 217344
+//   mlp1_b    [256]        : 227072
+//   mlp2_w    [6, 256]     : 227328
+//   mlp2_b    [6]          : 228864
+
+// Precompute context h[N, steps, 16] and bilinear gate g[N, steps, 256] ONCE per round.
+// Grid = (steps, N, 1), block = (256, 1, 1).
+extern "C" __global__ void tf_litetree_ctx_gate(
+    const uint16_t* __restrict__ dr_xn, const uint16_t* __restrict__ lt_weights,
+    int block_n, int steps, float* __restrict__ out_ctx, float* __restrict__ out_gate) {
+    __shared__ float smem_h[16];
+    __shared__ float smem_red[8];
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int lv = static_cast<int>(blockIdx.x);
+    const int s = static_cast<int>(blockIdx.y);
+    const int row = s * block_n + lv;
+    const int out_idx = s * steps + lv;
+
+    float xv[20];
+    const uint16_t* xrow = dr_xn + static_cast<size_t>(row) * 5120;
+#pragma unroll
+    for (int j = 0; j < 20; ++j) xv[j] = bf16_to_f32(xrow[j * 256 + tid]);
+
+    for (int c = 0; c < 16; ++c) {
+        const uint16_t* wc = lt_weights + static_cast<size_t>(c) * 5120;
+        float dot = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 20; ++j) dot = fmaf(xv[j], bf16_to_f32(wc[j * 256 + tid]), dot);
+        dot = warp_sum(dot);
+        if (lane == 0) smem_red[warp] = dot;
+        __syncthreads();
+        if (warp == 0) {
+            float total = warp_sum(lane < 8 ? smem_red[lane] : 0.0f);
+            if (lane == 0) {
+                smem_h[c] = total;
+                out_ctx[static_cast<size_t>(out_idx) * 16 + c] = total;
+            }
+        }
+        __syncthreads();
+    }
+
+    const uint16_t* gw = lt_weights + 81920;
+    float gval = bf16_to_f32(lt_weights[86016 + tid]);
+#pragma unroll
+    for (int c = 0; c < 16; ++c) gval = fmaf(smem_h[c], bf16_to_f32(gw[c * 256 + tid]), gval);
+    out_gate[static_cast<size_t>(out_idx) * 256 + tid] = gval;
+}
+
+// Batched level-wise LiteTree rescorer: runs once per level right after gatherF32(ranks).
+// Grid = (w_tot_cur, 1, 1), block = (256, 1, 1).
+extern "C" __global__ void tf_litetree_score_level(
+    const TreeStats* __restrict__ ranks, MvtWork* __restrict__ work,
+    const uint16_t* __restrict__ markov_embed, const uint16_t* __restrict__ lt_weights,
+    const float* __restrict__ ctx_h, const float* __restrict__ ctx_gate,
+    int level, int steps, int width) {
+    __shared__ float smem_ep[256];
+    __shared__ float smem_ec[4][256];
+    __shared__ float smem_lp[5];
+    __shared__ unsigned smem_ids[4];
+    __shared__ int smem_pr;
+    __shared__ float smem_match[4];
+    __shared__ float smem_feat[38];
+    __shared__ float smem_raw[6];
+    __shared__ float smem_red[8];
+
+    const int w = static_cast<int>(blockIdx.x);
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int s = work->owner[w];
+    if (s < 0) {
+        if (tid == 0) work->lt[w].active = 0;
+        return;
+    }
+
+    if (tid == 0) {
+        const TreeStats& a = ranks[w];
+        const TreeStats& b = ranks[width + w];
+        const double m = fmax(static_cast<double>(a.maximum), static_cast<double>(b.maximum));
+        const double mass = static_cast<double>(a.mass) * exp(static_cast<double>(a.maximum) - m) +
+                            static_cast<double>(b.mass) * exp(static_cast<double>(b.maximum) - m);
+        const double lse = m + log(fmax(mass, 1e-30));
+        int ia = 0, ib = 0;
+        double sum_p = 0.0;
+        for (int j = 0; j < 4; ++j) {
+            bool second = b.val[ib] > a.val[ia] || (a.val[ia] == b.val[ib] && b.id[ib] < a.id[ia]);
+            unsigned token = second ? b.id[ib] : a.id[ia];
+            double logit = static_cast<double>(second ? b.val[ib++] : a.val[ia++]);
+            double lp = fmin(0.0, logit - lse);
+            smem_ids[j] = token;
+            smem_lp[j] = static_cast<float>(lp);
+            work->cur_logp[w][j] = static_cast<float>(lp);
+            work->lt[w].ids[j] = token;
+            sum_p += exp(lp);
+        }
+        const double out_p = fmax(1.0 - fmin(1.0, sum_p), 1e-12);
+        smem_lp[4] = static_cast<float>(log(out_p));
+        const int pp = work->parent[w];
+        smem_pr = (level == 0 || pp < 0) ? 4 : min(3, max(0, meta_rank(work->pool[pp].meta)));
+    }
+    __syncthreads();
+
+    // Load parent + 4 candidate frozen markov_embed rows (5 * 512 B = 2.5 KiB)
+    const size_t ptok = static_cast<size_t>(work->batch_tokens[w]);
+    smem_ep[tid] = bf16_to_f32(markov_embed[ptok * 256 + tid]);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        smem_ec[j][tid] = bf16_to_f32(markov_embed[static_cast<size_t>(smem_ids[j]) * 256 + tid]);
+    }
+    __syncthreads();
+
+    // Bilinear match: thread tid owns output coordinate tid in 0..255 (100% coalesced [K, 256] reads!)
+    const uint16_t* pw = lt_weights + 86272;
+    const uint16_t* cw = lt_weights + 151808;
+    float u_t = 0.0f;
+    float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+#pragma unroll 4
+    for (int k = 0; k < 256; ++k) {
+        const float wp = bf16_to_f32(pw[k * 256 + tid]);
+        const float wc = bf16_to_f32(cw[k * 256 + tid]);
+        u_t = fmaf(smem_ep[k], wp, u_t);
+        v0 = fmaf(smem_ec[0][k], wc, v0);
+        v1 = fmaf(smem_ec[1][k], wc, v1);
+        v2 = fmaf(smem_ec[2][k], wc, v2);
+        v3 = fmaf(smem_ec[3][k], wc, v3);
+    }
+    const int out_idx = s * steps + level;
+    const float ug = u_t * ctx_gate[static_cast<size_t>(out_idx) * 256 + tid] * (1.0f / 16.0f);
+    const float m_terms[4] = { v0 * ug, v1 * ug, v2 * ug, v3 * ug };
+    for (int j = 0; j < 4; ++j) {
+        float sv = warp_sum(m_terms[j]);
+        if (lane == 0) smem_red[warp] = sv;
+        __syncthreads();
+        if (warp == 0) {
+            float tot = warp_sum(lane < 8 ? smem_red[lane] : 0.0f);
+            if (lane == 0) smem_match[j] = tot;
+        }
+        __syncthreads();
+    }
+
+    // Assemble 38 features in shared memory
+    if (tid < 38) {
+        float fv = 0.0f;
+        if (tid < 4) fv = smem_lp[tid];
+        else if (tid == 4) fv = fmaxf(smem_lp[4], -20.0f);
+        else if (tid < 9) fv = (level == 0) ? 0.0f : work->prev_logp[w][tid - 5];
+        else if (tid < 14) fv = ((tid - 9) == smem_pr) ? 1.0f : 0.0f;
+        else if (tid < 19) fv = ((tid - 14) == level) ? 1.0f : 0.0f;
+        else if (tid < 22) {
+            int d_idx = static_cast<int>(work->depth_tag) - 1;
+            if (d_idx < 0) d_idx = 0;
+            if (d_idx > 2) d_idx = 2;
+            fv = ((tid - 19) == d_idx) ? 1.0f : 0.0f;
+        } else {
+            fv = ctx_h[static_cast<size_t>(out_idx) * 16 + (tid - 22)];
+        }
+        smem_feat[tid] = fv;
+    }
+    __syncthreads();
+
+    // MLP layer 1 (38 -> 256, 100% coalesced [38, 256] reads!) + SiLU
+    const uint16_t* m1w = lt_weights + 217344;
+    float h1 = bf16_to_f32(lt_weights[227072 + tid]);
+#pragma unroll
+    for (int f = 0; f < 38; ++f) h1 = fmaf(smem_feat[f], bf16_to_f32(m1w[f * 256 + tid]), h1);
+    const float act = h1 / (1.0f + expf(-h1));
+
+    // MLP layer 2 (256 -> 6)
+    for (int r = 0; r < 6; ++r) {
+        float sv = warp_sum(act * bf16_to_f32(lt_weights[227328 + static_cast<size_t>(r) * 256 + tid]));
+        if (lane == 0) smem_red[warp] = sv;
+        __syncthreads();
+        if (warp == 0) {
+            float tot = warp_sum(lane < 8 ? smem_red[lane] : 0.0f);
+            if (lane == 0) smem_raw[r] = tot + bf16_to_f32(lt_weights[228864 + r]);
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        const float inv_temp = expf(fminf(4.0f, fmaxf(-4.0f, smem_raw[5])));
+        for (int j = 0; j < 4; ++j) {
+            work->lt[w].scores[j] = smem_lp[j] + smem_raw[j] + (inv_temp - 1.0f) * smem_lp[j] + smem_match[j];
+        }
+        work->lt[w].scores[4] = smem_lp[4] + smem_raw[4];
+        work->lt[w].active = 1;
     }
 }

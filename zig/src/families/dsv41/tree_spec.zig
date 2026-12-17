@@ -11,6 +11,9 @@ pub const Top = extern struct { ids: [4]u32, probabilities: [4]f32 };
 
 // Bit 3 is free in the first depth nibble (limits are 1..5).
 pub const t2_tag: u16 = 8;
+// Second nibble's high bit is also free, including single-stream frames.
+pub const t3_tag: u16 = 0x80;
+pub const tree3_bit: u64 = 1 << 13;
 
 pub const Price = struct {
     base: u12,
@@ -52,6 +55,26 @@ pub const Config = struct {
     adaptive: bool = false,
     prices: ?Prices = null,
     keyed: bool = false,
+    t3: ?Price = null,
+
+    pub fn withThird(c: Config, flag: ?[]const u8, base: ?[]const u8, delta: ?[]const u8) !Config {
+        const mode = flag orelse return c;
+        if (std.mem.eql(u8, mode, "0")) return c;
+        if (!std.mem.eql(u8, mode, "1") or c.prices == null or c.adaptive or c.keyed or
+            base == null or delta == null) return error.BadTreeConfig;
+        var cfg = c;
+        cfg.t3 = try Price.parse(c.prices.?.t2, base, delta);
+        return cfg;
+    }
+
+    pub fn maxLoop(c: Config) u8 {
+        return if (c.t3 != null) 3 else 2;
+    }
+
+    pub fn priceFor(c: Config, limits: u16) Price {
+        if (c.t3) |p| if (limits & t3_tag != 0) return p;
+        return if (limits & t2_tag != 0) c.prices.?.t2 else c.prices.?.t1;
+    }
 
     pub fn withKeyed(c: Config, flag: ?[]const u8) !Config {
         const mode = flag orelse return c;
@@ -80,6 +103,7 @@ pub const Config = struct {
     }
 
     pub fn untag(c: Config, limits: u16) u16 {
+        if (c.t3 != null and limits & t3_tag != 0) return limits & ~t3_tag; // double tags fail d <= 5
         return if (c.prices != null) limits & ~t2_tag else limits;
     }
 
@@ -154,7 +178,7 @@ pub const Config = struct {
     pub fn agreement(setting: anyerror!?Config) u64 {
         const c = (setting catch return @as(u64, 1) << 63) orelse return 0;
         return @as(u64, @intFromBool(c.prices != null)) << 7 | @as(u64, @intFromBool(c.adaptive)) << 3 | @as(u64, c.mvt_delta) << 52 | @as(u64, c.max_streams - 1) << 48 | @as(u64, @as(u32, @bitCast(c.tau))) << 16 |
-            @as(u64, @intFromBool(c.keyed)) << 12 | @as(u64, c.max_draft) << 8 | @as(u64, c.max_branch) << 4 | 4;
+            @as(u64, @intFromBool(c.t3 != null)) << 13 | @as(u64, @intFromBool(c.keyed)) << 12 | @as(u64, c.max_draft) << 8 | @as(u64, c.max_branch) << 4 | 4;
     }
 
     pub fn check(local: u64, remote: u64) !void {
@@ -162,6 +186,23 @@ pub const Config = struct {
         if (local >> 2 != remote >> 2) return error.TreeConfigMismatch;
     }
 };
+
+test "r63b third price preserves every limit and startup agreement" {
+    const c: Config = .{ .prices = .{}, .mvt_delta = 313, .max_streams = 4 };
+    const k = try c.withThird("1", "4000", "390");
+    try std.testing.expectError(error.TreeConfigMismatch, Config.check(Config.agreement(k), Config.agreement(c)));
+    try std.testing.expectError(error.BadTreeConfig, c.withThird("1", null, "390"));
+    try std.testing.expectError(error.BadTreeConfig, c.withThird("1", "4081", "390"));
+    try std.testing.expectEqual(c, try c.withThird("0", null, null));
+    for ([_]u16{ 5, 0x25, 0x325, 0x4325 }) |limits| {
+        try std.testing.expectEqual(limits, k.untag(limits | t3_tag));
+        try std.testing.expectEqual(limits, k.untag(limits | t2_tag));
+        try std.testing.expectEqual(k.prices.?.t1, k.priceFor(limits));
+        try std.testing.expectEqual(k.prices.?.t2, k.priceFor(limits | t2_tag));
+        try std.testing.expectEqual(@as(u12, 4000), k.priceFor(limits | t3_tag).base);
+        try std.testing.expect(k.untag(limits | t2_tag | t3_tag) & 15 > 5);
+    }
+}
 
 test "keyed frontier requires the calibrated pooled policy and both TP ranks" {
     const c: Config = .{ .temp_only = true, .max_streams = 2, .mvt_delta = 313 };

@@ -266,6 +266,7 @@ pub const Server = struct {
         if (temp <= 0) return null;
         const seed: u64 = if (options.get("seed")) |s| seedBits(s) else api.seedFor(prompt_ids, srv.config.seed_salt);
         return .{
+            .r63b = if (f.get("r63b")) |v| std.math.cast(u8, v.int64() orelse 0) orelse 0 else 0,
             .seed = seed,
             .temperature = @floatCast(temp),
             .top_k = @intCast(@min(@max(0, (if (options.get("top_k")) |k| k.int64() else null) orelse 0), std.math.maxInt(u32))),

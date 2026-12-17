@@ -794,7 +794,7 @@ pub const Model = struct {
         m.rd = try round.Round.init(&m.eng, &m.arena, a, m.request_cap);
         if (m.kvs != null) try m.rd.useShard(&m.eng, &m.arena, a);
         if (m.tree_config) |cfg| {
-            m.tree_storage = try tree_gpu.Storage.init(&m.eng, &m.arena, tree_kernels.?, &m.caches, m.rings, m.rd.taps, cfg.max_draft, cfg.max_streams);
+            m.tree_storage = try tree_gpu.Storage.init(&m.eng, &m.arena, tree_kernels.?, &m.caches, m.rings, m.rd.taps, cfg.max_draft, cfg.max_streams, cfg.t3 != null);
         }
         m.amax = try m.arena.take(round.max_rows * 4);
         if (o.graphs) m.graphs = round.Graphs.init(gpa, o.graph_cap);
@@ -900,7 +900,11 @@ pub const Model = struct {
             envOf("TF_DS_TREE_MVT_T1_BASE"), envOf("TF_DS_TREE_MVT_T1_DELTA"),
             envOf("TF_DS_TREE_MVT_T2_BASE"), envOf("TF_DS_TREE_MVT_T2_DELTA"),
         });
-        return try priced.withKeyed(envOf("TF_DS_TREE_MVT_KEYED"));
+        const keyed = try priced.withKeyed(envOf("TF_DS_TREE_MVT_KEYED"));
+        if (std.mem.eql(u8, envOf("TF_DS_R63B_PROFILE") orelse "0", "1") and
+            (keyed.prices == null or keyed.adaptive or keyed.keyed or keyed.max_streams != 4 or
+                !keyed.temp_only or envOf("TF_DS_FIX_K") != null)) return error.BadTreeConfig;
+        return try keyed.withThird(envOf("TF_DS_R63B_TREE3"), envOf("TF_DS_TREE_MVT_T3_BASE"), envOf("TF_DS_TREE_MVT_T3_DELTA"));
     }
 
     fn envOf(name: [:0]const u8) ?[]const u8 {
@@ -999,6 +1003,17 @@ pub const Model = struct {
             var words: [4]u64 = undefined;
             try dev.download(8, std.mem.sliceAsBytes(words[0..o.world]));
             for (words[0..o.world]) |word| if (word != prices) return error.TreeConfigMismatch;
+            // Branch on gathered flags, never local flags. Mixed builds fail word 9.
+            for (all[0..o.world]) |r| {
+                if (r[9] & tree.tree3_bit == 0) break;
+            } else {
+                const third: u64 = (try tree_config).?.t3.?.packedWord();
+                try dev.upload(0, std.mem.asBytes(&third));
+                try m.comm.allGather(dev.ptr, dev.ptr + 8, 1, .u64, m.stream);
+                try m.stream.synchronize();
+                try dev.download(8, std.mem.sliceAsBytes(words[0..o.world]));
+                for (words[0..o.world]) |word| if (word != third) return error.TreeConfigMismatch;
+            }
         }
         // this rank's own parse errors first (each rank names what it could not read), then any other rank's
         const mode = try want_mode;

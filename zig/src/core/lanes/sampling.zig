@@ -6,6 +6,7 @@ extern "c" fn exp(x: f64) f64;
 extern "c" fn log(x: f64) f64;
 
 pub const Sampling = struct {
+    r63b: u8 = 0, // Host probe selector, never mixed into RNG keys.
     seed: u64,
     temperature: f64 = 1.0,
     top_k: u32 = 20,

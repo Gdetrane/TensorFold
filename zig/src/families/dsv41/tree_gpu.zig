@@ -314,12 +314,13 @@ pub const Storage = struct {
     tree_outs: u64,
     taps: u64,
     planes: u64,
-    counts: [3]usize = @splat(0),
+    counts: [4]usize = @splat(0),
     cs: prompt.Caches = .{},
     rings: [64]u64 = @splat(0),
     extra: [64]u64 = @splat(0),
+    second: [64]u64 = @splat(0),
 
-    pub fn init(e: *const E, a: *prompt.Arena, k: Kernels, cs: *const prompt.Caches, rings: []const u64, taps: u64, budget: usize, max_streams: usize) !Storage {
+    pub fn init(e: *const E, a: *prompt.Arena, k: Kernels, cs: *const prompt.Caches, rings: []const u64, taps: u64, budget: usize, max_streams: usize, third: bool) !Storage {
         const c = e.c;
         if (max_streams == 0 or max_streams > streams_max) return error.BadTreeLayout;
         const R = if (max_streams == 1) budget + 1 else @min(@as(usize, rows_max), max_streams * (budget + 1));
@@ -345,7 +346,7 @@ pub const Storage = struct {
             .taps = try a.take(R * c.dspark_taps.slice().len * c.hidden * 2),
             .planes = 0,
         };
-        var planes: [64 * 8 + 1]Plane = undefined;
+        var planes: [64 * 9 + 1]Plane = undefined;
         var n: usize = 0;
         for (rings, 0..) |live, li| {
             s.rings[li] = try a.take(ring_stage_bytes);
@@ -372,6 +373,15 @@ pub const Storage = struct {
             }
         }
         s.counts[2] = n;
+        if (third) {
+            const re = e.recurrent orelse return error.BadTreeLayout;
+            if (re.adapter.passes < 3 or re.adapter.control) return error.BadTreeLayout;
+            for (re.rings.first..re.rings.end) |li| {
+                s.second[li] = try a.take(ring_stage_bytes);
+                add(&planes, &n, s.second[li], re.rings.base(rings[li], 2, li), c.head_dim * 2, .ring);
+            }
+            s.counts[3] = n;
+        }
         s.planes = try a.take(n * @sizeOf(Plane));
         try prompt.upload(e, s.planes, &planes, n * @sizeOf(Plane));
         return s;
@@ -545,7 +555,7 @@ pub const Storage = struct {
         row0s: []const usize,
         depth: u8,
     ) !void {
-        if (depth < 1 or depth > 2 or trees.len == 0 or trees.len > s.max_streams) return error.BadVerifyPath;
+        if (depth < 1 or depth > 3 or s.counts[depth] == 0 or trees.len == 0 or trees.len > s.max_streams) return error.BadVerifyPath;
         var c: Commit = .{
             .ring_rows = int(e.c.window + e.swa_extra),
             .raw_rows = prompt.raw_rows,

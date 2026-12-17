@@ -1374,3 +1374,355 @@ extern "C" __global__ void tf_tree_target_collect(
     if (!t) out[r].count = count;
     if (count <= 64 && t < count) out[r].items[t] = items[t];
 }
+
+// ---------------------------------------------------------------------------
+// 6. Wave r66 MARKOV_Q8: rank-local INT8 per-row quantized Markov head packing
+//    and fused zero-stage Tensor-Core (m16n8k32 s8) Markov bias + top-4 scorer.
+//    Reduces per-rank Markov head footprint from 31.56 MiB (FP16 > 24 MiB L2)
+//    to 16.03 MiB (INT8 + FP32 scales < 24 MiB L2), eliminates dr.msc.stage
+//    global round-trips, and caches dr_local once per unique active stream.
+// ---------------------------------------------------------------------------
+namespace {
+
+__device__ __forceinline__ float warp_max_f32(float v) {
+    for (int step = 16; step; step >>= 1) v = fmaxf(v, __shfl_xor_sync(~0u, v, step));
+    return v;
+}
+
+__device__ __forceinline__ uint32_t pack4_i8(int a, int b, int c, int d) {
+    return (static_cast<uint32_t>(a & 0xff)) |
+           (static_cast<uint32_t>(b & 0xff) << 8) |
+           (static_cast<uint32_t>(c & 0xff) << 16) |
+           (static_cast<uint32_t>(d & 0xff) << 24);
+}
+
+#if __CUDA_ARCH__ >= 800
+__device__ __forceinline__ void mma_m16n8k32_s8(
+    int (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+        : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+#endif
+
+// Quantize `nu` (1..16) BF16 embedding rows (matched to FP16 rounding of stock _bias)
+// into padded shared memory smem_x[16][272] (0-way bank conflicts) + smem_sx[16].
+__device__ __forceinline__ void quantize_emb_rows_q8(
+    const uint16_t* __restrict__ emb, const int* __restrict__ utok, int nu,
+    int8_t (*smem_x)[272], float* smem_sx) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    for (int u = warp_id; u < nu; u += 8) {
+        const uint4 raw = reinterpret_cast<const uint4*>(
+            emb + static_cast<size_t>(utok[u]) * 256)[lane];
+        const uint16_t* h16 = reinterpret_cast<const uint16_t*>(&raw);
+        float fv[8];
+        float amax = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            float v = __half2float(__float2half_rn(bf16_to_f32(h16[j])));
+            fv[j] = v;
+            amax = fmaxf(amax, fabsf(v));
+        }
+        amax = warp_max_f32(amax);
+        const float scale = amax > 0.0f ? (amax * (1.0f / 127.0f)) : 0.0f;
+        const float inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
+        if (lane == 0) smem_sx[u] = scale;
+        int q[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int qi = __float2int_rn(fv[j] * inv);
+            q[j] = max(-127, min(127, qi));
+        }
+        const uint32_t p0 = pack4_i8(q[0], q[1], q[2], q[3]);
+        const uint32_t p1 = pack4_i8(q[4], q[5], q[6], q[7]);
+        *reinterpret_cast<uint2*>(&smem_x[u][lane * 8]) = make_uint2(p0, p1);
+    }
+}
+
+// Compute 16x256 INT8 dot products (K=256) for one 256-col vocab tile into smem_bias[16][256].
+// Identical integer sum on sm_80+ (m16n8k32 tensor core) and sm_75 (__dp4a fallback).
+__device__ __forceinline__ void gemm_tile_q8_to_smem(
+    const int8_t (*smem_x)[272], const float* smem_sx, int nu,
+    const uint2* __restrict__ tile_w, const float* __restrict__ tile_scales,
+    __half (*smem_bias)[256]) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int gid = lane >> 2;
+    const int tid = lane & 3;
+    const int tid4 = tid * 4;
+#if __CUDA_ARCH__ >= 800
+    int acc[4][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}};
+    for (int kt = 0; kt < 8; ++kt) {
+        const int k0 = kt * 32;
+        const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&smem_x[gid][k0 + tid4]);
+        const uint32_t a1 = (nu > 8) ? *reinterpret_cast<const uint32_t*>(&smem_x[gid + 8][k0 + tid4]) : 0u;
+        const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&smem_x[gid][k0 + 16 + tid4]);
+        const uint32_t a3 = (nu > 8) ? *reinterpret_cast<const uint32_t*>(&smem_x[gid + 8][k0 + 16 + tid4]) : 0u;
+        const uint2* kw = tile_w + (kt * 8 + warp_id) * (4 * 32);
+#pragma unroll
+        for (int ns = 0; ns < 4; ++ns) {
+            const uint2 b = kw[ns * 32 + lane];
+            mma_m16n8k32_s8(acc[ns], a0, a1, a2, a3, b.x, b.y);
+        }
+    }
+    const int r0 = gid;
+    const int r1 = gid + 8;
+    const float sx0 = (r0 < nu) ? smem_sx[r0] : 0.0f;
+    const float sx1 = (r1 < nu) ? smem_sx[r1] : 0.0f;
+#pragma unroll
+    for (int ns = 0; ns < 4; ++ns) {
+        const int c0 = warp_id * 32 + ns * 8 + tid * 2;
+        const float sw0 = tile_scales[c0];
+        const float sw1 = tile_scales[c0 + 1];
+        if (r0 < nu) {
+            smem_bias[r0][c0] = __float2half_rn(static_cast<float>(acc[ns][0]) * sx0 * sw0);
+            smem_bias[r0][c0 + 1] = __float2half_rn(static_cast<float>(acc[ns][1]) * sx0 * sw1);
+        }
+        if (r1 < nu) {
+            smem_bias[r1][c0] = __float2half_rn(static_cast<float>(acc[ns][2]) * sx1 * sw0);
+            smem_bias[r1][c0 + 1] = __float2half_rn(static_cast<float>(acc[ns][3]) * sx1 * sw1);
+        }
+    }
+#else
+    for (int ns = 0; ns < 4; ++ns) {
+        const int col = warp_id * 32 + ns * 8 + gid;
+        const float sw = tile_scales[col];
+        for (int r = 0; r < nu; ++r) {
+            int sum = 0;
+            for (int kt = 0; kt < 8; ++kt) {
+                const int k0 = kt * 32;
+                const uint2 b = tile_w[((kt * 8 + warp_id) * 4 + ns) * 32 + lane];
+                const int a_lo = *reinterpret_cast<const int*>(&smem_x[r][k0 + tid4]);
+                const int a_hi = *reinterpret_cast<const int*>(&smem_x[r][k0 + 16 + tid4]);
+                sum = __dp4a(a_lo, static_cast<int>(b.x), sum);
+                sum = __dp4a(a_hi, static_cast<int>(b.y), sum);
+            }
+            sum += __shfl_xor_sync(~0u, sum, 1);
+            sum += __shfl_xor_sync(~0u, sum, 2);
+            if (tid == 0) {
+                smem_bias[r][col] = __float2half_rn(static_cast<float>(sum) * smem_sx[r] * sw);
+            }
+        }
+    }
+#endif
+}
+
+} // namespace
+
+// One-time load-time packer: quantizes this rank's slice [row0 .. row0 + n_cols, 256] of FP16
+// markov_head into per-row INT8 + FP32 scale pre-swizzled for m16n8k32 B-fragment loads.
+// Grid = (n_tiles, 1, 1), block = (256, 1, 1).
+extern "C" __global__ void tf_markov_pack_q8(
+    const __half* __restrict__ head, int row0, int n_cols,
+    uint2* __restrict__ out_q8, float* __restrict__ out_scales) {
+    __shared__ int8_t smem_b[8][8][256];
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int gid = lane >> 2;
+    const int tid4 = (lane & 3) * 4;
+    const int tile = static_cast<int>(blockIdx.x);
+    const int base_col = tile * 256 + warp_id * 32;
+
+    for (int ns = 0; ns < 4; ++ns) {
+        for (int r = 0; r < 8; ++r) {
+            const int col = base_col + ns * 8 + r;
+            if (col < n_cols) {
+                const uint4 raw = reinterpret_cast<const uint4*>(
+                    head + static_cast<size_t>(row0 + col) * 256)[lane];
+                const __half* hv = reinterpret_cast<const __half*>(&raw);
+                float fv[8];
+                float amax = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    float v = __half2float(hv[j]);
+                    fv[j] = v;
+                    amax = fmaxf(amax, fabsf(v));
+                }
+                amax = warp_max_f32(amax);
+                const float scale = amax > 0.0f ? (amax * (1.0f / 127.0f)) : 0.0f;
+                const float inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
+                if (lane == 0) out_scales[col] = scale;
+                int q[8];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    int qi = __float2int_rn(fv[j] * inv);
+                    q[j] = max(-127, min(127, qi));
+                }
+                *reinterpret_cast<uint2*>(&smem_b[warp_id][r][lane * 8]) =
+                    make_uint2(pack4_i8(q[0], q[1], q[2], q[3]), pack4_i8(q[4], q[5], q[6], q[7]));
+            } else {
+                if (lane == 0) out_scales[col] = 0.0f;
+                *reinterpret_cast<uint2*>(&smem_b[warp_id][r][lane * 8]) = make_uint2(0u, 0u);
+            }
+        }
+        __syncwarp();
+        for (int kt = 0; kt < 8; ++kt) {
+            const int k0 = kt * 32;
+            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&smem_b[warp_id][gid][k0 + tid4]);
+            const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&smem_b[warp_id][gid][k0 + 16 + tid4]);
+            const size_t idx = (((static_cast<size_t>(tile) * 8 + kt) * 8 + warp_id) * 4 + ns) * 32 + lane;
+            out_q8[idx] = make_uint2(b0, b1);
+        }
+        __syncwarp();
+    }
+}
+
+// Standalone Q8 Markov bias (for linear mode / ProposalPass fallback).
+// Grid = (n_tiles, 1, 1), block = (256, 1, 1).
+extern "C" __global__ void tf_markov_bias_q8(
+    const long long* __restrict__ tok, int t_stride, const int* __restrict__ slots,
+    const uint16_t* __restrict__ emb, const uint2* __restrict__ head_q8,
+    const float* __restrict__ head_scales, __half* __restrict__ out,
+    int o_row, int n_rows, int n_cols) {
+    __shared__ int8_t smem_x[16][272];
+    __shared__ __half smem_bias[16][256];
+    __shared__ float smem_sx[16];
+    __shared__ int smem_umap[16];
+    __shared__ int smem_utok[16];
+    __shared__ int smem_nu;
+
+    if (threadIdx.x == 0) {
+        int nu = 0;
+        for (int r = 0; r < n_rows; ++r) {
+            int t = static_cast<int>(tok[r * t_stride]);
+            if (slots[t] < 0) {
+                int dup = -1;
+                for (int u = 0; u < nu; ++u) {
+                    if (smem_utok[u] == t) { dup = u; break; }
+                }
+                if (dup >= 0) {
+                    smem_umap[r] = dup;
+                } else {
+                    smem_utok[nu] = t;
+                    smem_umap[r] = nu++;
+                }
+            } else {
+                smem_umap[r] = -1;
+            }
+        }
+        smem_nu = nu;
+    }
+    __syncthreads();
+    const int nu = smem_nu;
+    if (nu == 0) return;
+
+    quantize_emb_rows_q8(emb, smem_utok, nu, smem_x, smem_sx);
+    __syncthreads();
+    const int tile = static_cast<int>(blockIdx.x);
+    gemm_tile_q8_to_smem(
+        smem_x, smem_sx, nu,
+        head_q8 + static_cast<size_t>(tile) * (8 * 8 * 4 * 32),
+        head_scales + static_cast<size_t>(tile) * 256,
+        smem_bias);
+    __syncthreads();
+
+    const int col = tile * 256 + threadIdx.x;
+    if (col < n_cols) {
+        for (int r = 0; r < n_rows; ++r) {
+            int u = smem_umap[r];
+            if (u >= 0) out[static_cast<size_t>(r) * o_row + col] = smem_bias[u][threadIdx.x];
+        }
+    }
+}
+
+// Fused tree Markov bias + dr_local add + tile top-4/logsumexp reduction.
+// Replaces both tri_markov._bias AND tf_tree_markov_tiles_batch in one launch.
+// Grid = (n_tiles, 1, 1), block = (256, 1, 1).
+extern "C" __global__ void tf_tree_markov_fused_q8(
+    const float* __restrict__ dr_local, const uint16_t* __restrict__ emb,
+    const uint2* __restrict__ head_q8, const float* __restrict__ head_scales,
+    const __half* __restrict__ cache, const int* __restrict__ slots,
+    const TreeBuildWork* __restrict__ work, int w_tot_cur, int level, int block_n,
+    int w_per, int cols, int prefix, TreeStats* __restrict__ out, int n_tiles) {
+    __shared__ int8_t smem_x[16][272];
+    __shared__ __half smem_bias[16][256];
+    __shared__ float smem_sx[16];
+    __shared__ int smem_owner[16];
+    __shared__ int smem_slot[16];
+    __shared__ int smem_umap[16];
+    __shared__ int smem_utok[16];
+    __shared__ int smem_nu;
+    __shared__ int smem_stream_mask;
+
+    if (threadIdx.x == 0) {
+        int nu = 0;
+        int smask = 0;
+        for (int w = 0; w < w_tot_cur; ++w) {
+            int s = batch_owner(work, w, w_per);
+            smem_owner[w] = s;
+            if (s >= 0) {
+                smask |= (1 << s);
+                int tok = static_cast<int>(work->batch_tokens[w]);
+                int sl = slots[tok];
+                smem_slot[w] = sl;
+                if (sl < 0) {
+                    int dup = -1;
+                    for (int u = 0; u < nu; ++u) {
+                        if (smem_utok[u] == tok) { dup = u; break; }
+                    }
+                    if (dup >= 0) {
+                        smem_umap[w] = dup;
+                    } else {
+                        smem_utok[nu] = tok;
+                        smem_umap[w] = nu++;
+                    }
+                } else {
+                    smem_umap[w] = -1;
+                }
+            } else {
+                smem_slot[w] = -1;
+                smem_umap[w] = -1;
+            }
+        }
+        smem_nu = nu;
+        smem_stream_mask = smask;
+    }
+    __syncthreads();
+
+    const int smask = smem_stream_mask;
+    if (smask == 0) return;
+
+    const int tile = static_cast<int>(blockIdx.x);
+    const int nu = smem_nu;
+    if (nu > 0) {
+        quantize_emb_rows_q8(emb, smem_utok, nu, smem_x, smem_sx);
+        __syncthreads();
+        gemm_tile_q8_to_smem(
+            smem_x, smem_sx, nu,
+            head_q8 + static_cast<size_t>(tile) * (8 * 8 * 4 * 32),
+            head_scales + static_cast<size_t>(tile) * 256,
+            smem_bias);
+        __syncthreads();
+    }
+
+    const int col = tile * 256 + threadIdx.x;
+    float loc[TREE_MAX_STREAMS];
+#pragma unroll
+    for (int s = 0; s < TREE_MAX_STREAMS; ++s) {
+        if ((smask & (1 << s)) && col < cols) {
+            loc[s] = dr_local[static_cast<size_t>(s * block_n + level) * cols + col];
+        } else {
+            loc[s] = -CUDART_INF_F;
+        }
+    }
+
+    for (int w = 0; w < w_tot_cur; ++w) {
+        const int s = smem_owner[w];
+        if (s < 0) continue;
+        float score = -CUDART_INF_F;
+        if (col < cols) {
+            const int sl = smem_slot[w];
+            const float bval = (sl < 0)
+                ? __half2float(smem_bias[smem_umap[w]][threadIdx.x])
+                : __half2float(cache[static_cast<size_t>(sl) * cols + col]);
+            score = loc[s] + bval;
+        }
+        block_reduce_stats<false>(
+            nullptr, cols, prefix, score,
+            out + static_cast<size_t>(w) * n_tiles + tile);
+        __syncthreads();
+    }
+}

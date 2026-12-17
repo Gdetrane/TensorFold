@@ -216,6 +216,11 @@ pub const TargetRow = extern struct {
 };
 
 const TargetKernels = struct { peaks: cuda.Function, collect: cuda.Function };
+pub const MarkovQ8Kernels = struct {
+    pack: cuda.Function,
+    bias: cuda.Function,
+    fused: cuda.Function,
+};
 
 /// One rank-zero buffer reused after verification, outside graph capture.
 pub const TargetBuffer = struct {
@@ -261,8 +266,9 @@ pub const Kernels = struct {
     pairs: cuda.Function,
     commit: cuda.Function,
     target: ?TargetKernels = null,
+    markov_q8: ?MarkovQ8Kernels = null,
 
-    pub fn load(d: *const cuda.Driver, image: []const u8, mvt: bool, depth: bool, keyed: bool, hedge: bool, mapped: bool) !Kernels {
+    pub fn load(d: *const cuda.Driver, image: []const u8, mvt: bool, depth: bool, keyed: bool, hedge: bool, mapped: bool, markov_q8: bool) !Kernels {
         var m = try cuda.Module.load(d, image);
         errdefer m.unload();
         return .{
@@ -283,6 +289,11 @@ pub const Kernels = struct {
             .target = if (mapped) .{
                 .peaks = try m.function("tf_tree_target_peaks"),
                 .collect = try m.function("tf_tree_target_collect"),
+            } else null,
+            .markov_q8 = if (markov_q8) .{
+                .pack = try m.function("tf_markov_pack_q8"),
+                .bias = try m.function("tf_markov_bias_q8"),
+                .fused = try m.function("tf_tree_markov_fused_q8"),
             } else null,
         };
     }

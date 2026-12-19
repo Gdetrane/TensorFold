@@ -187,6 +187,7 @@ pub const Server = struct {
     preparing: std.atomic.Value(i64) = .init(0),
     /// Concurrent prompt preparations held under the memory floor (prepare_gate).
     gate: prepare_gate.Gate = .{},
+    vision_cache: prompt.VisionCache = .{},
     arena: std.heap.ArenaAllocator,
 
     /// Reads what the template and tokenizer decide once: late system role, think markers, efforts, the forced close.
@@ -194,6 +195,10 @@ pub const Server = struct {
         const srv = try gpa.create(Server);
         srv.* = .{ .gpa = gpa, .io = io, .engine = engine, .info = engine.info(), .text = text, .config = config, .keys = keys, .metrics = .{ .gpa = gpa, .governor_enabled = config.governor.reserve != null or config.governor.stall != null or config.governor.hesitation != null }, .store = .{ .gpa = gpa }, .gate = .init(config.prepare_floor_gib), .arena = .init(gpa) };
         errdefer srv.deinit();
+        if (envOn("TF_DS_VISION_PREP_CACHE")) {
+            const mib = if (std.c.getenv("TF_DS_VISION_PREP_CACHE_MIB")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0 else 256;
+            srv.vision_cache.limit = std.math.mul(usize, mib, 1 << 20) catch 0;
+        }
         if (config.keep_warm_s > 0) if (engine.keepaliveTarget()) |target| {
             srv.keepalive = api.keepalive.Keepalive.start(gpa, io, target, @as(i64, config.keep_warm_s) * std.time.ns_per_s) catch |e| blk: {
                 log.line("idle keepalive off: {s}", .{@errorName(e)});
@@ -237,10 +242,15 @@ pub const Server = struct {
 
     pub fn deinit(srv: *Server) void {
         if (srv.keepalive) |k| k.stop(); // before the engine's queue goes away
+        srv.vision_cache.deinit(srv.gpa);
         srv.arena.deinit();
         srv.store.deinit();
         srv.metrics.deinit();
         srv.gpa.destroy(srv);
+    }
+
+    fn envOn(name: [*:0]const u8) bool {
+        return std.mem.eql(u8, std.mem.span(std.c.getenv(name) orelse return false), "1");
     }
 
     /// The effort the template hears: the request's name, or this server's default.

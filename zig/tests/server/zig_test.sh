@@ -3,8 +3,10 @@
 set -euo pipefail
 zig="${ZIG:-zig}"
 root="$(cd "$(dirname "$0")/../../.." && pwd)"
-"$zig" test -lc --dep engine_api --dep tokenizer --dep template \
-  "-Mroot=$root/zig/src/server/root.zig" \
+# prompt_test imports root.zig and exercises the family's CPU image path without CUDA.
+"$zig" test -lc --dep engine_api --dep tokenizer --dep template --dep picture \
+  "-Mroot=$root/zig/src/server/prompt_test.zig" \
+  "-Mpicture=$root/zig/src/families/dsv41/picture.zig" \
   --dep lanes "-Mengine_api=$root/zig/src/core/engine_api.zig" \
   "-Mlanes=$root/zig/src/core/lanes/lanes.zig" \
   "-Mtokenizer=$root/zig/src/core/tokenizer/tokenizer.zig" \

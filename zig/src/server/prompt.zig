@@ -9,6 +9,9 @@ const Server = @import("server.zig").Server;
 const api = @import("engine_api");
 const Value = json.Value;
 const Cx = errors.Cx;
+const Allocator = std.mem.Allocator;
+const Sha256 = std.crypto.hash.sha2.Sha256;
+const Digest = [32]u8;
 
 /// With images, `cache_key` is what the prompt cache matches: the ids with each image span spelled by its digest.
 /// `media`: with it, each image's span and full payload digest (the durable tier's identity of it; the key's ids derive
@@ -73,6 +76,112 @@ pub fn prepare(srv: *Server, cx: *Cx, input: chat.Input, thinking: bool, effort:
     return .{ .ids = prompt, .history_len = history_len };
 }
 
+const Picture = struct {
+    tokens: u32,
+    payload: []align(16) const u8,
+    digest: Digest,
+
+    fn copy(a: Allocator, bytes: []const u8) ![]align(16) u8 {
+        const out = try a.alignedAlloc(u8, .@"16", bytes.len);
+        @memcpy(out, bytes);
+        return out;
+    }
+};
+
+/// One server, one immutable vision hook. Its opaque context owns the decoder and fixed
+/// picture.Config. The raw bytes determine the source dimensions and hence the target grid.
+pub const VisionCache = struct {
+    const Key = struct { raw: Digest, params: Digest };
+    const Entry = struct { node: std.DoublyLinkedList.Node = .{}, key: Key, pic: Picture };
+    // dsv41/picture.zig defaults, checked against the family in prompt_test.zig.
+    geometry: [4]usize = .{ 14, 3, 1024, 544 * 544 }, // patch, ratio, max_tokens, min_pixels
+    mutex: std.Io.Mutex = .init,
+    lru: std.DoublyLinkedList = .{},
+    limit: usize = 0,
+    used: usize = 0,
+
+    fn makeKey(c: *const VisionCache, vision: api.Vision, bytes: []const u8) Key {
+        var key: Key = undefined;
+        Sha256.hash(bytes, &key.raw, .{});
+        var params = Sha256.init(.{});
+        params.update(std.mem.asBytes(&c.geometry));
+        params.update(std.mem.asBytes(&[_]usize{ @intFromPtr(vision.ctx), @intFromPtr(vision.prepare), vision.token }));
+        params.update(vision.placeholder);
+        params.final(&key.params);
+        return key;
+    }
+
+    // A few dozen MiB-sized pictures. The list needs no separate index or unbudgeted capacity.
+    fn touch(c: *VisionCache, key: Key) ?Picture {
+        var it = c.lru.first;
+        while (it) |node| : (it = node.next) {
+            const e: *Entry = @fieldParentPtr("node", node);
+            if (!std.meta.eql(e.key, key)) continue;
+            c.lru.remove(node);
+            c.lru.prepend(node);
+            return e.pic;
+        }
+        return null;
+    }
+
+    fn evict(c: *VisionCache, gpa: Allocator) void {
+        const e: *Entry = @fieldParentPtr("node", c.lru.popLast().?);
+        c.used -= @sizeOf(Entry) + e.pic.payload.len;
+        gpa.free(e.pic.payload);
+        gpa.destroy(e);
+    }
+
+    pub fn deinit(c: *VisionCache, gpa: Allocator) void {
+        while (c.lru.last != null) c.evict(gpa);
+    }
+
+    fn get(c: *VisionCache, io: std.Io, a: Allocator, key: Key) !?Picture {
+        c.mutex.lockUncancelable(io);
+        defer c.mutex.unlock(io);
+        var pic = c.touch(key) orelse return null;
+        // The request can outlive any eviction, including one by its own next picture.
+        pic.payload = try Picture.copy(a, pic.payload);
+        return pic;
+    }
+
+    fn put(c: *VisionCache, io: std.Io, gpa: Allocator, key: Key, pic: Picture) void {
+        const cost = @sizeOf(Entry) + pic.payload.len;
+        if (cost > c.limit) return;
+        c.mutex.lockUncancelable(io);
+        defer c.mutex.unlock(io);
+        if (c.touch(key) != null) return; // a concurrent miss finished first
+        while (c.used > c.limit - cost) c.evict(gpa);
+        const e = gpa.create(Entry) catch return;
+        e.* = .{ .key = key, .pic = pic };
+        e.pic.payload = Picture.copy(gpa, pic.payload) catch {
+            gpa.destroy(e);
+            return;
+        };
+        c.lru.prepend(&e.node);
+        c.used += cost;
+    }
+};
+
+fn prepareImage(srv: *Server, cx: *Cx, vision: api.Vision, scratch: *std.heap.ArenaAllocator, bytes: []const u8) errors.Refused!Picture {
+    const cache = &srv.vision_cache;
+    const key = if (cache.limit > 0) cache.makeKey(vision, bytes) else null;
+    if (key) |k| if (try cache.get(srv.io, cx.a, k)) |hit| return hit;
+
+    var problem: []const u8 = "";
+    _ = scratch.reset(.retain_capacity);
+    const prep = vision.prepare(vision.ctx, scratch.allocator(), bytes, &problem) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.BadImage => return cx.refuse(try cx.a.dupe(u8, problem)), // the message may live in the scratch
+    };
+    if (prep.tokens == 0) return cx.refuse("image input: a picture gave no tokens");
+    const payload = try Picture.copy(cx.a, prep.payload);
+    var digest: Digest = undefined;
+    Sha256.hash(payload, &digest, .{});
+    const pic: Picture = .{ .tokens = prep.tokens, .payload = payload, .digest = digest };
+    if (key) |k| cache.put(srv.io, srv.gpa, k, pic);
+    return pic;
+}
+
 /// Each image placeholder of the rendered prompt as its image's span (the vision family's prepare: the span's length and
 /// the payload the engine reads), the images in prompt order.
 fn spans(srv: *Server, cx: *Cx, ids: []const u32, history_len: usize, images: []const []const u8) errors.Refused!Rendered {
@@ -95,21 +204,11 @@ fn spans(srv: *Server, cx: *Cx, ids: []const u32, history_len: usize, images: []
         }
         const k = placed.items.len;
         if (k >= images.len) return cx.refuse("image input: the prompt holds more image placeholders than images");
-        var problem: []const u8 = "";
-        _ = scratch.reset(.retain_capacity);
-        const prep = vision.prepare(vision.ctx, scratch.allocator(), images[k], &problem) catch |e| switch (e) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.BadImage => return cx.refuse(try cx.a.dupe(u8, problem)), // the message may live in the scratch
-        };
-        if (prep.tokens == 0) return cx.refuse("image input: a picture gave no tokens");
-        const payload = try cx.a.alignedAlloc(u8, .@"16", prep.payload.len);
-        @memcpy(payload, prep.payload);
-        try placed.append(cx.a, .{ .at = @intCast(out.items.len), .tokens = prep.tokens, .bytes = payload });
+        const prep = try prepareImage(srv, cx, vision, &scratch, images[k]);
+        try placed.append(cx.a, .{ .at = @intCast(out.items.len), .tokens = prep.tokens, .bytes = prep.payload });
         try out.appendNTimes(cx.a, vision.token, prep.tokens);
-        var digest: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(payload, &digest, .{});
-        try media.append(cx.a, .{ .start = @intCast(out.items.len - prep.tokens), .len = prep.tokens, .digest = digest });
-        try spellImage(cx.a, &key, &digest, prep.tokens);
+        try media.append(cx.a, .{ .start = @intCast(out.items.len - prep.tokens), .len = prep.tokens, .digest = prep.digest });
+        try spellImage(cx.a, &key, &prep.digest, prep.tokens);
         if (i < history_len) history_extra += prep.tokens - 1;
     }
     if (placed.items.len != images.len) return cx.refuse("image input: the prompt holds fewer image placeholders than images");

@@ -95,6 +95,9 @@ fn textOf(v: json.Value, key: []const u8) []const u8 {
 pub const Capture = struct {
     prompt: []u32 = &.{},
     loop_depth: ?u8 = null,
+    loop_auto: bool = false,
+    think_end: ?u32 = null,
+    guarded: bool = false,
     predicted: [8]u32 = undefined,
     prediction_len: usize = 0,
     cached: u32 = 0, // the tokens the backend says it restored from a kept state
@@ -113,6 +116,10 @@ pub const Capture = struct {
     fn submit(ctx: *anyopaque, id: api.Id, request: *const api.Request, sink: api.Sink) api.SubmitError!void {
         const e: *Capture = @ptrCast(@alignCast(ctx));
         e.loop_depth = request.loop_params.depth;
+        e.loop_auto = request.loop_auto;
+        e.think_end = request.think_end;
+        e.guarded = request.loop_guard or request.think_collapse_guard or request.budget_guard or
+            request.think_budget != 0 or request.stall != null or request.hesitation != null or request.think_close.len != 0;
         e.prediction_len = request.prediction.len;
         const n = @min(e.predicted.len, request.prediction.len);
         @memcpy(e.predicted[0..n], request.prediction[0..n]);
@@ -371,21 +378,30 @@ test "per-request loop_mode reaches the engine or returns 400 before submission"
     var text: DropLate = .{};
     const srv = try server.Server.init(a, std.testing.io, backend.engine(), text.text(), .{ .served_name = "m", .model_ids = &.{"m"} }, null);
     defer srv.deinit();
+    srv.think_close = &.{ 90, 91, 92 };
+    srv.think_close_end = 91;
     const Case = struct {
         mode: api.LoopMode = .off,
         depth: u8 = 1,
         max_depth: u8 = 3,
         fields: []const u8 = "",
         want: ?u8, // null means refusal
+        auto: bool = false,
     };
     for ([_]Case{
         .{ .want = 1 },
         .{ .mode = .auto, .want = 1 },
         .{ .mode = .always, .depth = 3, .want = 3 },
-        .{ .fields = ",\"loop_mode\":\"auto\"", .want = 2 },
+        .{ .fields = ",\"loop_mode\":\"auto\"", .want = 2, .auto = true },
+        .{ .mode = .auto, .depth = 2, .want = 2, .auto = true },
+        .{ .mode = .auto, .fields = ",\"loop_depth\":2", .want = 2 },
+        .{ .mode = .auto, .fields = ",\"loop_depth\":3", .want = 3 },
+        .{ .mode = .auto, .fields = ",\"loop_mode\":\"always\"", .want = 2 },
+        .{ .fields = ",\"loop_mode\":\"auto\",\"loop_depth\":2", .want = 2 },
+        .{ .fields = ",\"loop_mode\":\"auto\",\"chat_template_kwargs\":{\"loop_depth\":3}", .want = 3 },
         .{ .fields = ",\"loop_mode\":\"auto\",\"chat_template_kwargs\":{\"enable_thinking\":false}", .want = 1 },
         .{ .fields = ",\"chat_template_kwargs\":{\"loop_mode\":\"always\",\"enable_thinking\":false}", .want = 2 },
-        .{ .depth = 3, .fields = ",\"chat_template_kwargs\":{\"loop_mode\":\"auto\"}", .want = 3 },
+        .{ .depth = 3, .fields = ",\"chat_template_kwargs\":{\"loop_mode\":\"auto\"}", .want = 3, .auto = true },
         .{ .mode = .always, .depth = 3, .fields = ",\"loop_mode\":\"off\",\"chat_template_kwargs\":{\"loop_mode\":\"always\"}", .want = 1 },
         .{ .fields = ",\"loop_mode\":\"off\",\"chat_template_kwargs\":{\"loop_depth\":3}", .want = 3 },
         .{ .fields = ",\"loop_mode\":\"always\",\"loop_depth\":1", .want = 1 },
@@ -404,7 +420,13 @@ test "per-request loop_mode reaches the engine or returns 400 before submission"
         defer a.free(reply.body);
         try std.testing.expectEqual(@as(u16, if (case.want != null) 200 else 400), reply.status);
         try std.testing.expectEqual(case.want, backend.loop_depth);
-        if (case.want == null) try std.testing.expect(std.mem.indexOf(u8, reply.body, "invalid_request_error") != null);
+        if (case.want == null) {
+            try std.testing.expect(std.mem.indexOf(u8, reply.body, "invalid_request_error") != null);
+        } else {
+            try std.testing.expectEqual(case.auto, backend.loop_auto);
+            try std.testing.expectEqual(if (case.auto) srv.think_close_end else null, backend.think_end);
+            try std.testing.expect(!backend.guarded);
+        }
     }
 
     srv.config.loop = .{ .defaults = .{ .depth = 1 }, .max_depth = 3 };
@@ -415,4 +437,23 @@ test "per-request loop_mode reaches the engine or returns 400 before submission"
     defer a.free(response.body);
     try std.testing.expectEqual(200, response.status);
     try std.testing.expectEqual(2, backend.loop_depth.?);
+    try std.testing.expect(!backend.loop_auto);
+
+    srv.config.loop = .{ .mode = .auto, .max_depth = 3 };
+    for ([_]struct { route: []const u8, body: []const u8 }{
+        .{ .route = "/v1/responses", .body =
+        \\{"input":"hi","store":false,"loop_mode":"auto"}
+        },
+        .{ .route = "/v1/messages", .body =
+        \\{"model":"m","max_tokens":4,"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"enabled"}}
+        },
+    }) |case| {
+        backend.loop_depth = null;
+        const reply = try exchange(srv, case.route, case.body);
+        defer a.free(reply.body);
+        try std.testing.expectEqual(200, reply.status);
+        try std.testing.expectEqual(2, backend.loop_depth.?);
+        try std.testing.expect(backend.loop_auto and !backend.guarded);
+        try std.testing.expectEqual(srv.think_close_end, backend.think_end);
+    }
 }

@@ -349,7 +349,7 @@ pub const Model = struct {
     extra_rings: []u64,
     loop_buffers: ?cuda.DeviceBuffer, // per-pass rings, saved pre and optional inherited top-k
     seed_zero_fill: bool, // a newly bound slot can inherit a depth-one prefix
-    extra_rings_dirty: u64, // bit slot: Pass-1..depth-1 sliding-window rings need Pass-0 sync before next active loop round
+    extra_rings_dirty: [3]u64, // word p-1 marks slots where pass p needs a copy of pass 0
     loop_aux: ?cuda.Module, // shared-expert epilogues when all loaded layers are EXL3
 
     /// Loads rank o.rank's weights from the lane's rank cache, links the ranks (rank 0 listens on o.port), opens NCCL
@@ -421,7 +421,7 @@ pub const Model = struct {
         m.extra_rings = &.{};
         m.loop_buffers = null;
         m.seed_zero_fill = false;
-        m.extra_rings_dirty = 0;
+        m.extra_rings_dirty = @splat(0);
         m.loop_aux = null;
         m.logit_blend = null;
         const d = ctx.d;
@@ -2002,7 +2002,10 @@ pub const Model = struct {
         for (m.rings, m.ring_view) |r, *v| v.* = r + slot * m.eng.ringBytes();
         m.fill_slot = slot;
         m.seed_zero_fill = true;
-        if (slot < 64) m.extra_rings_dirty &= ~(@as(u64, 1) << @intCast(slot));
+        if (slot < 64) {
+            const bit = @as(u64, 1) << @intCast(slot);
+            for (&m.extra_rings_dirty) |*dirty| dirty.* &= ~bit;
+        }
     }
 
     /// TF_DS_KV_SHARD: the filling prompt's view (fillBegin's, at `base`) with its borrowed twins (`on`; `local`: this
@@ -2260,17 +2263,37 @@ pub const Model = struct {
         m.seed_zero_fill = false;
     }
 
-    /// Re-syncs Pass-1..depth-1 sliding-window rings from Pass-0 for a slot that ran
-    /// downshifted T=1 rounds (r34 adaptive loop depth) before re-entering T>=2.
-    fn syncExtraRingsSlot(m: *Model, slot: usize, depth: u8) !void {
-        if (m.loop_adapter == null or depth <= 1 or slot >= m.streams) return;
+    /// Each extra pass inherits the base ring on its own first use after T=1.
+    /// A T=2 round must leave passes 2 and 3 pending for deeper rounds.
+    fn prepareExtraRings(m: *Model, slots: ?[]const i64, params: LoopRunParams) !void {
+        if (params.active() and std.mem.allEqual(u64, m.extra_rings_dirty[0 .. params.depth - 1], 0)) return;
+        var mask: u64 = 0;
+        for (slots orelse &[_]i64{0}) |slot| {
+            if (slot >= 0 and slot < 64 and slot < m.streams) mask |= @as(u64, 1) << @intCast(slot);
+        }
+        if (!params.active()) {
+            for (&m.extra_rings_dirty) |*dirty| dirty.* |= mask;
+            return;
+        }
+        for (1..params.depth) |p| {
+            const dirty = &m.extra_rings_dirty[p - 1];
+            var pending = dirty.* & mask;
+            while (pending != 0) : (pending &= pending - 1) {
+                const slot = @ctz(pending);
+                try m.syncExtraRingSlot(slot, p);
+                dirty.* &= ~(@as(u64, 1) << @intCast(slot));
+            }
+        }
+    }
+
+    fn syncExtraRingSlot(m: *Model, slot: usize, p: usize) !void {
         const rings = m.loop_state.rings;
         const rb = m.eng.ringBytes();
-        for (1..depth) |p| for (rings.first..rings.end) |li| {
+        for (rings.first..rings.end) |li| {
             const src = m.rings[li] + slot * rb;
             const dst = rings.base(m.rings[li], p, li) + slot * rb;
             try prompt.copy(&m.eng, src, dst, rb);
-        };
+        }
     }
 
     const EngramPrefetch = struct {
@@ -2388,30 +2411,7 @@ pub const Model = struct {
         const e = &m.eng;
         if (m.prof) try m.stream.synchronize(); // (the GPU idle, so the issue time shows whether the host keeps it fed)
         const t0 = m.now();
-        if (m.loop_adapter != null) {
-            if (!p.active()) {
-                if (rows.slots) |sl_slice| {
-                    for (sl_slice) |sl| if (sl >= 0 and sl < 64) {
-                        m.extra_rings_dirty |= @as(u64, 1) << @intCast(sl);
-                    };
-                } else {
-                    m.extra_rings_dirty |= 1;
-                }
-            } else if (m.extra_rings_dirty != 0) {
-                if (rows.slots) |sl_slice| {
-                    for (sl_slice) |sl| if (sl >= 0 and sl < 64) {
-                        const bit = @as(u64, 1) << @intCast(sl);
-                        if ((m.extra_rings_dirty & bit) != 0) {
-                            try m.syncExtraRingsSlot(@intCast(sl), p.depth);
-                            m.extra_rings_dirty &= ~bit;
-                        }
-                    };
-                } else if ((m.extra_rings_dirty & 1) != 0) {
-                    try m.syncExtraRingsSlot(0, p.depth);
-                    m.extra_rings_dirty &= ~@as(u64, 1);
-                }
-            }
-        }
+        if (m.loop_adapter != null) try m.prepareExtraRings(rows.slots, p);
         const graph = if (rows.copy_exact and !m.copy_config.captureWidth(rows.ids.len)) null else if (m.graphs) |*g| g else null;
         try round.forwardLoop(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.request_cap, null, graph, p);
         if (p.logitCd()) m.roundLogitCd(rows, p) catch |err| return m.readoutError(err);
@@ -2900,6 +2900,64 @@ test "ordinary depth one selects stock and global zero still exercises every req
     for (1..5) |depth| try std.testing.expectEqual(depth, (try m.checkLoop(.{ .depth = @intCast(depth), .cd_omega = 0.3 })).depth);
 }
 
+fn testRingCopy(dst: u64, src: u64, n: usize, _: cuda.abi.Stream) callconv(.c) c_int {
+    const out: [*]u8 = @ptrFromInt(dst);
+    const in: [*]const u8 = @ptrFromInt(src);
+    @memcpy(out[0..n], in[0..n]);
+    return cuda.abi.success;
+}
+
+test "T=1 to T=2 to T=3 syncs each extra ring once and a fresh fill resets only its slot" {
+    var driver: cuda.Driver = undefined;
+    driver.api.cuMemcpyDtoDAsync_v2 = testRingCopy;
+    var storage: [4][2]u16 = @splat(@splat(0));
+    var ptrs: [4]u64 = undefined;
+    for (&storage, &ptrs) |*bank, *ptr| ptr.* = @intFromPtr(bank);
+    var view: [1]u64 = undefined;
+    var m: Model = undefined;
+    m.streams = 2;
+    m.cfg.window = 1;
+    m.cfg.head_dim = 1;
+    m.eng.c = &m.cfg;
+    m.eng.swa_extra = 0;
+    m.eng.d = &driver;
+    m.eng.s = .{ .d = &driver, .handle = null };
+    m.rings = ptrs[0..1];
+    m.ring_view = &view;
+    m.loop_state.rings = .{ .first = 0, .end = 1, .extra = ptrs[1..] };
+    m.extra_rings_dirty = @splat(0);
+
+    try m.prepareExtraRings(null, .{});
+    try m.prepareExtraRings(&.{ 1, 1 }, .{});
+    try std.testing.expectEqual([3]u64{ 3, 3, 3 }, m.extra_rings_dirty);
+    storage[0][1] = 11;
+    try m.prepareExtraRings(&.{1}, .{ .depth = 2 });
+    try std.testing.expectEqual([3]u64{ 1, 3, 3 }, m.extra_rings_dirty);
+    try std.testing.expectEqual(11, storage[1][1]);
+    try std.testing.expectEqual(0, storage[2][1]);
+    storage[0][1] = 22;
+    try m.prepareExtraRings(&.{1}, .{ .depth = 3 });
+    try std.testing.expectEqual([3]u64{ 1, 1, 3 }, m.extra_rings_dirty);
+    try std.testing.expectEqual(11, storage[1][1]);
+    try std.testing.expectEqual(22, storage[2][1]);
+    try std.testing.expectEqual(0, storage[3][1]);
+
+    m.ahead = null;
+    m.lead = .{};
+    m.eh = null;
+    m.spans = .empty;
+    m.dpool = null;
+    m.w.layers = &.{};
+    m.eng.w = &m.w;
+    m.caches = .{ .slots = 2, .cap = 16 };
+    try m.fillBegin(0, 0);
+    try std.testing.expectEqual([3]u64{ 0, 0, 2 }, m.extra_rings_dirty);
+    storage[0][1] = 33;
+    try m.prepareExtraRings(&.{1}, .{ .depth = 4 });
+    try std.testing.expectEqual(33, storage[3][1]);
+    try std.testing.expectEqual([3]u64{ 0, 0, 0 }, m.extra_rings_dirty);
+}
+
 test "snapshot moves every pass to another slot and leaves the source live" {
     const slack = round.max_rows;
     const rb = (8 + slack) * 2;
@@ -2910,16 +2968,8 @@ test "snapshot moves every pass to another slot and leaves the source live" {
         @memset(&bank[0], @intCast(i + 1));
         @memset(&bank[1], 0xaa);
     }
-    const Copier = struct {
-        fn copyBytes(dst: u64, src: u64, n: usize, _: cuda.abi.Stream) callconv(.c) c_int {
-            const out: [*]u8 = @ptrFromInt(dst);
-            const in: [*]const u8 = @ptrFromInt(src);
-            @memcpy(out[0..n], in[0..n]);
-            return cuda.abi.success;
-        }
-    };
     var driver: cuda.Driver = undefined;
-    driver.api.cuMemcpyDtoDAsync_v2 = Copier.copyBytes;
+    driver.api.cuMemcpyDtoDAsync_v2 = testRingCopy;
     const ctx: cuda.Context = .{ .d = &driver, .device = 0, .handle = null };
     var m: Model = undefined;
     m.ctx = &ctx;

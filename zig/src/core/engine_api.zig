@@ -64,6 +64,8 @@ pub const Structure = struct {
 /// A reply to decode. The request and every slice in it stay valid until its ``finished`` event.
 pub const Request = struct {
     loop_params: LoopRunParams = .{},
+    /// An active depth selected by auto mode, without an explicit depth override.
+    loop_auto: bool = false,
     prompt: []const u32,
     prediction: []const u32 = &.{},
     /// The prompt's images in order, each span inside the prompt (its positions hold the image token).

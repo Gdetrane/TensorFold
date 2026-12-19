@@ -72,6 +72,11 @@ pub const LoopConfig = struct {
     }
 
     pub fn resolve(self: LoopConfig, cx: *Cx, body: Value, thinking: bool) errors.Refused!LoopParams {
+        var loop_auto: bool = undefined;
+        return self.resolveWithMode(cx, body, thinking, &loop_auto);
+    }
+
+    fn resolveWithMode(self: LoopConfig, cx: *Cx, body: Value, thinking: bool, loop_auto: *bool) errors.Refused!LoopParams {
         const kwargs = body.get("chat_template_kwargs");
         var p = self.defaults;
         var mode = self.mode;
@@ -82,7 +87,8 @@ pub const LoopConfig = struct {
             // Only a request-selected mode raises the active default. Explicit depth still wins.
             p.depth = @max(2, p.depth);
         }
-        if (field(body, kwargs, "loop_depth")) |d| {
+        const depth = field(body, kwargs, "loop_depth");
+        if (depth) |d| {
             const n = d.int64() orelse return cx.refuse("loop_depth must be an integer from 1 to 4");
             if (n < 1 or n > 4) return cx.refuse("loop_depth must be an integer from 1 to 4");
             p.depth = @intCast(n);
@@ -119,6 +125,7 @@ pub const LoopConfig = struct {
             if (!std.math.isFinite(margin) or margin < 0 or margin > 1) return cx.refuse("loop_cd_margin must be a number from 0 to 1");
             p.cd_margin = @floatCast(margin);
         }
+        loop_auto.* = mode == .auto and depth == null and p.active();
         return p.canonical();
     }
 };
@@ -296,7 +303,7 @@ pub const Server = struct {
     /// The call gate and grammar a request asks for, or its refusal when the engine cannot enforce them.
     pub fn checkFeatures(srv: *Server, cx: *Cx, f: Value, has_tools: bool, thinking: bool, prompt_ids: []const u32, tools: []const Value, request: *api.Request) errors.Refused!void {
         _ = prompt_ids;
-        request.loop_params = try srv.config.loop.resolve(cx, f, thinking);
+        request.loop_params = try srv.config.loop.resolveWithMode(cx, f, thinking, &request.loop_auto);
         const required = if (f.get("tool_call_required")) |r| r.truthy() else false;
         if (has_tools and required) {
             const form = try srv.callForm(cx);

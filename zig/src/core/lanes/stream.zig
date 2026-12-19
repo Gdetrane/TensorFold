@@ -253,6 +253,7 @@ pub const LoopRunParams = struct {
 
 pub const Spec = struct {
     loop_params: LoopRunParams = .{},
+    loop_auto: bool = false,
     id: []const u8,
     prompt: []const u32,
     prediction: []const u32 = &.{},
@@ -300,6 +301,9 @@ pub const Between = struct {
 
 pub const Stream = struct {
     loop_params: LoopRunParams = .{},
+    loop_auto: bool = false,
+    /// Cleared by the backend once the decoded state no longer matches the prompt's cache tag.
+    can_keep_decoded: bool = true,
     id: []const u8,
     prompt_len: usize,
     prediction: []const u32 = &.{}, // borrowed from the request until finished, like eos and images
@@ -383,6 +387,7 @@ pub const Stream = struct {
         var s: Stream = .{
             .id = spec.id,
             .loop_params = spec.loop_params,
+            .loop_auto = spec.loop_auto and spec.loop_params.active(),
             .prompt_len = spec.prompt.len,
             .prediction = spec.prediction,
             .max_new = spec.max_new,

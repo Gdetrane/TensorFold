@@ -683,6 +683,29 @@ test "follower settings: flags over the environment, off without a directory or 
     try testing.expectEqual(@as(u32, 2048), (try tier.Settings.follower(Env.flagNone, Env.tuned)).?.min_tokens);
 }
 
+test "leader spill gate inherits the configured floor unless the environment overrides it" {
+    const Env = struct {
+        fn with(comptime gate: []const u8, comptime min: ?[]const u8) *const fn ([:0]const u8) ?[]const u8 {
+            return struct {
+                fn get(name: [:0]const u8) ?[]const u8 {
+                    if (std.mem.eql(u8, name, "TF_DS_SPILL_PROFITABILITY_GATE")) return gate;
+                    if (std.mem.eql(u8, name, "TF_DS_SPILL_MIN_TOKENS")) return min;
+                    return null;
+                }
+            }.get;
+        }
+    };
+    const parse = tier.SpillGate.fromEnvWithDefault;
+    for ([_]u32{ 8192, 16384, 0 }) |floor| {
+        try testing.expectEqual(floor, (try parse(Env.with("1", null), floor)).?.min_tokens);
+        try testing.expectEqual(floor, (try parse(Env.with("1", "   "), floor)).?.min_tokens);
+        try testing.expectEqual(floor, (try parse(Env.with("1", "\t \r\n"), floor)).?.min_tokens);
+    }
+    try testing.expectEqual(2048, (try parse(Env.with("1", "2048"), 16384)).?.min_tokens);
+    try testing.expectError(error.BadSpillSetting, parse(Env.with("1", "invalid"), 16384));
+    try testing.expect(try parse(Env.with("0", "invalid"), 16384) == null);
+}
+
 test "spill gate work and write plus restore break-even boundaries" {
     const g: tier.SpillGate = .{};
     const budget = @as(u64, 4096) * (128 << 10);

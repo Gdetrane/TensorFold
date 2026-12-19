@@ -115,7 +115,13 @@ pub const flags = [_]Flag{
 /// The variables this binary honours as the Python engine does, then the CUDA build's.
 pub const env = [_][]const u8{ "TENSORFOLD_API_KEY", "TENSORFOLD_NO_LIVE", "TENSORFOLD_SEED_SALT", "TENSORFOLD_REQUEST_LOG", "TENSORFOLD_NO_UPDATE_CHECK", "HF_HOME", "HF_HUB_CACHE", "HF_HUB_OFFLINE" } ++
     spill_env ++ @import("serve.zig").governor_env ++
-    (if (cuda_build) [_][]const u8{ "TF_DS_LOOP_DIR", "TF_DS_LOOP_MODE", "TF_DS_LOOP_DEPTH", "TF_DS_LOOP_THINK_ESCAPE", "TF_DS_LOOP_CD_OMEGA", "TF_DS_LOOP_CD_REF", "TF_DS_LOOP_CD_SPACE", "TF_DS_LOOP_CD_MARGIN", "TF_DS_LOOP_ROUND_MS", "TF_DS_LOOP_ZERO", "TF_CUDA_DEVICE", "TF_CUDA_SEGMENTS", "TENSORFOLD_CUDA_KERNELS", "TENSORFOLD_MEMORY_RESERVE_GIB", "TENSORFOLD_CUDA_MEMORY_LIMIT_GB" } else [_][]const u8{});
+    (if (cuda_build) [_][]const u8{
+        "TF_DS_LOOP_DIR",                "TF_DS_LOOP_MODE",                 "TF_DS_LOOP_DEPTH",     "TF_DS_LOOP_THINK_ESCAPE",
+        "TF_DS_LOOP_THINK_ONLY",         "TF_DS_LOOP_MIN_THINK_TOKENS",     "TF_DS_LOOP_AUTO_ONLY", "TF_DS_LOOP_CD_OMEGA",
+        "TF_DS_LOOP_CD_REF",             "TF_DS_LOOP_CD_SPACE",             "TF_DS_LOOP_CD_MARGIN", "TF_DS_LOOP_ROUND_MS",
+        "TF_DS_LOOP_ZERO",               "TF_CUDA_DEVICE",                  "TF_CUDA_SEGMENTS",     "TENSORFOLD_CUDA_KERNELS",
+        "TENSORFOLD_MEMORY_RESERVE_GIB", "TENSORFOLD_CUDA_MEMORY_LIMIT_GB",
+    } else [_][]const u8{});
 
 /// The prompt cache tier's variables (api.Spill): its knobs beyond the flags.
 pub const spill_env = [_][]const u8{ "TF_SPILL_TURNS", "TF_SPILL_LOAD_MS", "TF_SPILL_LOAD_WAIT_MS", "TF_SPILL_DEFER_MS", "TF_SPILL_FLUSH_MS" };
@@ -528,5 +534,10 @@ test "capabilities advertise every native thinking governor setting" {
         var count: usize = 0;
         for (names) |name| count += @intFromBool(std.mem.eql(u8, key, name.string));
         try std.testing.expectEqual(1, count);
+    }
+    for ([_][]const u8{ "TF_DS_LOOP_THINK_ONLY", "TF_DS_LOOP_MIN_THINK_TOKENS", "TF_DS_LOOP_AUTO_ONLY" }) |key| {
+        var count: usize = 0;
+        for (names) |name| count += @intFromBool(std.mem.eql(u8, key, name.string));
+        try std.testing.expectEqual(@as(usize, @intFromBool(cuda_build)), count);
     }
 }

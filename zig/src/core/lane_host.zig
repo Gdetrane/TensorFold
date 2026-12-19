@@ -649,6 +649,7 @@ pub const LaneHost = struct {
         job.stream = lanes.Stream.init(h.gpa, .{
             .id = "request",
             .loop_params = r.loop_params,
+            .loop_auto = r.loop_auto,
             .prompt = r.prompt,
             .prediction = r.prediction,
             .max_new = r.max_tokens,
@@ -1110,7 +1111,7 @@ pub const LaneHost = struct {
         defer h.in_between = between_chunks;
         for (h.admitted.items) |job| {
             const s = &job.stream;
-            if (job.prefilled == null or s.reuse.hook == null) continue;
+            if (job.prefilled == null or s.reuse.hook == null or !s.can_keep_decoded) continue;
             const at = job.decode.crossing(store.rules, s.prompt_len, s.cache_len) orelse continue;
             if (!h.fenced("decode checkpoint")) continue;
             // A keep can evict the state another pass just restored.
@@ -1827,6 +1828,62 @@ test "a lane host serves the core's own tokens, in order, and cancels between ro
     try std.testing.expectEqual(Reason.stop, hesitant.wait());
     try std.testing.expectEqual(api.governor.Fire.hesitation, hesitant.fire);
     try std.testing.expectEqualSlices(u32, &.{ 90, 91, 92, 40, 41, 42, 96 }, hesitant.tokens.items[11..]);
+}
+
+test "decode checkpoints silently skip a mixed stream and keep every pure depth on the grid" {
+    const Trace = struct {
+        fn event(_: *anyopaque, _: Id, _: *const Event) void {}
+        fn bytes(_: *anyopaque, _: u32) u64 {
+            return 1;
+        }
+        fn save(ptr: *anyopaque, owner: ?*anyopaque, _: u32) !pc.Saved {
+            const s: *lanes.Stream = @ptrCast(@alignCast(owner.?));
+            if (!s.can_keep_decoded) return error.LoopParamsMismatch;
+            return ptr;
+        }
+        fn restore(_: *anyopaque, _: ?*anyopaque, _: pc.Saved) !void {}
+        fn drop(_: *anyopaque, _: pc.Saved) void {}
+        fn end(_: *anyopaque) void {}
+    };
+    const gpa = std.testing.allocator;
+    var cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .mtp = true, .speculate = true, .speculate_early = false, .drafts = 4, .copy_proposals = false }, 8, 7);
+    defer cfg.deinit(gpa);
+    for ([_]struct { depth: u8, auto: bool = false, mixed: bool = false }{
+        .{ .depth = 1, .auto = true }, // inactive depths clamp the auto flag
+        .{ .depth = 2 },
+        .{ .depth = 3 },
+        .{ .depth = 2, .auto = true },
+        .{ .depth = 2, .auto = true, .mixed = true },
+    }) |case| {
+        var target: lanes.fake.Fake = .{ .gpa = gpa };
+        defer target.deinit();
+        var clock: lanes.fake.FixedClock = .{};
+        var core = lanes.Engine.init(gpa, &cfg, target.backend(), clock.clock());
+        defer core.deinit();
+        var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 1 });
+        defer host.stop();
+        var store = pc.Store.init(gpa, .{ .ptr = &target, .vtable = &.{
+            .bytes = Trace.bytes,
+            .save = Trace.save,
+            .drop = Trace.drop,
+            .restore = Trace.restore,
+            .end_decode = Trace.end,
+        } }, .{ .grid = 8, .window = 2, .loop_window = 4 }, 128);
+        defer store.deinit();
+        host.cache = &store;
+        const request: Request = .{ .prompt = &.{ 3, 1, 4, 1, 5, 9, 2 }, .max_tokens = 10, .loop_params = .{ .depth = case.depth }, .loop_auto = case.auto };
+        try host.engine().submit(1, &request, .{ .ctx = &target, .event = Trace.event });
+        defer host.closeAll();
+        try std.testing.expect(host.admitOne());
+        const s = &host.admitted.items[0].stream;
+        try std.testing.expectEqual(case.auto and case.depth > 1, s.loop_auto);
+        try std.testing.expect(s.can_keep_decoded and s.reuse.hook != null);
+        if (case.mixed) s.can_keep_decoded = false;
+        while (!s.finished) try host.stepRound();
+        try std.testing.expectEqual(0, store.counts.failed);
+        try std.testing.expectEqual(@as(u64, if (case.mixed) 0 else 2), store.counts.kept);
+        if (!case.mixed) try std.testing.expectEqual(request.loop_params.prefixTag(), store.entries.items[0].prefix_tag);
+    }
 }
 
 test "prefill chunk contention requires eligible decode, independently of parked service" {

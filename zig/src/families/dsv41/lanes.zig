@@ -1142,6 +1142,7 @@ pub const Lanes = struct {
     target_profile: struct { rounds: u64 = 0, rows: u64 = 0, mapped: u64 = 0, ns: u64 = 0 } = .{},
     loop_think_only: bool = false, // TF_DS_LOOP_THINK_ONLY=1: downshift T>=2 -> T=1 once </think> closes
     loop_min_think_tokens: u32 = 0, // TF_DS_LOOP_MIN_THINK_TOKENS=N: stay T=1 until emitted >= N inside <think>
+    loop_auto_only: bool = false, // TF_DS_LOOP_AUTO_ONLY=1: apply both policies independently to auto streams
     step: u64 = 0,
     wire: Wire = .{},
     capture: ?*draft.Capture = null,
@@ -1186,10 +1187,11 @@ pub const Lanes = struct {
         ln.decode_cache_commit = decodeCacheOn(getenv("TF_DS_DECODE_CACHE_COMMIT"));
         if (std.mem.eql(u8, getenv("TF_DS_SAMPLED_CAL") orelse "0", "1")) ln.split_cal = .{};
         ln.tree_path_sample = std.mem.eql(u8, getenv("TF_DS_TREE_PATH_SAMPLE") orelse "0", "1");
-        ln.loop_think_only = if (getenv("TF_DS_LOOP_THINK_ONLY")) |v| (std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "true")) else false;
+        ln.loop_think_only = loopFlag(getenv("TF_DS_LOOP_THINK_ONLY"));
+        ln.loop_auto_only = loopFlag(getenv("TF_DS_LOOP_AUTO_ONLY"));
         ln.loop_min_think_tokens = if (getenv("TF_DS_LOOP_MIN_THINK_TOKENS")) |v| std.fmt.parseInt(u32, v, 10) catch 0 else 0;
         if (ln.loop_max_depth > 1 and (ln.loop_think_only or ln.loop_min_think_tokens > 0)) {
-            std.log.info("dsv41: adaptive loop depth enabled: think_only={} min_think_tokens={d}", .{ ln.loop_think_only, ln.loop_min_think_tokens });
+            std.log.info("dsv41: adaptive loop depth enabled: think_only={} min_think_tokens={d} auto_only={}", .{ ln.loop_think_only, ln.loop_min_think_tokens, ln.loop_auto_only });
         }
         ln.interleave_chunk = parseInterleaveChunk(getenv("TF_DS_PREFILL_INTERLEAVE_CHUNK")) catch blk: {
             std.log.warn("invalid TF_DS_PREFILL_INTERLEAVE_CHUNK (expected 0 or an even decimal integer from 2 through {d}); chunk capping disabled", .{model.chunk_rows});
@@ -2153,11 +2155,16 @@ pub const Lanes = struct {
         l.think_scan_pos = emitted.len;
     }
 
+    fn isAdaptiveEligible(self: *const Lanes, stream: *const lanes.Stream) bool {
+        return !self.loop_auto_only or stream.loop_auto;
+    }
+
     // Engine.started drafts before committing the opening token. Later
     // calls already include the entire accepted path in emitted().
     fn needsLoop(self: *const Lanes, l: *Lane, stream: *const lanes.Stream, opening: ?u32) bool {
-        if (self.loop_think_only or self.loop_min_think_tokens > 0) updateThinkClosed(l, stream);
         if (!l.loop_params.active()) return false;
+        if (!self.isAdaptiveEligible(stream)) return true;
+        if (self.loop_think_only or self.loop_min_think_tokens > 0) updateThinkClosed(l, stream);
         if (self.loop_think_only) {
             if (l.saw_think_end) return false;
             if (opening) |token| if (stream.think_end >= 0 and token == stream.think_end) return false;
@@ -2166,9 +2173,27 @@ pub const Lanes = struct {
             stream.emitted().len + @as(usize, @intFromBool(opening != null)) >= self.loop_min_think_tokens;
     }
 
+    // Draft and verify must agree on both the per-stream decision and the
+    // legacy rule that a single active thinker keeps the whole batch deep.
+    const LoopBatch = struct {
+        keep: [max_streams]bool = undefined,
+        keep_all: bool = false,
+
+        fn add(b: *LoopBatch, ln: *const Lanes, i: usize, l: *Lane, stream: *const lanes.Stream, opening: ?u32) void {
+            b.keep[i] = ln.needsLoop(l, stream, opening);
+            if (!ln.loop_auto_only and b.keep[i]) b.keep_all = true;
+        }
+
+        fn effective(b: *const LoopBatch, i: usize, params: LoopRunParams) LoopRunParams {
+            return if (b.keep_all or b.keep[i]) params else .{};
+        }
+    };
+
     /// verifyFn's windows as both ranks build them (each stream's Lane: slot, extent, part, generation; its pending
     /// row, held drafts and host drafts), then the planner's round (kvRound: its frames go out before the verify's).
     fn roundWins(self: *Lanes, windows: []const be.Window, ids: *[max_streams][max_rows]i32, wins: *[max_streams]Win) !void {
+        const adaptive = self.loop_think_only or self.loop_min_think_tokens > 0;
+        var batch: LoopBatch = .{};
         for (windows, 0..) |w, k| {
             if (w.parents) |parents| {
                 if (parents.len != w.rows() or !lanes.accept.isChain(parents)) return error.NonLinearVerifyWindow;
@@ -2187,22 +2212,16 @@ pub const Lanes = struct {
             for (l.held[0..w.held], 0..) |t, j| ids[k][1 + j] = @intCast(t);
             for (w.tokens, 0..) |t, j| ids[k][1 + w.held + j] = @intCast(t);
             wins[k] = .{ .loop_params = l.loop_params, .slot = l.slot, .base = l.base, .end = l.end, .start = start, .absorb = self.m.drafting() and w.stream.drafts, .ids = ids[k][0..rows], .part = if (self.kv != null) l.part else -1, .gen = l.gen };
+            if (adaptive) batch.add(self, k, l, w.stream, null);
         }
-        if (self.loop_think_only or self.loop_min_think_tokens > 0) {
-            // Downshift eligible T>=2 streams to T=1 only when no active stream in the same batch requires T>=2,
-            // avoiding any double-pass split penalty on concurrent x4 batches while capturing 100% of x1 and all-easy x4 gains.
-            var any_active_kept = false;
-            for (windows) |w| {
-                const l = self.streams.getPtr(w.stream).?;
-                if (self.needsLoop(l, w.stream, null)) any_active_kept = true;
-            }
-            if (!any_active_kept) {
-                for (wins[0..windows.len], windows) |*w, input| {
-                    if (w.loop_params.active()) {
-                        if (self.decode_cache_commit) self.streams.getPtr(input.stream).?.mixed_depth = true;
-                        w.loop_params = .{};
-                    }
-                }
+        if (adaptive and !batch.keep_all) {
+            for (wins[0..windows.len], windows, 0..) |*w, input, i| {
+                const params = batch.effective(i, w.loop_params);
+                if (std.meta.eql(params, w.loop_params)) continue;
+                w.loop_params = params;
+                // Later deep rounds cannot restore the original prefix's history.
+                self.streams.getPtr(input.stream).?.mixed_depth = true;
+                input.stream.can_keep_decoded = false;
             }
         }
         if (self.kv) |kvp| try self.kvRound(kvp, windows);
@@ -2273,6 +2292,39 @@ pub const Lanes = struct {
         return false;
     }
 
+    const DraftLoops = struct {
+        homogeneous: bool = true,
+        max_depth: u8 = 1,
+
+        fn fits(d: DraftLoops, cfg: tree_spec.Config) bool {
+            return d.homogeneous and d.max_depth <= cfg.maxLoop();
+        }
+
+        fn tag(d: DraftLoops, cfg: tree_spec.Config) u16 {
+            if (cfg.t3 != null and d.max_depth == 3) return tree_spec.t3_tag;
+            return if (d.max_depth >= 2) tree_spec.t2_tag else 0;
+        }
+    };
+
+    fn draftLoops(self: *const Lanes, requests: []const be.DraftRequest, asked: []const *Lane, tokens: []const i64) DraftLoops {
+        var batch: LoopBatch = .{};
+        var i: usize = 0;
+        for (requests) |r| {
+            if (r.depth == 0) continue;
+            const opening: ?u32 = if (r.rows == null) @intCast(tokens[i]) else null;
+            batch.add(self, i, asked[i], r.stream, opening);
+            i += 1;
+        }
+        var result: DraftLoops = .{};
+        const first = batch.effective(0, asked[0].loop_params);
+        for (asked, 0..) |l, k| {
+            const params = batch.effective(k, l.loop_params);
+            if (!std.meta.eql(params, first)) result.homogeneous = false;
+            result.max_depth = @max(result.max_depth, params.depth);
+        }
+        return result;
+    }
+
     /// One drafter pass for every stream asked: its pending token at its new length, `depth` drafts held.
     fn draftFn(ptr: *anyopaque, requests: []const be.DraftRequest) anyerror!void {
         const self = of(ptr);
@@ -2331,22 +2383,20 @@ pub const Lanes = struct {
             if (pending_n > 0) try self.commitTrees(commit_lens[0..pending_n]);
             return;
         }
-        const eligible = tree_spec.eligible(m.tree_config, self.streams.count(), n, false, all_sampled) and
-            self.capture == null and (m.tree_config.?.mvt_delta == 0 or steps <= tree_spec.max_depth);
+        const loops = if (tree_spec.eligible(m.tree_config, self.streams.count(), n, false, all_sampled) and
+            self.capture == null and (m.tree_config.?.mvt_delta == 0 or steps <= tree_spec.max_depth))
+            self.draftLoops(requests, asked[0..n], tokens[0..n])
+        else
+            null;
+        const eligible = if (loops) |d| d.fits(m.tree_config.?) else false;
         const choice = if (eligible and m.tree_config.?.adaptive) self.adaptiveChoice(n, requests) else null;
         const arm: tree_spec.Arm = if (choice) |c| c.arm else if (eligible) .pooled else .linear;
         var probe_price: u32 = 0;
         var tree_pass = arm != .linear;
-        if (self.r63b or (m.tree_config != null and m.tree_config.?.t3 != null)) {
-            for (asked[0..n]) |l| {
-                if (!std.meta.eql(l.loop_params, asked[0].loop_params) or
-                    (m.tree_config != null and l.loop_params.depth > m.tree_config.?.maxLoop())) tree_pass = false;
-            }
-            if (self.r63b) for (requests) |r| {
-                if (r.depth == 0) continue;
-                if (r.stream.sampling == null or r.stream.sampling.?.r63b != 2) tree_pass = false;
-            };
-        }
+        if (self.r63b) for (requests) |r| {
+            if (r.depth == 0) continue;
+            if (r.stream.sampling == null or r.stream.sampling.?.r63b != 2) tree_pass = false;
+        };
         if (choice != null and choice.?.single_step) {
             steps = 1;
             @memset(depths[0..n], 1);
@@ -2377,20 +2427,7 @@ pub const Lanes = struct {
                         if (std.math.isPowerOfTwo(count)) std.log.info("r66_hedge_streams={d} r66_hedge_active={d} r66_hedge_passes={d} w={d:.2} litetree={}", .{ n, active, count, cfg.hedge_weight, cfg.litetree });
                     }
                 }
-                if (cfg.mvt_delta != 0 and cfg.prices != null) {
-                    // Depth pricing follows roundWins. One active thinker
-                    // keeps the entire batch deep, even in a mixed cohort.
-                    var i: usize = 0;
-                    for (requests) |r| {
-                        if (r.depth == 0) continue;
-                        const first: ?u32 = if (r.rows == null) @intCast(tokens[i]) else null;
-                        if (self.needsLoop(asked[i], r.stream, first)) {
-                            limits |= if (cfg.t3 != null and asked[i].loop_params.depth == 3) tree_spec.t3_tag else tree_spec.t2_tag;
-                            break;
-                        }
-                        i += 1;
-                    }
-                }
+                if (cfg.mvt_delta != 0 and cfg.prices != null) limits |= loops.?.tag(cfg);
             }
             if (self.r63b) probe_price = cfg.priceFor(limits).packedWord();
             if (pending_n > 0) {
@@ -2617,9 +2654,9 @@ pub const Lanes = struct {
     /// rows and rebuilds drafter taps (Model.fillChunkImpl). Decoder replay
     /// starts at len-tail >= A, never reconstructing the old encoder history.
     fn checkDecode(self: *Lanes, l: *const Lane, s: *const lanes.Stream, at: u32) !void {
+        if (l.mixed_depth) return error.LoopParamsMismatch;
         if (at % 2 != 0 or at > s.cache_len or s.cache_len > s.context.items.len or
             (self.kv != null and at % model.chunk_rows != 0)) return error.NotAChunkEnd;
-        if (l.mixed_depth and !self.m.loop_replay.cut) return error.LoopParamsMismatch;
         if (self.pending_trees.count != 0) return error.UncommittedTree;
         const seq = self.seqs[l.slot].items;
         if (seq.len < s.cache_len or seq.len - at > self.m.eng.swa_extra) return error.BadVerifyPath;
@@ -2856,6 +2893,11 @@ pub const Lanes = struct {
         if (self.kv) |k| k.release(kv.value.id) catch |err| std.log.err("dsv41: the parts' planner kept a released stream: {s}", .{@errorName(err)});
     }
 };
+
+fn loopFlag(value: ?[]const u8) bool {
+    const v = value orelse return false;
+    return std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "true");
+}
 
 fn decodeCacheOn(value: ?[]const u8) bool {
     return std.mem.eql(u8, value orelse "0", "1");
@@ -4920,6 +4962,130 @@ test "r34 adaptive loop depth downshifts post-think and short-think windows with
     try std.testing.expectEqual(t2, wins[0].loop_params);
 }
 
+test "auto-only depth follows one stream across solo and mixed rounds without changing explicit depths" {
+    try std.testing.expect(!loopFlag(null) and !loopFlag("0"));
+    try std.testing.expect(loopFlag("1") and loopFlag("true"));
+    var m: Model = undefined;
+    m.dr = null;
+    var ln = testLanes(&m);
+    defer ln.streams.deinit(ln.gpa);
+    ln.loop_think_only = true;
+    ln.loop_min_think_tokens = 2;
+    ln.loop_auto_only = true;
+    var streams: [4]lanes.Stream = undefined;
+    var windows: [4]be.Window = undefined;
+    var ids: [max_streams][max_rows]i32 = undefined;
+    var wins: [max_streams]Win = undefined;
+    const depths = [_]u8{ 2, 2, 3, 1 };
+    for (depths, &streams, &windows, 0..) |depth, *s, *w, i| {
+        s.* = try lanes.Stream.init(ln.gpa, .{
+            .id = "depth",
+            .prompt = &.{1},
+            .max_new = 32,
+            .loop_params = .{ .depth = depth },
+            .loop_auto = i == 0,
+            .think_end = 91,
+        });
+        w.* = .{ .stream = s, .pending = 1, .held = 0, .tokens = &.{}, .parents = null, .positions = &.{1} };
+        try ln.streams.put(ln.gpa, s, .{ .slot = i, .base = i * 64, .end = (i + 1) * 64, .loop_params = .{ .depth = depth } });
+    }
+    defer for (&streams) |*s| s.deinit(ln.gpa);
+    const auto = &streams[0];
+    const l = ln.streams.getPtr(auto).?;
+    try auto.context.append(ln.gpa, 10);
+    try streams[2].context.append(ln.gpa, 91);
+    try ln.roundWins(windows[0..1], &ids, &wins);
+    try std.testing.expectEqual(1, wins[0].loop_params.depth);
+    // The divergence is sticky even when decode checkpointing is off.
+    try std.testing.expect(l.mixed_depth and !auto.can_keep_decoded);
+    try std.testing.expectEqual(2, l.loop_params.depth);
+    try ln.roundWins(&windows, &ids, &wins);
+    try std.testing.expectEqual(1, wins[0].loop_params.depth);
+    try std.testing.expectEqual(0, ln.streams.getPtr(&streams[2]).?.think_scan_pos);
+    try auto.context.append(ln.gpa, 11);
+    try ln.roundWins(&windows, &ids, &wins);
+    try std.testing.expectEqual(2, wins[0].loop_params.depth);
+    try std.testing.expect(l.mixed_depth and !auto.can_keep_decoded);
+    try auto.context.append(ln.gpa, 91);
+    try streams[1].context.appendSlice(ln.gpa, &.{ 12, 13 });
+    try ln.roundWins(&windows, &ids, &wins);
+    try std.testing.expectEqual(1, wins[0].loop_params.depth);
+    try std.testing.expect(l.saw_think_end);
+    for (streams[1..], depths[1..], wins[1..4]) |*s, depth, w| {
+        try std.testing.expectEqual(depth, w.loop_params.depth);
+        try std.testing.expect(s.can_keep_decoded and !ln.streams.getPtr(s).?.mixed_depth);
+        try std.testing.expectEqual(0, ln.streams.getPtr(s).?.think_scan_pos);
+    }
+    try ln.roundWins(windows[0..2], &ids, &wins);
+    try std.testing.expectEqual(1, wins[0].loop_params.depth);
+    try std.testing.expectEqual(2, wins[1].loop_params.depth);
+    ln.loop_auto_only = false;
+    try ln.roundWins(windows[0..2], &ids, &wins);
+    try std.testing.expectEqual(2, wins[0].loop_params.depth);
+    try std.testing.expectEqual(2, wins[1].loop_params.depth);
+    ln.decode_cache_commit = true;
+    m.loop_replay = .{ .cut = true };
+    auto.cache_len = 4;
+    try std.testing.expectError(error.LoopParamsMismatch, Lanes.snapSaveFn(&ln, auto, 4));
+    try std.testing.expectEqual(0, ln.snaps.items.len);
+}
+
+test "tree drafting checks the effective tuple even without T3 and prices the deepest active request" {
+    var m: Model = undefined;
+    var ln = testLanes(&m);
+    var a = try lanes.Stream.init(ln.gpa, .{ .id = "a", .prompt = &.{1}, .max_new = 32, .loop_params = .{ .depth = 2 }, .loop_auto = true, .think_end = 91 });
+    defer a.deinit(ln.gpa);
+    var b = try lanes.Stream.init(ln.gpa, .{ .id = "b", .prompt = &.{2}, .max_new = 32, .loop_params = .{ .depth = 2 } });
+    defer b.deinit(ln.gpa);
+    var la: Lane = .{ .slot = 0, .base = 0, .end = 64 };
+    var lb: Lane = .{ .slot = 1, .base = 64, .end = 128, .loop_params = .{ .depth = 2 } };
+    const asked = [_]*Lane{ &la, &lb };
+    var requests = [_]be.DraftRequest{
+        .{ .stream = &a, .follow = &.{}, .rows = null, .start = 0, .position = 2, .depth = 3 },
+        .{ .stream = &b, .follow = &.{}, .rows = null, .start = 0, .position = 0, .depth = 0 },
+        .{ .stream = &b, .follow = &.{}, .rows = null, .start = 0, .position = 2, .depth = 3 },
+    };
+    const cfg: tree_spec.Config = .{ .max_streams = 2, .mvt_delta = 300, .prices = .{} };
+    const third = try cfg.withThird("1", "4000", "400");
+    const tokens = [_]i64{ 10, 11 };
+    var d = ln.draftLoops(&requests, &asked, &tokens);
+    try std.testing.expect(!d.fits(cfg));
+    try std.testing.expectEqual(tree_spec.t2_tag, d.tag(cfg));
+    la.loop_params.depth = 2;
+    lb.loop_params.depth = 3;
+    d = ln.draftLoops(&requests, &asked, &tokens);
+    try std.testing.expect(!d.fits(third));
+    try std.testing.expectEqual(tree_spec.t3_tag, d.tag(third));
+    la.loop_params.depth = 3;
+    d = ln.draftLoops(&requests, &asked, &tokens);
+    try std.testing.expect(!d.fits(cfg) and d.fits(third));
+    try std.testing.expectEqual(tree_spec.t3_tag, d.tag(third));
+    la.loop_params = .{ .depth = 2, .cd_omega = 0.3 };
+    lb.loop_params.depth = 2;
+    try std.testing.expect(!ln.draftLoops(&requests, &asked, &tokens).fits(cfg));
+
+    la.loop_params = lb.loop_params;
+    ln.loop_think_only = true;
+    ln.loop_min_think_tokens = 1;
+    ln.loop_auto_only = true;
+    try std.testing.expect(ln.draftLoops(&requests, &asked, &tokens).fits(cfg));
+    try std.testing.expect(!ln.draftLoops(&requests, &asked, &.{ 91, 11 }).fits(cfg));
+    try std.testing.expect(!la.saw_think_end);
+    ln.loop_auto_only = false;
+    try std.testing.expect(ln.draftLoops(&requests, &asked, &.{ 91, 11 }).fits(cfg));
+    ln.loop_auto_only = true;
+    ln.loop_min_think_tokens = 2;
+    try a.context.append(ln.gpa, 10);
+    requests[0].rows = &.{0};
+    // The committed path already includes the pending token. Counting it
+    // twice would make this stream deep one round too early.
+    try std.testing.expect(!ln.draftLoops(&requests, &asked, &tokens).fits(cfg));
+    lb.loop_params = .{};
+    d = ln.draftLoops(&requests, &asked, &tokens);
+    try std.testing.expect(d.fits(cfg));
+    try std.testing.expectEqual(0, d.tag(cfg));
+}
+
 test "keyed proposals skip absorb rows and clear the whole cohort on a depth or sampling transition" {
     var m: Model = undefined;
     var ln = testLanes(&m);
@@ -5055,6 +5221,13 @@ test "decode checkpoint checks every overshoot against physical ring slack and t
     }
     seq.items.len = at;
     s.cache_len = at;
+    var mixed = l;
+    mixed.mixed_depth = true;
+    for ([_]bool{ false, true }) |cut| {
+        m.loop_replay = .{ .cut = cut };
+        try std.testing.expectError(error.LoopParamsMismatch, ln.checkDecode(&mixed, &s, at));
+        try ln.checkDecode(&l, &s, at);
+    }
     ln.pending_trees.count = 1;
     try std.testing.expectError(error.UncommittedTree, ln.checkDecode(&l, &s, at));
     ln.pending_trees.count = 0;

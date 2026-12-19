@@ -56,10 +56,15 @@ pub const SpillGate = struct {
     /// Only the leader evaluates this policy. On a follower TF_DS_SPILL_MIN_TOKENS retains its existing
     /// role as the CLI floor's fallback for the startup fingerprint. Tune the gate on the leader.
     pub fn fromEnv(env: *const fn ([:0]const u8) ?[]const u8) !?SpillGate {
+        return fromEnvWithDefault(env, (SpillGate{}).min_tokens);
+    }
+
+    pub fn fromEnvWithDefault(env: *const fn ([:0]const u8) ?[]const u8, default_min_tokens: u32) !?SpillGate {
         if (!enabled(env("TF_DS_SPILL_PROFITABILITY_GATE"))) return null;
         const defaults: SpillGate = .{};
+        const min_tokens = std.mem.trim(u8, env("TF_DS_SPILL_MIN_TOKENS") orelse "", &std.ascii.whitespace);
         return .{
-            .min_tokens = try Settings.num(u32, env("TF_DS_SPILL_MIN_TOKENS"), defaults.min_tokens),
+            .min_tokens = try Settings.num(u32, min_tokens, default_min_tokens),
             .min_reuse_hits = try Settings.num(u32, env("TF_DS_SPILL_GATE_MIN_REUSE_HITS"), defaults.min_reuse_hits),
         };
     }
@@ -1060,7 +1065,7 @@ pub fn Leader(comptime Dev: type) type {
         /// `side` is moved in. `wire` and `lead` (heap, its agreement made: rank_wire.Leader.agree; every has carries
         /// its `compat()`, the agreed pair) are null with one rank. `boot` salts this process's lineage names.
         pub fn create(gpa: Allocator, side: *S, fam: Family, wire: ?Wire, lead: ?*rank_wire.Leader, s: Settings, boot: [16]u8) !*Self {
-            const gate = try SpillGate.fromEnv(envValue);
+            const gate = try SpillGate.fromEnvWithDefault(envValue, s.min_tokens);
             const self = try gpa.create(Self);
             errdefer gpa.destroy(self);
             const wf: []rank_wire.Fork = if (wire != null) try gpa.alloc(rank_wire.Fork, rank_wire.max_keep_forks) else &.{};

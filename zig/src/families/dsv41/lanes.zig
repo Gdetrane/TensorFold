@@ -1,7 +1,7 @@
 //! DeepSeek-V4.1-Flash behind TensorFold 1.0's lane core (core/lanes): the round loop picks each round's streams and
 //! windows and keeps the accepted rows; this backend runs them on the port's model (model.zig) with the served lane's
 //! arithmetic. Each stream has a pool slot (its window rings, positional stores and drafter rings) and an extent of
-//! the shared compressed plane (first fit on the cache grid, as large as its prompt, its budget and a round's rows), and
+//! the shared compressed plane (first fit on the cache grid, optionally grown between rounds), and
 //! its ids by position on both ranks (Engram's n-grams). verify is one round over every window (round.zig) with each
 //! row drawn by the served sampler (sampling.zig) at its keyed position, and the drafting streams' window rows
 //! absorbed into their drafter rings at once (the served eager absorb: the rows past the kept ones sit where the
@@ -142,7 +142,7 @@ pub var decode_logits_sha = false;
 /// shard_xfer/shard_finish, the digest checks). Both on together share one rank_wire Leader (Lanes.rw, rank 0) and
 /// one Follower a follower (PairFollower): one Tracker sees every frame of the pair. (Kind 11, the untracked spill
 /// notes of round 2, is gone: a frame of it is BadFrame.)
-pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, rank_wire = 10, fill_resume = 12, copy_verify = 13, tree_verify = 14, tree_commit = 15, tree_pass = 16, tree_commit_pass = 17 };
+pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, rank_wire = 10, fill_resume = 12, copy_verify = 13, tree_verify = 14, tree_commit = 15, tree_pass = 16, tree_commit_pass = 17, extent_copy = 18 };
 
 comptime {
     std.debug.assert(@backingInt(Kind.rank_wire) == @import("rank_wire.zig").lanes_kind);
@@ -628,6 +628,13 @@ const note_rows = 32 * model.chunk_rows;
 
 fn noteStale(sn: *const Snap, why: []const u8) void {
     if (sn.at >= note_rows) std.log.info("dsv41: the kept state of {d} tokens at {d} goes stale: {s}", .{ sn.at, sn.base, why });
+}
+
+pub fn parseSlabHeadroom(value: ?[]const u8) !usize {
+    const raw = value orelse return 0;
+    if (raw.len == 0) return 0;
+    for (raw) |c| if (!std.ascii.isDigit(c)) return error.BadSlabHeadroom;
+    return std.fmt.parseUnsigned(usize, raw, 10) catch error.BadSlabHeadroom;
 }
 
 // Ratio-2 KV sources consume complete pairs at intermediate boundaries. The last
@@ -1155,6 +1162,7 @@ pub const Lanes = struct {
     prof: ?Profile = null,
     fix_k: ?usize = null, // a measurement (tf-dsv41-lanes --fix-k): K drafts a stream, chances 1 to K and 0 past it
     interleave_chunk: usize = 0, // rank 0 only, TF_DS_PREFILL_INTERLEAVE_CHUNK
+    slab_init_headroom: usize = 0, // replicated KV only, zero reserves the full output budget
     solo_overhead: bool = false, // TF_DS_SOLO_OVERHEAD=1: a lone drafted stream's head windows cost the fixed draft allowance
     split_cal: ?SplitCal = null,
     draft_cal: f64 = 0.0, // TF_DS_T25_DRAFT_CAL: the weight of a round in each stream's draft-survival calibration (0: off)
@@ -1240,6 +1248,7 @@ pub const Lanes = struct {
     }
 
     const base_vtable: be.Backend.VTable = .{
+        .prepare = prepareFn,
         .copy_room = copyRoom,
         .prefill = prefillFn,
         .prefill_part = prefillPartFn,
@@ -1340,9 +1349,13 @@ pub const Lanes = struct {
 
     /// TF_DS_KV_SHARD: the parts' planner made and agreed with the followers (hello, shard_layout, shard_set, the
     /// first digest check), once, at open with the Lanes at their final address (the hooks point here): a follower
-    /// started with other switches or another pool fails the start, never a request. Nothing with the switch off.
+    /// started with other switches or another pool fails the start, never a request. Replicated pools only
+    /// read the initial reservation setting here.
     pub fn startKv(self: *Lanes) !void {
         const m = self.m;
+        // Both the native server and the standalone lane driver open their KV pool here.
+        const headroom = try parseSlabHeadroom(getenv("TF_DS_SLAB_INIT_HEADROOM"));
+        self.slab_init_headroom = if (m.kvs == null) headroom else 0;
         if (m.kvs == null or self.kv != null) return;
         const settings = try kv_lanes.Settings.fromEnv(getenv);
         const k = try self.gpa.create(kv_lanes.Kv);
@@ -1679,6 +1692,29 @@ pub const Lanes = struct {
         self.paused = null;
     }
 
+    fn roundSlack(self: *const Lanes) usize {
+        // Include graph padding and the ratio-2 compressor's last scratch row.
+        return @max(@max(self.m.eng.round_rows, self.m.batch_rows), @max(self.solo_copy.rows, tree_spec.max_depth + 1)) + 4;
+    }
+
+    fn maxExtent(self: *const Lanes, s: *const lanes.Stream) usize {
+        const max_extent = std.mem.alignForward(usize, s.prompt_len + s.max_new + self.roundSlack(), self.m.cache_grid);
+        return @min(self.m.request_cap, max_extent);
+    }
+
+    fn initialExtent(self: *const Lanes, s: *const lanes.Stream) !usize {
+        const m = self.m;
+        const len = s.prompt_len;
+        const legacy_slack = (if (self.solo_copy.rows == 0) m.eng.round_rows else m.batch_rows) + 2;
+        const max_size = std.mem.alignForward(usize, len + s.max_new + legacy_slack, m.cache_grid);
+        if (max_size > m.request_cap) return error.PromptTooLong;
+        if (self.slab_init_headroom == 0 or self.kv != null) return max_size;
+        const reserve_new = @min(s.max_new, self.slab_init_headroom);
+        const init_size = std.mem.alignForward(usize, len + reserve_new + self.roundSlack(), m.cache_grid);
+        if (init_size > m.request_cap) return error.PromptTooLong;
+        return @min(self.maxExtent(s), init_size);
+    }
+
     /// A prompt pass's start: its slot and extent, its images, rank 1's fill and the kept state it resumes from.
     fn fillOpen(self: *Lanes, s: *lanes.Stream) !void {
         const m = self.m;
@@ -1687,8 +1723,7 @@ pub const Lanes = struct {
         const ids = s.prompt();
         const len = ids.len;
         if (len == 0) return error.EmptyPrompt;
-        const size = std.mem.alignForward(usize, len + s.max_new + (if (self.solo_copy.rows == 0) m.eng.round_rows else m.batch_rows) + 2, m.cache_grid);
-        if (size > m.request_cap) return error.PromptTooLong; // (the pool's, unless TF_DS_POOL or TF_DS_KV_SHARD part it)
+        const size = try self.initialExtent(s);
         // TF_DS_KV_SHARD: parts.zig's planner places the extent inside one part (placeParts: part-local placeSoft and
         // eviction, borrowed twins, carries, live moves) and the lane carries its part into every round (Win.part)
         const kv = self.kv;
@@ -1722,10 +1757,14 @@ pub const Lanes = struct {
                 // in place unless the extent runs past the pool, a live stream holds it, or another kept state has
                 // rows past the kept ones (resuming there would stale it: the rows go to a free extent instead, as
                 // the Python lane's _place resumes "here" only in a free extent)
-                moved = sn.base + size > m.pool_cap or clashes(taken[0..nt], sn.base, sn.base + size) or self.keptOver(sn.base + sn.at, sn.base + size, sn);
+                moved = !self.canResumeInPlace(taken[0..nt], sn, size) or self.keptOver(sn.base + sn.at, sn.base + size, sn);
             } else s.reuse_failed = true;
         };
         const base = if (parted) |pp| pp.base else if (kept != null and !moved) kept.?.base else try self.placeKept(taken[0..nt], size, kept);
+        if (kept) |sn| {
+            if (!sn.stale and base == sn.base) moved = false;
+            if (parted == null and base != sn.base) try m.checkExtent(sn.base, base, sn.at);
+        }
         // a cut-in (Stream.cut_in) runs whole between another pass's pieces: where it really resumes is known only
         // now (the state may have gone stale, or found no room to move to), and if it would compute more than its
         // bound, or rows for a picture, it is refused before its extent, the kept state's end, other states' rows, its
@@ -1827,23 +1866,38 @@ pub const Lanes = struct {
         const replay = len -| m.loop_replay.tail(m.cfg.window, params.active());
         var start: usize = 0;
         if (kept) |sn| {
-            if (try self.begin(.snap_restore)) {
-                try self.wire.int(gpa, u64, sn.id);
-                try self.wire.int(gpa, u32, @intCast(slot));
-                try self.wire.int(gpa, u64, if (parted != null) base else sn.base); // (TF_DS_KV_SHARD: the plan's transfer ran)
-                try self.wire.int(gpa, u64, base);
-                try self.wire.int(gpa, u64, sn.at);
-                try self.flush();
-            }
-            if (base != sn.base and parted == null) {
-                if (self.spill) |t| t.bump(base, base + sn.at);
-                try m.copyExtent(sn.base, base, sn.at);
-            }
-            try m.snapCopy(slot, sn.buf.ptr, false);
+            const from = if (parted != null) base else sn.base; // the parts planner already transferred it
+            try self.restoreSnap(sn, slot, from, base, size);
             start = sn.at;
             s.cached = @intCast(sn.at);
         }
         self.fill = .{ .all_chunk_ends = params.active() or (m.loop_adapter != null and m.loop_adapter.?.control), .loop_params = params, .s = s, .slot = slot, .len = len, .replay = replay, .grid = m.cache_grid, .start = start, .base = base, .restored = if (kept) |sn| sn.restored else false, .part = if (parted) |pp| pp.id else null };
+    }
+
+    fn restoreSnap(self: *Lanes, sn: *Snap, slot: usize, from: usize, base: usize, size: usize) !void {
+        const gpa = self.gpa;
+        const m = self.m;
+        // A shift can leave the copied prefix disjoint but put the old rows
+        // inside the new decode tail. Protect the entire new extent.
+        const overlaps_self = from != base and base < from + sn.at and from < base + size;
+        if (overlaps_self) if (self.spill) |t| t.guardSnap(sn.id, 0);
+        if (try self.begin(.snap_restore)) {
+            try self.wire.int(gpa, u64, sn.id);
+            try self.wire.int(gpa, u32, @intCast(slot));
+            try self.wire.int(gpa, u64, from);
+            try self.wire.int(gpa, u64, base);
+            try self.wire.int(gpa, u64, sn.at);
+            try self.flush();
+        }
+        if (base != from) {
+            if (self.spill) |t| t.bump(base, base + sn.at);
+            try m.copyExtent(from, base, sn.at);
+            if (overlaps_self) {
+                sn.base = base;
+                sn.end = @max(base + size, base + sn.at);
+            }
+        }
+        try m.snapCopy(slot, sn.buf.ptr, false);
     }
 
     fn firstFn(ptr: *anyopaque, s: *lanes.Stream, position: u64) anyerror!u64 {
@@ -1862,6 +1916,137 @@ pub const Lanes = struct {
         const self = of(ptr);
         if (handle >= self.next or self.next - handle > ring) return error.NoSuchToken;
         return self.drawn[handle % ring];
+    }
+
+    fn prepareFn(ptr: *anyopaque, s: *lanes.Stream) anyerror!void {
+        try of(ptr).ensureExtent(s);
+    }
+
+    const OwnSnaps = struct {
+        base: usize,
+        at: usize,
+        tag: u64,
+
+        fn contains(own: OwnSnaps, sn: *const Snap) bool {
+            return !sn.stale and !sn.loading and sn.base == own.base and sn.at <= own.at and sn.prefix_tag == own.tag;
+        }
+    };
+
+    const Growth = struct { base: usize, end: usize };
+
+    /// Plan without evicting anything. The old extent can be part of the destination,
+    /// but other live lanes and spill reads are immovable, even for the minimum size.
+    fn planGrowth(self: *Lanes, l: *Lane, own: OwnSnaps, want: usize, minimum: usize) !Growth {
+        const m = self.m;
+        const grid = m.cache_grid;
+        var hard: std.ArrayList([2]usize) = .empty;
+        defer hard.deinit(self.gpa);
+        var it = self.streams.valueIterator();
+        while (it.next()) |other| {
+            if (other != l) try hard.append(self.gpa, .{ other.base, other.end });
+        }
+        var kept: std.ArrayList([3]usize) = .empty;
+        defer kept.deinit(self.gpa);
+        for (self.snaps.items) |sn| {
+            if (sn.stale or own.contains(sn)) continue;
+            if (sn.loading) {
+                try hard.append(self.gpa, .{ sn.base, sn.base + sn.at });
+            } else try kept.append(self.gpa, .{ sn.base, sn.at, sn.end });
+        }
+        const minimum_base = place(hard.items, minimum, m.pool_cap, grid) orelse return error.ContextFull;
+
+        // Prefer a full right extension, then the same eviction-free search as placeFree.
+        // A shorter extension up to the nearest obstacle can save a second search.
+        var right = @min(m.pool_cap, l.base + want);
+        for (hard.items) |h| {
+            if (h[1] > l.base) right = @min(right, h[0]);
+        }
+        var free = right;
+        for (kept.items) |k| {
+            if (k[0] + k[1] > l.end) free = @min(free, k[0]);
+        }
+        if (free >= l.base + want) return .{ .base = l.base, .end = l.base + want };
+        if (try placeSoft(self.gpa, hard.items, kept.items, want, m.pool_cap, grid)) |b| return .{ .base = b, .end = b + want };
+        if (free >= l.base + minimum) return .{ .base = l.base, .end = std.mem.alignBackward(usize, free, grid) };
+        if (minimum < want) {
+            if (try placeSoft(self.gpa, hard.items, kept.items, minimum, m.pool_cap, grid)) |b| return .{ .base = b, .end = b + minimum };
+        }
+        if (right >= l.base + minimum) return .{ .base = l.base, .end = std.mem.alignBackward(usize, right, grid) };
+
+        // Drop the oldest constraints first. Only the states actually covered by
+        // the winning placement will be guarded and staled, after validation.
+        var obs: std.ArrayList([2]usize) = .empty;
+        defer obs.deinit(self.gpa);
+        for (kept.items) |k| try obs.append(self.gpa, .{ k[0], k[0] + k[1] });
+        try obs.appendSlice(self.gpa, hard.items);
+        const wanted_base = place(hard.items, want, m.pool_cap, grid);
+        const target = if (wanted_base != null) want else minimum;
+        var base = wanted_base orelse minimum_base;
+        // Fit is monotone as the ignored prefix grows. Find the shortest such
+        // prefix without retrying a first-fit scan for every kept checkpoint.
+        var lo: usize = 0;
+        var hi = kept.items.len;
+        while (lo + 1 < hi) {
+            const skip = lo + (hi - lo) / 2;
+            if (place(obs.items[skip..], target, m.pool_cap, grid)) |b| {
+                hi = skip;
+                base = b;
+            } else lo = skip;
+        }
+        return .{ .base = base, .end = base + target };
+    }
+
+    fn ensureExtent(self: *Lanes, s: *lanes.Stream) !void {
+        if (self.slab_init_headroom == 0 or self.kv != null) return;
+        const l = self.streams.getPtr(s) orelse return error.UnknownStream;
+        const start: usize = @intCast(s.cache_len);
+        const size = l.end - l.base;
+        if (size -| start >= self.roundSlack()) return;
+
+        const m = self.m;
+        const minimum = std.mem.alignForward(usize, start + self.roundSlack(), m.cache_grid);
+        if (minimum > m.request_cap) return error.ContextFull;
+        // Bound before alignment so even the largest unsigned environment value is safe.
+        const step = std.mem.alignForward(usize, @max(@min(self.slab_init_headroom, m.request_cap), m.cache_grid), m.cache_grid);
+        const want = @min(self.maxExtent(s), @max(minimum, size + step));
+        const copy_len = std.mem.alignForward(usize, start, m.lcm_ratio);
+        if (copy_len > size or copy_len > m.pool_cap) return error.ExtentOutOfPool;
+        const own: OwnSnaps = .{ .base = l.base, .at = copy_len, .tag = s.loop_params.prefixTag() };
+        const next = try self.planGrowth(l, own, want, minimum);
+        if (next.base != l.base) try m.checkExtent(l.base, next.base, copy_len);
+
+        // Commit first, while both ranks still refer to the old rows. A failed
+        // capacity or extent preflight above must leave pending trees and frames intact.
+        if (self.pending_trees.count > 0) try self.commitPendingDefaults();
+        if (next.base == l.base) {
+            self.staleOver(l.end, next.end, null);
+            l.end = next.end;
+            for (self.snaps.items) |sn| {
+                if (sn.at <= start and own.contains(sn)) sn.end = @max(sn.end, l.end);
+            }
+            return;
+        }
+
+        const from = l.base;
+        if (self.spill) |t| {
+            for (self.snaps.items) |sn| if (own.contains(sn)) t.guardSnap(sn.id, 0);
+        }
+        self.staleOverExcept(next.base, next.end, null, own);
+        if (try self.begin(.extent_copy)) {
+            try self.wire.int(self.gpa, u64, from);
+            try self.wire.int(self.gpa, u64, next.base);
+            try self.wire.int(self.gpa, u64, copy_len);
+            try self.flush();
+        }
+        if (self.spill) |t| t.bump(next.base, next.base + copy_len);
+        try m.copyExtent(from, next.base, copy_len);
+        for (self.snaps.items) |sn| {
+            if (!own.contains(sn)) continue;
+            sn.base = next.base;
+            sn.end = next.end;
+        }
+        l.base = next.base;
+        l.end = next.end;
     }
 
     /// Every window as one round at its stream's cache length: the pending token, the held drafts (or the host's), each
@@ -2566,10 +2751,8 @@ pub const Lanes = struct {
         return !sn.stale and !sn.loading and sn.at > 0 and sn.at < len and aligned and sn.at <= len -| self.m.loop_replay.tail(self.m.cfg.window, prefix_tag != 0);
     }
 
-    /// The first extent that fits around the live streams and the kept states. Kept states give their room oldest
-    /// first and `source` (the state this prompt resumes from, its rows copied here) last, as the Python lane's _place
-    /// takes the oldest other kept prompt before the source; a state whose rows lie in a live stream's extent gives
-    /// none (that stream holds the room) and stays. When a live stream holds `source`, the request first waits up to
+    /// The first extent that fits around live streams and kept states. Evict oldest first, protecting the
+    /// source, loading destinations and states pinned by live streams. When a live stream holds `source`, wait up to
     /// held_wait_ns for that stream to end (error.ContextFull: the host tries it again; it then resumes in place) if
     /// the copy needs another state's room or would leave none for another request of its size: a copy that fills the
     /// pool makes the next prompt evict a kept state (the 5 x 500K check with the duplicate admitted fourth). Kept
@@ -2582,7 +2765,9 @@ pub const Lanes = struct {
         var rows: std.ArrayList([2]usize) = .empty;
         defer rows.deinit(gpa);
         const held = if (source) |sn| !sn.stale and clashes(live, sn.base, sn.base + sn.at) else false;
+        const in_place_ok = if (source) |sn| !sn.stale and self.canResumeInPlace(live, sn, size) else false;
         while (true) {
+            if (in_place_ok and !self.keptOver(source.?.base + source.?.at, source.?.base + size, source.?)) return source.?.base;
             kept.clearRetainingCapacity();
             rows.clearRetainingCapacity();
             try rows.appendSlice(gpa, live);
@@ -2598,11 +2783,41 @@ pub const Lanes = struct {
             if (got) |b| return b;
             const victim = for (self.snaps.items) |sn| {
                 if (!sn.stale and !sn.loading and sn != source and !clashes(live, sn.base, sn.base + sn.at)) break sn;
-            } else if (source) |sn| (if (!sn.stale and !clashes(live, sn.base, sn.base + sn.at)) sn else return error.ContextFull) else return error.ContextFull;
-            noteStale(victim, "a placement needed its room (oldest first)");
-            if (self.spill) |t| t.guardSnap(victim.id, 0); // its unpublished write stages or cancels before the rows go
-            victim.stale = true;
+            } else null;
+            if (victim) |sn| {
+                noteStale(sn, "a placement needed its room (oldest first)");
+                if (self.spill) |t| t.guardSnap(sn.id, 0);
+                sn.stale = true;
+                continue;
+            }
+            if (in_place_ok) return source.?.base;
+            if (source) |sn| {
+                if (!sn.stale and !held and self.kv == null) {
+                    if (try self.placeOverSource(live, size, sn)) |b| return b;
+                }
+            }
+            return error.ContextFull;
         }
+    }
+
+    fn loadingOver(self: *const Lanes, lo: usize, hi: usize) bool {
+        for (self.snaps.items) |sn| if (!sn.stale and sn.loading and sn.base < hi and lo < sn.base + sn.at) return true;
+        return false;
+    }
+
+    fn canResumeInPlace(self: *const Lanes, live: []const [2]usize, sn: *const Snap, size: usize) bool {
+        return sn.base + size <= self.m.pool_cap and !clashes(live, sn.base, sn.base + size) and
+            !self.loadingOver(sn.base + sn.at, sn.base + size);
+    }
+
+    fn placeOverSource(self: *const Lanes, live: []const [2]usize, size: usize, source: *const Snap) !?usize {
+        var obs: std.ArrayList([2]usize) = .empty;
+        defer obs.deinit(self.gpa);
+        try obs.appendSlice(self.gpa, live);
+        for (self.snaps.items) |sn| {
+            if (!sn.stale and sn != source) try obs.append(self.gpa, .{ sn.base, sn.base + sn.at });
+        }
+        return place(obs.items, size, self.m.pool_cap, self.m.cache_grid);
     }
 
     /// Whether a kept state other than `except` and its shorter siblings has rows in [lo, hi); a longer one may be another conversation's.
@@ -2620,7 +2835,12 @@ pub const Lanes = struct {
 
     /// Kept states with rows in [lo, hi) go stale (a stream writes there), `except` aside.
     fn staleOver(self: *Lanes, lo: usize, hi: usize, except: ?*Snap) void {
+        self.staleOverExcept(lo, hi, except, null);
+    }
+
+    fn staleOverExcept(self: *Lanes, lo: usize, hi: usize, except: ?*Snap, own: ?OwnSnaps) void {
         for (self.snaps.items) |sn| if (sn != except and sn.base < hi and lo < sn.base + sn.at) {
+            if (own) |o| if (o.contains(sn)) continue;
             if (!sn.stale) {
                 noteStale(sn, "a stream writes over its rows");
                 if (self.spill) |t| t.guardSnap(sn.id, @intCast(@max(lo, sn.base) - sn.base));
@@ -3340,6 +3560,7 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
             15 => .tree_commit,
             16 => .tree_pass,
             17 => .tree_commit_pass,
+            18 => .extent_copy,
             else => return error.BadFrame,
         };
         if (try r.int(u64) != step) return error.OutOfStep;
@@ -3532,6 +3753,15 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
                 errdefer b.free();
                 try m.snapCopy(s, b.ptr, true);
                 try kept.put(gpa, id, .{ .buf = b, .prefix_tag = lanes.stream.loopPrefixTag(slot_params[s]) });
+            },
+            .extent_copy => {
+                const from: usize = @intCast(try r.int(u64));
+                const to: usize = @intCast(try r.int(u64));
+                const at: usize = @intCast(try r.int(u64));
+                if (r.rest().len != 0 or kvf != null) return error.BadFrame;
+                try m.checkExtent(from, to, at);
+                if (spill) |sd| sd.bump(to, to + at);
+                try m.copyExtent(from, to, at);
             },
             .snap_restore => {
                 const id = try r.int(u64);
@@ -3948,6 +4178,7 @@ test "retained histories preserve their replay and output reservations (PR #10: 
 test "a prefix two conversations share: the second one resuming it in place would stale the first one's later marks" {
     var m: Model = undefined;
     m.pool_cap = 1 << 20;
+    m.cache_grid = model.chunk_rows;
     var ln: Lanes = .{ .gpa = std.testing.allocator, .m = &m, .peer = null };
     defer ln.snaps.deinit(std.testing.allocator);
     // the first conversation's extent holds the shared prefix's mark (system prompt and tools) and its own later one
@@ -3957,6 +4188,8 @@ test "a prefix two conversations share: the second one resuming it in place woul
     try ln.snaps.append(std.testing.allocator, &later);
     try std.testing.expect(ln.keptOver(shared.base + shared.at, shared.base + 55296, &shared)); // the second one moves
     try std.testing.expect(!ln.keptOver(later.base + later.at, later.base + 432128, &later)); // the first one's next turn stays
+    try std.testing.expect(try ln.placeKept(&.{}, 55296, &shared) >= later.end);
+    try std.testing.expect(!shared.stale and !later.stale);
 }
 
 test "a prompt that needs picture rows does not cut in between another pass's pieces, nor any into a pass with pictures" {
@@ -5970,4 +6203,477 @@ test "r63b reject bad profiles before starting either TP2 verify frame" {
             m.graphs.?.x4_opt = false;
         } else m.tree_config = .{};
     }
+}
+
+test "slab headroom accepts only unsigned decimal tokens and defaults to full reservation" {
+    try std.testing.expectEqual(0, try parseSlabHeadroom(null));
+    try std.testing.expectEqual(0, try parseSlabHeadroom(""));
+    try std.testing.expectEqual(0, try parseSlabHeadroom("0"));
+    try std.testing.expectEqual(16384, try parseSlabHeadroom("16384"));
+    for ([_][]const u8{ "-1", "+1", " 1", "1_000", "1.5", "0x10", "x", "18446744073709551616" }) |bad| {
+        try std.testing.expectError(error.BadSlabHeadroom, parseSlabHeadroom(bad));
+    }
+
+    var m: Model = undefined;
+    var ln = testLanes(&m);
+    m.eng.round_rows = 16;
+    m.batch_rows = 8;
+    m.cache_grid = 32;
+    m.request_cap = 320;
+    var s = testStream("reserve", null);
+    s.prompt_len = 75;
+    s.max_new = 170;
+    try std.testing.expectEqual(288, try ln.initialExtent(&s)); // 75 + 170 + 16 + 2
+    ln.solo_copy.rows = 48;
+    try std.testing.expectEqual(256, try ln.initialExtent(&s)); // 75 + 170 + 8 + 2
+    try ln.ensureExtent(&s); // disabled before even looking up the stream
+    ln.slab_init_headroom = 32;
+    try std.testing.expectEqual(52, ln.roundSlack());
+    try std.testing.expectEqual(160, try ln.initialExtent(&s));
+    m.request_cap = 256;
+    try std.testing.expectEqual(256, ln.maxExtent(&s));
+    var kv: kv_lanes.Kv = undefined;
+    ln.kv = &kv;
+    try std.testing.expectEqual(256, try ln.initialExtent(&s));
+    try ln.ensureExtent(&s);
+    ln.kv = null;
+    s.max_new = 172; // even the legacy slack exceeds the request cap
+    try std.testing.expectError(error.PromptTooLong, ln.initialExtent(&s));
+    s.max_new = 1;
+    try std.testing.expectEqual(128, try ln.initialExtent(&s));
+    s.max_new = 16;
+    m.request_cap = 128; // full budget fits legacy slack, not the wide copy window
+    try std.testing.expectError(error.PromptTooLong, ln.initialExtent(&s));
+}
+
+/// Two compressed layers, each with all four KV planes. Driver calls use the
+/// stream handle to reach the specific rank's host memory and error injection.
+const SlabDevice = struct {
+    const capacity = 512;
+    const widths = [_]usize{ 16, 2, 16, 1 };
+    const planes = .{ "comp_codes", "comp_scales", "idx_codes", "idx_scales" };
+    const weights = @import("weights.zig");
+    m: Model = undefined,
+    layers: [2]weights.Layer = .{ .{ .idx = 0, .ratio = 1 }, .{ .idx = 1, .ratio = 2 } },
+    storage: [2][4][capacity * 16]u8 = undefined,
+    driver: cuda.Driver = undefined,
+    ctx: cuda.Context = undefined,
+    calls: usize = 0,
+    refuse: bool = false,
+
+    fn copy(dst: u64, src: u64, bytes: usize, stream: cuda.abi.Stream) callconv(.c) c_int {
+        const d: *SlabDevice = @ptrCast(@alignCast(stream.?));
+        std.debug.assert(dst + bytes <= src or src + bytes <= dst);
+        if (d.refuse) return cuda.abi.error_not_ready;
+        d.calls += 1;
+        @memcpy(@as([*]u8, @ptrFromInt(dst))[0..bytes], @as([*]const u8, @ptrFromInt(src))[0..bytes]);
+        return cuda.abi.success;
+    }
+
+    fn init(d: *SlabDevice, cap: usize) void {
+        const m = &d.m;
+        d.driver.api.cuMemcpyDtoDAsync_v2 = copy;
+        d.ctx = .{ .d = &d.driver, .device = 0, .handle = null };
+        m.ctx = &d.ctx;
+        m.stream = .{ .d = &d.driver, .handle = @ptrCast(d) };
+        m.io = std.testing.io;
+        m.rank = 0;
+        m.world = 1;
+        m.prof = false;
+        m.cfg.layers = d.layers.len;
+        m.cfg.head_dim = 32;
+        m.cfg.index_head_dim = 32;
+        m.cfg.window = 8;
+        m.eng.swa_extra = 0;
+        m.eng.c = &m.cfg;
+        m.w.layers = &d.layers;
+        m.eng.w = &m.w;
+        m.eng.round_rows = 16;
+        m.batch_rows = 16;
+        m.pool_cap = cap;
+        m.request_cap = cap;
+        m.cache_grid = 32;
+        m.lcm_ratio = 2;
+        m.streams = 2;
+        m.ahead = null;
+        m.eh = null;
+        m.lead = .{};
+        m.spans = .empty;
+        m.rings = &.{};
+        m.extra_rings = &.{};
+        m.ring_view = &.{};
+        m.extra_rings_dirty = @splat(0);
+        m.dpool = null;
+        m.loop_adapter = null;
+        m.loop_replay = .{};
+        m.tree_config = null;
+        m.kvs = null;
+        m.caches = .{ .slots = 2, .cap = cap };
+        for (&d.layers, 0..) |*layer, i| {
+            layer.comp_wkv = @as(weights.Linear, undefined);
+            layer.idx_wk = @as(weights.Linear, undefined);
+            inline for (planes, 0..) |field, p| {
+                const data = &d.storage[i][p];
+                @field(m.caches, field)[i] = @intFromPtr(data);
+                for (data, 0..) |*v, j| v.* = @intCast((j + p + i) % 251);
+            }
+        }
+    }
+
+    fn expectCopy(d: *const SlabDevice, from: usize, to: usize, n: usize) !void {
+        for (&d.storage, 1..) |*layer, r| {
+            for (layer, widths, 0..) |*data, width, p| {
+                const lo = to / r * width;
+                const hi = lo + n / r * width;
+                for (data, 0..) |v, j| {
+                    const src = if (lo <= j and j < hi) from / r * width + j - lo else j;
+                    try std.testing.expectEqual(@as(u8, @intCast((src + p + r - 1) % 251)), v);
+                }
+            }
+        }
+    }
+
+    fn snapshot(d: *SlabDevice, id: u64, base: usize, at: usize) Snap {
+        return .{ .id = id, .base = base, .at = at, .end = base + at, .buf = .{ .d = &d.driver, .ptr = 0, .len = 0 } };
+    }
+
+    fn growing(d: *SlabDevice, s: *lanes.Stream, base: usize) !Lanes {
+        s.* = testStream("growing", null);
+        s.prompt_len = 64;
+        s.max_new = 140;
+        s.cache_len = 115; // 13 rows left, needs 20, copy through the last pair
+        var ln: Lanes = .{ .gpa = std.testing.allocator, .m = &d.m, .peer = null, .slab_init_headroom = 32 };
+        try ln.streams.put(ln.gpa, s, .{ .base = base, .end = base + 128, .slot = 0 });
+        return ln;
+    }
+
+    fn finish(ln: *Lanes) void {
+        ln.snaps.clearRetainingCapacity(); // stack snapshots
+        ln.peer = null;
+        ln.deinit();
+    }
+};
+
+test "a loading tail blocks the resume, then only the kept tail blocker is evicted" {
+    const gpa = std.testing.allocator;
+    var d: SlabDevice = .{};
+    d.init(128);
+    var ln: Lanes = .{ .gpa = gpa, .m = &d.m, .peer = null };
+    defer ln.deinit();
+    var source = d.snapshot(1, 0, 64);
+    var tail = d.snapshot(2, 64, 32);
+    tail.loading = true;
+    try ln.snaps.appendSlice(gpa, &.{ &source, &tail });
+    defer ln.snaps.clearRetainingCapacity();
+    const ids: [80]u32 = @splat(1);
+    var s = try lanes.Stream.init(gpa, .{ .id = "resume", .prompt = &ids, .max_new = 30, .reuse = .{ .saved = &source, .at = 64 } });
+    defer s.deinit(gpa);
+    try std.testing.expect(!ln.canResumeInPlace(&.{}, &source, 128));
+    try std.testing.expectError(error.ContextFull, ln.fillOpen(&s));
+    try std.testing.expect(!source.stale and !tail.stale and tail.loading and !ln.used[0]);
+    tail.loading = false;
+    try ln.fillOpen(&s);
+    try std.testing.expect(!source.stale and tail.stale and !s.reuse_failed);
+    try std.testing.expectEqual(64, s.cached);
+    try std.testing.expectEqual(0, ln.fill.?.base);
+    try std.testing.expectEqual(128, source.end);
+    try std.testing.expectEqual(0, d.calls);
+}
+
+test "a held prefix waits for room and never becomes its own eviction victim" {
+    var m: Model = undefined;
+    var ln = testLanes(&m);
+    defer ln.snaps.deinit(ln.gpa);
+    m.cache_grid = 32;
+    m.pool_cap = 192;
+    var sn: Snap = .{ .id = 1, .base = 0, .at = 64, .buf = undefined };
+    try ln.snaps.append(ln.gpa, &sn);
+    const live = [_][2]usize{.{ 0, 64 }};
+    try std.testing.expectError(error.ContextFull, ln.placeKept(&live, 128, &sn));
+    try std.testing.expect(sn.wanted != 0 and !sn.stale);
+    sn.wanted = m.now() - held_wait_ns;
+    try std.testing.expectEqual(64, try ln.placeKept(&live, 128, &sn));
+    try std.testing.expectError(error.ContextFull, ln.placeKept(&live, 160, &sn));
+    try std.testing.expect(!sn.stale);
+}
+
+test "fillOpen re-homes a shifted prefix even when only the decode tail overlaps it" {
+    const gpa = std.testing.allocator;
+    for ([_]usize{ 32, 96 }) |from| {
+        var d: SlabDevice = .{};
+        d.init(if (from == 32) 128 else 160);
+        var ln: Lanes = .{ .gpa = gpa, .m = &d.m, .peer = null };
+        defer ln.deinit();
+        var sn = d.snapshot(1, from, 64);
+        try ln.snaps.append(gpa, &sn);
+        defer ln.snaps.clearRetainingCapacity();
+        const ids: [80]u32 = @splat(3);
+        var s = try lanes.Stream.init(gpa, .{ .id = "shift", .prompt = &ids, .max_new = 30, .reuse = .{ .saved = &sn, .at = 64 } });
+        defer s.deinit(gpa);
+        try ln.fillOpen(&s);
+        try std.testing.expect(!sn.stale and !s.reuse_failed);
+        try std.testing.expectEqual(64, s.cached);
+        try std.testing.expectEqual(0, sn.base);
+        try std.testing.expectEqual(128, sn.end);
+        try std.testing.expectEqual(sn.base, ln.fill.?.base);
+        try d.expectCopy(from, 0, 64);
+    }
+}
+
+test "a malformed ratio-2 source fails before fillOpen changes the slot or snapshot" {
+    const gpa = std.testing.allocator;
+    var d: SlabDevice = .{};
+    d.init(128);
+    var ln: Lanes = .{ .gpa = gpa, .m = &d.m, .peer = null };
+    defer SlabDevice.finish(&ln);
+    var sn = d.snapshot(1, 33, 64);
+    sn.wanted = 123;
+    try ln.snaps.append(gpa, &sn);
+    const ids: [80]u32 = @splat(1);
+    var s = try lanes.Stream.init(gpa, .{ .id = "misaligned", .prompt = &ids, .max_new = 30, .reuse = .{ .saved = &sn, .at = 64 } });
+    defer s.deinit(gpa);
+    try std.testing.expectError(error.BadView, ln.fillOpen(&s));
+    try std.testing.expect(!sn.stale and !ln.used[0] and ln.fill == null);
+    try std.testing.expectEqual(123, sn.wanted);
+    try std.testing.expectEqual(0, ln.streams.count());
+    try std.testing.expectEqual(0, d.calls);
+}
+
+test "a right shift publishes the new snapshot base only after a successful copy" {
+    var d: SlabDevice = .{};
+    d.init(192);
+    var ln: Lanes = .{ .gpa = std.testing.allocator, .m = &d.m, .peer = null };
+    defer ln.snaps.deinit(ln.gpa);
+    var sn = d.snapshot(1, 0, 64);
+    var loading = d.snapshot(2, 160, 32);
+    loading.loading = true;
+    try ln.snaps.appendSlice(ln.gpa, &.{ &sn, &loading });
+    const base = (try ln.placeOverSource(&.{.{ 0, 32 }}, 128, &sn)).?;
+    try std.testing.expectEqual(32, base);
+    try std.testing.expectEqual(null, try ln.placeOverSource(&.{.{ 0, 32 }}, 160, &sn));
+    try d.m.checkExtent(sn.base, base, sn.at);
+    d.refuse = true;
+    try std.testing.expectError(error.NotReady, ln.restoreSnap(&sn, 0, sn.base, base, 128));
+    try std.testing.expectEqual(0, sn.base);
+    try std.testing.expectEqual(64, sn.end);
+    d.refuse = false;
+    try ln.restoreSnap(&sn, 0, sn.base, base, 128);
+    try d.expectCopy(0, 32, 64);
+    try std.testing.expect(!sn.stale and !loading.stale);
+    try std.testing.expectEqual(32, sn.base);
+    try std.testing.expectEqual(160, sn.end);
+}
+
+test "slab growth extends in place without copies and only extends the owning snapshots" {
+    var d: SlabDevice = .{};
+    d.init(320);
+    const gpa = std.testing.allocator;
+    var ln: Lanes = .{ .gpa = gpa, .m = &d.m, .peer = null, .slab_init_headroom = 32 };
+    defer SlabDevice.finish(&ln);
+    const ids: [64]u32 = @splat(1);
+    var s = try lanes.Stream.init(gpa, .{ .id = "live", .prompt = &ids, .max_new = 140 });
+    defer s.deinit(gpa);
+    try ln.fillOpen(&s);
+    const l = ln.streams.getPtr(&s).?;
+    try std.testing.expectEqual(128, l.end);
+    var own = d.snapshot(1, 0, 64);
+    var other = d.snapshot(2, 0, 32);
+    other.prefix_tag = 2;
+    try ln.snaps.appendSlice(gpa, &.{ &own, &other });
+    ln.peer = .{ .fd = -1 }; // any frame increments step, even with no followers
+    const backend = ln.backend();
+    s.cache_len = 108; // exactly the slack
+    try backend.vtable.prepare.?(backend.ptr, &s);
+    try std.testing.expectEqual(128, l.end);
+    s.cache_len += 1;
+    try backend.vtable.prepare.?(backend.ptr, &s);
+    try std.testing.expectEqual(160, l.end);
+    try std.testing.expectEqual(160, own.end);
+    try std.testing.expectEqual(32, other.end);
+    try std.testing.expect(!own.stale and !other.stale);
+    try std.testing.expectEqual(0, d.calls);
+    try std.testing.expectEqual(0, ln.step);
+    s.cache_len = 141;
+    ln.slab_init_headroom = std.math.maxInt(usize);
+    try ln.ensureExtent(&s);
+    try std.testing.expectEqual(224, l.end); // capped at the full budget plus slack
+}
+
+test "slab growth preserves other conversations by relocating before eviction" {
+    var d: SlabDevice = .{};
+    d.init(384);
+    var s: lanes.Stream = undefined;
+    var ln = try d.growing(&s, 0);
+    defer SlabDevice.finish(&ln);
+    var own = d.snapshot(1, 0, 96);
+    var tail = d.snapshot(2, 128, 32);
+    try ln.snaps.appendSlice(ln.gpa, &.{ &own, &tail });
+    try ln.ensureExtent(&s);
+    const l = ln.streams.get(&s).?;
+    try std.testing.expectEqual(160, l.base);
+    try std.testing.expectEqual(320, l.end);
+    try std.testing.expectEqual(l.base, own.base);
+    try std.testing.expectEqual(l.end, own.end);
+    try std.testing.expect(!own.stale and !tail.stale);
+    try d.expectCopy(0, 160, 116);
+}
+
+test "slab growth takes a partial free extension before staling a local blocker" {
+    var d: SlabDevice = .{};
+    d.init(192);
+    var s: lanes.Stream = undefined;
+    var ln = try d.growing(&s, 0);
+    defer SlabDevice.finish(&ln);
+    ln.slab_init_headroom = 64;
+    var blocker = d.snapshot(1, 160, 32);
+    try ln.snaps.append(ln.gpa, &blocker);
+    try ln.ensureExtent(&s);
+    try std.testing.expectEqual(160, ln.streams.get(&s).?.end);
+    try std.testing.expect(!blocker.stale);
+    s.cache_len = 145;
+    try ln.ensureExtent(&s);
+    try std.testing.expectEqual(192, ln.streams.get(&s).?.end);
+    try std.testing.expect(blocker.stale);
+    try std.testing.expectEqual(0, d.calls);
+}
+
+test "slab growth chooses the oldest eviction when a live peer prevents extension" {
+    var d: SlabDevice = .{};
+    d.init(384);
+    var s: lanes.Stream = undefined;
+    var ln = try d.growing(&s, 32);
+    defer SlabDevice.finish(&ln);
+    var peer = testStream("peer", null);
+    try ln.streams.put(ln.gpa, &peer, .{ .slot = 1, .base = 160, .end = 224 });
+    var old = d.snapshot(1, 224, 32);
+    var recent = d.snapshot(2, 0, 32);
+    try ln.snaps.appendSlice(ln.gpa, &.{ &old, &recent });
+    try ln.ensureExtent(&s);
+    try std.testing.expect(old.stale and !recent.stale);
+    try std.testing.expectEqual(224, ln.streams.get(&s).?.base);
+    try std.testing.expectEqual(160, ln.streams.get(&peer).?.base);
+    try d.expectCopy(32, 224, 116);
+}
+
+test "slab growth retries the minimum size around a loading destination" {
+    var d: SlabDevice = .{};
+    d.init(320);
+    var s: lanes.Stream = undefined;
+    var ln = try d.growing(&s, 0);
+    defer SlabDevice.finish(&ln);
+    ln.slab_init_headroom = 64; // want 192, only 160 fits
+    var loading = d.snapshot(1, 128, 32);
+    try ln.snaps.append(ln.gpa, &loading);
+    loading.loading = true;
+    try ln.ensureExtent(&s);
+    const l = ln.streams.get(&s).?;
+    try std.testing.expectEqual(160, l.base);
+    try std.testing.expectEqual(320, l.end);
+    try std.testing.expect(!loading.stale and loading.loading);
+    try d.expectCopy(0, 160, 116);
+}
+
+test "slab growth checks all hard obstacles before eviction, tree commit or rank frames" {
+    var d: SlabDevice = .{};
+    d.init(352);
+    var s: lanes.Stream = undefined;
+    var ln = try d.growing(&s, 32);
+    defer SlabDevice.finish(&ln);
+    var peer = testStream("peer", null);
+    try ln.streams.put(ln.gpa, &peer, .{ .slot = 1, .base = 160, .end = 224 });
+    var kept = d.snapshot(1, 224, 32);
+    var loading = d.snapshot(2, 0, 32);
+    loading.loading = true;
+    var own = d.snapshot(3, 32, 64);
+    try ln.snaps.appendSlice(ln.gpa, &.{ &kept, &loading, &own });
+    ln.peer = .{ .fd = -1 };
+    ln.pending_trees.count = 1;
+    try std.testing.expectError(error.ContextFull, ln.ensureExtent(&s));
+    try std.testing.expect(!kept.stale and !own.stale and loading.loading and !loading.stale);
+    try std.testing.expectEqual(1, ln.pending_trees.count);
+    try std.testing.expectEqual(32, own.base);
+    try std.testing.expectEqual(96, own.end);
+    try std.testing.expectEqual(32, ln.streams.get(&s).?.base);
+    try std.testing.expectEqual(160, ln.streams.get(&s).?.end);
+    try std.testing.expectEqual(0, ln.step);
+    try std.testing.expectEqual(0, ln.wire.buf.items.len);
+    try std.testing.expectEqual(0, d.calls);
+    ln.pending_trees = .{};
+    ln.peer = null;
+    d.m.request_cap = 128;
+    try std.testing.expectError(error.ContextFull, ln.ensureExtent(&s));
+    d.m.request_cap = 352;
+    s.cache_len = 129;
+    try std.testing.expectError(error.ExtentOutOfPool, ln.ensureExtent(&s));
+}
+
+test "slab growth validates before eviction and publishes no move on a failed device copy" {
+    var d: SlabDevice = .{};
+    d.init(160);
+    var s: lanes.Stream = undefined;
+    var ln = try d.growing(&s, 32);
+    defer SlabDevice.finish(&ln);
+    var own = d.snapshot(1, 32, 64);
+    var blocker = d.snapshot(2, 0, 32);
+    try ln.snaps.appendSlice(ln.gpa, &.{ &own, &blocker });
+    d.m.lcm_ratio = 1; // malformed geometry would cut the last pair
+    try std.testing.expectError(error.BadView, ln.ensureExtent(&s));
+    try std.testing.expect(!blocker.stale and !own.stale);
+    d.m.lcm_ratio = 2;
+    d.refuse = true;
+    try std.testing.expectError(error.NotReady, ln.ensureExtent(&s));
+    try std.testing.expect(!own.stale and blocker.stale);
+    try std.testing.expectEqual(32, own.base);
+    try std.testing.expectEqual(96, own.end);
+    try std.testing.expectEqual(32, ln.streams.get(&s).?.base);
+    try std.testing.expectEqual(160, ln.streams.get(&s).?.end);
+}
+
+test "extent_copy shifts an odd-length decode left on both ranks through the real follower" {
+    const gpa = std.testing.allocator;
+    var pair: [2]std.c.fd_t = undefined;
+    if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &pair) != 0) return error.SocketPair;
+    var leader: link.Link = .{ .fd = pair[0] };
+    defer leader.close();
+    var follower: link.Link = .{ .fd = pair[1] };
+    defer follower.close();
+    var local: SlabDevice = .{};
+    var remote: SlabDevice = .{};
+    local.init(160);
+    remote.init(160);
+    local.m.world = 2;
+    local.m.fan = .{ .links = .{ leader, null, null } };
+    remote.m.rank = 1;
+    remote.m.world = 2;
+    remote.m.fan = .{ .links = .{ follower, null, null } };
+    var s: lanes.Stream = undefined;
+    var ln = try local.growing(&s, 32);
+    defer SlabDevice.finish(&ln);
+    ln.peer = leader;
+    var own = local.snapshot(1, 32, 64);
+    var other = local.snapshot(2, 32, 32);
+    other.prefix_tag = 3;
+    try ln.snaps.appendSlice(gpa, &.{ &own, &other });
+    ln.slab_init_headroom = 0;
+    try ln.ensureExtent(&s);
+    try std.testing.expect(!try follower.readable(0));
+    ln.slab_init_headroom = 32;
+    try ln.ensureExtent(&s);
+    try std.testing.expectEqual(0, ln.streams.get(&s).?.base);
+    try std.testing.expectEqual(160, ln.streams.get(&s).?.end);
+    try std.testing.expect(!own.stale and other.stale);
+    try std.testing.expectEqual(0, own.base);
+    try std.testing.expectEqual(160, own.end);
+    var frame: Reader = .{ .b = ln.wire.buf.items };
+    try std.testing.expectEqual(18, try frame.int(u8));
+    try std.testing.expectEqual(0, try frame.int(u64));
+    try std.testing.expectEqual(32, try frame.int(u64));
+    try std.testing.expectEqual(0, try frame.int(u64));
+    try std.testing.expectEqual(116, try frame.int(u64));
+    try std.testing.expectEqual(0, frame.rest().len);
+    try ln.send(.done);
+    try followPair(gpa, &remote.m, null, null);
+    try local.expectCopy(32, 0, 116);
+    try remote.expectCopy(32, 0, 116);
+    try std.testing.expectEqual(local.calls, remote.calls);
 }

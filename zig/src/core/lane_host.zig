@@ -478,7 +478,7 @@ pub const LaneHost = struct {
             .@"error" => .failed,
             else => .stop,
         };
-        h.finish(job, reason, "");
+        h.finish(job, reason, if (job.stream.reason == .@"error") h.words(error.ContextFull) else "");
         return true;
     }
 
@@ -1884,6 +1884,48 @@ test "decode checkpoints silently skip a mixed stream and keep every pure depth 
         try std.testing.expectEqual(@as(u64, if (case.mixed) 0 else 2), store.counts.kept);
         if (!case.mixed) try std.testing.expectEqual(request.loop_params.prefixTag(), store.entries.items[0].prefix_tag);
     }
+}
+
+test "a growth deadlock reports ContextFull to the newest request alone" {
+    const gpa = std.testing.allocator;
+    const Result = struct {
+        reason: ?Reason = null,
+        message: []const u8 = "",
+        fn event(ctx: *anyopaque, _: Id, e: *const Event) void {
+            const result: *@This() = @ptrCast(@alignCast(ctx));
+            if (e.* == .finished) result.* = .{ .reason = e.finished.reason, .message = e.finished.message };
+        }
+        fn prepare(ptr: *anyopaque, _: *lanes.Stream) !void {
+            const fake: *lanes.fake.Fake = @ptrCast(@alignCast(ptr));
+            if (fake.lanes.count() > 1) return error.ContextFull;
+        }
+    };
+    var cfg = try lanes.Config.init(gpa, .{}, 1, 0);
+    defer cfg.deinit(gpa);
+    var target: lanes.fake.Fake = .{ .gpa = gpa };
+    defer target.deinit();
+    var vtable = target.backend().vtable.*;
+    vtable.prepare = Result.prepare;
+    var clock: lanes.fake.FixedClock = .{};
+    var core = lanes.Engine.init(gpa, &cfg, .{ .ptr = &target, .vtable = &vtable }, clock.clock());
+    defer core.deinit();
+    var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 2 });
+    defer host.stop();
+    const request: Request = .{ .prompt = &.{1}, .max_tokens = 2 };
+    var results: [2]Result = @splat(.{});
+    for (&results, 1..) |*result, id| {
+        try host.engine().submit(id, &request, .{ .ctx = result, .event = Result.event });
+        try std.testing.expect(host.admitOne());
+    }
+    try host.stepRound();
+    try std.testing.expect(!host.deliver(host.admitted.items[0]));
+    try std.testing.expect(host.deliver(host.admitted.orderedRemove(1)));
+    try std.testing.expectEqual(Reason.failed, results[1].reason.?);
+    try std.testing.expectEqualStrings("ContextFull", results[1].message);
+    try host.stepRound();
+    try std.testing.expect(host.deliver(host.admitted.orderedRemove(0)));
+    try std.testing.expectEqual(Reason.length, results[0].reason.?);
+    try std.testing.expectEqualStrings("", results[0].message);
 }
 
 test "prefill chunk contention requires eligible decode, independently of parked service" {

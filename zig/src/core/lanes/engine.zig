@@ -227,7 +227,9 @@ pub const Engine = struct {
         e.steps += 1;
         if (e.filling != null) e.rounds_since += 1;
         var live: std.ArrayList(*Stream) = .empty;
+        var any_finished_this_step = false;
         for (e.live.items) |s| {
+            if (s.finished) any_finished_this_step = true;
             if (!s.finished and !s.paused) try live.append(a, s);
         }
         if (live.items.len > 1 and e.cfg.family_streams) {
@@ -237,11 +239,38 @@ pub const Engine = struct {
             }
             var kept: usize = 0;
             for (live.items) |s| {
-                if (s.finished) continue;
+                if (s.finished) {
+                    any_finished_this_step = true;
+                    continue;
+                }
                 live.items[kept] = s;
                 kept += 1;
             }
             live.shrinkRetainingCapacity(kept);
+        }
+        if (e.backend.vtable.prepare) |prep| {
+            var grow_blocked: std.ArrayList(*Stream) = .empty;
+            var ready: usize = 0;
+            for (live.items) |s| {
+                prep(e.backend.ptr, s) catch |err| {
+                    if (err != error.ContextFull) return err;
+                    if (s.inflight != null) try e.landInflight(s);
+                    if (s.finished) {
+                        any_finished_this_step = true;
+                    } else try grow_blocked.append(a, s);
+                    continue;
+                };
+                live.items[ready] = s;
+                ready += 1;
+            }
+            live.shrinkRetainingCapacity(ready);
+            // Cleanup below frees any peer that just finished. Otherwise, when nobody
+            // can advance, release only the newest blocked stream and retry next step.
+            if (live.items.len == 0 and grow_blocked.items.len > 0 and !any_finished_this_step) {
+                const victim = grow_blocked.items[grow_blocked.items.len - 1];
+                victim.finished = true;
+                victim.reason = .@"error";
+            }
         }
         e.alone = live.items.len == 1;
         if (live.items.len > 1 and e.cfg.family_streams) {
@@ -720,3 +749,71 @@ pub const Engine = struct {
         e.backend.release(s);
     }
 };
+
+const GrowthCase = enum { partial, shared_landing, blocked_landing, deadlock };
+
+fn testGrowth(comptime case: GrowthCase) !void {
+    const fake = @import("fake.zig");
+    const gpa = std.testing.allocator;
+    const pipelined = case == .shared_landing or case == .blocked_landing;
+    var cfg = try Config.init(gpa, .{ .exact_width = 2, .gpu_tokens = pipelined, .hidden_rows = case != .blocked_landing }, 2, 1);
+    defer cfg.deinit(gpa);
+    var target: fake.Fake = .{ .gpa = gpa };
+    defer target.deinit();
+    var vtable = target.backend().vtable.*;
+    vtable.prepare = struct {
+        fn prepare(ptr: *anyopaque, s: *Stream) !void {
+            const backend: *fake.Fake = @ptrCast(@alignCast(ptr));
+            const held = backend.lanes.count();
+            if (case == .deadlock) {
+                if (held == 3) return error.ContextFull;
+            } else if (held > 1 and (case != .partial or std.mem.eql(u8, s.id, "oldest"))) return error.ContextFull;
+        }
+    }.prepare;
+    var clock: fake.FixedClock = .{};
+    var e = Engine.init(gpa, &cfg, .{ .ptr = &target, .vtable = &vtable }, clock.clock());
+    defer e.deinit();
+    var oldest = try Stream.init(gpa, .{ .id = "oldest", .prompt = &.{1}, .max_new = 5, .drafts = false });
+    defer oldest.deinit(gpa);
+    var peer = try Stream.init(gpa, .{ .id = "peer", .prompt = &.{2}, .max_new = 2, .drafts = false });
+    defer peer.deinit(gpa);
+    var newest = try Stream.init(gpa, .{ .id = "newest", .prompt = &.{3}, .max_new = 4, .drafts = false });
+    defer newest.deinit(gpa);
+    try e.addStream(&oldest);
+    try e.addStream(&peer);
+    if (case == .deadlock) try e.addStream(&newest);
+    try e.step();
+    try std.testing.expect(!oldest.finished and oldest.inflight == null);
+    try std.testing.expectEqual(@as(usize, if (pipelined) 2 else 1), oldest.emitted().len);
+    if (case == .deadlock) {
+        try std.testing.expect(!peer.finished and newest.finished and newest.reason == .@"error");
+        try std.testing.expectEqual(2, target.lanes.count());
+        try std.testing.expect(!target.lanes.contains(&newest));
+    } else {
+        try std.testing.expect(peer.finished and peer.reason == .length);
+        try std.testing.expectEqual(1, target.lanes.count());
+    }
+    for (0..8) |_| {
+        if (e.activeCount() == 0) break;
+        try e.step();
+    }
+    try std.testing.expectEqual(0, target.lanes.count());
+    try std.testing.expect(oldest.reason == .length and peer.reason == .length);
+    try std.testing.expectEqual(5, oldest.emitted().len);
+}
+
+test "a full extent waits while its peer decodes, then grows after release" {
+    try testGrowth(.partial);
+}
+
+test "a shared landing frees a peer on this tick without killing a blocked stream" {
+    try testGrowth(.shared_landing);
+}
+
+test "a blocked pipeline lands before waiting and a finishing draw prevents a kill" {
+    try testGrowth(.blocked_landing);
+}
+
+test "a growth deadlock releases only the newest stream and survivors drain" {
+    try testGrowth(.deadlock);
+}

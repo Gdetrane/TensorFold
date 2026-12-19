@@ -247,6 +247,7 @@ pub const Model = struct {
     loop_verify_ms: ?[]const f64,
     pool_cap: usize,
     cache_grid: usize,
+    lcm_ratio: usize, // whole compressed rows on every KV plane, including a partial final pair
     cache_dir: std.Io.Dir,
     cache_file: std.Io.File,
     ix: rank_cache.Index,
@@ -458,6 +459,13 @@ pub const Model = struct {
         errdefer if (m.dense) |*dk| dk.module.unload();
         m.w = try weights.loadDense(gpa, d, .{ .cache = .{ .file = m.cache_file, .index = &m.ix, .io = io } }, c.*, sp, o.drafts, tq_cfg, &tq_got, if (dense_mode.lanes) &m.dense.? else null);
         errdefer m.w.deinit();
+        m.lcm_ratio = 1;
+        for (m.w.layers) |lay| {
+            if (lay.comp_wkv == null) continue;
+            const r: usize = lay.ratio;
+            if (r == 0) return error.BadView;
+            m.lcm_ratio = try std.math.mul(usize, m.lcm_ratio / std.math.gcd(m.lcm_ratio, r), r);
+        }
         errdefer if (m.tq_tables) |*b| b.free();
         errdefer if (m.tq_fp8_tables) |*b| b.free();
         errdefer if (m.tq_k) |*k| k.unload();
@@ -1548,9 +1556,9 @@ pub const Model = struct {
     /// every rank as replicated, the compressed rows by shard.Shard.extentMove: within a part its owner copies them
     /// (the other rank holds none), across parts (a carry) the source's owner sends them straight from its plane and the
     /// destination's owner receives them into its own, both ranks in this same order (lanes.zig runs copyExtent on
-    /// every rank in its frame order). The source's rows stay; nothing is freed.
+    /// every rank in its frame order). Replicated planes also support shifts over their own source.
     ///
-    /// Every refusal comes first (checkExtent: the pool's bounds, the parts, every source's ratio, overlapping extents),
+    /// Every refusal comes first (checkExtent: the pool's bounds, the parts, every source's ratio, sharded overlap),
     /// so a refused copy enqueues nothing: never a partial copy that leaves some layers' rows moved and others not.
     /// With every argument valid the copies are the same, in the same order, as before the check moved up front.
     pub fn copyExtent(m: *Model, from: usize, to: usize, at: usize) !void {
@@ -1648,14 +1656,14 @@ pub const Model = struct {
 
     /// copyExtent's refusals as plain data (host-testable): the extents [from, from + at) and [to, to + at) inside the
     /// pool's `cap` positions (ExtentOutOfPool), in one part each (shard.Shard.extentMove: CrossesPart), on every
-    /// source's ratio (BadView), not overlapping unless they are the same extent (ExtentsOverlap: a device copy over
-    /// its own source is undefined), and the source still at its pin's generation (StaleExtent). Returns the
+    /// source's ratio (BadView), disjoint in sharded mode (ExtentsOverlap), and the source still at its
+    /// pin's generation (StaleExtent). Returns the
     /// compressed rows' move on this rank (sharded), else null.
     pub fn extentRefusal(cap: usize, ratios: []const usize, sh: ?shard.Shard, from: usize, to: usize, at: usize, pin: ?ExtentPin) !?shard.Move {
         if (from > cap or to > cap or at > cap - from or at > cap - to) return error.ExtentOutOfPool;
         const mv: ?shard.Move = if (sh) |x| try x.extentMove(from, to, at) else null;
         for (ratios) |r| if (r == 0 or from % r != 0 or to % r != 0 or at % r != 0) return error.BadView;
-        if (from != to and at > 0 and from < to + at and to < from + at) return error.ExtentsOverlap;
+        if (sh != null and from != to and from < to + at and to < from + at) return error.ExtentsOverlap;
         if (pin) |p| {
             if (p.src.lo > from or p.src.hi < from + at or !p.gens.current(p.src)) return error.StaleExtent;
         }
@@ -1665,6 +1673,28 @@ pub const Model = struct {
     /// Rows [from, from + n) of `plane` (rows of `row` bytes; a sharded plane's rows of this rank's part) to rows
     /// [to, to + n), in the stream's order.
     fn copySpan(m: *Model, plane: u64, from: usize, to: usize, n: usize, row: usize) !void {
+        if (n == 0 or from == to) return;
+        if (to + n <= from or from + n <= to) return m.copyRows(plane, from, to, n, row);
+        // CUDA requires disjoint operands in each call. The same stream consumes
+        // the source rows before a later chunk can overwrite them.
+        if (to < from) {
+            var off: usize = 0;
+            while (off < n) {
+                const chunk = @min(n - off, from - to);
+                try m.copyRows(plane, from + off, to + off, chunk, row);
+                off += chunk;
+            }
+        } else {
+            var rem = n;
+            while (rem > 0) {
+                const chunk = @min(rem, to - from);
+                rem -= chunk;
+                try m.copyRows(plane, from + rem, to + rem, chunk, row);
+            }
+        }
+    }
+
+    fn copyRows(m: *Model, plane: u64, from: usize, to: usize, n: usize, row: usize) !void {
         const d = m.ctx.d;
         try d.check(d.api.cuMemcpyDtoDAsync_v2(plane + to * row, plane + from * row, n * row, m.stream.handle), "cuMemcpyDtoDAsync");
     }
@@ -3028,12 +3058,13 @@ test "copyExtent's refusals come before anything is enqueued: pool bounds, parts
     // ratios: every source's rows whole
     try std.testing.expectError(error.BadView, R(cap, &ratios, null, 0, 4096, 2047, null));
     try std.testing.expectError(error.BadView, R(cap, &ratios, null, 1, 4096, 2048, null));
-    // overlapping extents (a device copy over its own source): either direction
-    try std.testing.expectError(error.ExtentsOverlap, R(cap, &ratios, null, 0, 1024, 2048, null));
-    try std.testing.expectError(error.ExtentsOverlap, R(cap, &ratios, null, 1024, 0, 2048, null));
+    _ = try R(cap, &ratios, null, 0, 1024, 2048, null);
+    _ = try R(cap, &ratios, null, 1024, 0, 2048, null);
     _ = try R(cap, &ratios, null, 0, 2048, 2048, null); // adjacent: fine
     // sharded (two 8192-position parts): within a part the owner copies, across parts rank 0 sends to rank 1
     const sh = try shard.Shard.init(0, 2, cap, 48);
+    try std.testing.expectError(error.ExtentsOverlap, R(cap, &ratios, sh, 0, 1024, 2048, null));
+    try std.testing.expectError(error.ExtentsOverlap, R(cap, &ratios, sh, 1024, 0, 2048, null));
     try std.testing.expectEqual(shard.Move{ .local = .{ .from = 0, .to = 4096 } }, (try R(cap, &ratios, sh, 0, 4096, 2048, null)).?);
     try std.testing.expectEqual(shard.Move{ .send = .{ .from = 0, .peer = 1 } }, (try R(cap, &ratios, sh, 0, 8192, 2048, null)).?);
     try std.testing.expectError(error.CrossesPart, R(cap, &ratios, sh, 7168, 0, 2048, null));
@@ -3046,9 +3077,45 @@ test "copyExtent's refusals come before anything is enqueued: pool bounds, parts
     try std.testing.expectError(error.StaleExtent, R(cap, &ratios, null, 2048, 8192, 2048, pin)); // before it
     gens.bump(6000, 6001); // a stream wrote over one of its rows
     try std.testing.expectError(error.StaleExtent, R(cap, &ratios, null, 4096, 0, 4096, pin));
+    try std.testing.expectError(error.StaleExtent, R(cap, &ratios, null, 4096, 4608, 4096, pin));
     // bounds come first, then the parts, then the ratios (each refusal alike on every rank)
     try std.testing.expectError(error.ExtentOutOfPool, R(cap, &ratios, sh, 15360, 7168, 2047, null));
     try std.testing.expectError(error.CrossesPart, R(cap, &ratios, sh, 7168, 0, 2047, null));
+}
+
+test "copySpan shifts both ways in whole disjoint FIFO copies at ratios one and two" {
+    const Copier = struct {
+        var calls: usize = 0;
+        fn copy(dst: u64, src: u64, bytes: usize, stream: cuda.abi.Stream) callconv(.c) c_int {
+            std.debug.assert(stream == null and bytes > 0 and (dst + bytes <= src or src + bytes <= dst));
+            calls += 1;
+            @memcpy(@as([*]u8, @ptrFromInt(dst))[0..bytes], @as([*]const u8, @ptrFromInt(src))[0..bytes]);
+            return cuda.abi.success;
+        }
+    };
+    var driver: cuda.Driver = undefined;
+    driver.api.cuMemcpyDtoDAsync_v2 = Copier.copy;
+    const ctx: cuda.Context = .{ .d = &driver, .device = 0, .handle = null };
+    var m: Model = undefined;
+    m.ctx = &ctx;
+    m.stream = .{ .d = &driver, .handle = null };
+    const row = 7;
+    var data: [9216 * row]u8 = undefined;
+    const plane = @intFromPtr(&data);
+    for ([_]usize{ 1, 2 }) |ratio| {
+        for ([_][3]usize{ .{ 512, 0, 8192 }, .{ 0, 512, 8192 }, .{ 6, 0, 20 }, .{ 0, 6, 20 }, .{ 2, 0, 16 }, .{ 0, 2, 16 }, .{ 0, 512, 512 }, .{ 512, 0, 0 }, .{ 2, 2, 20 } }) |case| {
+            const from, const to, const n = case;
+            for (&data, 0..) |*byte, i| byte.* = @intCast(i % 251);
+            var expected = data;
+            const bytes = n / ratio * row;
+            @memcpy(expected[to / ratio * row ..][0..bytes], data[from / ratio * row ..][0..bytes]);
+            Copier.calls = 0;
+            try m.copySpan(plane, from / ratio, to / ratio, n / ratio, row);
+            const gap = @max(from, to) - @min(from, to);
+            try std.testing.expectEqual(if (gap == 0) 0 else (n + gap - 1) / gap, Copier.calls);
+            try std.testing.expectEqualSlices(u8, &expected, &data);
+        }
+    }
 }
 
 test "pickWindow: --context wins and must match TF_DS_WINDOW; a follower takes TF_DS_WINDOW, else rank 0's" {

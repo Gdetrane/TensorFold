@@ -48,6 +48,8 @@ pub const Backend = struct {
     vtable: *const VTable,
 
     pub const VTable = struct {
+        /// Reserve room before selecting windows. ContextFull defers this stream for the round.
+        prepare: ?*const fn (ptr: *anyopaque, s: *Stream) anyerror!void = null,
         /// Prefill the stream's prompt into its caches (and its draft head's).
         prefill: *const fn (ptr: *anyopaque, s: *Stream) anyerror!void,
         /// The same pass in pieces of at most `chunks` chunks, other streams' rounds between them; true once it is done.

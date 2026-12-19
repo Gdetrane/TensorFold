@@ -54,6 +54,8 @@
 //!                                               rank 1's pool is its --pool. Model.open compares the ranks' pool and
 //!                                               window before any request. With TF_DS_KV_SHARD=1 the same pool is cut
 //!                                               into one part a rank, each holding the whole window
+//!   TF_DS_SLAB_INIT_HEADROOM=N                  reserve up to N output tokens initially and grow between rounds
+//!                                               (replicated KV only, unset, empty or 0 reserves all max_tokens)
 //!   TF_DS_KV_SHARD=1                            (GLM 0118's port, shard.zig; TP2 only, off by default) each
 //!                                               conversation's compressed latents held once, on the rank whose half
 //!                                               of the pool its extent lies in; prompts fetch the picked rows from it,
@@ -219,6 +221,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     const master = link.parseIp(getenv("TF_TP_MASTER") orelse return error.NoMaster) catch return error.BadMaster;
     const port = std.fmt.parseInt(u16, getenv("TF_TP_PORT") orelse "29620", 10) catch return error.BadPort;
     const arena_gib = if (getenv("TF_DS_ARENA_GIB")) |t| std.fmt.parseInt(usize, t, 10) catch return error.BadArena else 0;
+    _ = try lanes_mod.parseSlabHeadroom(getenv("TF_DS_SLAB_INIT_HEADROOM")); // fail before loading weights
     if (o.spill != null) try spillPreflight(getenvFn); // (before the staging, the weights and the pool)
     const pair_mode = try pairMode(getenvFn); // (a bad value refused before anything loads)
     const tower = try visionOn(getenv("TF_DS_VISION"));
@@ -693,6 +696,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.BadStreams => "TF_DS_STREAMS: the pool's streams, 1 .. 16",
         error.ContextFull => "the streams' prompts and budgets fill the context's pool: lower max_tokens, or retry when a stream ends",
         error.PromptTooLong => "the prompt and its max_tokens do not fit the context window",
+        error.BadSlabHeadroom => "TF_DS_SLAB_INIT_HEADROOM must be a nonnegative decimal token count (0 reserves all max_tokens)",
         error.BadVision => "TF_DS_VISION accepts 0 for text only, or 1 to load the vision tower",
         error.NoVisionKit => "this checkpoint reads images: its kit (TF_DS_KIT) needs vision/torch_fmha_sm120.cubin and vision/gate_bias_vl.safetensors",
         error.BadPool => "TF_DS_POOL (rank 1: --pool): the pool's positions, a whole number of at least the context (unset: the context)",

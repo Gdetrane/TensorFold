@@ -30,7 +30,7 @@ const connection_keep: usize = 1 << 20;
 /// auto compacts near the window. fraction compacts past that share of it.
 pub const CompactAt = union(enum) { auto, fraction: f64 };
 
-pub const loop_fields = [_][]const u8{ "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_cd_space", "loop_cd_margin" };
+pub const loop_fields = [_][]const u8{ "loop_mode", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_cd_space", "loop_cd_margin" };
 pub const LoopParams = api.LoopRunParams;
 
 pub const LoopConfig = struct {
@@ -74,11 +74,19 @@ pub const LoopConfig = struct {
     pub fn resolve(self: LoopConfig, cx: *Cx, body: Value, thinking: bool) errors.Refused!LoopParams {
         const kwargs = body.get("chat_template_kwargs");
         var p = self.defaults;
+        var mode = self.mode;
+        if (field(body, kwargs, "loop_mode")) |v| {
+            const invalid = "loop_mode must be off, auto or always";
+            const name = v.str() orelse return cx.refuse(invalid);
+            mode = std.meta.stringToEnum(api.LoopMode, name) orelse return cx.refuse(invalid);
+            // Only a request-selected mode raises the active default. Explicit depth still wins.
+            p.depth = @max(2, p.depth);
+        }
         if (field(body, kwargs, "loop_depth")) |d| {
             const n = d.int64() orelse return cx.refuse("loop_depth must be an integer from 1 to 4");
             if (n < 1 or n > 4) return cx.refuse("loop_depth must be an integer from 1 to 4");
             p.depth = @intCast(n);
-        } else p.depth = switch (self.mode) {
+        } else p.depth = switch (mode) {
             .off => 1,
             .auto => if (thinking) p.depth else 1,
             .always => p.depth,

@@ -94,6 +94,7 @@ fn textOf(v: json.Value, key: []const u8) []const u8 {
 /// Copies the prompt the server submits, then finishes at once.
 pub const Capture = struct {
     prompt: []u32 = &.{},
+    loop_depth: ?u8 = null,
     predicted: [8]u32 = undefined,
     prediction_len: usize = 0,
     cached: u32 = 0, // the tokens the backend says it restored from a kept state
@@ -111,6 +112,7 @@ pub const Capture = struct {
 
     fn submit(ctx: *anyopaque, id: api.Id, request: *const api.Request, sink: api.Sink) api.SubmitError!void {
         const e: *Capture = @ptrCast(@alignCast(ctx));
+        e.loop_depth = request.loop_params.depth;
         e.prediction_len = request.prediction.len;
         const n = @min(e.predicted.len, request.prediction.len);
         @memcpy(e.predicted[0..n], request.prediction[0..n]);
@@ -360,4 +362,57 @@ test "chat predictions reach the engine in either shape and invalid predictions 
     try std.testing.expectEqual(200, image_reply.status);
     try std.testing.expectEqual(0, backend.prediction_len);
     try std.testing.expectEqual(before, text.encodes);
+}
+
+test "per-request loop_mode reaches the engine or returns 400 before submission" {
+    const a = std.testing.allocator;
+    var backend: Capture = .{};
+    defer a.free(backend.prompt);
+    var text: DropLate = .{};
+    const srv = try server.Server.init(a, std.testing.io, backend.engine(), text.text(), .{ .served_name = "m", .model_ids = &.{"m"} }, null);
+    defer srv.deinit();
+    const Case = struct {
+        mode: api.LoopMode = .off,
+        depth: u8 = 1,
+        max_depth: u8 = 3,
+        fields: []const u8 = "",
+        want: ?u8, // null means refusal
+    };
+    for ([_]Case{
+        .{ .want = 1 },
+        .{ .mode = .auto, .want = 1 },
+        .{ .mode = .always, .depth = 3, .want = 3 },
+        .{ .fields = ",\"loop_mode\":\"auto\"", .want = 2 },
+        .{ .fields = ",\"loop_mode\":\"auto\",\"chat_template_kwargs\":{\"enable_thinking\":false}", .want = 1 },
+        .{ .fields = ",\"chat_template_kwargs\":{\"loop_mode\":\"always\",\"enable_thinking\":false}", .want = 2 },
+        .{ .depth = 3, .fields = ",\"chat_template_kwargs\":{\"loop_mode\":\"auto\"}", .want = 3 },
+        .{ .mode = .always, .depth = 3, .fields = ",\"loop_mode\":\"off\",\"chat_template_kwargs\":{\"loop_mode\":\"always\"}", .want = 1 },
+        .{ .fields = ",\"loop_mode\":\"off\",\"chat_template_kwargs\":{\"loop_depth\":3}", .want = 3 },
+        .{ .fields = ",\"loop_mode\":\"always\",\"loop_depth\":1", .want = 1 },
+        .{ .fields = ",\"loop_mode\":true,\"stream\":true", .want = null },
+        .{ .fields = ",\"loop_mode\":null,\"loop_depth\":1", .want = null },
+        .{ .fields = ",\"chat_template_kwargs\":{\"loop_mode\":\"sometimes\"}", .want = null },
+        .{ .max_depth = 1, .fields = ",\"loop_mode\":\"auto\"", .want = null },
+        .{ .max_depth = 1, .fields = ",\"loop_mode\":\"auto\",\"reasoning_effort\":\"none\"", .want = 1 },
+        .{ .max_depth = 1, .fields = ",\"loop_mode\":\"always\",\"reasoning_effort\":\"none\"", .want = null },
+    }) |case| {
+        srv.config.loop = .{ .mode = case.mode, .defaults = .{ .depth = case.depth }, .max_depth = case.max_depth };
+        backend.loop_depth = null;
+        const body = try std.mem.concat(a, u8, &.{ "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]", case.fields, "}" });
+        defer a.free(body);
+        const reply = try exchange(srv, "/v1/chat/completions", body);
+        defer a.free(reply.body);
+        try std.testing.expectEqual(@as(u16, if (case.want != null) 200 else 400), reply.status);
+        try std.testing.expectEqual(case.want, backend.loop_depth);
+        if (case.want == null) try std.testing.expect(std.mem.indexOf(u8, reply.body, "invalid_request_error") != null);
+    }
+
+    srv.config.loop = .{ .defaults = .{ .depth = 1 }, .max_depth = 3 };
+    backend.loop_depth = null;
+    const response = try exchange(srv, "/v1/responses",
+        \\{"input":"hi","store":false,"loop_mode":"always"}
+    );
+    defer a.free(response.body);
+    try std.testing.expectEqual(200, response.status);
+    try std.testing.expectEqual(2, backend.loop_depth.?);
 }

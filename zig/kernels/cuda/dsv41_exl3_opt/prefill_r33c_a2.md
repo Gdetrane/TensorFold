@@ -1,6 +1,6 @@
 # r33c A2 prefill audit
 
-Base `ab76bd6d4`. All tests ran on cachyos. Both new runtime flags default to zero. The 3,017.2 tok/s PF46.5K result implies 678.78 ms per equivalent 2,048 tokens. Reaching 3,200 tok/s requires 640.00 ms, a reduction of 38.78 ms on that same metric. The supplied ~585 ms/chunk is a profiled stage total with a different denominator. The 86.36 ms gather figure is 13.82% of the earlier 624.8 ms profile.
+Base `ab76bd6d4`. All tests ran on a local Linux CUDA host. Both new runtime flags default to zero. The 3,017.2 tok/s PF46.5K result implies 678.78 ms per equivalent 2,048 tokens. Reaching 3,200 tok/s requires 640.00 ms, a reduction of 38.78 ms on that same metric. The supplied ~585 ms/chunk is a profiled stage total with a different denominator. The 86.36 ms gather figure is 13.82% of the earlier 624.8 ms profile.
 
 ## Which projections run
 

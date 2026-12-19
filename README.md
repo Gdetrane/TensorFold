@@ -1,17 +1,18 @@
 # TensorFold (`v1214-spark` Fork)
 
-> **2× DGX Spark `DeepSeek-V4.1-Flash-1214` Release Fork** (tag `v1214-spark-rc1`): builds on Bertholomus AI's
-> TensorFold 1.0.2 `dsv41` fork (`fbbc97132`) and Mia-AiLab's `0001`–`0068` stability series with our audited
-> `bin-r55` Direct-FP8 / Blackwell `sm_121` / Grace ARMv9 acceleration stack (`f8cd3e014`), opt-in Wave `r63-B`
-> multi-depth `D = 1, 2, 3` tree verification (`TF_DS_R63B_TREE3=1`), `1214` grounding token boundaries (`0073`),
-> and a 100% source-built Podman/Docker [`Containerfile`](Containerfile) (compiling `tensorfold-native`,
-> `tf-dsv41-lanes`, `tf-dsv41-rank-cache`, `tf-dsv41-tfq3-check`, and all 11 external `sm_121` runtime fatbins into
-> `/opt/tensorfold/kernels/`).
+> **2× DGX Spark `DeepSeek-V4.1-Flash-1214` Release Fork** (tag `v1214-spark-rc2.3`): builds on Bertholomus AI's
+> TensorFold 1.0.2 `dsv41` branch (`fbbc97132`) with our Direct-FP8 37-layer MoE / Blackwell `sm_121` / Grace ARMv9
+> NVMe Spill v2 acceleration stack, opt-in multi-depth (`D = 1, 2, 3`) adaptive looping and tree verification,
+> decoupled `512`-token prompt-cache/spill alignment with decode-prefix checkpointing, Rank 0 vision-prep LRU caching,
+> on-demand KV-slab growth with cross-rank `DtoD` relocation, `1214` grounding token boundaries, and a 100%
+> source-built Podman/Docker [`Containerfile`](Containerfile) (compiling `tensorfold-native`, `tf-dsv41-lanes`,
+> `tf-dsv41-rank-cache`, `tf-dsv41-tfq3-check`, `23` embedded fatbins, and all `11` external `sm_121` runtime fatbins
+> into `/opt/tensorfold/kernels/`). Every new optimization is opt-in behind `TF_DS_*` environment flags.
 >
-> - **Full provenance, feature-flag reference & upstream `v1.4`–`v1.4.2` stability audit:**
+> - **Provenance & upstream `v1.4`–`v1.4.2` stability audit:**
 >   [`docs/PROVENANCE_AND_UPSTREAM_AUDIT.md`](docs/PROVENANCE_AND_UPSTREAM_AUDIT.md)
 > - **Reproducible container build (Podman default, Docker compatible):**
->   `podman build -f Containerfile -t localhost/tensorfold-dsv41:v1214-spark-rc1 .`
+>   `podman build -f Containerfile --build-arg TF_FORK_TAG=v1214-spark-rc2.3 -t localhost/tensorfold-dsv41:v1214-spark-rc2.3 .`
 >
 > ---
 >

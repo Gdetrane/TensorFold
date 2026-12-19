@@ -72,7 +72,7 @@ Static occupancy estimates use 48 warps, 24 blocks, 65,536 registers and 100 KiB
 
 ## Reproduce offline
 
-Use the charter's pinned WIREPROOF, LEAN, ZIG and NVCC. Run in this checkout on cachyos with the existing local captures, stock kernel source and a fresh scratch directory.
+Use the charter's pinned WIREPROOF, LEAN, ZIG and NVCC. Run in this checkout on a local Linux CUDA host with the existing local captures, stock kernel source and a fresh scratch directory.
 
 ```bash
 export UV_OFFLINE=1 OMP_NUM_THREADS=2 PATH="/opt/cuda/bin:$PATH"

@@ -53,7 +53,7 @@ On RTX 2070 SUPER sm_75, 20 r52c control cases matched all 12,640 bytes. Alterna
 
 Zig 0.17.0 passed 25/25 steps, 729/737 tests with eight skips. The AArch64 install passed 62/62. The engine and lanes use ReleaseFast. The project keeps the HTTP wrapper ReleaseSafe. The unrelated prefill attention source warns about an unused SMEM_MAX. Installed and verbose sm_121 SASS match after removing the ptxasOptions metadata. All 20 kernels have zero stack, spills and LDL/STL. MVT init/depth init/step use 16/16/38 registers, 32 threads each, static 50% resident warp ceiling at 24 blocks per SM. One pooled step launches one block. This ceiling is not measured utilization.
 
-From the worktree on cachyos with the pinned Zig and NVCC, use the following commands.
+From the worktree on a local Linux CUDA host with the pinned Zig and NVCC, use the following commands.
 
 ```bash
 export UV_OFFLINE=1 OMP_NUM_THREADS=2 PATH="$HOME/.local/bin:/opt/cuda/bin:$PATH"

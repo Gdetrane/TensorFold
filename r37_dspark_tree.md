@@ -34,7 +34,7 @@ Evaluated against the measured live GB10 `T=2` `forward_ms(R)` curve (`+3.13 ms/
    - One `tf_tree_commit` launch commits all `S` streams' winning paths (`Ring`, `Raw`, `Compressed1`, `Compressed2`, and contiguous `Taps` via cumulative `tap_offset`), piped directly into one batched `dr.absorbMany` with zero extra host syncs.
    - Wire frames `.tree_verify` (14), `.tree_commit` (15), `.tree_pass` (16), and fused `.tree_commit_pass` (17) carry `1..max_streams` batches with fail-closed bounds/duplicate-slot checks; mixed batches or `sum(len) > r_cap` transition rounds fall back cleanly to linear `verifyGroup`.
 
-## Verification (`cachyos` Tier 0)
+## Verification (Local CUDA Dev Host)
 - **`sm_121` `ptxas -v` + SASS:** all 11 kernels compile with **`0 B` stack, `0` spill stores/loads, `24–40` regs, `0` `LDL`/`STL`, `0` FP64**.
 - **`sm_75` CUDA parity (`tree_cuda_test.py`):** 10 GPU tree-builder configs (`S=1..4`, exact match vs best-first reference + bit-exact `dr_out`), 11 zero-copy indexer modes (`S=1..4`, `max_err = 4.88e-4`), and 48 zero-copy attention+pairs+commit cases (`S=1..4`, `max_abs = 0.001503` vs BF16 floor `0.000976`, `TP2 LSE err = 8.76e-8`).
 - **`compute-sanitizer` (`sm_75`, all 11 kernels, `S=1,2,4`):** `memcheck` **`0 errors`**, `racecheck` **`0 hazards (0 errors, 0 warnings)`**.

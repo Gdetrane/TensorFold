@@ -12,7 +12,7 @@ The pinned GB10 PTX accumulates both 64-dimensional halves in one MMA chain. Wit
 
 Columns at or beyond `VIS[r]` receive the sortable key for negative infinity. Both signs of zero map to the positive-zero key. The high word is the signed score ordering and the low word is the complemented column. `TMAX` receives the largest signed key among real columns in each tile. A completely dead tile still writes its masked keys and maximum.
 
-## Build and verification on cachyos
+## Build and verification on a local CUDA host
 
 Run from the worktree root. The shipping build and audit use Python 3.12 stdlib, nvcc and cuobjdump. The optional local check uses the installed Triton compiler to build the original writer and a scalar Turing baseline. The pinned PTX replay reads the GB10 kit cubin's `.nv_debug_ptx_txt` section and replaces unsupported instructions for Turing. Both Tensor Core paths use FP16 operands exactly representing the fixture's BF16 values and two k8 instructions per GB10 k16.
 

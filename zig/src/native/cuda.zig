@@ -488,14 +488,15 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.O
             if (@hasField(@TypeOf(loaded), "tier")) {
                 const store = &h.cache.?;
                 if (@hasField(@TypeOf(sn), "usable")) h.snap_vt.usable = sn.usable;
+                if (@hasField(@TypeOf(sn), "end_decode")) h.snap_vt.end_decode = sn.end_decode;
                 if (loaded.tier) |t| {
                     var seed: [4]u8 = undefined;
                     io.random(&seed);
                     store.setTier(t, std.mem.readInt(u32, &seed, .little));
                     h.spill = o.spill;
                 }
-                if (loaded.tier != null or (F == dsv41.native and loaded.grid != F.prompt_rows)) {
-                    store.rules.grid = loaded.grid;
+                if (loaded.tier != null or h.snap_vt.end_decode != null or (F == dsv41.native and loaded.grid != F.prompt_rows)) {
+                    store.rules.grid = loaded.grid; // the native rule: 0 < at < len, on the cache grid, before the replay
                     store.rules.window = loaded.replay;
                     if (@hasField(@TypeOf(loaded), "loop_replay_window")) store.rules.loop_window = loaded.loop_replay_window;
                 }

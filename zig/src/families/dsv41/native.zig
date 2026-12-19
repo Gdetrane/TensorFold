@@ -43,6 +43,7 @@
 //!                                               overlap with HC_SIDE; a TFQ3_PF_ATOMICS A/B image also does atomic down)
 //!   TF_DS_FIX_K=K                               a measurement: every drafted stream verifies K drafts a round
 //!   TF_DS_SOLO_OVERHEAD=1                       a lone drafted stream's head windows cost the fixed draft allowance
+//!   TF_DS_DECODE_CACHE_COMMIT=1                 keep the latest accepted decode grid cut per stream (default off)
 //!   TF_DS_T25_DRAFT_CAL                         a weight in (0, 1]: each stream's draft survival is scaled by its realised over
 //!                                               predicted drafts (unset or 0: off; core/lanes/windows.zig)
 //!   TF_DS_T25_CAL_LOG                           print every n-th calibrated verify of a stream to stderr (unset or 0: off)
@@ -160,7 +161,8 @@ pub const Snaps = struct {
     drop: *const fn (*anyopaque, *anyopaque) void,
     /// Rows a resumed prompt pass must still run past a kept state (core/prompt_cache Rules.tail).
     tail: u32 = 0,
-    /// With spill, a loop adapter or a finer grid, reject stale or ineligible hits before ranking them.
+    end_decode: ?*const fn (*anyopaque) void = null,
+    /// With spill, a loop adapter, decode checkpoints, or a finer grid, reject stale or ineligible hits before ranking them.
     usable: ?*const fn (*anyopaque, *anyopaque, u32, u64) bool = null,
 };
 
@@ -299,7 +301,8 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     var snaps: Snaps = .{ .ptr = &st.lanes, .bytes = L.snapBytesFn, .save = L.snapSaveFn, .restore = L.snapRestoreFn, .drop = L.snapDropFn, .tail = @intCast(st.m.cfg.window) };
     const window: ?usize = if (st.m.kvs != null or st.m.pool_cap != o.context) st.m.window_cap else null;
     var tier: ?spill_tier.prompt_cache.Tier = null;
-    if (o.spill != null or st.m.loop_adapter != null or st.m.cache_grid != model.chunk_rows) snaps.usable = L.usableFn;
+    if (st.lanes.decode_cache_commit) snaps.end_decode = L.endDecodeFn;
+    if (o.spill != null or st.m.loop_adapter != null or st.m.cache_grid != model.chunk_rows or st.lanes.decode_cache_commit) snaps.usable = L.usableFn;
     if (o.spill != null) {
         tier = st.lanes.spill.?.tier();
     }
@@ -422,11 +425,11 @@ fn kvEnded(ctx: *anyopaque, err: anyerror) void {
     report(st, std.fmt.bufPrint(&wbuf, "a KV transfer between the ranks: {s}", .{@errorName(err)}) catch @errorName(err), false);
 }
 
-/// Loaded.quiet: no CUDA graph capture in progress on the model's stream (a driver error reads as quiet: the
-/// fence then rests on the lane host's own round and chunk rules).
+/// Decode saves require a positive check. Legacy service falls back to the
+/// lane host's own round and chunk rules on driver error.
 fn quietFn(ctx: *anyopaque) bool {
     const st: *State = @ptrCast(@alignCast(ctx));
-    const status = cuda.graph.captureStatus(st.m.stream) catch return true;
+    const status = cuda.graph.captureStatus(st.m.stream) catch return !st.lanes.decode_cache_commit;
     return status == .none;
 }
 

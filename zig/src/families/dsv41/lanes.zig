@@ -578,6 +578,7 @@ const Lane = struct {
     part: u8 = 0,
     gen: u64 = 0,
     decoding: bool = false,
+    mixed_depth: bool = false,
     first: u64 = 0, // the prompt's draw (a handle)
     tree_ready: bool = false,
     adaptive_arm: ?tree_spec.Arm = null,
@@ -618,6 +619,7 @@ pub const Snap = struct {
     slot: u32 = 0, // the slot it was kept from (the spill tier's keep note: a follower reads the prompt's ids there)
     loading: bool = false, // a restore's destination: its rows held back, not usable until every rank installed it
     restored: bool = false, // read back from the spill tier
+    decoded: bool = false,
     part: u8 = 0, // TF_DS_KV_SHARD: the part holding its rows (parts.zig's Kept; a live move changes it)
 };
 
@@ -1117,6 +1119,9 @@ const Trial = struct {
 };
 
 pub const Lanes = struct {
+    decode_cache_commit: bool = false,
+    finished: [max_streams]*lanes.Stream = undefined,
+    nfinished: usize = 0,
     policies: [tree_spec.max_tree_streams]tree_spec.Adaptive = @splat(.{}),
     trial: ?Trial = null,
     pending_trees: TreeBatch = .{},
@@ -1178,6 +1183,7 @@ pub const Lanes = struct {
 
     pub fn initDepth(gpa: std.mem.Allocator, m: *Model, default_depth: u8) Lanes {
         var ln: Lanes = .{ .gpa = gpa, .m = m, .loop_max_depth = loopMaxDepth(m), .peer = if (m.world > 1) m.peer() else null };
+        ln.decode_cache_commit = decodeCacheOn(getenv("TF_DS_DECODE_CACHE_COMMIT"));
         if (std.mem.eql(u8, getenv("TF_DS_SAMPLED_CAL") orelse "0", "1")) ln.split_cal = .{};
         ln.tree_path_sample = std.mem.eql(u8, getenv("TF_DS_TREE_PATH_SAMPLE") orelse "0", "1");
         ln.loop_think_only = if (getenv("TF_DS_LOOP_THINK_ONLY")) |v| (std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "true")) else false;
@@ -1601,7 +1607,7 @@ pub const Lanes = struct {
             const len = f.len;
             if (start > 0 and s.isCancelled()) return error.Cancelled;
             const stock = @min(model.chunk_rows, len - start);
-            const n = if (adaptive) blk: {
+            var n: usize = if (adaptive) blk: {
                 const b = s.between.?;
                 const contended = b.decode_wanted.?(b.ptr);
                 const limit = if (contended) @min(self.interleave_chunk, stock) else stock;
@@ -1611,6 +1617,19 @@ pub const Lanes = struct {
                 full_idle += @intFromBool(!contended and rows == model.chunk_rows);
                 break :blk rows;
             } else if (f.grid != model.chunk_rows) f.rowsToCheckpoint(stock) else stock;
+            // A short first or final decoder slice at a stock boundary could
+            // use ring mode below the replay floor. Move the split off that
+            // boundary (or finish an already tiny slice). Subdivided chunks
+            // enforce the floor, and both ranks receive the same n.
+            const extra = @import("prompt.zig").ring_extra;
+            const end = start + n;
+            if (self.decode_cache_commit and s.cached != 0 and end % model.chunk_rows == 0 and end < len) {
+                if (n == model.chunk_rows and end > f.replay and end - f.replay <= extra) {
+                    n -= extra;
+                } else if (len - end <= extra) {
+                    n = if (n > extra) n - extra else len - start;
+                }
+            }
             if (try self.begin(.fill_chunk)) {
                 try self.wire.int(self.gpa, u64, start);
                 try self.wire.int(self.gpa, u32, @intCast(n));
@@ -2178,8 +2197,11 @@ pub const Lanes = struct {
                 if (self.needsLoop(l, w.stream, null)) any_active_kept = true;
             }
             if (!any_active_kept) {
-                for (wins[0..windows.len]) |*w| {
-                    if (w.loop_params.active()) w.loop_params = .{};
+                for (wins[0..windows.len], windows) |*w, input| {
+                    if (w.loop_params.active()) {
+                        if (self.decode_cache_commit) self.streams.getPtr(input.stream).?.mixed_depth = true;
+                        w.loop_params = .{};
+                    }
                 }
             }
         }
@@ -2503,7 +2525,8 @@ pub const Lanes = struct {
         if (std.mem.indexOfScalar(*Snap, self.snaps.items, @constCast(sn)) == null) return false;
         if (sn.prefix_tag != prefix_tag) return false;
         if (self.kv) |k| if (k.planner.keptIndex(sn.id) == null) return false; // (TF_DS_KV_SHARD: its rows the planner holds)
-        return !sn.stale and !sn.loading and sn.at > 0 and sn.at < len and sn.at % self.m.cache_grid == 0 and sn.at <= len -| self.m.loop_replay.tail(self.m.cfg.window, prefix_tag != 0);
+        const aligned = if (sn.decoded) sn.at % 2 == 0 else sn.at % self.m.cache_grid == 0;
+        return !sn.stale and !sn.loading and sn.at > 0 and sn.at < len and aligned and sn.at <= len -| self.m.loop_replay.tail(self.m.cfg.window, prefix_tag != 0);
     }
 
     /// The first extent that fits around the live streams and the kept states. Kept states give their room oldest
@@ -2581,18 +2604,48 @@ pub const Lanes = struct {
         return of(ptr).m.snapBytes();
     }
 
-    /// The live state at `at` (the pass stands at that chunk end): the slot's own part copied, the extent's rows kept.
+    /// fillOpen restores snapCopy's rings and starts at A, not A-W. The first
+    /// encoder query needs [A-W+1,A) (prompt.attention). All passes write
+    /// p % (W+S), S = eng.swa_extra. Even [A-W,A) and [A,A+S) are disjoint
+    /// modulo W+S. Bound the *physical* end (including rejects and padding),
+    /// not just cache_len. Tree commit writes only q0+j on the accepted path.
+    ///
+    /// Raw KV/score use p % 64 per TOKEN (round.setGlue, tf_tree_commit).
+    /// Overrun d overwrites [A-64,A-64+d), but at even A no pair is open:
+    /// compressed groups [0,A/2) are final, and prompt.kvSourceUpdate forms
+    /// all new pairs from the new chunk alone. The >= W suffix rewrites raw
+    /// rows and rebuilds drafter taps (Model.fillChunkImpl). Decoder replay
+    /// starts at len-tail >= A, never reconstructing the old encoder history.
+    fn checkDecode(self: *Lanes, l: *const Lane, s: *const lanes.Stream, at: u32) !void {
+        if (at % 2 != 0 or at > s.cache_len or s.cache_len > s.context.items.len or
+            (self.kv != null and at % model.chunk_rows != 0)) return error.NotAChunkEnd;
+        if (l.mixed_depth and !self.m.loop_replay.cut) return error.LoopParamsMismatch;
+        if (self.pending_trees.count != 0) return error.UncommittedTree;
+        const seq = self.seqs[l.slot].items;
+        if (seq.len < s.cache_len or seq.len - at > self.m.eng.swa_extra) return error.BadVerifyPath;
+        for (seq[s.prompt_len..at], s.context.items[s.prompt_len..at]) |id, accepted| {
+            if (id < 0 or id != accepted) return error.BadVerifyPath;
+        }
+    }
+
+    /// Both saves use the same stream-ordered copy and rank-1 snap_save frame.
     pub fn snapSaveFn(ptr: *anyopaque, owner: ?*anyopaque, at: u32) anyerror!*anyopaque {
         const self = of(ptr);
         const s: *const lanes.Stream = @ptrCast(@alignCast(owner orelse return error.NoStream));
         const l = self.streams.getPtr(s) orelse return error.UnknownStream;
         const prefix_tag = lanes.stream.loopPrefixTag(l.loop_params);
         if (prefix_tag != s.loop_params.prefixTag()) return error.LoopParamsMismatch;
-        const fill = self.fill orelse return error.NotAChunkEnd;
-        if (fill.s != s or fill.start != at or at == 0 or at % fill.grid != 0 or at > fill.replay) return error.NotAChunkEnd;
+        const decoded = self.decode_cache_commit and at > s.prompt_len;
+        if (decoded) {
+            try self.checkDecode(l, s, at);
+        } else {
+            const fill = self.fill orelse return error.NotAChunkEnd;
+            if (fill.s != s or fill.start != at or at == 0 or at % fill.grid != 0 or at > fill.replay) return error.NotAChunkEnd;
+        }
         const sn = try self.gpa.create(Snap);
         errdefer self.gpa.destroy(sn);
         sn.* = .{ .id = self.next_snap, .prefix_tag = prefix_tag, .at = at, .base = l.base, .end = l.end, .part = l.part, .buf = try cuda.DeviceBuffer.alloc(self.m.ctx.d, self.m.snapBytes()), .slot = @intCast(l.slot) };
+        sn.decoded = decoded;
         errdefer sn.buf.free();
         try self.snaps.ensureUnusedCapacity(self.gpa, 1);
         self.next_snap += 1;
@@ -2749,6 +2802,25 @@ pub const Lanes = struct {
 
     fn releaseFn(ptr: *anyopaque, s: *lanes.Stream) void {
         const self = of(ptr);
+        // Engine.step releases finished streams before returning to the fence.
+        // Keep the slot and the planner's live extent until the last cut is saved.
+        if (self.decode_cache_commit and s.reuse.hook != null and s.cache_len > s.prompt_len and
+            (s.reason == .stop or s.reason == .length))
+        {
+            self.finished[self.nfinished] = s;
+            self.nfinished += 1;
+            return;
+        }
+        self.release(s);
+    }
+
+    pub fn endDecodeFn(ptr: *anyopaque) void {
+        const self = of(ptr);
+        for (self.finished[0..self.nfinished]) |s| self.release(s);
+        self.nfinished = 0;
+    }
+
+    fn release(self: *Lanes, s: *lanes.Stream) void {
         if (self.capture) |c| if (c.owner == s) {
             c.confirm(self.m) catch |err| std.log.err("rank 0 capture write failed at stream release: {s}", .{@errorName(err)});
         };
@@ -2784,6 +2856,10 @@ pub const Lanes = struct {
         if (self.kv) |k| k.release(kv.value.id) catch |err| std.log.err("dsv41: the parts' planner kept a released stream: {s}", .{@errorName(err)});
     }
 };
+
+fn decodeCacheOn(value: ?[]const u8) bool {
+    return std.mem.eql(u8, value orelse "0", "1");
+}
 
 /// Prefix survivals: out[j] = the product of sigmoid(conf[i]) for i <= j, in float64 (libm's exp, as chooseK).
 pub fn survivals(conf: []const f32, out: []f64) void {
@@ -3509,6 +3585,7 @@ const ChunkProbe = struct {
         sizes: []const usize,
         yields: []const usize = &.{},
         resume_at: usize = 0,
+        decode_cache_commit: bool = false,
         arrives_at: usize = 0,
         finishes_at: usize = std.math.maxInt(usize),
         marks: []const u32 = &.{},
@@ -3607,6 +3684,7 @@ const ChunkProbe = struct {
         p.m.ahead = null;
         p.m.lead = .{};
         var ln: Lanes = .{ .gpa = gpa, .m = &p.m, .peer = leader, .interleave_chunk = case.cap };
+        ln.decode_cache_commit = case.decode_cache_commit;
         defer ln.wire.deinit(gpa);
         var len = case.resume_at;
         for (case.sizes) |rows| len += rows;
@@ -3617,6 +3695,7 @@ const ChunkProbe = struct {
         p.m.fill_seq = seq.items;
         var s = try lanes.Stream.init(gpa, .{ .id = "probe", .prompt = @ptrCast(seq.items), .max_new = 1 });
         defer s.deinit(gpa);
+        s.cached = @intCast(case.resume_at);
         if (case.image) s.images = &.{.{ .at = 0, .tokens = 1, .bytes = "" }};
         s.between = .{ .ptr = &p, .wanted = wanted, .decode_wanted = if (case.service_only) null else decodeWanted, .run = between };
         if (case.keeps.len > 0) s.reuse = .{ .marks = case.marks, .hook = .{ .ptr = &p, .at = kept } };
@@ -3704,6 +3783,17 @@ test "loop checkpoint count stays bounded at 100K and every replay residue round
         }
         try std.testing.expectEqual(@as(?usize, grid), try placeSoft(std.testing.allocator, &.{.{ 0, grid - 1 }}, &.{}, grid, 2 * grid, grid));
     }
+}
+
+test "decode checkpoint keeps the short replay cut off the stale decoder ring on both ranks" {
+    const c = model.chunk_rows;
+    const extra = @import("prompt.zig").ring_extra;
+    for (1..extra + 1) |n| {
+        try ChunkProbe.run(.{ .cap = 0, .resume_at = c, .sizes = &.{ c, 128 - n }, .arrives_at = std.math.maxInt(usize) });
+        try ChunkProbe.run(.{ .cap = 0, .resume_at = c, .sizes = &.{ c - extra, 128 - n + extra }, .arrives_at = std.math.maxInt(usize), .decode_cache_commit = true });
+        try ChunkProbe.run(.{ .cap = 0, .resume_at = c, .sizes = &.{ c - extra, n + extra }, .arrives_at = std.math.maxInt(usize), .decode_cache_commit = true });
+    }
+    try ChunkProbe.run(.{ .cap = 16, .resume_at = c - 128, .sizes = &.{ 16, 16, 16, 16, 16, 16, 16, 19 }, .yields = &.{ c - 112, c - 96, c - 80, c - 64, c - 48, c - 32, c - 16 }, .decode_cache_commit = true });
 }
 
 test "prefill interleave chunk keeps stock widths when off, uncontended or servicing spill alone" {
@@ -4927,6 +5017,51 @@ test "the follower rejects a verify for another slot's prefill tuple" {
     try std.testing.expectError(error.BadSlot, checkVerifyParams(&slots, &.{win}, p));
 }
 
+test "decode checkpoint checks every overshoot against physical ring slack and the accepted path" {
+    try std.testing.expect(!decodeCacheOn(null) and !decodeCacheOn("0") and !decodeCacheOn("true"));
+    try std.testing.expect(decodeCacheOn("1"));
+    const gpa = std.testing.allocator;
+    const at = 512;
+    const window = 128;
+    const ids: [at + 49]u32 = @splat(11);
+    var s = try lanes.Stream.init(gpa, .{ .id = "cross", .prompt = ids[0 .. at - 1], .max_new = 50 });
+    defer s.deinit(gpa);
+    try s.context.appendSlice(gpa, ids[at - 1 ..]);
+    var m: Model = undefined;
+    var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null, .decode_cache_commit = true };
+    defer ln.deinit();
+    const l: Lane = .{ .slot = 1, .base = 0, .end = model.chunk_rows };
+    const seq = &ln.seqs[1];
+    try seq.appendNTimes(gpa, 11, at);
+    try seq.appendNTimes(gpa, 99, 49); // speculative rows, never part of the key
+    for ([_]usize{ 16, 32, 48 }) |slack| {
+        m.eng.swa_extra = slack;
+        var window_rows_seen: [window + 48]usize = undefined;
+        for (at - window..at) |p| window_rows_seen[p % (window + slack)] = p;
+        for (0..slack + 1) |d| {
+            seq.items.len = at + d;
+            @memset(seq.items[at..], 99);
+            s.cache_len = at;
+            try ln.checkDecode(&l, &s, at);
+            @memset(seq.items[at..], 11);
+            s.cache_len += d;
+            try ln.checkDecode(&l, &s, at);
+            for (at - window..at) |p| try std.testing.expectEqual(p, window_rows_seen[p % (window + slack)]);
+            window_rows_seen[(at + d) % (window + slack)] = at + d;
+        }
+        seq.items.len += 1;
+        try std.testing.expectError(error.BadVerifyPath, ln.checkDecode(&l, &s, at));
+        try std.testing.expectError(error.NotAChunkEnd, ln.checkDecode(&l, &s, at + 1));
+    }
+    seq.items.len = at;
+    s.cache_len = at;
+    ln.pending_trees.count = 1;
+    try std.testing.expectError(error.UncommittedTree, ln.checkDecode(&l, &s, at));
+    ln.pending_trees.count = 0;
+    seq.items[at - 1] = 99;
+    try std.testing.expectError(error.BadVerifyPath, ln.checkDecode(&l, &s, at));
+}
+
 test "a looped fill resumes another slot with every pass ring and both raw planes on either TP rank" {
     const gpa = std.testing.allocator;
     const prompt = @import("prompt.zig");
@@ -5016,11 +5151,11 @@ test "a looped fill resumes another slot with every pass ring and both raw plane
 
         var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null, .loop_max_depth = 4 };
         defer ln.deinit();
-        var cold = try lanes.Stream.init(gpa, .{ .id = "cold", .prompt = ids, .max_new = 1, .loop_params = .{ .depth = 2 } });
+        var cold = try lanes.Stream.init(gpa, .{ .id = "cold", .prompt = ids, .max_new = 520, .loop_params = .{ .depth = 2 } });
         defer cold.deinit(gpa);
         try ln.fillOpen(&cold);
         try std.testing.expectEqual(last, ln.fill.?.lastEnd());
-        try std.testing.expectEqual(std.mem.alignForward(usize, ids.len + 4, grid), ln.streams.get(&cold).?.end);
+        try std.testing.expectEqual(std.mem.alignForward(usize, ids.len + 523, grid), ln.streams.get(&cold).?.end);
         ln.fill.?.start = last - 1;
         try std.testing.expectError(error.NotAChunkEnd, Lanes.snapSaveFn(&ln, &cold, @intCast(last - 1)));
         // Save all three chunk ends. Each plane and cut holds distinct bytes on each rank.
@@ -5047,7 +5182,36 @@ test "a looped fill resumes another slot with every pass ring and both raw plane
             try std.testing.expectEqual(bias + @as(u8, @intCast(k)), snapshot_bytes[0]);
         }
         const saved = checkpoints[2];
+        // A terminal round crosses a smaller grid, two accepted rows past
+        // it, a pending draw and a rejected suffix in the physical sequence.
+        ln.fill = null;
+        const cut: u32 = @intCast(last + 512);
+        const accepted = try gpa.alloc(u32, cut + 3 - ids.len);
+        defer gpa.free(accepted);
+        @memset(accepted, 23);
+        _ = try cold.commit(gpa, accepted);
+        cold.cache_len = cut + 2;
+        cold.finished = true;
+        cold.reason = .stop;
+        cold.reuse.hook = .{ .ptr = &ln, .at = struct {
+            fn unexpected(_: *anyopaque, _: *lanes.Stream, _: u32) void {
+                unreachable;
+            }
+        }.unexpected };
+        try ln.seqs[0].appendNTimes(gpa, 23, accepted.len - 1);
+        try ln.seqs[0].appendNTimes(gpa, 99, 3);
+        try std.testing.expectError(error.NotAChunkEnd, Lanes.snapSaveFn(&ln, &cold, cut));
+        ln.decode_cache_commit = true;
         Lanes.releaseFn(&ln, &cold);
+        try std.testing.expect(ln.used[0]);
+        const decoded: *Snap = @ptrCast(@alignCast(try Lanes.snapSaveFn(&ln, &cold, cut)));
+        Lanes.endDecodeFn(&ln);
+        try std.testing.expect(!ln.used[0]);
+        try std.testing.expect(ln.usable(decoded, cut + replay_window, 2));
+        try std.testing.expect(!ln.usable(decoded, cut + replay_window, 3));
+        try std.testing.expectEqual(cut, decoded.at);
+        try std.testing.expectEqualSlices(u8, @as([*]const u8, @ptrFromInt(saved.buf.ptr))[0..bytes], @as([*]const u8, @ptrFromInt(decoded.buf.ptr))[0..bytes]);
+        Lanes.snapDropFn(&ln, decoded);
         ln.used[0] = true; // resume the same extent in a different slot
         for (rings) |*bank| @memset(std.mem.asBytes(bank), 0xee);
         @memset(std.mem.asBytes(&raw), 0xee);

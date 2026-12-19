@@ -79,11 +79,18 @@ const Job = struct {
     parent: ?u64 = null,
     fork: u32 = 0,
     lineage: []pcache.Fork = &.{},
+    decode: pcache.Decode = .{},
+    group: u64 = 0,
     restored: u32 = 0,
     // the ids the cache keys it by (the prompt; with pictures each one's positions made from its rows' SHA-256, as the
     // server makes them from its payload: recipe 0006) and each picture's identity for the tier
     key: []const u32 = &.{},
     media: []const pcache.Media = &.{},
+
+    fn keepInfo(j: *const Job) pcache.KeepInfo {
+        const pics = j.media.len > 0;
+        return .{ .prefix_tag = j.stream.loop_params.prefixTag(), .group = j.group, .lineage = j.lineage, .parent = j.parent, .fork = j.fork, .images = pics, .media = j.media, .raw = if (pics) j.req.prompt else &.{} };
+    }
 
     // A new chunk checkpoint can evict the resumed entry. Consume it once,
     // before the first keep, and retain only the durable lineage for later cuts.
@@ -109,8 +116,22 @@ fn keepHook(ptr: *anyopaque, s: *lanes.Stream, at: u32) void {
     const j: *Job = @ptrCast(@alignCast(ptr));
     const st = j.store orelse return;
     j.reportReuse();
-    const pics = j.media.len > 0;
-    _ = st.keepWith(j.key, at, s, &.{}, .{ .prefix_tag = s.loop_params.prefixTag(), .lineage = j.lineage, .parent = j.parent, .fork = j.fork, .images = pics, .media = j.media, .raw = if (pics) j.req.prompt else &.{} });
+    _ = st.keepWith(j.key, at, s, &.{}, j.keepInfo());
+}
+
+/// The same post-round checkpoint as LaneHost, also while polling a restore.
+fn step(core: *lanes.Engine, ln: *dsv41.lanes.Lanes, jobs: []Job) !void {
+    if (!ln.decode_cache_commit) return core.step();
+    defer dsv41.lanes.Lanes.endDecodeFn(ln);
+    try core.step();
+    for (jobs) |*j| {
+        if (j.done) continue;
+        const st = j.store orelse continue;
+        const s = &j.stream;
+        const at = j.decode.crossing(st.rules, s.prompt_len, s.cache_len) orelse continue;
+        if (try cuda.graph.captureStatus(ln.m.stream) != .none) continue;
+        _ = st.keepDecoded(&j.decode, j.key, s.context.items, at, s, j.keepInfo());
+    }
 }
 
 /// The tier's writes drained (bounded), then every memory state forgotten: the next hit comes from disk.
@@ -344,16 +365,19 @@ pub fn main(init: std.process.Init) !u8 {
     var store_v: pcache.Store = undefined;
     var store: ?*pcache.Store = null;
     defer if (store) |st| {
-        _ = st.flush(@as(u64, spill.?.flush_ms) * std.time.ns_per_ms);
+        if (spill) |sp| _ = st.flush(@as(u64, sp.flush_ms) * std.time.ns_per_ms);
         st.deinit();
     };
-    if (spill != null) {
+    if (spill != null or ((ln.decode_cache_commit or m.cache_grid != dsv41.model.chunk_rows) and cache_gib > 0)) {
         const L = dsv41.lanes.Lanes;
         snap_vt = .{ .bytes = L.snapBytesFn, .save = L.snapSaveFn, .restore = L.snapRestoreFn, .drop = L.snapDropFn, .usable = L.usableFn };
+        if (ln.decode_cache_commit) snap_vt.end_decode = L.endDecodeFn;
         store_v = pcache.Store.init(gpa, .{ .ptr = &ln, .vtable = &snap_vt }, .{ .grid = @intCast(m.cache_grid), .window = @intCast(m.cfg.window), .loop_window = m.loop_replay.tail(m.cfg.window, true) }, @intFromFloat(cache_gib * (1 << 30)));
-        var seed: [4]u8 = undefined;
-        io.random(&seed);
-        store_v.setTier(ln.spill.?.tier(), std.mem.readInt(u32, &seed, .little));
+        if (ln.spill) |tier| {
+            var seed: [4]u8 = undefined;
+            io.random(&seed);
+            store_v.setTier(tier.tier(), std.mem.readInt(u32, &seed, .little));
+        }
         store = &store_v;
     }
     if (profile) {
@@ -392,10 +416,10 @@ pub fn main(init: std.process.Init) !u8 {
                 // a durable point longer than memory: restored first (the lane host parks the request meanwhile)
                 const probe_start = if (time_spill) std.Io.Timestamp.now(io, .awake) else null;
                 const pr = st.probeMediaTagged(j.key, &.{}, images.len > 0, j.media, r.loopParams().prefixTag());
-                if (pr.durable) |p| if (st.restoreBegin(p, j.key)) |rs| {
+                if (pr.durable) |p| if (st.restoreBeginOver(p, j.key, .{ .media = j.media })) |rs| {
                     var got = st.restorePoll(rs, 40 * std.time.ns_per_ms);
                     while (got == .pending) : (got = st.restorePoll(rs, 40 * std.time.ns_per_ms)) {
-                        if (core.live.items.len > 0) try core.step();
+                        if (core.live.items.len > 0) try step(&core, &ln, jobs[0..admitted]);
                     }
                     if (got == .adopted) j.restored = p.at;
                     if (probe_start) |start| {
@@ -404,7 +428,8 @@ pub fn main(init: std.process.Init) !u8 {
                     }
                     try w.print("{{\"rank\": 0, \"request\": {d}, \"restore\": \"{s}\", \"at\": {d}}}\n", .{ admitted, @tagName(got), p.at });
                 } else |err| try w.print("{{\"rank\": 0, \"request\": {d}, \"restore_refused\": \"{s}\"}}\n", .{ admitted, @errorName(err) });
-                const look = try st.lookupTagged(a, j.key, @intCast(r.prompt.len), &.{}, &.{}, r.loopParams().prefixTag());
+                const look = try st.lookupMediaTagged(a, j.key, @intCast(r.prompt.len), &.{}, &.{}, j.media, r.loopParams().prefixTag());
+                if (ln.decode_cache_commit and st.groups) j.group = st.joinTagged(j.key, look.entry, images.len == 0 and !serial, r.loopParams().prefixTag()).group;
                 j.entry = look.entry;
                 j.lineage = try st.passLineage(look.entry);
                 reuse = .{ .saved = if (look.entry) |e| e.saved else null, .at = if (look.entry) |e| e.at else 0, .marks = look.marks, .hook = .{ .ptr = j, .at = keepHook } };
@@ -433,7 +458,7 @@ pub fn main(init: std.process.Init) !u8 {
             try w.flush();
         }
         const s0 = m.now();
-        if (core.live.items.len > 0) core.step() catch |err| {
+        if (core.live.items.len > 0) step(&core, &ln, jobs[0..admitted]) catch |err| {
             try w.print("{{\"rank\": 0, \"step\": {d}, \"error\": \"{s}\"}}\n", .{ core.steps, @errorName(err) });
             try w.flush();
             return 1;

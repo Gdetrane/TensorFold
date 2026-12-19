@@ -23,6 +23,9 @@ pub const Snapshots = struct {
         /// Make the live state `saved`'s: the next prompt chunk starts at its position.
         restore: *const fn (ptr: *anyopaque, owner: ?*anyopaque, saved: Saved) anyerror!void,
         drop: *const fn (ptr: *anyopaque, saved: Saved) void,
+        /// Opt into decode checkpoints. The family holds finishing slots through
+        /// the host's post-round fence, then releases them here, even on error.
+        end_decode: ?*const fn (ptr: *anyopaque) void = null,
         /// The storage a kept state holds: new storage up to `bytes`, or the spare storage it took (null: `bytes`).
         charged: ?*const fn (ptr: *anyopaque, saved: Saved) u64 = null,
         /// Free storage the family keeps for later saves, inside the budget (null: none).
@@ -142,6 +145,12 @@ pub fn mediaKeys(key: []const u32, n: usize, media: []const Media) bool {
     }
     for (key[at..n]) |id| if (id >= picture_ids) return false;
     return true;
+}
+
+fn prefixMedia(media: []const Media, at: u32) []const Media {
+    var n: usize = 0;
+    while (n < media.len and media[n].start < at) n += 1;
+    return media[0..n];
 }
 
 /// A kept state the tier writes (enqueued at keep). `saved` stays the family's: the tier reads it until `release`.
@@ -343,6 +352,7 @@ pub const Restore = struct {
     point: Point,
     job: u64,
     key: []u32, // the point's ids (store-owned)
+    media: []const Media = &.{},
     done: u64 = 0, // blocks copied so far of `total` (its last poll)
     total: u64 = 0,
     bytes: u64 = 0, // the memory its destination holds from begin (charged to the budget until it ends)
@@ -455,6 +465,8 @@ pub const Entry = struct {
     group: u64 = 0, // the conversation that kept it (0111; 0: grouping off)
     point: ?u64 = null, // its durable point in the tier (written at keep, or restored from)
     images: bool = false, // its key holds pictures' keys
+    media: []const Media = &.{}, // full identities before the cut, including on memory hits
+    decode_id: u64 = 0, // immutable keep serial, never a pointer into an evictable entry
     restored: bool = false, // read back from the tier: not a turn's own state (it counts against no conversation)
     lineage: []Fork = &.{}, // the computation its rows belong to (store-owned; empty without a tier)
 
@@ -462,6 +474,27 @@ pub const Entry = struct {
         const n = e.tokens.len;
         return e.prefix_tag == tag and born > e.born and tokens.len > n and
             (n == 0 or tokens[n - 1] == e.tokens[n - 1]) and std.mem.eql(u32, tokens[0..n], e.tokens);
+    }
+
+    fn matchesMedia(e: *const Entry, media: []const Media) bool {
+        const prefix = prefixMedia(media, e.at);
+        if (prefix.len != e.media.len) return false;
+        for (prefix, e.media) |a, b| if (!a.eql(b)) return false;
+        return true;
+    }
+};
+
+/// Per request. A missed cut must never be attempted with a later round's rings.
+pub const Decode = struct {
+    seen: u64 = 0,
+    latest: u64 = 0,
+
+    pub fn crossing(d: *Decode, rules: Rules, prompt_len: usize, accepted: u64) ?u32 {
+        const old = @max(d.seen, prompt_len);
+        if (accepted <= old or accepted > std.math.maxInt(u32) or rules.grid == 0) return null;
+        d.seen = accepted;
+        const at = rules.floorGrid(@intCast(accepted));
+        return if (at > old) at else null;
     }
 };
 
@@ -478,6 +511,7 @@ pub const Probe = struct { memory: ?*Entry = null, durable: ?Point = null };
 
 /// What a keep records beyond the state: its conversation, pictures and lineage (the tier writes them with it).
 pub const KeepInfo = struct {
+    decode: ?*Decode = null,
     prefix_tag: u64 = 0,
     group: u64 = 0,
     images: bool = false,
@@ -542,6 +576,7 @@ pub const Store = struct {
         s.gpa.free(e.tokens);
         s.gpa.free(e.last);
         s.gpa.free(e.lineage);
+        s.gpa.free(e.media);
         s.gpa.destroy(e);
     }
 
@@ -612,10 +647,15 @@ pub const Store = struct {
     }
 
     pub fn findTagged(s: *Store, prompt: []const u32, starts: []const u32, prefix_tag: u64) ?*Entry {
+        return s.findMediaTagged(prompt, starts, &.{}, prefix_tag);
+    }
+
+    pub fn findMediaTagged(s: *Store, prompt: []const u32, starts: []const u32, media: []const Media, prefix_tag: u64) ?*Entry {
         var best: ?*Entry = null;
         for (s.entries.items) |e| {
             if (e.prefix_tag != prefix_tag or e.tokens.len > prompt.len or e.at >= prompt.len or @as(usize, e.at) + s.rules.tail > prompt.len or !s.usable(e.at, starts)) continue;
             if (best != null and e.at <= best.?.at) continue;
+            if (s.family.vtable.end_decode != null and !e.matchesMedia(media)) continue;
             const n = e.tokens.len;
             if (prompt[n - 1] != e.tokens[n - 1] or !std.mem.eql(u32, prompt[0..n], e.tokens)) continue;
             if (!s.live(e, prompt.len)) continue; // stale or ineligible: never shadows a shorter usable state or a point
@@ -636,7 +676,7 @@ pub const Store = struct {
     }
 
     pub fn probeMediaTagged(s: *Store, key: []const u32, starts: []const u32, images: bool, media: []const Media, prefix_tag: u64) Probe {
-        const m = s.findTagged(key, starts, prefix_tag);
+        const m = s.findMediaTagged(key, starts, media, prefix_tag);
         const t = s.tier orelse return .{ .memory = m };
         const have: u32 = if (m) |e| e.at else 0;
         s.stats.disk_lookups += 1;
@@ -669,6 +709,7 @@ pub const Store = struct {
 
     /// How restoreBeginOver treats the prompt's own memory state and counts its refusals.
     pub const Over = struct {
+        media: []const Media = &.{},
         /// The best usable memory state for the key (Probe.memory): kept while the budget holds it beside the restore.
         have: ?*Entry = null,
         /// The same request asking again (a deferred restore): a refusal is not counted again.
@@ -709,9 +750,11 @@ pub const Store = struct {
         errdefer s.gpa.destroy(r);
         const k = try s.gpa.dupe(u32, key[0..p.tokens]);
         errdefer s.gpa.free(k);
+        const media = if (s.family.vtable.end_decode != null) try s.gpa.dupe(Media, prefixMedia(o.media, p.at)) else &.{};
+        errdefer s.gpa.free(media);
         try s.restoring.ensureUnusedCapacity(s.gpa, 1);
         const job = try t.vtable.begin(t.ptr, &p);
-        r.* = .{ .point = p, .job = job, .key = k, .bytes = bytes };
+        r.* = .{ .point = p, .job = job, .key = k, .media = media, .bytes = bytes };
         s.restoring.appendAssumeCapacity(r);
         s.restoring_bytes += bytes;
         s.stats.restores_begun += 1;
@@ -763,6 +806,7 @@ pub const Store = struct {
             s.restoring_bytes -= r.bytes;
         }
         s.gpa.free(r.key);
+        s.gpa.free(r.media);
         s.gpa.destroy(r);
     }
 
@@ -775,6 +819,7 @@ pub const Store = struct {
         s.restoring_bytes -= r.bytes; // (zeroed: endRestore then releases nothing more)
         r.bytes = 0;
         for (s.entries.items, 0..) |e, i| if (e.prefix_tag == r.point.prefix_tag and e.at == r.point.at and std.mem.eql(u32, e.tokens, r.key)) {
+            if (!e.matchesMedia(r.media)) continue;
             if (s.live(e, r.key.len)) return s.unadopted(saved); // a usable copy came meanwhile: it wins
             s.remove(i); // the stale twin goes (its storage back to the family), the restore takes its place
             break;
@@ -798,6 +843,9 @@ pub const Store = struct {
         };
         s.clock += 1;
         e.* = .{ .tokens = tokens, .at = r.point.at, .prefix_tag = r.point.prefix_tag, .saved = saved, .bytes = bytes, .born = @intCast(r.key.len), .used = s.clock, .last = last, .shared = r.point.shared, .group = r.point.group, .point = r.point.id, .restored = true, .lineage = lin };
+        e.media = r.media;
+        e.images = e.media.len != 0;
+        r.media = &.{};
         s.insert(e) catch {
             e.point = null; // the point stays the tier's; only the memory copy goes
             s.free(e);
@@ -896,7 +944,11 @@ pub const Store = struct {
     }
 
     pub fn lookupTagged(s: *Store, a: Allocator, prompt: []const u32, history_len: u32, shared: []const u32, starts: []const u32, prefix_tag: u64) !Lookup {
-        const mem = s.findTagged(prompt, starts, prefix_tag);
+        return s.lookupMediaTagged(a, prompt, history_len, shared, starts, &.{}, prefix_tag);
+    }
+
+    pub fn lookupMediaTagged(s: *Store, a: Allocator, prompt: []const u32, history_len: u32, shared: []const u32, starts: []const u32, media: []const Media, prefix_tag: u64) !Lookup {
+        const mem = s.findMediaTagged(prompt, starts, media, prefix_tag);
         // Legacy learned files have no variant identity. The native spill tier does.
         const e = if (prefix_tag == 0) s.recall(prompt, starts, mem) else mem;
         if (e == null) s.counts.misses += 1;
@@ -1019,14 +1071,46 @@ pub const Store = struct {
         return s.keepWith(prompt, at, owner, starts, .{});
     }
 
+    /// Only the prompt uses content keys. The suffix is the accepted model
+    /// sequence through the cut, excluding both overshoot and the pending draw.
+    pub fn keepDecoded(s: *Store, d: *Decode, prompt_key: []const u32, context: []const u32, at: u32, owner: *anyopaque, info: KeepInfo) bool {
+        if (s.family.vtable.end_decode == null or s.rules.grid == 0 or s.rules.lookahead != 0 or at <= prompt_key.len or
+            at > context.len or at > d.seen or at != s.rules.floorGrid(@intCast(d.seen))) return false;
+        const raw = context[0..at];
+        var k = info;
+        k.decode = d;
+        k.raw = if (info.images) raw else &.{};
+        if (std.mem.eql(u32, prompt_key, raw[0..prompt_key.len])) return s.keepWith(raw, at, owner, &.{}, k);
+        const key = s.gpa.alloc(u32, at) catch return s.fail(at, error.OutOfMemory);
+        defer s.gpa.free(key);
+        @memcpy(key[0..prompt_key.len], prompt_key);
+        @memcpy(key[prompt_key.len..], raw[prompt_key.len..]);
+        return s.keepWith(key, at, owner, &.{}, k);
+    }
+
+    fn supersede(s: *Store, d: *Decode, id: u64) void {
+        if (d.latest != 0) for (s.entries.items, 0..) |e, i| {
+            if (e.decode_id != d.latest) continue;
+            s.remove(i);
+            break;
+        };
+        d.latest = id;
+    }
+
     /// keep, recording the state's conversation, pictures and lineage; with a tier its write is enqueued here.
     pub fn keepWith(s: *Store, prompt: []const u32, at: u32, owner: ?*anyopaque, starts: []const u32, info: KeepInfo) bool {
         const n = @as(usize, at) + s.rules.lookahead;
         if (at == 0 or n > prompt.len) return false;
+        const check_media = s.family.vtable.end_decode != null;
+        if (check_media and info.images and (info.media.len == 0 or !mediaKeys(prompt, at, info.media))) return false;
         s.clock += 1;
         const shared = std.mem.indexOfScalar(u64, s.shared_keys.items, sharedKey(prompt[0..n], info.prefix_tag)) != null;
         for (s.entries.items, 0..) |e, i| if (e.prefix_tag == info.prefix_tag and e.at == at and std.mem.eql(u32, e.tokens, prompt[0..n])) {
-            if (s.family.vtable.usable) |usable_fn| if (!usable_fn(s.family.ptr, e.saved, @intCast(prompt.len), info.prefix_tag)) {
+            if (check_media and !e.matchesMedia(info.media)) continue;
+            // A decode key ends exactly at the cut. Test liveness with the
+            // minimum eligible future tail, not this deliberately truncated key.
+            const len: u32 = if (info.decode != null) at +| @max(1, s.rules.forTag(info.prefix_tag).window) else @intCast(prompt.len);
+            if (s.family.vtable.usable) |usable_fn| if (!usable_fn(s.family.ptr, e.saved, len, info.prefix_tag)) {
                 s.remove(i);
                 break;
             };
@@ -1037,6 +1121,9 @@ pub const Store = struct {
             };
             e.shared = e.shared or shared;
             if (e.group == 0) e.group = info.group;
+            // A duplicate belongs to its original writer. Never claim it for
+            // this stream's next supersession.
+            if (info.decode) |d| if (d.latest != e.decode_id) s.supersede(d, 0);
             return true;
         };
         const bytes = s.family.vtable.bytes(s.family.ptr, at);
@@ -1090,12 +1177,22 @@ pub const Store = struct {
         };
         const charged = if (s.family.vtable.charged) |f| f(s.family.ptr, saved) else bytes;
         e.* = .{ .tokens = tokens, .prefix_tag = info.prefix_tag, .at = at, .saved = saved, .bytes = charged, .born = @intCast(prompt.len), .used = s.clock, .last = last, .shared = shared, .group = info.group, .images = info.images, .lineage = lin };
+        if (check_media and info.images) {
+            e.media = s.gpa.dupe(Media, prefixMedia(info.media, at)) catch {
+                s.free(e);
+                return s.fail(at, error.OutOfMemory);
+            };
+        }
         s.insert(e) catch {
             s.free(e);
             return s.fail(at, error.OutOfMemory);
         };
         s.held += charged;
         s.counts.kept += 1;
+        if (info.decode) |d| {
+            e.decode_id = s.clock;
+            s.supersede(d, e.decode_id);
+        }
         if (s.tier) |t| { // write at keep: the tier stages the state's bytes between rounds
             e.point = t.vtable.keep(t.ptr, &.{ .prefix_tag = e.prefix_tag, .saved = saved, .key = tokens, .at = at, .bytes = charged, .group = info.group, .shared = shared, .images = info.images, .media = info.media, .raw = info.raw, .parent = info.parent, .fork = info.fork, .lineage = lin });
             if (e.point != null) s.stats.writes_enqueued += 1;

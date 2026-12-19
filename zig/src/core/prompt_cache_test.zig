@@ -494,3 +494,135 @@ test "past the learned-state cap the least recently used state is forgotten, and
     try std.testing.expectEqual(fresh(&p3), g.pass(&t, &p3, plan));
     try std.testing.expect(im.has(imprint.Imprint.keyOf(&two))); // learned again by that pass
 }
+
+fn endDecode(_: *anyopaque) void {}
+
+fn decodeStore(f: *Fake, rules: pc.Rules) Store {
+    return Store.init(f.gpa, .{ .ptr = f, .vtable = &.{ .bytes = Fake.bytesFn, .save = Fake.saveFn, .restore = Fake.restoreFn, .drop = Fake.dropFn, .end_decode = endDecode, .write = Fake.writeFn } }, rules, 1 << 20);
+}
+
+test "decode checkpoint uses the live grid, survives a failed save and bounds a 48K burst" {
+    const ids: [48 * 1024 + 128]u32 = @splat(7);
+    for ([_]u32{ 256, 512 }) |grid| {
+        var peer: Peer = .{};
+        var f: Fake = .{ .gpa = std.testing.allocator, .peer = &peer };
+        var s = decodeStore(&f, .{ .grid = grid, .window = 128 });
+        defer s.deinit();
+        var d: pc.Decode = .{};
+        const prompt = ids[0..93];
+        try std.testing.expect(d.crossing(.{}, prompt.len, 100) == null);
+        var at = grid;
+        while (at <= 48 * 1024) : (at += grid) {
+            try std.testing.expect(d.crossing(s.rules, prompt.len, at - 1) == null);
+            try std.testing.expectEqual(at, d.crossing(s.rules, prompt.len, at + 47).?);
+            try std.testing.expect(d.crossing(s.rules, prompt.len, at + 48) == null);
+            f.at = at;
+            f.fail_save = at == 2 * grid;
+            try std.testing.expectEqual(!f.fail_save, s.keepDecoded(&d, prompt, &ids, at, &f, .{}));
+            const kept = if (f.fail_save) grid else at;
+            try std.testing.expectEqual(1, f.live);
+            try std.testing.expectEqual(100 + kept, s.held);
+            try std.testing.expectEqual(kept, s.entries.items[0].tokens.len);
+            try std.testing.expect(peer.max <= 2 * (100 + at));
+        }
+        try std.testing.expectEqual(48 * 1024, s.find(&ids, &.{}).?.at);
+    }
+}
+
+test "decode checkpoint never supersedes a duplicate writer, prefill, or replacement after eviction" {
+    var f: Fake = .{ .gpa = std.testing.allocator, .at = 8 };
+    var s = decodeStore(&f, .{ .grid = 8 });
+    defer s.deinit();
+    const ids: [32]u32 = @splat(3);
+    var a: pc.Decode = .{};
+    var b: pc.Decode = .{};
+    for ([_]*pc.Decode{ &a, &b }) |d| {
+        const at = d.crossing(s.rules, 4, 9).?;
+        try std.testing.expect(s.keepDecoded(d, ids[0..4], &ids, at, &f, .{}));
+    }
+    try std.testing.expectEqual(1, f.live);
+    try std.testing.expectEqual(0, b.latest);
+    f.at = 16;
+    try std.testing.expect(s.keepDecoded(&b, ids[0..4], &ids, b.crossing(s.rules, 4, 19).?, &f, .{}));
+    try std.testing.expectEqual(2, f.live);
+    s.forget(&ids, 8);
+    f.at = 8;
+    try std.testing.expect(s.keep(&ids, 8, null, &.{}));
+    f.at = 24;
+    try std.testing.expect(s.keepDecoded(&a, ids[0..4], &ids, a.crossing(s.rules, 4, 24).?, &f, .{}));
+    try std.testing.expectEqual(3, f.live);
+    try std.testing.expectEqual(8, s.find(ids[0..10], &.{}).?.at);
+    try std.testing.expectEqual(16, s.find(ids[0..20], &.{}).?.at);
+}
+
+test "decode checkpoint isolates exact prefix tags, loop replay tails and shared learning" {
+    const gpa = std.testing.allocator;
+    var buf: [128]u8 = undefined;
+    const root = try std.fmt.bufPrint(&buf, "/tmp/tf-decode-learn-{d}", .{std.c.getpid()});
+    defer rmTree(root);
+    var im = try imprint.Imprint.open(gpa, root, 3, 1 << 20);
+    defer im.deinit();
+    var f: Fake = .{ .gpa = gpa, .at = 8 };
+    var s = decodeStore(&f, .{ .grid = 8, .window = 2, .loop_window = 6, .min_prompt = 0, .min_gap = 1 });
+    defer s.deinit();
+    s.imprint = &im;
+    const ids: [16]u32 = @splat(3);
+    // Include a distinct tag with the same low depth byte. Only stock may learn.
+    for ([_]u64{ 2, 3, 0x10002, 0 }, 1..) |tag, group| {
+        const lookup = try s.lookupTagged(gpa, &ids, 0, &.{8}, &.{}, tag);
+        defer gpa.free(lookup.marks);
+        try std.testing.expect(lookup.entry == null);
+        var d: pc.Decode = .{};
+        const at = d.crossing(s.rules, 5, 11).?;
+        try std.testing.expect(s.keepDecoded(&d, ids[0..5], &ids, at, &f, .{ .prefix_tag = tag, .group = group }));
+        const len: usize = if (tag == 0) 10 else 14;
+        try std.testing.expect(s.findTagged(ids[0 .. len - 1], &.{}, tag) == null);
+        const e = s.findTagged(ids[0..len], &.{}, tag).?;
+        try std.testing.expect(e.shared);
+        try std.testing.expectEqual(tag == 0, im.has(imprint.Imprint.keyOf(e.tokens)));
+        try std.testing.expectEqual(group, e.group);
+        try std.testing.expectEqual(tag, e.prefix_tag);
+        try std.testing.expectEqualSlices(u32, ids[0..8], e.tokens);
+    }
+    try std.testing.expectEqual(4, f.live);
+}
+
+test "decode checkpoint preserves picture IDs, full SHA-256, raw model tokens and lineage" {
+    const raw = [_]u32{ 2, 19, 19, 4, 5, 6, 7, 8, 77, 78, 79, 80 };
+    var image: pc.Media = .{ .start = 1, .len = 2, .digest = undefined };
+    std.crypto.hash.sha2.Sha256.hash("image", &image.digest, .{});
+    var key = raw;
+    for (0..2) |j| key[1 + j] = pc.pictureId(&image.digest, @intCast(j));
+    const Check = struct {
+        seen: bool = false,
+        fn keep(ptr: *anyopaque, k: *const pc.Kept) ?u64 {
+            const c: *@This() = @ptrCast(@alignCast(ptr));
+            c.seen = k.images and k.at == 8 and k.key.len == 8 and k.media.len == 1 and
+                pc.mediaKeys(k.key, k.at, k.media) and std.mem.eql(u32, k.raw, raw[0..8]) and
+                k.prefix_tag == 3 and k.group == 42 and k.parent == 33 and k.fork == 4 and k.lineage[0].name == 17;
+            return null;
+        }
+    };
+    var check: Check = .{};
+    var vt: pc.Tier.VTable = undefined;
+    vt.keep = Check.keep;
+    var f: Fake = .{ .gpa = std.testing.allocator, .at = 8, .sum = fresh(raw[0..8]) };
+    var s = decodeStore(&f, .{ .grid = 8, .window = 4 });
+    defer s.deinit();
+    s.setTier(.{ .ptr = &check, .vtable = &vt }, 0);
+    var d: pc.Decode = .{};
+    const at = d.crossing(s.rules, 5, 10).?;
+    var info: pc.KeepInfo = .{ .images = true, .prefix_tag = 3, .group = 42, .parent = 33, .fork = 4, .lineage = &.{.{ .at = 0, .name = 17 }} };
+    try std.testing.expect(!s.keepDecoded(&d, key[0..5], &raw, at, &f, info));
+    info.media = &.{image};
+    try std.testing.expect(s.keepDecoded(&d, key[0..5], &raw, at, &f, info));
+    try std.testing.expect(check.seen);
+    const e = s.findMediaTagged(&key, &.{}, &.{image}, 3).?;
+    try std.testing.expectEqualSlices(u32, key[0..8], e.tokens);
+    try std.testing.expectEqual(17, e.lineage[0].name);
+    try std.testing.expect(s.findTagged(&key, &.{}, 3) == null);
+    image.digest[31] ^= 1; // identical pictureId seed, different full identity
+    try std.testing.expect(pc.mediaKeys(&key, key.len, &.{image}));
+    try std.testing.expect(s.findMediaTagged(&key, &.{}, &.{image}, 3) == null);
+    try std.testing.expect(!image.eql(e.media[0]));
+}

@@ -517,3 +517,127 @@ test "a cut-in its backend refuses as its pass opens (its kept state gone) waits
     for (order[0..6], 0..) |o, i| try std.testing.expectEqual([2]usize{ CutIn.long.len, i }, o);
     for (order[6..12], 0..) |o, i| try std.testing.expectEqual([2]usize{ 3, i }, o);
 }
+
+test "decode checkpoint crosses one or two grids under the fence and resumes a changed tool tail" {
+    const pc = api.prompt_cache;
+    const gpa = std.testing.allocator;
+    const Trace = struct {
+        host: *LaneHost,
+        target: *lanes.fake.Fake,
+        cuts: [2]u32 = @splat(0),
+        saves: usize = 0,
+        checks: usize = 0,
+        overshot: bool = false,
+        final: bool = false,
+
+        fn quiet(ptr: *anyopaque) bool {
+            const t: *@This() = @ptrCast(@alignCast(ptr));
+            t.checks += 1;
+            return t.host.rounds_open == 0;
+        }
+        fn bytes(_: *anyopaque, _: u32) u64 {
+            return 64;
+        }
+        fn save(ptr: *anyopaque, owner: ?*anyopaque, at: u32) !pc.Saved {
+            const t: *@This() = @ptrCast(@alignCast(ptr));
+            const s: *lanes.Stream = @ptrCast(@alignCast(owner.?));
+            if (t.host.rounds_open != 0 or t.checks <= t.saves or at > s.cache_len or
+                t.saves == t.cuts.len) return error.BadCheckpoint;
+            t.cuts[t.saves] = at;
+            t.saves += 1;
+            t.overshot = t.overshot or s.cache_len > at;
+            t.final = t.final or s.finished;
+            // The fake drops its slot on the terminal round. Its state is
+            // exactly the accepted history, so retain just the checkpoint rows.
+            if (t.target.lanes.get(s)) |l| try std.testing.expectEqualSlices(u32, s.context.items[0..at], l.history.items[0..at]);
+            const kept = try gpa.create(std.ArrayList(u32));
+            errdefer gpa.destroy(kept);
+            kept.* = .empty;
+            try kept.appendSlice(gpa, s.context.items[0..at]);
+            return kept;
+        }
+        fn drop(ptr: *anyopaque, saved: pc.Saved) void {
+            const t: *@This() = @ptrCast(@alignCast(ptr));
+            t.target.drop(saved);
+        }
+        fn restore(_: *anyopaque, _: ?*anyopaque, _: pc.Saved) !void {
+            return error.BackendRestores;
+        }
+        fn end(_: *anyopaque) void {}
+    };
+    const Reply = struct {
+        tokens: [16]u32 = undefined,
+        n: usize = 0,
+        cached: ?u32 = null,
+        reason: Reason = .failed,
+        done: std.Io.Event = .unset,
+
+        fn event(ctx: *anyopaque, _: Id, e: *const Event) void {
+            const b: *@This() = @ptrCast(@alignCast(ctx));
+            switch (e.*) {
+                .prefilled => |n| b.cached = n,
+                .tokens => |ids| {
+                    @memcpy(b.tokens[b.n..][0..ids.len], ids);
+                    b.n += ids.len;
+                },
+                .finished => |f| {
+                    b.reason = f.reason;
+                    b.done.set(std.testing.io);
+                },
+            }
+        }
+        fn run(b: *@This(), h: *LaneHost, id: Id, r: *const Request) !void {
+            try h.engine().submit(id, r, .{ .ctx = b, .event = event });
+            b.done.waitUncancelable(std.testing.io);
+            try std.testing.expectEqual(Reason.length, b.reason);
+            try std.testing.expectEqual(r.max_tokens, b.n);
+            var history: [48]u32 = undefined;
+            @memcpy(history[0..r.prompt.len], r.prompt);
+            for (b.tokens[0..b.n], r.prompt.len..) |token, i| {
+                try std.testing.expectEqual(lanes.fake.next(history[0..i], null, i), token);
+                history[i] = token;
+            }
+        }
+    };
+    for ([_]bool{ false, true }) |enabled| for ([_]u32{ 5, 10 }) |budget| {
+        var cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .mtp = true, .speculate = true, .speculate_early = false, .drafts = 4, .copy_proposals = false }, 8, 7);
+        defer cfg.deinit(gpa);
+        var target: lanes.fake.Fake = .{ .gpa = gpa };
+        defer target.deinit();
+        var clock: lanes.fake.FixedClock = .{};
+        var core = lanes.Engine.init(gpa, &cfg, target.backend(), clock.clock());
+        defer core.deinit();
+        var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 1 });
+        var trace: Trace = .{ .host = &host, .target = &target };
+        const vt: pc.Snapshots.VTable = .{ .bytes = Trace.bytes, .save = Trace.save, .drop = Trace.drop, .restore = Trace.restore, .end_decode = if (enabled) Trace.end else null };
+        var store = pc.Store.init(gpa, .{ .ptr = &trace, .vtable = &vt }, .{ .grid = 8, .window = 2, .loop_window = 4 }, 128);
+        defer store.deinit();
+        host.cache = &store;
+        host.quiet = .{ .ctx = &trace, .check = Trace.quiet };
+        try host.start();
+        defer host.stop();
+        const prompt = [_]u32{ 3, 1, 4, 1, 5, 9, 2 };
+        const params: api.LoopRunParams = .{ .depth = 2 };
+        var first: Reply = .{};
+        try first.run(&host, 1, &.{ .prompt = &prompt, .max_tokens = budget, .loop_params = params });
+        const at: u32 = if (budget == 5) 8 else 16;
+        try std.testing.expectEqual(if (enabled) at / 8 else 0, trace.saves);
+        try std.testing.expectEqual(trace.saves, trace.checks);
+        try std.testing.expectEqual(@as(usize, @intFromBool(enabled)), store.entries.items.len);
+        if (enabled) {
+            try std.testing.expectEqualSlices(u32, (&[_]u32{ 8, 16 })[0..trace.saves], trace.cuts[0..trace.saves]);
+            try std.testing.expect(trace.overshot);
+            try std.testing.expectEqual(budget == 10, trace.final);
+            try std.testing.expectEqual(at, store.entries.items[0].at);
+            try std.testing.expectEqual(64, store.held);
+        }
+        var next: [20]u32 = undefined;
+        @memcpy(next[0..prompt.len], &prompt);
+        @memcpy(next[prompt.len..at], first.tokens[0 .. at - prompt.len]);
+        @memcpy(next[at..][0..4], &[_]u32{ 81, 82, 83, 84 }); // rewritten tool call
+        var second: Reply = .{};
+        try second.run(&host, 2, &.{ .prompt = next[0 .. at + 4], .max_tokens = 2, .loop_params = params });
+        try std.testing.expectEqual(if (enabled) at else 0, second.cached.?);
+        try std.testing.expectEqual(0, store.counts.failed);
+    };
+}

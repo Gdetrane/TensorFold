@@ -233,6 +233,7 @@ pub const LaneHost = struct {
         parent: ?u64 = null, // the durable point its pass resumes from, and where
         fork: u32 = 0,
         lineage: []pc.Fork = &.{}, // the computation its pass's rows belong to (gpa-owned; Store.passLineage)
+        decode: pc.Decode = .{},
         whole: bool = false, // refused as a cut-in (error.FillBusy: its kept state gone): it waits for the pass in pieces
 
         /// The backend's prompt pass stands at a mark: the cache keeps the stream's state there.
@@ -243,9 +244,13 @@ pub const LaneHost = struct {
             const store = h.cache orelse return;
             const r = job.request;
             if (!cacheable(r)) return;
-            const pics = r.images.len > 0; // (the tier records each picture's identity and the prompt's model ids)
-            // an image span keyed by its digest (Request.cacheKey)
-            _ = store.keepWith(r.cacheKey(), at, s, r.chunks, .{ .prefix_tag = r.loop_params.prefixTag(), .group = job.join.group, .images = pics, .media = if (pics) tierMedia(r) else &.{}, .raw = if (pics) r.prompt else &.{}, .parent = job.parent, .fork = job.fork, .lineage = job.lineage });
+            _ = store.keepWith(r.cacheKey(), at, s, r.chunks, job.keepInfo());
+        }
+
+        fn keepInfo(job: *const Job) pc.KeepInfo {
+            const r = job.request;
+            const pics = r.images.len > 0;
+            return .{ .prefix_tag = r.loop_params.prefixTag(), .group = job.join.group, .images = pics, .media = if (pics) tierMedia(r) else &.{}, .raw = if (pics) r.prompt else &.{}, .parent = job.parent, .fork = job.fork, .lineage = job.lineage };
         }
 
         /// Report a restored prefix or its failed copy; an untouched prefix remains kept.
@@ -279,7 +284,7 @@ pub const LaneHost = struct {
     fn resumable(h: *LaneHost, r: *const Request) usize {
         if (!cacheable(r)) return 0;
         const store = h.cache orelse return 0;
-        const e = store.findTagged(r.cacheKey(), r.chunks, r.loop_params.prefixTag()) orelse return 0;
+        const e = store.findMediaTagged(r.cacheKey(), r.chunks, tierMedia(r), r.loop_params.prefixTag()) orelse return 0;
         return @min(@as(usize, e.at), r.prompt.len);
     }
 
@@ -627,7 +632,7 @@ pub const LaneHost = struct {
         const r = job.request;
         var reuse: lanes.stream.Reuse = .{};
         // the entry stays alive until the backend restores it: nothing keeps between here and this stream's own pass
-        if (cacheable(r)) if (h.cache) |store| if (store.lookupTagged(h.gpa, r.cacheKey(), r.history_len, r.shared_prefixes, r.chunks, r.loop_params.prefixTag())) |l| {
+        if (cacheable(r)) if (h.cache) |store| if (store.lookupMediaTagged(h.gpa, r.cacheKey(), r.history_len, r.shared_prefixes, r.chunks, tierMedia(r), r.loop_params.prefixTag())) |l| {
             job.entry = l.entry;
             job.kept0 = store.counts.kept;
             job.marks = l.marks;
@@ -1088,11 +1093,31 @@ pub const LaneHost = struct {
 
     /// One round of the lane core, counted open while it runs (the service fence).
     fn stepRound(h: *LaneHost) !void {
-        h.rounds_open += 1;
-        defer h.rounds_open -= 1;
         h.busyEnter();
         defer h.busyLeave();
-        return h.core.step();
+        const end = if (h.cache) |store| store.family.vtable.end_decode else null;
+        defer if (end) |release| release(h.cache.?.family.ptr);
+        {
+            h.rounds_open += 1;
+            defer h.rounds_open -= 1;
+            try h.core.step();
+        }
+        if (end == null or h.isBroken() or h.aborted()) return;
+        const store = h.cache.?;
+        // A pass in pieces is between chunks here, just as in serviceLoop.
+        const between_chunks = h.in_between;
+        if (h.filling != null) h.in_between = true;
+        defer h.in_between = between_chunks;
+        for (h.admitted.items) |job| {
+            const s = &job.stream;
+            if (job.prefilled == null or s.reuse.hook == null) continue;
+            const at = job.decode.crossing(store.rules, s.prompt_len, s.cache_len) orelse continue;
+            if (!h.fenced("decode checkpoint")) continue;
+            // A keep can evict the state another pass just restored.
+            if (h.passing) |f| f.reported();
+            if (h.filling) |f| f.reported();
+            _ = store.keepDecoded(&job.decode, job.request.cacheKey(), s.context.items, at, s, job.keepInfo());
+        }
     }
 
     // -- the stall monitor's clock (engine thread; nothing without `pair`) --------------------------------------
@@ -1157,7 +1182,7 @@ pub const LaneHost = struct {
             if (room) |_| {
                 // (the best memory state stays while the budget holds it beside the restore: refused, the pass
                 // resumes it; a full tier refuses before any room is made)
-                if (store.restoreBeginOver(p, key, .{ .have = probe.memory, .again = job.deferred_since != null })) |rs| {
+                if (store.restoreBeginOver(p, key, .{ .have = probe.memory, .again = job.deferred_since != null, .media = tierMedia(r) })) |rs| {
                     h.lock();
                     h.loading.appendAssumeCapacity(.{ .job = job, .restore = rs, .since = now });
                     h.unlock();
@@ -1165,7 +1190,7 @@ pub const LaneHost = struct {
                     job.deferred_since = null;
                     return true;
                 } else |err| {
-                    const left = store.findTagged(key, r.chunks, r.loop_params.prefixTag()); // (the room may have evicted probe.memory: never read it now)
+                    const left = store.findMediaTagged(key, r.chunks, tierMedia(r), r.loop_params.prefixTag()); // (the room may have evicted probe.memory: never read it now)
                     if (h.deferRestore(job, p, left, err, now)) return true;
                     if (h.waitRoom(job, p, err, now)) return true;
                     if (left) |e| {

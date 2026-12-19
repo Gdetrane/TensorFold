@@ -49,7 +49,7 @@ const prompt_rows = @import("prompt_rows.zig");
 const tfq3 = @import("tfq3.zig");
 const tfq3_format = @import("tfq3_format.zig");
 
-/// The served prompt chunk (TF_DS_PREFILL_CHUNK): a prompt runs in chunks that start at its multiples.
+/// Maximum compute width and stride of intermediate loop checkpoints.
 pub const chunk_rows = 2048;
 /// The pool's streams (--parallel 4).
 pub const max_streams = draft.max_streams;
@@ -57,6 +57,58 @@ pub const max_streams = draft.max_streams;
 pub const max_streams_default = draft.default_streams;
 /// The RDMA ring's slot (the served 4.25 MiB: a 16-row round's logits half fits).
 pub const ring_bytes = 4456448;
+
+fn cacheGrid(raw: ?[]const u8, mode: shard.Mode, ratios: []const u8) !usize {
+    const grid: usize = inline for (.{ 256, 512, 1024, 2048 }) |n| {
+        if (std.mem.eql(u8, raw orelse "2048", std.fmt.comptimePrint("{d}", .{n}))) break n;
+    } else return error.BadPromptCacheGrid;
+    if (chunk_rows % grid != 0) return error.BadPromptCacheGrid;
+    if (grid != chunk_rows and mode != .off) return error.PromptCacheGridSharded;
+    for (ratios) |r| if (r != 0 and grid % r != 0) return error.PromptCacheGridRatio;
+    return grid;
+}
+
+// Startup word 0: after the shard byte and Proposal.topk (u16), below
+// Proposal's error bit 30. The stock grid leaves every legacy bit intact.
+const grid_mask = 0xf << 24;
+
+fn gridWord(setting: anyerror!usize) u64 {
+    const grid = setting catch return grid_mask;
+    return (chunk_rows / grid - 1) << 24;
+}
+
+fn checkGridWord(a: u64, b: u64) !void {
+    if (a & grid_mask == grid_mask or (a ^ b) & grid_mask != 0) return error.PromptCacheGridMismatch;
+}
+
+test "TF_DS_PROMPT_CACHE_GRID validates the exact spelling, ratios, shards and both ranks" {
+    const ratios = [_]u8{ 0, 1, 2 };
+    try std.testing.expectEqual(2048, try cacheGrid(null, .off, &ratios));
+    try std.testing.expectEqual(0, gridWord(cacheGrid(null, .off, &ratios)));
+    const proposal = draft.Proposal.agreement(.{ .scale = 0.5, .topk = 256 });
+    for ([_]usize{ 256, 512, 1024, 2048 }, [_][]const u8{ "256", "512", "1024", "2048" }) |n, value| {
+        const grid = try cacheGrid(value, .off, &ratios);
+        try std.testing.expectEqual(n, grid);
+        try std.testing.expectEqual(0, chunk_rows % grid);
+        try std.testing.expectEqual(0, proposal & gridWord(grid));
+        for ([_]shard.Mode{ .fetch, .owner, .auto }) |mode| {
+            if (grid == chunk_rows) {
+                try std.testing.expectEqual(grid, try cacheGrid(value, mode, &ratios));
+            } else try std.testing.expectError(error.PromptCacheGridSharded, cacheGrid(value, mode, &ratios));
+        }
+        for ([_]usize{ 256, 512, 1024, 2048 }) |peer| {
+            const a = gridWord(grid) | proposal;
+            const b = gridWord(peer) | proposal;
+            if (grid == peer) try checkGridWord(a, b) else try std.testing.expectError(error.PromptCacheGridMismatch, checkGridWord(a, b));
+        }
+    }
+    for ([_][]const u8{ "", "0", "128", "300", "4096", "0256", "+512", " 512", "512 ", "1_024", "1024x" }) |bad| {
+        const result = cacheGrid(bad, .off, &ratios);
+        try std.testing.expectError(error.BadPromptCacheGrid, result);
+        try std.testing.expectError(error.PromptCacheGridMismatch, checkGridWord(0, gridWord(result)));
+    }
+    try std.testing.expectError(error.PromptCacheGridRatio, cacheGrid("256", .off, &.{ 0, 3 }));
+}
 
 pub const LoopReplay = struct {
     cut: bool = true,
@@ -194,6 +246,7 @@ pub const Model = struct {
     draft_costs: draft.Costs,
     loop_verify_ms: ?[]const f64,
     pool_cap: usize,
+    cache_grid: usize,
     cache_dir: std.Io.Dir,
     cache_file: std.Io.File,
     ix: rank_cache.Index,
@@ -565,6 +618,7 @@ pub const Model = struct {
         };
         if (tree_kernels) |k| m.tree_module = k.module;
         const mode = ag.mode;
+        m.cache_grid = ag.cache_grid;
         if (mode != .off) m.tree_config = null; // owner-sharded compressed planes use the linear lane
         const pool = ag.pool;
         const window = ag.window;
@@ -979,6 +1033,7 @@ pub const Model = struct {
     /// What every rank serves once agree has compared them.
     const Agreed = struct {
         mode: shard.Mode,
+        cache_grid: usize,
         pool: usize,
         window: usize,
         engram_pf_opt: bool,
@@ -1016,8 +1071,10 @@ pub const Model = struct {
             .pf_gather_fp16 = pf_gather_fp16,
             .idx_split_balanced = idx_split_balanced,
         });
+        // Agree even without spill. An invalid rank still takes part in all startup gathers.
+        const grid = cacheGrid(envOf("TF_DS_PROMPT_CACHE_GRID"), want_mode catch .off, &m.cfg.ratios);
         const mine = [n]u64{
-            (if (bad_idx_split) bad_setting else if (want_mode) |x| @as(u64, @backingInt(x)) else |_| bad_setting) | draft.Proposal.agreement(proposal),
+            (if (bad_idx_split) bad_setting else if (want_mode) |x| @as(u64, @backingInt(x)) else |_| bad_setting) | draft.Proposal.agreement(proposal) | gridWord(grid),
             if (want_pool) |x| x else |_| 0,
             if (want_window) |x| x orelse 0 else |_| bad_setting,
             o.round_rows | (copy_bits << 32) | (@as(u64, draft_window catch 0xffff) << 48),
@@ -1090,6 +1147,7 @@ pub const Model = struct {
         }
         // this rank's own parse errors first (each rank names what it could not read), then any other rank's
         const mode = try want_mode;
+        const cache_grid = try grid;
         const pool = try want_pool;
         const own_window = try want_window;
         if (loop_error) |err| return err;
@@ -1102,6 +1160,7 @@ pub const Model = struct {
             if (r[5] == std.math.maxInt(u64)) return error.SparseMlaLoadFailed;
             try IndexScore.checkAgreement(mine[5], r[5]);
             if (r[5] != mine[5] and (r[5] | mine[5]) >> 63 != 0) return error.SparseMlaConfigMismatch;
+            try checkGridWord(mine[0], r[0]);
             try draft.Proposal.check(mine[0], r[0]);
             try tree.Config.check(mine[9], r[9]);
             if (r[9] != mine[9] or r[10] != mine[10]) return error.LoopReplayMismatch;
@@ -1123,6 +1182,7 @@ pub const Model = struct {
         const window = if (own_window) |w| w else if (all[0][2] != 0) all[0][2] else pool;
         return .{
             .mode = mode,
+            .cache_grid = cache_grid,
             .pool = pool,
             .window = window,
             .engram_pf_opt = engram_pf_opt,
@@ -1710,7 +1770,7 @@ pub const Model = struct {
             s.* = .{ .ratio = if (kv) lay.ratio else 0, .kv = kv, .idx = kv and lay.idx_wk != null, .raw = kv and lay.ratio > 1 };
         }
         const sh = m.caches.shard;
-        const raw = try spill.StateLayout.init(shapes[0..layers.len], spill.Geometry.of(m.eng.c, chunk_rows, m.eng.swa_extra, prompt.raw_rows), if (sh != null) .owner_sharded else .replicated);
+        const raw = try spill.StateLayout.init(shapes[0..layers.len], spill.Geometry.of(m.eng.c, m.cache_grid, m.eng.swa_extra, prompt.raw_rows), if (sh != null) .owner_sharded else .replicated);
         var l = if (sh) |x| try raw.withParts(x.part) else raw;
         for (0..m.extra_rings.len) |j| {
             const i = l.n_block + l.n_small;
@@ -1732,9 +1792,9 @@ pub const Model = struct {
         return l;
     }
 
-    /// The pool's extent and slot generations (one counter a chunk of positions), sized once at setup.
+    /// The pool's extent and slot generations (one counter per cache block), sized once at setup.
     pub fn spillGenerations(m: *const Model, gpa: std.mem.Allocator) !spill.Generations {
-        return spill.Generations.init(gpa, m.caches.cap, chunk_rows);
+        return spill.Generations.init(gpa, m.caches.cap, m.cache_grid);
     }
 
     /// A packer over this rank's planes, `l` from spillLayout and `g` from spillGenerations (both the caller's, alive
@@ -1808,7 +1868,7 @@ pub const Model = struct {
         if (m.caches.shard != null) return error.SpillSelfCheckSharded;
         if (from_slot >= m.streams or to_slot >= m.streams or from_slot == to_slot) return error.BadSlot;
         if (at == 0) return error.BadRange;
-        for ([_]usize{ from, to, ref, at }) |v| if (v % chunk_rows != 0) return error.BadRange;
+        for ([_]usize{ from, to, ref, at }) |v| if (v % m.cache_grid != 0) return error.BadRange;
         const cap = m.caches.cap;
         for ([_]usize{ from, to, ref }) |b| if (b >= cap or at > cap - b) return error.BadRange;
         for ([_][2]usize{ .{ from, to }, .{ from, ref }, .{ to, ref } }) |p| if (p[0] < p[1] + at and p[1] < p[0] + at) return error.BadRange;
@@ -1871,11 +1931,11 @@ pub const Model = struct {
         if (!std.mem.eql(u8, a.bytes[0 .. blk + small], b.bytes[0 .. blk + small])) return error.SpillRoundTripMismatch;
         const ref_rows = rows.bytes[0..blk];
         if (!std.mem.eql(u8, ref_rows, rows.bytes[blk..][0..blk])) return error.SpillRestoreMismatch;
-        // the packed blocks against copyExtent's rows: block k's plane j is that plane's rows from k * 2048 / ratio
+        // Check each packed block against copyExtent's rows starting at k * block_tokens / ratio.
         var in_block: usize = 0; // plane j's offset in a block (copyExtent's order and widths)
         var in_rows: usize = 0; // plane j's offset in ref_rows
         for (refs) |rp| {
-            const per = chunk_rows / rp.ratio * rp.row;
+            const per = l.geo.block_tokens / rp.ratio * rp.row;
             for (0..nb) |k| {
                 if (!std.mem.eql(u8, b.bytes[k * l.block_bytes + in_block ..][0..per], ref_rows[in_rows + k * per ..][0..per])) return error.SpillLayoutMismatch;
             }
@@ -2734,6 +2794,34 @@ fn draftTapTail(start: usize, rows: usize, absorb_floor: usize, window: usize) ?
     const lo = @max(start, absorb_floor, end -| window);
     if (lo >= end) return null;
     return .{ .lo = lo, .off = lo - start, .keep = end - lo };
+}
+
+test "fine checkpoint cuts preserve Engram hashes across boundaries and image spans" {
+    const config = @import("config.zig");
+    var why: config.Why = .{};
+    var c = try config.parse(std.testing.allocator, config.test_config, &why);
+    c.engram_vocab = 10;
+    c.engram_heads = 1;
+    c.engram_pad = 0;
+    const h = engram.Hasher.init(c, &.{ 7, 1, 2, 3, 4, 5 }, .{ .{ 3, 5, 7, 9 }, .{ 11, 13, 15, 17 } });
+    var ids: [chunk_rows]i32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast(i % 5 + 1);
+    ids[511] = -1;
+    ids[512] = -1;
+    const stride = h.layers * h.cols();
+    const whole = try std.testing.allocator.alloc(i64, stride * chunk_rows);
+    defer std.testing.allocator.free(whole);
+    const split = try std.testing.allocator.alloc(i64, stride * chunk_rows);
+    defer std.testing.allocator.free(split);
+    h.hashes(&ids, 0, ids.len, whole);
+    for ([_]usize{ 256, 512, 1024 }) |grid| {
+        for (0..2) |rank| try std.testing.expect(engram.PrefillHalf.plan(grid, @intCast(rank), 5120, 20480, 0, 0) == null);
+        var start: usize = 0;
+        while (start < ids.len) : (start += grid) {
+            h.hashes(ids[0 .. start + grid], start, grid, split[start * stride ..][0 .. grid * stride]);
+        }
+        try std.testing.expectEqualSlices(i64, whole, split);
+    }
 }
 
 test "wide drafter absorbs only available decoder rows across partial prompt tiles" {

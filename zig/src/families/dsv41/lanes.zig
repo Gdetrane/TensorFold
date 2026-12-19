@@ -1,7 +1,7 @@
 //! DeepSeek-V4.1-Flash behind TensorFold 1.0's lane core (core/lanes): the round loop picks each round's streams and
 //! windows and keeps the accepted rows; this backend runs them on the port's model (model.zig) with the served lane's
 //! arithmetic. Each stream has a pool slot (its window rings, positional stores and drafter rings) and an extent of
-//! the shared compressed plane (first fit, chunk-aligned, as large as its prompt, its budget and a round's rows), and
+//! the shared compressed plane (first fit on the cache grid, as large as its prompt, its budget and a round's rows), and
 //! its ids by position on both ranks (Engram's n-grams). verify is one round over every window (round.zig) with each
 //! row drawn by the served sampler (sampling.zig) at its keyed position, and the drafting streams' window rows
 //! absorbed into their drafter rings at once (the served eager absorb: the rows past the kept ones sit where the
@@ -382,16 +382,15 @@ pub const Built = struct {
     }
 };
 
-/// The first chunk-aligned extent of `size` positions in [0, cap) that overlaps none of `used`.
 /// Whether [lo, hi) meets any of `used`.
 fn clashes(used: []const [2]usize, lo: usize, hi: usize) bool {
     for (used) |u| if (lo < u[1] and u[0] < hi) return true;
     return false;
 }
 
-/// Whether one of the prompt cache's marks has its chunk end at `at` (each kept at the chunk end at or before it).
-fn markEnds(marks: []const u32, at: usize) bool {
-    for (marks) |w| if (w / model.chunk_rows * model.chunk_rows == at) return true;
+/// Marks round down to the preceding cache boundary.
+fn markEnds(marks: []const u32, at: usize, grid: usize) bool {
+    for (marks) |w| if (w / grid * grid == at) return true;
     return false;
 }
 
@@ -456,51 +455,51 @@ test "pictures in a resumed pass: spans dead in the sequence, rows only for thos
     try std.testing.expectError(error.BadImageSpan, markPicture(&bad, 4, 0, ph));
 }
 
-/// Room left past a kept state's extent while placements fit so, for its conversation's next turn to resume in place.
+/// A fixed token allowance for the next turn, independent of cache block size.
 pub const growth_rows = 16 * model.chunk_rows;
 
 /// The first fit of `size` clear of `live` and of kept extents plus growth_rows, else of their extents, else of their rows.
-pub fn placeSoft(gpa: std.mem.Allocator, live: []const [2]usize, kept: []const [3]usize, size: usize, cap: usize) !?usize {
+pub fn placeSoft(gpa: std.mem.Allocator, live: []const [2]usize, kept: []const [3]usize, size: usize, cap: usize, grid: usize) !?usize {
     var used: std.ArrayList([2]usize) = .empty;
     defer used.deinit(gpa);
     try used.appendSlice(gpa, live);
     for (kept) |k| try used.append(gpa, .{ k[0], @max(k[2], k[0] + k[1]) + growth_rows });
-    if (place(used.items, size, cap)) |b| return b;
+    if (place(used.items, size, cap, grid)) |b| return b;
     used.shrinkRetainingCapacity(live.len);
     for (kept) |k| try used.append(gpa, .{ k[0], @max(k[2], k[0] + k[1]) });
-    if (place(used.items, size, cap)) |b| return b;
+    if (place(used.items, size, cap, grid)) |b| return b;
     used.shrinkRetainingCapacity(live.len);
     for (kept) |k| try used.append(gpa, .{ k[0], k[0] + k[1] });
-    return place(used.items, size, cap);
+    return place(used.items, size, cap, grid);
 }
 
 test "a placement leaves a kept state room to grow while one fits so" {
     const c = model.chunk_rows;
     const gpa = std.testing.allocator;
     const kept = [_][3]usize{.{ 0, 48 * c, 50 * c }}; // rows [0, 48c), its stream's extent to 50c
-    try std.testing.expectEqual(@as(?usize, 50 * c + growth_rows), try placeSoft(gpa, &.{}, &kept, 4 * c, 128 * c));
+    try std.testing.expectEqual(@as(?usize, 50 * c + growth_rows), try placeSoft(gpa, &.{}, &kept, 4 * c, 128 * c, c));
     // no room past the growth: flush against the extent, as before
-    try std.testing.expectEqual(@as(?usize, 50 * c), try placeSoft(gpa, &.{}, &kept, 4 * c, 50 * c + growth_rows));
+    try std.testing.expectEqual(@as(?usize, 50 * c), try placeSoft(gpa, &.{}, &kept, 4 * c, 50 * c + growth_rows, c));
 }
 
 test "a kept state's tail stays free while a placement fits elsewhere" {
     const c = model.chunk_rows;
     const gpa = std.testing.allocator;
     const kept = [_][3]usize{.{ 0, 4 * c, 5 * c }}; // rows [0, 4c), its stream's extent to 5c
-    try std.testing.expectEqual(@as(?usize, 5 * c), try placeSoft(gpa, &.{}, &kept, 4 * c, 16 * c));
+    try std.testing.expectEqual(@as(?usize, 5 * c), try placeSoft(gpa, &.{}, &kept, 4 * c, 16 * c, c));
     // no room clear of the tail: the rows alone are held back
     const live = [_][2]usize{.{ 9 * c, 16 * c }};
-    try std.testing.expectEqual(@as(?usize, 4 * c), try placeSoft(gpa, &live, &kept, 5 * c, 16 * c));
-    try std.testing.expectEqual(@as(?usize, null), try placeSoft(gpa, &live, &kept, 6 * c, 16 * c));
+    try std.testing.expectEqual(@as(?usize, 4 * c), try placeSoft(gpa, &live, &kept, 5 * c, 16 * c, c));
+    try std.testing.expectEqual(@as(?usize, null), try placeSoft(gpa, &live, &kept, 6 * c, 16 * c, c));
 }
 
 /// Whether, with an extent of `size` at `b` taken besides `used`, another extent of `size` still fits in [0, cap).
-pub fn roomAfter(gpa: std.mem.Allocator, used: []const [2]usize, b: usize, size: usize, cap: usize) !bool {
+pub fn roomAfter(gpa: std.mem.Allocator, used: []const [2]usize, b: usize, size: usize, cap: usize, grid: usize) !bool {
     const all = try gpa.alloc([2]usize, used.len + 1);
     defer gpa.free(all);
     @memcpy(all[0..used.len], used);
     all[used.len] = .{ b, b + size };
-    return place(all, size, cap) != null;
+    return place(all, size, cap, grid) != null;
 }
 
 test "a copy that fills the pool leaves no room for another request of its size" {
@@ -508,15 +507,16 @@ test "a copy that fills the pool leaves no room for another request of its size"
     // three live extents of 4 chunks in a 16-chunk pool: a fourth fits, and leaves no room for a fifth
     const used = [_][2]usize{ .{ 0, 4 * c }, .{ 4 * c, 8 * c }, .{ 8 * c, 12 * c } };
     const gpa = std.testing.allocator;
-    const b = place(&used, 4 * c, 16 * c).?;
+    const b = place(&used, 4 * c, 16 * c, c).?;
     try std.testing.expectEqual(@as(usize, 12 * c), b);
-    try std.testing.expect(!try roomAfter(gpa, &used, b, 4 * c, 16 * c));
+    try std.testing.expect(!try roomAfter(gpa, &used, b, 4 * c, 16 * c, c));
     // two live extents: the third leaves room for a fourth
-    const b2 = place(used[0..2], 4 * c, 16 * c).?;
-    try std.testing.expect(try roomAfter(gpa, used[0..2], b2, 4 * c, 16 * c));
+    const b2 = place(used[0..2], 4 * c, 16 * c, c).?;
+    try std.testing.expect(try roomAfter(gpa, used[0..2], b2, 4 * c, 16 * c, c));
 }
 
-pub fn place(used: []const [2]usize, size: usize, cap: usize) ?usize {
+/// First grid-aligned extent of `size` positions in [0, cap) clear of `used`.
+pub fn place(used: []const [2]usize, size: usize, cap: usize, grid: usize) ?usize {
     var base: usize = 0;
     while (base + size <= cap) {
         var clash: ?usize = null;
@@ -524,7 +524,7 @@ pub fn place(used: []const [2]usize, size: usize, cap: usize) ?usize {
             if (base < u[1] and u[0] < base + size) clash = @max(clash orelse 0, u[1]);
         }
         const past = clash orelse return base;
-        base = std.mem.alignForward(usize, past, model.chunk_rows);
+        base = std.mem.alignForward(usize, past, grid);
     }
     return null;
 }
@@ -646,23 +646,32 @@ const Fill = struct {
     slot: usize,
     len: usize,
     replay: usize,
-    last_end: usize,
+    grid: usize,
     start: usize,
     head: bool = false,
     base: usize = 0,
     restored: bool = false,
     part: ?u64 = null,
 
-    fn keepAt(f: *const Fill, marks: []const u32, at: usize) bool {
-        return at % model.chunk_rows == 0 and at < f.len and at <= f.replay and
-            (f.all_chunk_ends or at == f.last_end or markEnds(marks, at));
+    fn lastEnd(f: *const Fill) usize {
+        return @min(f.replay, f.len - 1) / f.grid * f.grid;
     }
 
-    // A sub-chunk can leave the pass off the cache grid. At most one stock grid
-    // point lies inside the next slice. Land on it if the cache needs that cut.
+    fn keepAt(f: *const Fill, marks: []const u32, at: usize) bool {
+        // Intermediate loop/control snapshots stay one per compute chunk.
+        const last = f.lastEnd();
+        return at > 0 and at % f.grid == 0 and at <= last and
+            ((f.all_chunk_ends and at % model.chunk_rows == 0) or at == last or markEnds(marks, at, f.grid));
+    }
+
+    // Up to eight cache boundaries can lie in a compute chunk. Split only
+    // at a requested checkpoint, including after a resume or interleaved slice.
     fn rowsToCheckpoint(f: *const Fill, rows: usize) usize {
-        const to_grid = model.chunk_rows - f.start % model.chunk_rows;
-        if (to_grid < rows and f.s.reuse.hook != null and f.keepAt(f.s.reuse.marks, f.start + to_grid)) return to_grid;
+        if (f.s.reuse.hook == null) return rows;
+        var cut = f.start + (f.grid - f.start % f.grid);
+        while (cut < f.start + rows and cut <= f.replay) : (cut += f.grid) {
+            if (f.keepAt(f.s.reuse.marks, cut)) return cut - f.start;
+        }
         return rows;
     }
 };
@@ -1601,7 +1610,7 @@ pub const Lanes = struct {
                 capped += @intFromBool(limit < stock and rows == limit);
                 full_idle += @intFromBool(!contended and rows == model.chunk_rows);
                 break :blk rows;
-            } else stock;
+            } else if (f.grid != model.chunk_rows) f.rowsToCheckpoint(stock) else stock;
             if (try self.begin(.fill_chunk)) {
                 try self.wire.int(self.gpa, u64, start);
                 try self.wire.int(self.gpa, u32, @intCast(n));
@@ -1657,7 +1666,7 @@ pub const Lanes = struct {
         const ids = s.prompt();
         const len = ids.len;
         if (len == 0) return error.EmptyPrompt;
-        const size = std.mem.alignForward(usize, len + s.max_new + (if (self.solo_copy.rows == 0) m.eng.round_rows else m.batch_rows) + 2, model.chunk_rows);
+        const size = std.mem.alignForward(usize, len + s.max_new + (if (self.solo_copy.rows == 0) m.eng.round_rows else m.batch_rows) + 2, m.cache_grid);
         if (size > m.request_cap) return error.PromptTooLong; // (the pool's, unless TF_DS_POOL or TF_DS_KV_SHARD part it)
         // TF_DS_KV_SHARD: parts.zig's planner places the extent inside one part (placeParts: part-local placeSoft and
         // eviction, borrowed twins, carries, live moves) and the lane carries its part into every round (Win.part)
@@ -1813,9 +1822,7 @@ pub const Lanes = struct {
             start = sn.at;
             s.cached = @intCast(sn.at);
         }
-        // A loop or control pass checkpoints every eligible chunk. Stock uses the cache's marks and final eligible cut.
-        const last_end = @min(replay, len - 1) / model.chunk_rows * model.chunk_rows;
-        self.fill = .{ .all_chunk_ends = params.active() or (m.loop_adapter != null and m.loop_adapter.?.control), .loop_params = params, .s = s, .slot = slot, .len = len, .replay = replay, .last_end = last_end, .start = start, .base = base, .restored = if (kept) |sn| sn.restored else false, .part = if (parted) |pp| pp.id else null };
+        self.fill = .{ .all_chunk_ends = params.active() or (m.loop_adapter != null and m.loop_adapter.?.control), .loop_params = params, .s = s, .slot = slot, .len = len, .replay = replay, .grid = m.cache_grid, .start = start, .base = base, .restored = if (kept) |sn| sn.restored else false, .part = if (parted) |pp| pp.id else null };
     }
 
     fn firstFn(ptr: *anyopaque, s: *lanes.Stream, position: u64) anyerror!u64 {
@@ -2026,8 +2033,8 @@ pub const Lanes = struct {
         const m = self.m;
         const lru = &m.graphs.?.lru;
         std.log.info("r63b verify {d} {d} {d} {d} {d} {d} {d} {d} {d} {d}", .{
-            depth, streams, @intFromBool(tree), m.rd.r, m.rd.bucket, m.t_forward,
-            lru.count() + lru.evicted - before, lru.count(), lru.evicted, lru.cap,
+            depth,                              streams,     @intFromBool(tree), m.rd.r,  m.rd.bucket, m.t_forward,
+            lru.count() + lru.evicted - before, lru.count(), lru.evicted,        lru.cap,
         });
     }
 
@@ -2490,13 +2497,13 @@ pub const Lanes = struct {
         return .{ .tokens = tokens, .count = @intCast(tokens.len) };
     }
 
-    /// Whether a kept state still restores for a prompt of `len` tokens: live, not stale, a chunk end before the
+    /// Whether a kept state still restores for a prompt of `len` tokens: live, not stale, on the grid before the
     /// prompt's replay (the rows before it ran the encoder layers alone, as a fresh pass of this prompt runs them).
     fn usable(self: *const Lanes, sn: *const Snap, len: usize, prefix_tag: u64) bool {
         if (std.mem.indexOfScalar(*Snap, self.snaps.items, @constCast(sn)) == null) return false;
         if (sn.prefix_tag != prefix_tag) return false;
         if (self.kv) |k| if (k.planner.keptIndex(sn.id) == null) return false; // (TF_DS_KV_SHARD: its rows the planner holds)
-        return !sn.stale and !sn.loading and sn.at > 0 and sn.at < len and sn.at % model.chunk_rows == 0 and sn.at <= len -| self.m.loop_replay.tail(self.m.cfg.window, prefix_tag != 0);
+        return !sn.stale and !sn.loading and sn.at > 0 and sn.at < len and sn.at % self.m.cache_grid == 0 and sn.at <= len -| self.m.loop_replay.tail(self.m.cfg.window, prefix_tag != 0);
     }
 
     /// The first extent that fits around the live streams and the kept states. Kept states give their room oldest
@@ -2523,10 +2530,10 @@ pub const Lanes = struct {
                 try kept.append(gpa, .{ sn.base, sn.at, sn.end });
                 try rows.append(gpa, .{ sn.base, sn.base + sn.at });
             };
-            const got = try placeSoft(gpa, live, kept.items, size, self.m.pool_cap);
+            const got = try placeSoft(gpa, live, kept.items, size, self.m.pool_cap, self.m.cache_grid);
             if (held and self.patient(source.?)) {
                 const b = got orelse return error.ContextFull;
-                return if (try roomAfter(gpa, rows.items, b, size, self.m.pool_cap)) b else error.ContextFull;
+                return if (try roomAfter(gpa, rows.items, b, size, self.m.pool_cap, self.m.cache_grid)) b else error.ContextFull;
             }
             if (got) |b| return b;
             const victim = for (self.snaps.items) |sn| {
@@ -2562,7 +2569,7 @@ pub const Lanes = struct {
         };
     }
 
-    /// The prompt cache's Snapshots.usable (with the spill tier): a stale, loading or ineligible state is passed over
+    /// The prompt cache's Snapshots.usable: a stale, loading or ineligible state is passed over
     /// before lengths are compared, so it never shadows a usable state or a durable point.
     pub fn usableFn(ptr: *anyopaque, saved: *anyopaque, len: u32, prefix_tag: u64) bool {
         return of(ptr).usable(@ptrCast(@alignCast(saved)), len, prefix_tag);
@@ -2582,7 +2589,7 @@ pub const Lanes = struct {
         const prefix_tag = lanes.stream.loopPrefixTag(l.loop_params);
         if (prefix_tag != s.loop_params.prefixTag()) return error.LoopParamsMismatch;
         const fill = self.fill orelse return error.NotAChunkEnd;
-        if (fill.s != s or fill.start != at or at == 0 or at % model.chunk_rows != 0 or at > fill.replay) return error.NotAChunkEnd;
+        if (fill.s != s or fill.start != at or at == 0 or at % fill.grid != 0 or at > fill.replay) return error.NotAChunkEnd;
         const sn = try self.gpa.create(Snap);
         errdefer self.gpa.destroy(sn);
         sn.* = .{ .id = self.next_snap, .prefix_tag = prefix_tag, .at = at, .base = l.base, .end = l.end, .part = l.part, .buf = try cuda.DeviceBuffer.alloc(self.m.ctx.d, self.m.snapBytes()), .slot = @intCast(l.slot) };
@@ -2648,7 +2655,7 @@ pub const Lanes = struct {
             taken[nt] = .{ l.base, l.end };
             nt += 1;
         }
-        const want = @min(std.mem.alignForward(usize, @max(room, at) + growth_rows, model.chunk_rows), self.m.pool_cap);
+        const want = @min(std.mem.alignForward(usize, @max(room, at) + growth_rows, self.m.cache_grid), self.m.pool_cap);
         const roomy = if (want > at) try self.placeFree(taken[0..nt], want) else null;
         const base = roomy orelse try self.placeKept(taken[0..nt], at, null);
         self.staleOver(base, base + at, null);
@@ -2667,7 +2674,7 @@ pub const Lanes = struct {
     /// discard (unholdOp).
     fn spillReserveParts(self: *Lanes, k: *kv_lanes.Kv, at: usize, room: usize, part: u8) !spill_tier.Dest {
         self.kvPending();
-        const want = std.mem.alignForward(usize, @max(room, at) + growth_rows, model.chunk_rows);
+        const want = std.mem.alignForward(usize, @max(room, at) + growth_rows, parts.chunk_rows);
         const id = self.next_snap;
         const r = try k.restore(id, want, at, part);
         errdefer k.unhold(id) catch |err| std.log.warn("dsv41: a refused restore kept its part's hold: {s}", .{@errorName(err)});
@@ -2690,7 +2697,7 @@ pub const Lanes = struct {
         var kept: std.ArrayList([3]usize) = .empty;
         defer kept.deinit(self.gpa);
         for (self.snaps.items) |sn| if (!sn.stale) try kept.append(self.gpa, .{ sn.base, sn.at, sn.end });
-        return placeSoft(self.gpa, live, kept.items, size, self.m.pool_cap);
+        return placeSoft(self.gpa, live, kept.items, size, self.m.pool_cap, self.m.cache_grid);
     }
 
     fn spillInstall(ptr: *anyopaque, saved: *anyopaque, prefix_tag: u64) void {
@@ -3463,10 +3470,10 @@ test "draft chances are the prefix survivals chooseK sums" {
 
 test "extents take the first chunk-aligned gap" {
     const used = [_][2]usize{ .{ 0, 4096 }, .{ 6144, 8192 } };
-    try std.testing.expectEqual(@as(?usize, 4096), place(&used, 2048, 1 << 20));
-    try std.testing.expectEqual(@as(?usize, 8192), place(&used, 4096, 1 << 20));
-    try std.testing.expectEqual(@as(?usize, 0), place(&.{}, 2048, 2048));
-    try std.testing.expectEqual(@as(?usize, null), place(&used, 4096, 10240));
+    try std.testing.expectEqual(@as(?usize, 4096), place(&used, 2048, 1 << 20, model.chunk_rows));
+    try std.testing.expectEqual(@as(?usize, 8192), place(&used, 4096, 1 << 20, model.chunk_rows));
+    try std.testing.expectEqual(@as(?usize, 0), place(&.{}, 2048, 2048, model.chunk_rows));
+    try std.testing.expectEqual(@as(?usize, null), place(&used, 4096, 10240, model.chunk_rows));
 }
 
 test "prefill interleave chunk accepts only supported decimal row counts" {
@@ -3497,6 +3504,7 @@ test "prefill interleave chunk follower rejects invalid lengths and incomplete i
 // follower parser. Only the GPU forward is replaced with a position-dependent KV ring.
 const ChunkProbe = struct {
     const Case = struct {
+        grid: usize = model.chunk_rows,
         cap: usize,
         sizes: []const usize,
         yields: []const usize = &.{},
@@ -3613,7 +3621,7 @@ const ChunkProbe = struct {
         s.between = .{ .ptr = &p, .wanted = wanted, .decode_wanted = if (case.service_only) null else decodeWanted, .run = between };
         if (case.keeps.len > 0) s.reuse = .{ .marks = case.marks, .hook = .{ .ptr = &p, .at = kept } };
         const replay = len -| 128;
-        ln.fill = .{ .s = &s, .slot = 0, .start = case.resume_at, .len = len, .replay = replay, .last_end = replay / model.chunk_rows * model.chunk_rows, .all_chunk_ends = case.all_chunk_ends };
+        ln.fill = .{ .s = &s, .slot = 0, .start = case.resume_at, .len = len, .replay = replay, .grid = case.grid, .all_chunk_ends = case.all_chunk_ends };
         p.local.append(seq.items[0..case.resume_at]);
         p.remote = p.local;
         try ln.fillChunks(&s, std.math.maxInt(usize), forward);
@@ -3630,6 +3638,73 @@ const ChunkProbe = struct {
         try std.testing.expectEqual(try reference.first(), try p.local.first());
     }
 };
+
+test "both ranks stop at fine marks and the final cut without shrinking unrelated compute chunks" {
+    for ([_]usize{ 256, 512, 1024, 2048 }) |grid| {
+        const c = model.chunk_rows;
+        const last = 2 * c + grid;
+        // The last eligible cut can lie well inside the last compute chunk.
+        try ChunkProbe.run(.{
+            .grid = grid,
+            .cap = 0,
+            .arrives_at = std.math.maxInt(usize),
+            .sizes = &.{ c, c, grid, 129 },
+            .keeps = &.{@intCast(last)},
+        });
+        try ChunkProbe.run(.{
+            .grid = grid,
+            .cap = 0,
+            .arrives_at = std.math.maxInt(usize),
+            .sizes = &.{ c, c, grid, 129 },
+            .keeps = &.{ c, 2 * c, @intCast(last) },
+            .all_chunk_ends = true,
+        });
+        if (grid == c) continue;
+        // Without a cache hook there is no split even for a looped pass.
+        try ChunkProbe.run(.{ .grid = grid, .cap = 0, .sizes = &.{ c, c, grid + 129 }, .yields = &.{ c, 2 * c }, .all_chunk_ends = true });
+        try ChunkProbe.run(.{
+            .grid = grid,
+            .cap = 0,
+            .resume_at = grid,
+            .arrives_at = std.math.maxInt(usize),
+            .sizes = &.{ c - grid, grid, c - grid, grid, 129 },
+            .marks = &.{ @intCast(c + 2 * grid - 1), @intCast(c + grid), 1 },
+            .keeps = &.{ c, @intCast(c + grid), 2 * c, @intCast(last) },
+            .all_chunk_ends = true,
+        });
+    }
+    // Non-grid-aligned interleave and a marked cut after several unmarked boundaries.
+    try ChunkProbe.run(.{
+        .grid = 256,
+        .cap = 896,
+        .sizes = &.{ 896, 640, 896, 384, 129 },
+        .marks = &.{ 1600, 1599 },
+        .keeps = &.{ 1536, 2816 },
+        .yields = &.{ 896, 1536, 2432, 2816 },
+    });
+}
+
+test "loop checkpoint count stays bounded at 100K and every replay residue rounds down" {
+    const c = model.chunk_rows;
+    for ([_]usize{ 2048, 1024, 512, 256 }) |grid| {
+        var f: Fill = .{ .s = undefined, .slot = 0, .len = 100_000, .start = 0, .replay = 99_872, .grid = grid, .all_chunk_ends = true };
+        var saves: usize = 0;
+        for (0..f.len + 1) |at| {
+            const keep = f.keepAt(&.{}, at);
+            try std.testing.expectEqual(at > 0 and at <= f.replay and (at % c == 0 or at == f.replay / grid * grid), keep);
+            saves += @intFromBool(keep);
+        }
+        try std.testing.expectEqual(@as(usize, if (grid == c) 48 else 49), saves);
+        for (1..3 * c) |len| {
+            f.len = len;
+            f.replay = len -| 128;
+            try std.testing.expectEqual(f.replay / grid * grid, f.lastEnd());
+            try std.testing.expect(markEnds(&.{@intCast(len)}, len / grid * grid, grid));
+            try std.testing.expect(!markEnds(&.{@intCast(len)}, len / grid * grid + grid, grid));
+        }
+        try std.testing.expectEqual(@as(?usize, grid), try placeSoft(std.testing.allocator, &.{.{ 0, grid - 1 }}, &.{}, grid, 2 * grid, grid));
+    }
+}
 
 test "prefill interleave chunk keeps stock widths when off, uncontended or servicing spill alone" {
     try ChunkProbe.run(.{ .cap = 0, .sizes = &.{ 2048, 2048, 3 }, .yields = &.{ 2048, 4096 } });
@@ -3709,6 +3784,7 @@ test "greedy draws take the first largest logit" {
 test "retained histories preserve their replay and output reservations (PR #10: eight 100K histories)" {
     var m: Model = undefined;
     m.pool_cap = 1 << 20;
+    m.cache_grid = model.chunk_rows;
     var ln: Lanes = .{ .gpa = std.testing.allocator, .m = &m, .peer = null };
     defer ln.snaps.deinit(std.testing.allocator);
     var snapshots: [8]Snap = undefined;
@@ -3762,7 +3838,7 @@ test "a prompt that needs picture rows does not cut in between another pass's pi
     short.images = &image;
     // resuming at 8, the picture [4, 10) straddles the cut: its rows are needed
     short.reuse = .{ .at = 8 };
-    ln.fill = .{ .s = &long, .slot = 0, .len = 16, .replay = 0, .last_end = 0, .start = 8 };
+    ln.fill = .{ .s = &long, .slot = 0, .len = 16, .replay = 0, .grid = model.chunk_rows, .start = 8 };
     try std.testing.expectError(error.FillBusy, ln.prefillPart(&short, 1));
     try std.testing.expect(ln.paused == null and ln.fill.?.s == &long); // the pass in pieces stays as it was
     // the filling pass has pictures: nothing cuts in, a text prompt neither
@@ -3777,6 +3853,7 @@ test "a restore's destination is held back from placement, never a victim and ne
     const c = model.chunk_rows;
     var m: Model = undefined;
     m.pool_cap = 16 * c;
+    m.cache_grid = model.chunk_rows;
     m.cfg.window = 128;
     const gpa = std.testing.allocator;
     var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null };
@@ -3810,6 +3887,7 @@ test "a restore's destination holds the waiting prompt's room past its rows whil
     const c = model.chunk_rows;
     var m: Model = undefined;
     m.pool_cap = 64 * c;
+    m.cache_grid = model.chunk_rows;
     m.cfg.window = 128;
     const gpa = std.testing.allocator;
     var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null };
@@ -3896,6 +3974,7 @@ fn testStream(id: []const u8, saved: ?*Snap) lanes.Stream {
 
 fn testLanes(m: *Model) Lanes {
     m.pool_cap = 64 * model.chunk_rows;
+    m.cache_grid = model.chunk_rows;
     m.cfg.window = 0;
     m.io = std.testing.io;
     return .{ .gpa = std.testing.allocator, .m = m, .peer = null };
@@ -4877,7 +4956,7 @@ test "a looped fill resumes another slot with every pass ring and both raw plane
     driver.api.cuMemcpyDtoDAsync_v2 = Driver.copy;
     const ctx: cuda.Context = .{ .d = &driver, .device = 0, .handle = null };
     const replay_window = 256;
-    const ids: [3 * c + replay_window]u32 = @splat(17);
+    const tokens: [3 * c + replay_window]u32 = @splat(17);
     const rings = try gpa.alloc([2][rb]u8, 40 + 3 * 12);
     defer gpa.free(rings);
     var ptrs: [76]u64 = undefined;
@@ -4888,7 +4967,11 @@ test "a looped fill resumes another slot with every pass ring and both raw plane
     layers[2].ratio = 2;
     layers[2].comp_wkv = @as(weights.Linear, undefined);
     layers[2].idx_wk = @as(weights.Linear, undefined);
-    for ([_]bool{ false, true }) |sharded| for (0..2) |rank| {
+    for ([_]?usize{ null, 2048, 1024, 512, 256 }) |replicated_grid| for (0..2) |rank| {
+        const sharded = replicated_grid == null;
+        const grid = replicated_grid orelse c;
+        const last = 2 * c + grid;
+        const ids = tokens[0 .. last + replay_window];
         var m: Model = undefined;
         m.ctx = &ctx;
         m.stream = .{ .d = &driver, .handle = null };
@@ -4904,6 +4987,7 @@ test "a looped fill resumes another slot with every pass ring and both raw plane
         m.eng.round_rows = 1;
         m.streams = 2;
         m.pool_cap = 16 * c;
+        m.cache_grid = grid;
         m.request_cap = 8 * c;
         m.rank = @intCast(rank);
         m.loop_adapter = @as(@import("loop.zig").Adapter, undefined);
@@ -4925,20 +5009,25 @@ test "a looped fill resumes another slot with every pass ring and both raw plane
         m.caches.raw_kv[2] = @intFromPtr(&raw[0]);
         m.caches.raw_score[2] = @intFromPtr(&raw[1]);
         const layout = try m.spillLayout();
+        try std.testing.expectEqual(grid, layout.geo.block_tokens);
         const bytes = 76 * rb + 2 * pb;
         try std.testing.expectEqual(bytes, layout.small_bytes);
         try std.testing.expectEqual(bytes, m.snapBytes());
 
         var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null, .loop_max_depth = 4 };
         defer ln.deinit();
-        var cold = try lanes.Stream.init(gpa, .{ .id = "cold", .prompt = &ids, .max_new = 1, .loop_params = .{ .depth = 2 } });
+        var cold = try lanes.Stream.init(gpa, .{ .id = "cold", .prompt = ids, .max_new = 1, .loop_params = .{ .depth = 2 } });
         defer cold.deinit(gpa);
         try ln.fillOpen(&cold);
+        try std.testing.expectEqual(last, ln.fill.?.lastEnd());
+        try std.testing.expectEqual(std.mem.alignForward(usize, ids.len + 4, grid), ln.streams.get(&cold).?.end);
+        ln.fill.?.start = last - 1;
+        try std.testing.expectError(error.NotAChunkEnd, Lanes.snapSaveFn(&ln, &cold, @intCast(last - 1)));
         // Save all three chunk ends. Each plane and cut holds distinct bytes on each rank.
         const bias: u8 = @intCast(1 + 100 * rank);
         var checkpoints: [3]*Snap = undefined;
         for (&checkpoints, 0..) |*checkpoint, k| {
-            const cut = (k + 1) * c;
+            const cut = @min((k + 1) * c, last);
             ln.fill.?.start = cut;
             try std.testing.expect(ln.fill.?.keepAt(&.{}, ln.fill.?.start));
             const plane_bias = bias + @as(u8, @intCast(k));
@@ -4964,14 +5053,14 @@ test "a looped fill resumes another slot with every pass ring and both raw plane
         @memset(std.mem.asBytes(&raw), 0xee);
         var warm = try lanes.Stream.init(gpa, .{
             .id = "warm",
-            .prompt = &ids,
+            .prompt = ids,
             .max_new = 1,
             .loop_params = .{ .depth = 2, .cd_space = .logits, .cd_omega = 0.3 },
-            .reuse = .{ .saved = saved, .at = 3 * c },
+            .reuse = .{ .saved = saved, .at = @intCast(last) },
         });
         defer warm.deinit(gpa);
         try ln.fillOpen(&warm);
-        try std.testing.expect(!warm.reuse_failed and warm.cached == 3 * c);
+        try std.testing.expect(!warm.reuse_failed and warm.cached == last);
         try std.testing.expectEqual(ln.fill.?.replay, ln.fill.?.start);
         for (rings, 0..) |*bank, i| {
             try std.testing.expect(std.mem.allEqual(u8, &bank[0], 0xee));

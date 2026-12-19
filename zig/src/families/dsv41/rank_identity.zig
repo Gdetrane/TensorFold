@@ -25,6 +25,7 @@ pub const Extra = struct {
     features: []const u8, // the switches, canonical (featureString)
     native_format: u32, // core/spill's format version
     chunk_rows: u32, // model.chunk_rows
+    cache_grid: u32,
     replay_floor: bool, // prompt.replay_floor
     idx_split: bool, // prompt.idx_split
     planes: []const u8, // the common part of spill_state's layout descriptor
@@ -336,6 +337,7 @@ pub fn gather(gpa: std.mem.Allocator, io: Io, o: anytype, m: anytype, x: Extra) 
         .cuda_driver = x.cuda_driver,
         .math = math,
         .chunk_rows = x.chunk_rows,
+        .cache_grid = x.cache_grid,
         .replay_floor = x.replay_floor,
         .window = @intCast(m.cfg.window),
         .source_layers = layers,
@@ -469,6 +471,7 @@ test "two ranks of one install agree on the common digest, and a kit change is n
         .features = features,
         .native_format = 1,
         .chunk_rows = 2048,
+        .cache_grid = 2048,
         .replay_floor = false,
         .idx_split = false,
         .planes = "planes",

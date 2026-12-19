@@ -484,7 +484,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.O
         if (want > 0) {
             h.snap_vt = .{ .bytes = sn.bytes, .save = sn.save, .restore = sn.restore, .drop = sn.drop };
             h.cache = api.prompt_cache.Store.init(gpa, .{ .ptr = sn.ptr, .vtable = &h.snap_vt }, .{ .tail = if (@hasField(@TypeOf(sn), "tail")) sn.tail else 0 }, want);
-            // the spill tier (off by default: nothing below runs then)
+            // Memory-only dsv41 keeps its original rules at the stock grid.
             if (@hasField(@TypeOf(loaded), "tier")) {
                 const store = &h.cache.?;
                 if (@hasField(@TypeOf(sn), "usable")) h.snap_vt.usable = sn.usable;
@@ -492,12 +492,12 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.O
                     var seed: [4]u8 = undefined;
                     io.random(&seed);
                     store.setTier(t, std.mem.readInt(u32, &seed, .little));
+                    h.spill = o.spill;
                 }
-                if (loaded.tier != null) {
-                    store.rules.grid = loaded.grid; // the native rule: 0 < at < len, on the chunk grid, before the replay
+                if (loaded.tier != null or (F == dsv41.native and loaded.grid != F.prompt_rows)) {
+                    store.rules.grid = loaded.grid;
                     store.rules.window = loaded.replay;
                     if (@hasField(@TypeOf(loaded), "loop_replay_window")) store.rules.loop_window = loaded.loop_replay_window;
-                    h.spill = o.spill;
                 }
             }
         }

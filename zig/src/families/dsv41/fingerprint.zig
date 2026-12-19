@@ -46,7 +46,7 @@ pub const Field = enum(u16) {
     vision = 19, // vision preprocessing and routing bias, else "off"
     gpu = 20, // GPU architecture (compute capability)
     cuda = 21, // CUDA driver version and the math/runtime choices that change bits
-    chunk_rows = 22, // the prompt chunk (model.chunk_rows)
+    chunk_rows = 22, // compute width, then the cache grid if different
     replay = 23, // bounded replay policy and floor (prompt.replay_floor, the window)
     source_layers = 24, // KV-source layer mapping and ratios
     planes = 25, // plane order, widths, dtypes, ratios and ring layouts (common part of the state layout)
@@ -80,7 +80,7 @@ pub fn fieldOf(id: u16) ?Field {
 
 fn index(f: Field) usize {
     inline for (@typeInfo(Field).@"enum".field_values, 0..) |v, i| {
-        if (@intFromEnum(f) == v) return i;
+        if (@backingInt(f) == v) return i;
     }
     unreachable;
 }
@@ -88,7 +88,7 @@ fn index(f: Field) usize {
 /// The fields in id order (the order every digest walks them in).
 pub const all: [n_fields]Field = blk: {
     var out: [n_fields]Field = undefined;
-    for (@typeInfo(Field).@"enum".field_values, 0..) |v, i| out[i] = @enumFromInt(v);
+    for (@typeInfo(Field).@"enum".field_values, 0..) |v, i| out[i] = @fromBackingInt(@intCast(v));
     break :blk out;
 };
 
@@ -118,7 +118,7 @@ pub const Builder = struct {
             s.update("tf-dsv41-fingerprint\x00");
             var head: [6]u8 = undefined;
             std.mem.writeInt(u32, head[0..4], version, .little);
-            std.mem.writeInt(u16, head[4..6], @intFromEnum(f), .little);
+            std.mem.writeInt(u16, head[4..6], @backingInt(f), .little);
             s.update(&head);
             b.h[i] = s;
         }
@@ -269,7 +269,7 @@ pub const Fingerprint = struct {
         for (all, 0..) |f, i| {
             if (scope(f) != sc) continue;
             var id: [2]u8 = undefined;
-            std.mem.writeInt(u16, &id, @intFromEnum(f), .little);
+            std.mem.writeInt(u16, &id, @backingInt(f), .little);
             s.update(&id);
             s.update(&fp.digests[i]);
         }
@@ -281,7 +281,7 @@ pub const Fingerprint = struct {
     /// What rank_wire's hello carries: every field's id, scope and digest, and the two summaries.
     pub fn exchange(fp: *const Fingerprint) Exchange {
         var x: Exchange = .{ .common = fp.common(), .rank = fp.rankDigest(), .n = n_fields };
-        for (all, 0..) |f, i| x.fields[i] = .{ .id = @intFromEnum(f), .scope = scope(f), .digest = fp.digests[i] };
+        for (all, 0..) |f, i| x.fields[i] = .{ .id = @backingInt(f), .scope = scope(f), .digest = fp.digests[i] };
         return x;
     }
 };
@@ -333,7 +333,7 @@ pub const Exchange = struct {
     /// field equal, differing common digests (a construction difference, reported as wire_version).
     pub fn differs(x: *const Exchange, y: *const Exchange) ?u16 {
         if (x.firstDifference(y)) |id| return id;
-        if (!std.mem.eql(u8, &x.common, &y.common)) return @intFromEnum(Field.wire_version);
+        if (!std.mem.eql(u8, &x.common, &y.common)) return @backingInt(Field.wire_version);
         return null;
     }
 };
@@ -417,6 +417,7 @@ pub const Inputs = struct {
     cuda_driver: i32, // cuda Driver.version: 1000 * major + 10 * minor
     math: []const u8, // math/runtime choices that change bits (graphs, side stream, L2 prefetch, AIO ...)
     chunk_rows: u32,
+    cache_grid: u32,
     replay_floor: bool,
     window: u32, // the bounded replay's window (Lanes.usable's)
     source_layers: []const u32, // KV-source layer ids, in plane order
@@ -487,6 +488,7 @@ pub fn build(gpa: std.mem.Allocator, io: std.Io, in: Inputs) !Fingerprint {
     b.int(.cuda, i32, in.cuda_driver);
     b.part(.cuda, in.math);
     b.int(.chunk_rows, u32, in.chunk_rows);
+    if (in.cache_grid != in.chunk_rows) b.int(.chunk_rows, u32, in.cache_grid);
     b.int(.replay, u8, @intFromBool(in.replay_floor));
     b.int(.replay, u32, in.window);
     if (in.source_layers.len != in.ratios.len) return error.BadSourceLayers;
@@ -495,7 +497,7 @@ pub fn build(gpa: std.mem.Allocator, io: std.Io, in: Inputs) !Fingerprint {
     b.part(.planes, in.planes);
     b.int(.tp_split, u16, in.world);
     b.part(.tp_split, in.split);
-    b.int(.owner_layout, u8, @intFromEnum(in.owner_layout));
+    b.int(.owner_layout, u8, @backingInt(in.owner_layout));
     b.int(.owner_layout, u16, in.owner_version);
     b.int(.owner_layout, u8, in.parts);
     if (in.owner_layout == .replicated and (in.parts != 1 or in.owner_version != 0)) return error.BadOwnerLayout;
@@ -534,6 +536,7 @@ fn testInputs() Inputs {
         .cuda_driver = 13000,
         .math = "graphs=1",
         .chunk_rows = 2048,
+        .cache_grid = 2048,
         .replay_floor = false,
         .window = 128,
         .source_layers = &.{ 2, 8, 14, 20 },
@@ -597,6 +600,8 @@ test "the fingerprint is stable and every field changes its digest" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const base = try build(gpa, io, testInputs());
+    // Pin the original grid field. The whole digest also depends on the build target.
+    try std.testing.expectEqualStrings("11d2d726541fe651d325aee00990c9761a0fd9200c219008df49f482a90f3a88", &std.fmt.bytesToHex(base.get(.chunk_rows), .lower));
     const again = try build(gpa, io, testInputs());
     try std.testing.expectEqualSlices(u8, &base.common(), &again.common());
     try std.testing.expectEqualSlices(u8, &base.rankDigest(), &again.rankDigest());
@@ -614,8 +619,8 @@ test "the fingerprint is stable and every field changes its digest" {
         try std.testing.expect(rs == (scope(f) == .common));
         const fx = fp.exchange();
         if (scope(f) == .common) {
-            try std.testing.expectEqual(@as(?u16, @intFromEnum(f)), bx.differs(&fx));
-            try std.testing.expectEqual(@as(?u16, @intFromEnum(f)), fx.differs(&bx));
+            try std.testing.expectEqual(@as(?u16, @backingInt(f)), bx.differs(&fx));
+            try std.testing.expectEqual(@as(?u16, @backingInt(f)), fx.differs(&bx));
         } else {
             try std.testing.expectEqual(@as(?u16, null), bx.differs(&fx));
         }
@@ -659,7 +664,7 @@ test "a field never given is refused by name, parts are length-delimited" {
 test "the digest construction is pinned" {
     // a change to how digests are built must bump `version` (stored points and peers then disagree on purpose)
     var b: Builder = .{}; // without the builtin facts: the same on every host
-    for (all) |f| b.int(f, u16, @intFromEnum(f));
+    for (all) |f| b.int(f, u16, @backingInt(f));
     const fp = try b.finish(null);
     var hex: [64]u8 = undefined;
     _ = std.fmt.bufPrint(&hex, "{x}", .{&fp.common()}) catch unreachable;
@@ -699,6 +704,20 @@ test "files and folders are hashed by content, not by name or place" {
     var expect: Digest = undefined;
     Sha256.hash("one", &expect, .{});
     try std.testing.expectEqualSlices(u8, &expect, &f1);
+}
+
+test "different cache grids disagree on the common geometry in both directions" {
+    var ranks: [4]Exchange = undefined;
+    for ([_]u32{ 2048, 1024, 512, 256 }, 0..) |grid, i| {
+        var in = testInputs();
+        in.cache_grid = grid;
+        in.rank = @intCast(i % 2);
+        ranks[i] = (try build(std.testing.allocator, std.testing.io, in)).exchange();
+        for (ranks[0..i]) |*other| {
+            try std.testing.expectEqual(@backingInt(Field.chunk_rows), ranks[i].differs(other).?);
+            try std.testing.expectEqual(@backingInt(Field.chunk_rows), other.differs(&ranks[i]).?);
+        }
+    }
 }
 
 test "the agreement narrows to each rank's store" {

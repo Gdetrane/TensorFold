@@ -35,6 +35,8 @@
 //!   TF_DS_MHC_DEFER=1                           run decode coefficients separately when TF_DS_HC_SIDE is enabled
 //!   TF_DS_L2_PREFETCH=1                         the paced L2 prefetch of the next kernels' weights
 //!   TF_DS_ENGRAM_AIO=1                          a round's Engram reads by Linux AIO on O_DIRECT
+//!   TF_DS_PROMPT_CACHE_GRID=N                   cache and spill block tokens (256, 512, 1024 or 2048, default 2048)
+//!                                               same on all ranks, 2048 required with KV sharding
 //!   TF_DS_LOOP_REPLAY_CUT=0                     run every decoder chunk with a nonzero loop adapter (default 1: bounded)
 //!   TF_DS_LOOP_REPLAY_WINDOW=N                  minimum recurrent decoder tail (0: the model window)
 //!   TF_DS_TFQ3_PF_ACC=0                         serial TFQ3 dense shared and ordered routed combine (default 1:
@@ -137,7 +139,7 @@ pub const Loaded = struct {
     window: ?usize = null,
     /// The spill tier (the prompt cache's Tier), when Options.spill asked for it.
     tier: ?spill_tier.prompt_cache.Tier = null,
-    /// The prompt cache's native rules with the tier (Rules.grid: the chunk; Rules.window: the
+    /// The prompt cache's native rules (Rules.grid: the cache block; Rules.window: the
     /// replay window, Lanes.usable's).
     grid: u32 = 0,
     replay: u32 = 0,
@@ -158,7 +160,7 @@ pub const Snaps = struct {
     drop: *const fn (*anyopaque, *anyopaque) void,
     /// Rows a resumed prompt pass must still run past a kept state (core/prompt_cache Rules.tail).
     tail: u32 = 0,
-    /// Whether a kept state still restores (Lanes.usable): given with the spill tier only.
+    /// With spill, a loop adapter or a finer grid, reject stale or ineligible hits before ranking them.
     usable: ?*const fn (*anyopaque, *anyopaque, u32, u64) bool = null,
 };
 
@@ -297,14 +299,14 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     var snaps: Snaps = .{ .ptr = &st.lanes, .bytes = L.snapBytesFn, .save = L.snapSaveFn, .restore = L.snapRestoreFn, .drop = L.snapDropFn, .tail = @intCast(st.m.cfg.window) };
     const window: ?usize = if (st.m.kvs != null or st.m.pool_cap != o.context) st.m.window_cap else null;
     var tier: ?spill_tier.prompt_cache.Tier = null;
-    if (o.spill != null or st.m.loop_adapter != null) snaps.usable = L.usableFn;
+    if (o.spill != null or st.m.loop_adapter != null or st.m.cache_grid != model.chunk_rows) snaps.usable = L.usableFn;
     if (o.spill != null) {
         tier = st.lanes.spill.?.tier();
     }
     const kv_parts: ?lanes.kv_parts.Source = if (st.m.kvs != null) .{ .ctx = &st.lanes, .read = L.kvPartsFn } else null;
     const pair: ?Pair = if (pair_mode == .exit) .{ .watch = pairWatch, .abort = pairAbort } else null;
     if (pair != null) std.log.info("dsv41: a broken rank pair ends this server with status {d} for a restart of both ranks (TF_DS_PAIR_BROKEN=degrade: requests fail one by one instead)", .{api.LaneHost.pair_exit_code});
-    return .{ .loop_max_depth = st.lanes.loop_max_depth, .backend = st.lanes.backend(), .facts = st.lanes.facts(), .rows = @intCast(st.m.batch_rows), .stream_bytes = 0, .ctx = st, .deinit = deinitFn, .snaps = snaps, .vision = if (st.vision) |v| v.hook() else null, .window = window, .tier = tier, .grid = model.chunk_rows, .replay = @intCast(st.m.cfg.window), .loop_replay_window = st.m.loop_replay.tail(st.m.cfg.window, true), .kv_parts = kv_parts, .pair = pair, .quiet = quietFn };
+    return .{ .loop_max_depth = st.lanes.loop_max_depth, .backend = st.lanes.backend(), .facts = st.lanes.facts(), .rows = @intCast(st.m.batch_rows), .stream_bytes = 0, .ctx = st, .deinit = deinitFn, .snaps = snaps, .vision = if (st.vision) |v| v.hook() else null, .window = window, .tier = tier, .grid = @intCast(st.m.cache_grid), .replay = @intCast(st.m.cfg.window), .loop_replay_window = st.m.loop_replay.tail(st.m.cfg.window, true), .kv_parts = kv_parts, .pair = pair, .quiet = quietFn };
 }
 
 // -- the broken-pair policy (robustness, docs/port/robustness.md) ------------------------------------------------
@@ -518,6 +520,7 @@ pub fn rankExchange(gpa: std.mem.Allocator, io: std.Io, mo: model.Options, m: *m
         // manifests as foreign); a format change that breaks old points bumps namespace_version
         .native_format = core.spill.format.namespace_version,
         .chunk_rows = model.chunk_rows,
+        .cache_grid = @intCast(m.cache_grid),
         .replay_floor = prompt.replay_floor,
         .idx_split = prompt.idx_split,
         .planes = lp.planes,
@@ -669,6 +672,10 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.NoFreeSlot => "this engine serves TF_DS_STREAMS streams at once (default 4): --parallel at most that",
         error.BadPromptWindowRows => rows_mod.window_hint,
         error.BadPromptGemmRows => rows_mod.gemm_hint,
+        error.BadPromptCacheGrid => "TF_DS_PROMPT_CACHE_GRID accepts 256, 512, 1024 or 2048 (default)",
+        error.PromptCacheGridSharded => "TF_DS_PROMPT_CACHE_GRID must be 2048 with TF_DS_KV_SHARD=1",
+        error.PromptCacheGridRatio => "TF_DS_PROMPT_CACHE_GRID must be divisible by every KV compression ratio",
+        error.PromptCacheGridMismatch => "set TF_DS_PROMPT_CACHE_GRID alike on every rank",
         error.BadTfq3PrefillAcc => "TF_DS_TFQ3_PF_ACC accepts 0 or 1",
         error.BadLoopReplayCut => "TF_DS_LOOP_REPLAY_CUT accepts 0 or 1",
         error.BadLoopReplayWindow => "TF_DS_LOOP_REPLAY_WINDOW requires a nonnegative integer",

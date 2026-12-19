@@ -33,8 +33,10 @@ pub const Digest = format.Digest;
 
 /// The small state's one section in a point (snapCopy's bytes, the layout's small planes in order).
 pub const section_name = "dsv41.small";
-/// Blocks a pump stages at most (GLM 0110's PUMP_BLOCKS).
-pub const pump_blocks = 4;
+/// Keep the same staging budget on both ranks (four original 2048-token blocks).
+fn pumpBlocks(block_tokens: usize) usize {
+    return 4 * (2048 / block_tokens);
+}
 
 /// The smallest staging cap a rank takes (TF_DS_SPILL_STAGING_MIB / --spill-staging-mib), on every rank alike.
 pub const min_staging_mib: u32 = 16;
@@ -1427,7 +1429,7 @@ pub fn Leader(comptime Dev: type) type {
 
         fn pumpFn(ptr: *anyopaque, budget_ns: u64) void {
             const self = of(ptr);
-            _ = self.side.service(budget_ns, pump_blocks);
+            _ = self.side.service(budget_ns, pumpBlocks(self.side.bt));
             self.tellLost();
             self.askStats();
         }
@@ -1902,7 +1904,7 @@ pub fn Follower(comptime Dev: type) type {
                 s.rxStep(fx.rx, fx.allowed, budget_ns);
                 if (fx.allowed >= fx.rx.blocks) s.rxSmall(fx.rx); // (rank 0 holds every block: the small state too)
             }
-            _ = s.service(budget_ns, pump_blocks);
+            _ = s.service(budget_ns, pumpBlocks(s.bt));
             s.lost.clearRetainingCapacity();
         }
 
@@ -2163,4 +2165,72 @@ const testing = std.testing;
 
 test {
     _ = @import("spill_tier_test.zig");
+}
+
+test "cache grids preserve the legacy spill namespace at 2048 and stage the same bytes per pump" {
+    const config = @import("config.zig");
+    const Model = @import("model.zig").Model;
+    var why: config.Why = .{};
+    const cfg = try config.parse(testing.allocator, config.test_config, &why);
+    const a: fingerprint.Agreement = .{ .common = @splat(1), .world = 2 };
+    var dirs: [4][16]u8 = undefined;
+    for ([_]u32{ 2048, 1024, 512, 256 }, 0..) |bt, i| {
+        const l = try state.StateLayout.fromConfig(&cfg, state.Geometry.of(&cfg, bt, 16, 64), .replicated);
+        const compat = storeCompat(a, 0, &l);
+        if (bt == 2048) {
+            try testing.expectEqualStrings("7d85b94781dcb47b8c5aa7ac0cf676c09e77629f9d1259d83714ae075a5d6873", &format.hex(&l.digest()));
+            try testing.expectEqualStrings("1c8d613e2c47b7e7a5c4ffa3f572c8d7ea3d54a31f8cd819579707c5a94cd61e", &format.hex(&compat));
+        }
+        dirs[i] = format.hex(&compat)[0..16].*;
+        for (dirs[0..i]) |other| try testing.expect(!std.mem.eql(u8, &other, &dirs[i]));
+        try testing.expect(!std.mem.eql(u8, &compat, &format.compatDigest(a.storeCommon(0), .replicated, bt * 2, l.block_bytes)));
+        try testing.expect(!std.mem.eql(u8, &compat, &format.compatDigest(a.storeCommon(0), .replicated, bt, l.block_bytes * 2)));
+        try testing.expectEqual(890 * 8192, pumpBlocks(bt) * l.block_bytes);
+        const plan = try stagingPlan(.{ .dir = ".", .gib = 1 }, &l);
+        try testing.expect(plan.write >= pumpBlocks(bt));
+
+        var m: Model = undefined;
+        m.cache_grid = bt;
+        m.caches.cap = 1_572_864;
+        var gens = try m.spillGenerations(testing.allocator);
+        defer gens.deinit(testing.allocator);
+        try testing.expectEqual(m.caches.cap / bt, gens.gens.len);
+        const ctx = 1 << 20;
+        const pin = try gens.pin(ctx - bt, ctx);
+        gens.bump(ctx, ctx + bt);
+        try testing.expect(gens.current(pin));
+        gens.bump(ctx - 1, ctx);
+        try testing.expect(!gens.current(pin));
+        // Even the whole pool fits. Round-trip a 1M-token v2 manifest under
+        // the serving bound, including the extra compute chunk of headroom.
+        var limits: format.Limits = .{ .max_tokens = @intCast(m.caches.cap), .block_tokens = bt, .block_bytes = l.block_bytes, .max_small_bytes = l.small_bytes };
+        try testing.expectEqual(m.caches.cap / bt, limits.maxBlocks());
+        try testing.expect(limits.maxManifest() < 1 << 20);
+        limits.max_tokens = ctx + 2048;
+        const refs = try testing.allocator.alloc(format.BlockRef, ctx / bt);
+        defer testing.allocator.free(refs);
+        @memset(refs, .{ .name = @splat(1), .tokens = bt, .bytes = l.block_bytes, .crc = 2, .sha = @splat(3) });
+        const manifest: format.Manifest = .{
+            .key = @splat(4),
+            .at = ctx,
+            .block_tokens = bt,
+            .lineage = .{ .root = @splat(5) },
+            .ids_bytes = ctx * 4,
+            .ids_crc = 6,
+            .small_bytes = l.small_bytes,
+            .small_crc = 7,
+            .blocks = refs,
+            .sections = &.{.{ .name = try format.Name.of(section_name), .offset = 0, .len = l.small_bytes, .crc = 7 }},
+        };
+        const bytes = try manifest.encode(testing.allocator, compat);
+        defer testing.allocator.free(bytes);
+        try testing.expect(bytes.len <= limits.maxManifest());
+        var parsed = try format.Manifest.parse(testing.allocator, bytes, compat, limits);
+        defer parsed.deinit(testing.allocator);
+        try testing.expectEqual(format.text_version, parsed.versionOf());
+        try testing.expectEqual(refs.len, parsed.blocks.len);
+        try testing.expectError(error.Foreign, format.Manifest.parse(testing.allocator, bytes, @splat(0), limits));
+        bytes[format.header_bytes] ^= 1;
+        try testing.expectError(error.Corrupt, format.Manifest.parse(testing.allocator, bytes, compat, limits));
+    }
 }

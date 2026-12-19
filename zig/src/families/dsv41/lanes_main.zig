@@ -9,6 +9,7 @@
 //! line a request, then the summary. FILE: zrec_lanereq.py's requests (prompt ids, max_tokens, sampling, expect_sha).
 //! KIT_DIR: a gate dir's aot/, cubins/, RoPE tables (as many rows as the pool) and engram.json.
 //! TF_DS_PROMPT_WINDOW_ROWS and TF_DS_PROMPT_GEMM_ROWS (64 and 128 unset) are read here as the served process reads them: set them alike on every rank.
+//! TF_DS_PROMPT_CACHE_GRID (default 2048) must also match on every rank.
 //! The spill tier (GPU validation of keep, evict, restore and restart without the HTTP server): every rank takes
 //! --spill-dir DIR --spill-gib G [--spill-min-free-gib F] [--spill-min-tokens T] [--spill-quota Q]
 //! [--spill-staging-mib M] (else TF_DS_SPILL_DIR, TF_DS_SPILL_GIB, ... and TF_SPILL_TURNS / TF_SPILL_FLUSH_MS; the
@@ -252,7 +253,10 @@ pub fn main(init: std.process.Init) !u8 {
     var staging: ?cuda.HostBuffer = if (spill) |sp| try dsv41.native.spillStaging(&ctx, sp) else null;
     defer if (staging) |*b| b.free();
     const t0 = std.Io.Timestamp.now(io, .awake);
-    const m = try dsv41.model.Model.open(gpa, io, &ctx, o);
+    const m = dsv41.model.Model.open(gpa, io, &ctx, o) catch |err| {
+        if (dsv41.native.explain(null, err)) |t| std.log.err("{s}", .{t});
+        return err;
+    };
     defer m.close();
     try w.print("{{\"rank\": {d}, \"loaded_s\": {d:.1}, \"pool\": {d}, \"drafts\": {}, \"arena_used\": {d}, \"arena_reserved\": {d}}}\n", .{ o.rank, seconds(t0, io), o.pool, m.drafting(), m.arena.used, m.arena.reserved });
     try w.flush();
@@ -346,7 +350,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (spill != null) {
         const L = dsv41.lanes.Lanes;
         snap_vt = .{ .bytes = L.snapBytesFn, .save = L.snapSaveFn, .restore = L.snapRestoreFn, .drop = L.snapDropFn, .usable = L.usableFn };
-        store_v = pcache.Store.init(gpa, .{ .ptr = &ln, .vtable = &snap_vt }, .{ .grid = dsv41.model.chunk_rows, .window = @intCast(m.cfg.window), .loop_window = m.loop_replay.tail(m.cfg.window, true) }, @intFromFloat(cache_gib * (1 << 30)));
+        store_v = pcache.Store.init(gpa, .{ .ptr = &ln, .vtable = &snap_vt }, .{ .grid = @intCast(m.cache_grid), .window = @intCast(m.cfg.window), .loop_window = m.loop_replay.tail(m.cfg.window, true) }, @intFromFloat(cache_gib * (1 << 30)));
         var seed: [4]u8 = undefined;
         io.random(&seed);
         store_v.setTier(ln.spill.?.tier(), std.mem.readInt(u32, &seed, .little));

@@ -1,18 +1,19 @@
 # TensorFold (`v1214-spark` Fork)
 
-> **2× DGX Spark `DeepSeek-V4.1-Flash-1214` Release Fork** (tag `v1214-spark-rc2.3`): builds on Bertholomus AI's
-> TensorFold 1.0.2 `dsv41` branch (`fbbc97132`) with our Direct-FP8 37-layer MoE / Blackwell `sm_121` / Grace ARMv9
-> NVMe Spill v2 acceleration stack, opt-in multi-depth (`D = 1, 2, 3`) adaptive looping and tree verification,
-> decoupled `512`-token prompt-cache/spill alignment with decode-prefix checkpointing, Rank 0 vision-prep LRU caching,
-> on-demand KV-slab growth with cross-rank `DtoD` relocation, `1214` grounding token boundaries, and a 100%
-> source-built Podman/Docker [`Containerfile`](Containerfile) (compiling `tensorfold-native`, `tf-dsv41-lanes`,
-> `tf-dsv41-rank-cache`, `tf-dsv41-tfq3-check`, `23` embedded fatbins, and all `11` external `sm_121` runtime fatbins
-> into `/opt/tensorfold/kernels/`). Every new optimization is opt-in behind `TF_DS_*` environment flags.
+> **2× DGX Spark `DeepSeek-V4.1-Flash-1214` Release Fork** (tag `v1214-spark-rc2.4`): builds on Bertholomus AI's
+> TensorFold 1.0.2 `dsv41` fork (`fbbc97132`) and community stability fixes with Direct-FP8 37L MoE kernels on
+> Blackwell `sm_121` + Grace ARMv9.2, opt-in multi-depth `D = 1, 2, 3` adaptive `@auto` looping & tree verification
+> (`TF_DS_R63B_TREE3=1`, `TF_DS_LOOP_AUTO_ONLY=1`), KV-slab hardening (`TF_DS_SLAB_INIT_HEADROOM=16384`),
+> `1214` grounding token boundaries, and opt-in `v1214-spark-rc2.4` agentic & I/O hardening
+> (`TF_DS_ENGRAM_AIO_TIMEOUT_MS`, `TF_SERVER_KEEP_NONE_TOOLS`, `TF_SERVER_DSML_NESTED`, `TF_DS_PREIMAGE_MARK`)
+> inside a 100% source-built Podman/Docker [`Containerfile`](Containerfile) (compiling `tensorfold-native`,
+> `tf-dsv41-lanes`, `tf-dsv41-rank-cache`, `tf-dsv41-tfq3-check`, and all 11 external `sm_121` runtime fatbins into
+> `/opt/tensorfold/kernels/`).
 >
-> - **Provenance & upstream `v1.4`–`v1.4.2` stability audit:**
+> - **Full provenance, feature-flag reference & upstream stability audit:**
 >   [`docs/PROVENANCE_AND_UPSTREAM_AUDIT.md`](docs/PROVENANCE_AND_UPSTREAM_AUDIT.md)
 > - **Reproducible container build (Podman default, Docker compatible):**
->   `podman build -f Containerfile --build-arg TF_FORK_TAG=v1214-spark-rc2.3 -t localhost/tensorfold-dsv41:v1214-spark-rc2.3 .`
+>   `podman build -f Containerfile -t localhost/tensorfold-dsv41:v1214-spark-rc2.4 .`
 >
 > ---
 >

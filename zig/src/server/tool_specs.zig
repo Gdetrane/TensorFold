@@ -68,7 +68,20 @@ fn isFunctionChoice(a: Allocator, c: Value) Allocator.Error!bool {
     return std.ascii.eqlIgnoreCase(try pyStr(a, t), "function");
 }
 
-/// The tools the template offers: none for "none", only the named one for a named function.
+pub threadlocal var test_keep_none: ?bool = null;
+
+fn keepNone() bool {
+    if (@import("builtin").is_test) if (test_keep_none) |on| return on;
+    const value = std.c.getenv("TF_SERVER_KEEP_NONE_TOOLS") orelse return false;
+    return std.mem.eql(u8, std.mem.span(value), "1");
+}
+
+/// Render "none" like "auto" when requested. Validation and named choices still go through active.
+pub fn rendered(cx: *Cx, tools: ?Value, choice: ?Value) errors.Refused![]Value {
+    return active(cx, tools, if (choiceDisables(choice) and keepNone()) null else choice);
+}
+
+/// The tools a reply may call: none for "none", only the named one for a named function.
 pub fn active(cx: *Cx, tools: ?Value, choice: ?Value) errors.Refused![]Value {
     var specs: []Value = &.{};
     if (tools) |t| if (t != .null) {

@@ -26,6 +26,8 @@ pub const Prompt = union(enum) { text: []const u8, ids: []const u32 };
 pub const Input = struct {
     messages: Value = .{ .array = &.{} },
     tools: []const Value = &.{},
+    /// Schema preamble only. Reply parsing, grammar and streaming always use tools.
+    prompt_tools: ?[]const Value = null,
     prompt: ?Prompt = null,
     max_tokens: ?i64 = null,
     temperature: f64 = 0,
@@ -38,6 +40,10 @@ pub const Input = struct {
     /// The image parts' bytes in prompt order (their placeholders in the messages' text), for an engine with vision.
     images: []const []const u8 = &.{},
     prediction: []const u32 = &.{},
+
+    pub fn renderTools(input: Input) []const Value {
+        return input.prompt_tools orelse input.tools;
+    }
 };
 
 /// A streamed piece: content text (a string) or a delta object (reasoning or tool calls). ``call`` says whether the
@@ -190,7 +196,7 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
         if (input.max_tokens != null and limit > room) return cx.fail(.context_length, "{s} {d} tokens, but the rendered prompt has {d} tokens and requests {d} reply tokens, which exceeds the context window. Reduce the prompt to at most {d} prompt tokens or request at most {d} reply tokens, including chat template and thinking tokens.", .{ errors.context_limit, window, n, limit, @max(0, window - limit), room });
         limit = @min(limit, room);
     }
-    const system_len: usize = if (input.prompt != null) 0 else prompt_mod.systemPrefixLen(srv, cx, input.messages, input.tools, rendered.ids, thinking, effort);
+    const system_len: usize = if (input.prompt != null) 0 else prompt_mod.systemPrefixLen(srv, cx, input.messages, input.renderTools(), rendered.ids, thinking, effort);
     var shared: std.ArrayList(u32) = .empty;
     if (system_len > 0) for ([_]i64{ @as(i64, @intCast(system_len)) - 2048, @as(i64, @intCast(system_len)) - 512, @intCast(system_len) }) |cut| {
         if (cut >= 512) try shared.append(a, @intCast(cut));
@@ -322,7 +328,7 @@ pub fn run(srv: *Server, cx: *Cx, input: Input, sink: ?Sink, gone: anytype) Fail
 /// The text a request's prepare renders and tokenizes, in bytes (its reservation's measure).
 fn promptBytes(input: Input) usize {
     var n = prepare_gate.textBytes(input.messages);
-    for (input.tools) |t| n +|= prepare_gate.textBytes(t);
+    for (input.renderTools()) |t| n +|= prepare_gate.textBytes(t);
     if (input.prompt) |p| switch (p) {
         .text => |t| n +|= t.len,
         .ids => |toks| n +|= 4 * toks.len,
@@ -521,10 +527,9 @@ const Generation = struct {
     /// ``tool_parse.beforeDsml`` of an answer that grows in place round by round: an opener found stays the first one.
     fn beforeDsml(g: *Generation, answer: []const u8) []const u8 {
         if (g.dsml_at == null) {
-            const v41 = std.mem.indexOfPos(u8, answer, g.dsml_from, tool_parse.dsml41_open);
-            const v4 = std.mem.indexOfPos(u8, answer, g.dsml_from, tool_parse.dsml_open);
-            g.dsml_at = if (v41 != null and v4 != null) @min(v41.?, v4.?) else v41 orelse v4;
-            if (g.dsml_at == null) g.dsml_from = answer.len -| (@max(tool_parse.dsml41_open.len, tool_parse.dsml_open.len) - 1);
+            if (reply_text.nextBlock(answer, g.dsml_from)) |tag| {
+                g.dsml_at = tag.at;
+            } else g.dsml_from = answer.len -| (reply_text.functions_open.len - 1);
         }
         return answer[0 .. g.dsml_at orelse answer.len];
     }
@@ -647,13 +652,13 @@ const Generation = struct {
                 if (parsed.calls != null) shown = "";
             }
             const sent = g.streamed.text.items;
-            if (g.calls) |*c| if (c.dsml.sent.items.len > 0) {
+            if (g.calls) |*c| if (c.dsml.needsFinish()) {
                 // the parse reads `content`: the streamer goes on only where that extends the answer it read (thinking
                 // off, the Harmony split can give another text), and a block under way ends before the prose tail
                 c.dsml.verify(content);
                 if (c.dsml.midCall()) {
                     var early: std.ArrayList(Value) = .empty;
-                    try c.feedDsmlBlock(content, &early);
+                    try c.finishDsmlBlock(content, &early);
                     for (early.items) |d| try g.emit(sink, d);
                 }
             };
@@ -668,11 +673,11 @@ const Generation = struct {
                 try c.feed(if (g.thinking) content else text, &out);
                 for (out.items) |d| try g.emit(sink, d);
             };
-            if (g.calls) |*c| if (c.dsml.sent.items.len > 0) {
+            if (g.calls) |*c| if (c.dsml.needsFinish()) {
                 // a stream that sent DSML calls reads the whole answer once more: what its last tokens held back (a stop
                 // string's start, a split character) ends the calls they began, as the parse reads them
                 var out: std.ArrayList(Value) = .empty;
-                try c.feedDsml(content, &out);
+                try c.finishDsml(content, &out);
                 for (out.items) |d| try g.emit(sink, d);
             };
             _ = g.deferCalls(sink);

@@ -58,8 +58,8 @@ pub fn prepare(srv: *Server, cx: *Cx, input: chat.Input, thinking: bool, effort:
         } },
         .ids => |ids| return .{ .ids = ids },
     };
-    const prompt = try renderIds(srv, cx, input.messages, input.tools, thinking, effort, true);
-    const history = try renderIds(srv, cx, input.messages, input.tools, thinking, effort, false);
+    const prompt = try renderIds(srv, cx, input.messages, input.renderTools(), thinking, effort, true);
+    const history = try renderIds(srv, cx, input.messages, input.renderTools(), thinking, effort, false);
     var history_len: usize = 0;
     if (history.len > 0 and history.len < prompt.len and std.mem.eql(u32, prompt[0..history.len], history)) history_len = history.len;
     if (history_len == 0 and prompt.len > 1 and std.mem.eql(u32, history, prompt)) history_len = prompt.len - 1; // a template with no generation suffix

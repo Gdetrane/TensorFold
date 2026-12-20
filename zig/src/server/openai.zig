@@ -136,7 +136,9 @@ fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value) errors.Refused!Plan {
     // the client's text stays text: a control token's spelling in it does not become the token (issue #21)
     if (is_chat) {
         input.messages = try messages.normalizeImages(cx, try messages.maskControls(cx.a, srv.text, body.get("messages")), "system", srv.needs_user_after_tool, take);
-        input.tools = try tool_specs.active(cx, try messages.maskControls(cx.a, srv.text, body.get("tools")), body.get("tool_choice"));
+        const choice = body.get("tool_choice");
+        const specs = try tool_specs.rendered(cx, try messages.maskControls(cx.a, srv.text, body.get("tools")), choice);
+        if (tool_specs.choiceDisables(choice)) input.prompt_tools = specs else input.tools = specs;
     } else if (body.get("messages")) |m| if (m == .array and m.array.len > 0) {
         input.messages = try messages.normalizeImages(cx, (try messages.maskControls(cx.a, srv.text, m)).?, "system", srv.needs_user_after_tool, take);
     };
@@ -850,5 +852,31 @@ test "chat, Responses and Messages use the same effective thinking policy" {
         const sample = try std.fmt.allocPrint(gpa, "tensorfold:{s} 1\n", .{name});
         defer gpa.free(sample);
         try std.testing.expect(std.mem.indexOf(u8, scrape.body, sample) != null);
+    }
+}
+
+test "none keeps reply tools empty even with a schema preamble" {
+    const fixtures = @import("late_system_test.zig");
+    var backend: fixtures.Capture = .{};
+    var text: fixtures.DropLate = .{};
+    const srv = try Server.init(std.testing.allocator, std.testing.io, backend.engine(), text.text(), .{ .served_name = "m", .model_ids = &.{"m"} }, null);
+    defer srv.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var cx: Cx = .{ .a = arena.allocator() };
+    tool_specs.test_keep_none = true;
+    defer tool_specs.test_keep_none = null;
+    const raw = (try json.parse(cx.a,
+        \\{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"run"}}],"tool_choice":"none"}
+    )).ok;
+    const translated = try @import("anthropic_translate.zig").translate(&cx, (try json.parse(cx.a,
+        \\{"model":"m","max_tokens":4,"messages":[{"role":"user","content":"hi"}],"tools":[{"name":"run","input_schema":{"type":"object"}}],"tool_choice":{"type":"none"}}
+    )).ok, false);
+    for ([_]Value{ raw, translated }) |body| {
+        const input = (try plan(srv, &cx, true, body)).input;
+        try std.testing.expectEqual(1, input.renderTools().len);
+        try std.testing.expectEqual(0, input.tools.len);
+        try std.testing.expect(!input.fields.has("tool_call_required"));
+        try std.testing.expect((try tool_parse.parse(cx.a, "<tool_call>{\"name\":\"run\"}</tool_call>", input.tools, null)).calls == null);
     }
 }

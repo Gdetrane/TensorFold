@@ -16,7 +16,12 @@ pub const wrapCalls = tool_streaming.wrapCalls;
 
 const Error = error{ Invalid, OutOfMemory };
 const Call = struct { name: []const u8, arguments: Value };
-const Envelope = struct { start: usize, end: usize, payload: []const u8 };
+const Envelope = struct {
+    start: usize,
+    end: usize,
+    payload: []const u8,
+    nested: ?struct { tag: reply_text.BlockTag, literal_from: ?usize } = null,
+};
 
 pub const Parsed = struct { content: []const u8, calls: ?[]Value };
 
@@ -56,18 +61,53 @@ fn allSpace(s: []const u8) bool {
     return strip(s).len == 0;
 }
 
-/// (start, end, payload) of each tool-call block in order; a block inside an earlier one is part of it.
 /// The text before the first DSML calls block: a ``<tool_call>`` inside one is an argument's text, not a call.
 pub fn beforeDsml(text: []const u8) []const u8 {
-    const v41 = find(text, dsml41_open, 0) orelse text.len;
-    const v4 = find(text, dsml_open, 0) orelse text.len;
-    return text[0..@min(v41, v4)];
+    const block = reply_text.nextBlock(text, 0) orelse return text;
+    return text[0..block.at];
+}
+
+/// Keep the two legacy readings in the gaps. A nested block has just one
+/// reading, so quoted calls cannot compete with the outer call at any limit.
+fn envelopes(a: Allocator, text: []const u8, extend: bool) Allocator.Error![]Envelope {
+    if (!reply_text.nestedEnabled()) return legacyEnvelopes(a, text, extend);
+    var found: std.ArrayList(Envelope) = .empty;
+    var gap: usize = 0;
+    var at: usize = 0;
+    while (reply_text.nextBlock(text, at)) |tag| {
+        var scan: reply_text.Nested = .{};
+        scan.advance(text[tag.at..], tag.open.len, tag.close, true);
+        const functions = std.mem.eql(u8, tag.open, reply_text.functions_open);
+        const end = scan.end orelse {
+            if (scan.protectsValue() or functions) {
+                // A cut inside a value cannot promote quoted markup to a call.
+                try appendGap(a, text, gap, tag.at, extend, &found);
+                return found.items;
+            }
+            break;
+        };
+        at = tag.at + end + tag.close.len;
+        if (!scan.needs_nested and !functions) continue;
+        try appendGap(a, text, gap, tag.at, extend, &found);
+        try found.append(a, .{ .start = tag.at, .end = at, .payload = text[tag.at..at], .nested = .{ .tag = tag, .literal_from = scan.literal_from } });
+        gap = at;
+    }
+    if (gap == 0) return legacyEnvelopes(a, text, extend);
+    try appendGap(a, text, gap, text.len, extend, &found);
+    return found.items;
+}
+
+fn appendGap(a: Allocator, text: []const u8, start: usize, end: usize, extend: bool, out: *std.ArrayList(Envelope)) Allocator.Error!void {
+    if (start == end) return;
+    for (try legacyEnvelopes(a, text[start..end], extend)) |env| {
+        try out.append(a, .{ .start = start + env.start, .end = start + env.end, .payload = env.payload });
+    }
 }
 
 /// A reply's call envelopes in order: DeepSeek-V4.1's DSML blocks first, the other forms only in the text around them. A
 /// DSML block ends at its first closer, or with ``extend`` where ``reply_text.blockEnd`` ends it (past a closer inside a
 /// parameter value: DSML values are not escaped, so a file about DSML can hold its block's own closer).
-fn envelopes(a: Allocator, text: []const u8, extend: bool) Allocator.Error![]Envelope {
+fn legacyEnvelopes(a: Allocator, text: []const u8, extend: bool) Allocator.Error![]Envelope {
     var found: std.ArrayList(Envelope) = .empty;
     var gap: usize = 0;
     var at: usize = 0;
@@ -165,12 +205,26 @@ fn parseEnvelopes(a: Allocator, text: []const u8, envs: []const Envelope, known:
     for (envs) |env| {
         try residue.appendSlice(a, text[cursor..env.start]);
         cursor = env.end;
-        if (dsmlBlock(env.payload, dsml41_open, dsml41_close)) |inner| {
-            try dsml41Calls(a, inner, known, max_calls, &calls);
-            continue;
+        if (env.nested == null) {
+            if (dsmlBlock(env.payload, dsml41_open, dsml41_close)) |inner| {
+                try dsml41Calls(a, inner, known, max_calls, &calls);
+                continue;
+            }
         }
         if (max_calls) |m| if (calls.items.len >= m) continue;
-        const parsed: ?[]Call = blk: {
+        const parsed: ?[]const Call = blk: {
+            if (env.nested) |spec| {
+                const loose = std.mem.eql(u8, spec.tag.open, dsml41_open);
+                const list = try nestedCalls(a, env.payload, spec.tag, spec.literal_from, loose);
+                if (!loose) break :blk list;
+                // V4.1 keeps unoffered tools only on the unlimited policy.
+                for (list) |c| {
+                    const offered = try callName(a, c, known);
+                    if (max_calls) |m| if (calls.items.len >= m or offered == null or !tool_params.finite(c.arguments)) continue;
+                    try calls.append(a, try openaiCall(a, offered orelse c.name, c.arguments));
+                }
+                continue;
+            }
             if (dsmlBlock(env.payload, dsml_open, dsml_close)) |inner| {
                 break :blk dsmlCalls(a, inner) catch |e| switch (e) {
                     error.OutOfMemory => return error.OutOfMemory,
@@ -605,4 +659,68 @@ fn dsmlCalls(a: Allocator, block: []const u8) Error![]Call {
     }
     if (calls.items.len == 0 or !allSpace(block[at..])) return error.Invalid;
     return calls.items;
+}
+
+/// Only outer parameters are decoded. The bytes between their delimiters
+/// belong to the value verbatim, including any nested DSML.
+fn nestedCalls(a: Allocator, text: []const u8, block: reply_text.BlockTag, literal_from: ?usize, loose: bool) Allocator.Error![]const Call {
+    var scan: reply_text.Nested = .{ .pos = block.open.len, .literal_from = literal_from };
+    var calls: std.ArrayList(Call) = .empty;
+    var name: []const u8 = "";
+    var args: *json.Object = undefined;
+    var param: ?reply_text.Nested.Tag = null;
+    var prev = block.open.len;
+    while (scan.next(text, block.close)) |tag| {
+        if (!loose and param == null and !allSpace(text[prev..tag.at])) return &.{};
+        prev = tag.after;
+        switch (tag.kind) {
+            .invoke => {
+                name = strip(tag.name);
+                args = try json.newObject(a);
+            },
+            .parameter => param = tag,
+            .end_parameter => {
+                const p = param orelse return &.{};
+                param = null;
+                if (p.name.len == 0 and loose) continue;
+                if (p.string == null and !loose) return &.{};
+                const value = text[p.after..tag.at];
+                const v: Value = if (p.string orelse true) .{ .string = value } else switch (try json.parseText(a, value)) {
+                    .ok => |parsed| parsed,
+                    .err => if (loose) .{ .string = value } else return &.{},
+                };
+                try args.put(a, p.name, v);
+            },
+            .end_invoke => if (name.len != 0) try calls.append(a, .{ .name = name, .arguments = .{ .object = args } }),
+            .end_block => return calls.items,
+        }
+    }
+    return &.{};
+}
+
+test "function_calls validates the entire block and never promotes quoted calls" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tools = (try json.parse(a,
+        \\[{"name":"write_file"},{"name":"read"}]
+    )).ok.array;
+    const quoted =
+        \\<｜DSML｜tool_calls><｜DSML｜invoke name="read"></｜DSML｜invoke></｜DSML｜tool_calls>
+    ;
+    const call = "<｜DSML｜invoke name=\"write_file\"><｜DSML｜ parameter name=\"content\" string=\"true\">" ++ quoted ++ "</｜DSML｜ parameter></｜DSML｜invoke>";
+    const text = reply_text.functions_open ++ call ++ reply_text.functions_close;
+    reply_text.test_nested = true;
+    defer reply_text.test_nested = null;
+    const calls = (try parse(a, text, tools, null)).calls.?;
+    try std.testing.expectEqual(1, calls.len);
+    const f = calls[0].get("function").?;
+    try std.testing.expectEqualStrings("write_file", f.strField("name").?);
+    try std.testing.expectEqualStrings(quoted, (try json.parse(a, f.strField("arguments").?)).ok.strField("content").?);
+    try std.testing.expect((try parse(a, text, &.{}, null)).calls == null);
+    try std.testing.expect((try parse(a, text, tools, 0)).calls == null);
+    const unknown = reply_text.functions_open ++ call ++ "<｜DSML｜invoke name=\"other\"></｜DSML｜invoke>" ++ reply_text.functions_close;
+    const rejected = try parse(a, unknown, tools, null);
+    try std.testing.expect(rejected.calls == null);
+    try std.testing.expectEqualStrings(unknown, rejected.content);
 }

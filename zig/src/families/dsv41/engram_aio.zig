@@ -4,10 +4,10 @@
 //! complete, reaped by the thread that waits (polling, no sleep): on GB10 a woken reader thread costs ~0.6 ms after an
 //! idle round, an AIO submit and reap by the round's own thread ~0.4-0.8 ms for a 6-row window. A touch (a round's
 //! first rows read only to wake the drive) goes through a thread of its own and copies nothing. The bytes are the
-//! preads' (engram_io.Pool.gather's).
+//! preads' (engram_io.Pool.gather's). A positive TF_DS_ENGRAM_AIO_TIMEOUT_MS gives each submit and wait its
+//! own monotonic deadline and enables bounded waits for completions under submission pressure.
 const std = @import("std");
 const linux = std.os.linux;
-const engram_io = @import("engram_io.zig");
 
 pub const block = 4096;
 /// A read's slot: a row's span is at most two blocks (rows are far smaller than a block).
@@ -51,6 +51,15 @@ fn ioGetevents(ctx: aio_context_t, min: usize, n: usize, ev: [*]IoEvent, ts: ?*l
     return @bitCast(linux.syscall5(.io_getevents, ctx, min, n, @intFromPtr(ev), @intFromPtr(ts)));
 }
 
+fn timeoutMs(value: ?[*:0]const u8) !u32 {
+    const text = std.mem.span(value orelse return 0);
+    if (text.len == 0 or text.len > 10) return error.BadEngramAioTimeout;
+    for (text) |c| if (!std.ascii.isDigit(c)) return error.BadEngramAioTimeout;
+    return std.fmt.parseUnsigned(u32, text, 10) catch error.BadEngramAioTimeout;
+}
+
+const again = -@as(isize, @backingInt(linux.E.AGAIN));
+
 const Batch = struct {
     first: u64, // reads [first, first + n) of the ring
     n: usize,
@@ -73,12 +82,14 @@ pub const Aio = struct {
     batches: std.AutoHashMapUnmanaged(u64, Batch) = .empty,
     live: std.ArrayList([2]u64) = .empty, // (batch id, first read) in issue order
     mutex: std.Io.Mutex = .init,
+    timeout_ms: u32 = 0,
 
     /// The AIO context and a ring of `slots` bounce slots (8 KiB each); error.AioUnavailable when the kernel refuses.
     pub fn init(gpa: std.mem.Allocator, io: std.Io, slots: usize) !*Aio {
+        const timeout = try timeoutMs(std.c.getenv("TF_DS_ENGRAM_AIO_TIMEOUT_MS"));
         const a = try gpa.create(Aio);
         errdefer gpa.destroy(a);
-        a.* = .{ .gpa = gpa, .io = io, .ring = try gpa.alignedAlloc(u8, .fromByteUnits(block), slots * slot), .slots = slots };
+        a.* = .{ .gpa = gpa, .io = io, .ring = try gpa.alignedAlloc(u8, .fromByteUnits(block), slots * slot), .slots = slots, .timeout_ms = timeout };
         errdefer gpa.free(a.ring);
         if (linux.errno(ioSetup(@intCast(@min(slots, 65536)), &a.ctx)) != .SUCCESS) return error.AioUnavailable;
         return a;
@@ -87,8 +98,10 @@ pub const Aio = struct {
     pub fn deinit(a: *Aio) void {
         // every read in flight lands before the ring goes
         a.mutex.lockUncancelable(a.io);
-        while (a.inFlight()) a.reap();
+        const end = a.deadline();
+        while (a.inFlight() and a.reap(end)) {}
         a.mutex.unlock(a.io);
+        // Even after expiry the kernel must stop using the bounce ring before free.
         _ = ioDestroy(a.ctx);
         var it = a.batches.valueIterator();
         while (it.next()) |b| a.freeBatch(b.*);
@@ -110,13 +123,42 @@ pub const Aio = struct {
         a.gpa.free(b.bytes);
     }
 
-    /// Whatever has completed (no wait): rows copied out, batches counted down. Holds `mutex`.
-    fn reap(a: *Aio) void {
+    // .awake is CLOCK_MONOTONIC on Linux. No clock reads on the polling path.
+    fn deadline(a: *const Aio) ?std.Io.Timestamp {
+        if (a.timeout_ms == 0) return null;
+        return std.Io.Timestamp.now(a.io, .awake).addDuration(.fromMilliseconds(a.timeout_ms));
+    }
+
+    fn expired(a: *const Aio, end: ?std.Io.Timestamp) bool {
+        return if (end) |t| std.Io.Timestamp.now(a.io, .awake).nanoseconds >= t.nanoseconds else false;
+    }
+
+    fn timedOut(a: *const Aio, phase: []const u8, id: u64) error{ReadFailed} {
+        std.log.warn("Engram AIO {s} timed out after {d} ms (batch {d})", .{ phase, a.timeout_ms, id });
+        return error.ReadFailed; // handled as a rank fault by the Engram caller
+    }
+
+    /// The caller can release its output immediately. Late events still own
+    /// their bounce slots and count down as a touch, with no copy out.
+    fn abandon(b: *Batch) void {
+        b.failed = true;
+        b.touch = true;
+        @memset(b.dst, null);
+    }
+
+    /// Drain without waiting by default. With a deadline, wait for at most
+    /// one short slice, then let the caller recheck progress. Holds `mutex`.
+    fn reap(a: *Aio, end: ?std.Io.Timestamp) bool {
         var ev: [256]IoEvent = undefined;
-        var zero: linux.timespec = .{ .sec = 0, .nsec = 0 };
+        var ts: linux.timespec = .{ .sec = 0, .nsec = 0 };
+        if (end) |t| {
+            const left = std.Io.Timestamp.now(a.io, .awake).durationTo(t).nanoseconds;
+            if (left <= 0) return false;
+            ts.nsec = @intCast(@min(left, std.time.ns_per_ms));
+        }
         while (true) {
-            const r = ioGetevents(a.ctx, 0, ev.len, &ev, &zero);
-            if (r <= 0) return;
+            const r = ioGetevents(a.ctx, @intFromBool(end != null), ev.len, &ev, &ts);
+            if (r <= 0) return true;
             for (ev[0..@intCast(r)]) |e| {
                 const id = e.data >> 20;
                 const j: usize = @intCast(e.data & 0xFFFFF);
@@ -129,12 +171,17 @@ pub const Aio = struct {
                 }
                 b.left -= 1;
             }
+            if (end != null) {
+                a.collectTouches();
+                return true;
+            }
         }
     }
 
-    /// The submission (`mutex` held): rows `ids` of table `t`, a weight then a scale read each, copied into out_w /
+    /// The submission (`mutex` held): rows `ids` of engram_io.Table `t`, a weight then a scale read each, copied into out_w /
     /// out_s as they complete when given (null: a touch). Returns the batch id.
-    fn submitLocked(a: *Aio, t: engram_io.Table, ids: []const i64, out_w: ?[]u8, out_s: ?[]u8) !u64 {
+    fn submitLocked(a: *Aio, t: anytype, ids: []const i64, out_w: ?[]u8, out_s: ?[]u8, comptime submit: @TypeOf(ioSubmit)) !u64 {
+        const end = a.deadline();
         const reads = 2 * ids.len;
         if (reads > a.slots or reads >= 1 << 20) return error.TooManyRows;
         if (t.row_w + block > slot or t.row_s + block > slot) return error.RowTooWide;
@@ -154,18 +201,19 @@ pub const Aio = struct {
                 }
             }
             if (!busy) break;
-            a.reap();
+            if (!a.reap(end)) return a.timedOut("ring reservation", a.next_id);
         }
-        // everything that can fail comes before anything is committed: a failure here leaves `head`, the map and the
-        // list as they were, so no batch is recorded that was never submitted (deinit would wait on it forever)
+        // Allocate before committing. After that point the map owns the slices,
+        // including when a partial submission times out.
         try a.batches.ensureUnusedCapacity(a.gpa, 1);
         try a.live.ensureUnusedCapacity(a.gpa, 1);
+        var committed = false;
         const dst = try a.gpa.alloc(?[*]u8, reads);
-        errdefer a.gpa.free(dst);
+        errdefer if (!committed) a.gpa.free(dst);
         const skew = try a.gpa.alloc(usize, reads);
-        errdefer a.gpa.free(skew);
+        errdefer if (!committed) a.gpa.free(skew);
         const bytes = try a.gpa.alloc(usize, reads);
-        errdefer a.gpa.free(bytes);
+        errdefer if (!committed) a.gpa.free(bytes);
         const cbs = try a.gpa.alloc(Iocb, reads);
         defer a.gpa.free(cbs);
         const ptrs = try a.gpa.alloc(*Iocb, reads);
@@ -196,17 +244,39 @@ pub const Aio = struct {
         a.head += reads;
         a.batches.putAssumeCapacity(id, b);
         a.live.appendAssumeCapacity(.{ id, b.first });
+        committed = true;
+        defer a.collectTouches();
         var sent: usize = 0;
-        while (sent < reads) {
-            const r = ioSubmit(a.ctx, reads - sent, ptrs[sent..].ptr);
+        while (sent < reads and !a.expired(end)) {
+            const r = submit(a.ctx, reads - sent, ptrs[sent..].ptr);
+            if (end != null and r == again) {
+                // left includes the unsubmitted tail, so even a touch cannot
+                // be retired while we reap previously accepted reads.
+                if (!a.reap(end)) break;
+                continue;
+            }
             if (r <= 0) {
                 const bp = a.batches.getPtr(id).?;
                 bp.left -= reads - sent; // never submitted
                 bp.failed = true;
-                break;
+                return id;
             }
             sent += @intCast(r);
         }
+        if (a.expired(end)) {
+            // Only the accepted prefix can generate events. Return the tail
+            // to the ring while holding the lock, retaining any in-flight prefix.
+            const bp = a.batches.getPtr(id).?;
+            bp.left -= reads - sent;
+            bp.n = sent;
+            a.head -= reads - sent;
+            abandon(bp);
+            return a.timedOut("submit", id);
+        }
+        return id;
+    }
+
+    fn collectTouches(a: *Aio) void {
         // finished touches leave the bookkeeping (a waited-for batch leaves in wait)
         var k: usize = 0;
         while (k < a.live.items.len) {
@@ -217,33 +287,37 @@ pub const Aio = struct {
                 _ = a.live.orderedRemove(k);
             } else k += 1;
         }
-        return id;
     }
 
     /// Submit rows `ids` of table `t` (weight and scale rows), landing in out_w ([ids.len, row_w]) and out_s as they
     /// complete (keep both alive until `wait` returns). Returns the batch id.
-    pub fn start(a: *Aio, t: engram_io.Table, ids: []const i64, out_w: []u8, out_s: []u8) !u64 {
+    pub fn start(a: *Aio, t: anytype, ids: []const i64, out_w: []u8, out_s: []u8) !u64 {
         if (out_w.len < ids.len * t.row_w or out_s.len < ids.len * t.row_s) return error.BadSize;
         a.mutex.lockUncancelable(a.io);
         defer a.mutex.unlock(a.io);
-        return a.submitLocked(t, ids, out_w, out_s);
+        return a.submitLocked(t, ids, out_w, out_s, ioSubmit);
     }
 
     /// A touch of rows `ids`: their reads submitted, nothing copied, nobody waits (the lane hands these to a thread of
     /// their own so a slow submit never holds the round's thread; callers that want that run it on one).
-    pub fn touch(a: *Aio, t: engram_io.Table, ids: []const i64) !void {
+    pub fn touch(a: *Aio, t: anytype, ids: []const i64) !void {
         a.mutex.lockUncancelable(a.io);
         defer a.mutex.unlock(a.io);
-        _ = try a.submitLocked(t, ids, null, null);
+        _ = try a.submitLocked(t, ids, null, null, ioSubmit);
     }
 
     /// Reap (polling) until batch `id`'s rows are all in; error.ReadFailed when one failed. A batch is waited for once.
     pub fn wait(a: *Aio, id: u64) !void {
+        const end = a.deadline();
         while (true) {
             a.mutex.lockUncancelable(a.io);
             defer a.mutex.unlock(a.io);
             const b = a.batches.getPtr(id) orelse return;
-            a.reap();
+            if (end != null and b.touch) return error.ReadFailed; // already abandoned
+            if ((end == null or b.left != 0) and !a.reap(end)) {
+                abandon(b);
+                return a.timedOut("wait", id);
+            }
             if (b.left == 0) {
                 const failed = b.failed;
                 if (a.batches.fetchRemove(id)) |kv| a.freeBatch(kv.value);
@@ -258,31 +332,171 @@ pub const Aio = struct {
     }
 };
 
-test "AIO rows equal the pool's, across a ring that wraps" {
+// A raw table keeps these syscall tests runnable with just zig test -lc.
+// engram_lead.zig exercises the full safetensors, reader pool and AIO paths together.
+const TestTable = struct {
+    fd_w: std.c.fd_t,
+    fd_s: std.c.fd_t,
+    fd_wd: std.c.fd_t,
+    fd_sd: std.c.fd_t,
+    rows: u64,
+    base_w: u64 = block - 37,
+    base_s: u64,
+    row_w: usize = 100,
+    row_s: usize = 3,
+
+    fn open(comptime rows: usize) !TestTable {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var data: [block - 37 + rows * 103]u8 = undefined;
+        for (&data, 0..) |*x, i| x.* = @intCast((i * 7 + 3) % 251);
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "rows", .data = &data });
+        const fd = std.c.openat(tmp.dir.handle, "rows", .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+        if (fd < 0) return error.OpenFailed;
+        const direct = std.c.openat(tmp.dir.handle, "rows", .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .DIRECT = true });
+        return .{ .fd_w = fd, .fd_s = fd, .fd_wd = direct, .fd_sd = direct, .base_s = block - 37 + rows * 100, .rows = rows };
+    }
+
+    fn close(t: TestTable) void {
+        if (t.fd_wd >= 0) _ = std.c.close(t.fd_wd);
+        _ = std.c.close(t.fd_w);
+    }
+
+    fn gather(t: TestTable, ids: []const i64, w: []u8, s: []u8) !void {
+        for (ids, 0..) |id, i| {
+            const row: u64 = @intCast(id);
+            try std.testing.expectEqual(100, std.c.pread(t.fd_w, w[i * 100 ..].ptr, 100, @intCast(t.base_w + row * 100)));
+            try std.testing.expectEqual(3, std.c.pread(t.fd_s, s[i * 3 ..].ptr, 3, @intCast(t.base_s + row * 3)));
+        }
+    }
+};
+
+test "AIO timeout defaults off and accepts only decimal milliseconds within u32" {
+    try std.testing.expectEqual(0, try timeoutMs(null));
+    try std.testing.expectEqual(0, try timeoutMs("0"));
+    try std.testing.expectEqual(1, try timeoutMs("01"));
+    try std.testing.expectEqual(30000, try timeoutMs("30000"));
+    try std.testing.expectEqual(std.math.maxInt(u32), try timeoutMs("4294967295"));
+    for ([_][*:0]const u8{ "", "-1", "+1", "1_000", " 1", "3ms", "4294967296", "10000000000" }) |bad| {
+        try std.testing.expectError(error.BadEngramAioTimeout, timeoutMs(bad));
+    }
+}
+
+test "AIO EAGAIN after a partial submit reaps the prefix and retries only the tail when enabled" {
+    const Script = struct {
+        var calls: usize = 0;
+        fn submit(ctx: aio_context_t, n: usize, ptrs: [*]*Iocb) isize {
+            calls += 1;
+            if (calls == 1) return ioSubmit(ctx, 1, ptrs);
+            std.debug.assert(n == 1 and ptrs[0].data & 0xFFFFF == 1);
+            if (calls == 2) return again;
+            return ioSubmit(ctx, n, ptrs);
+        }
+    };
+    const tab = try TestTable.open(4);
+    defer tab.close();
+    var buffered = tab;
+    buffered.fd_wd = -1; // buffered first read completes synchronously on submit
+    const aio = try Aio.init(std.testing.allocator, std.testing.io, 2);
+    defer aio.deinit();
+    var w: [100]u8 = undefined;
+    var s: [3]u8 = undefined;
+    var want_w: [100]u8 = undefined;
+    var want_s: [3]u8 = undefined;
+    try tab.gather(&.{0}, &want_w, &want_s);
+    for ([_]u32{ 0, 1000 }) |ms| {
+        Script.calls = 0;
+        aio.timeout_ms = ms;
+        const id = try aio.submitLocked(buffered, &.{0}, &w, &s, Script.submit);
+        if (ms == 0) {
+            try std.testing.expectEqual(2, Script.calls);
+            try std.testing.expectError(error.ReadFailed, aio.wait(id));
+        } else {
+            try std.testing.expectEqual(3, Script.calls);
+            try std.testing.expectEqual(1, aio.batches.get(id).?.left);
+            try aio.wait(id);
+            try std.testing.expectEqualSlices(u8, &want_w, &w);
+            try std.testing.expectEqualSlices(u8, &want_s, &s);
+        }
+        try std.testing.expectEqual(0, aio.batches.count());
+        try std.testing.expectEqual(0, aio.live.items.len);
+    }
+}
+
+test "submit and wait timeouts quarantine accepted slots, detach outputs and recover on late events" {
+    // Hold accepted requests until after expiry, then let Linux complete them
+    // into the original slots while a new batch is trying to wrap the ring.
+    const Delay = struct {
+        var accept: usize = 0;
+        var held: [2]Iocb = undefined;
+        var count: usize = 0;
+        fn submit(_: aio_context_t, _: usize, ptrs: [*]*Iocb) isize {
+            if (count != 0 or accept == 0) return again;
+            for (0..accept) |j| held[j] = ptrs[j].*;
+            count = accept;
+            return @intCast(count);
+        }
+    };
+    const tab = try TestTable.open(4);
+    defer tab.close();
+    const io = std.testing.io;
+    const aio = try Aio.init(std.testing.allocator, io, 2);
+    defer aio.deinit();
+    for (0..3) |accepted| {
+        Delay.accept = accepted;
+        Delay.count = 0;
+        aio.timeout_ms = 10;
+        const before = aio.head;
+        const id = aio.next_id;
+        var w: [100]u8 = @splat(0xaa);
+        var s: [3]u8 = @splat(0xbb);
+        const t0 = std.Io.Timestamp.now(io, .awake);
+        const sub = aio.submitLocked(tab, &.{0}, &w, &s, Delay.submit);
+        if (accepted < 2) {
+            try std.testing.expectError(error.ReadFailed, sub);
+        } else {
+            try std.testing.expectEqual(id, try sub);
+            try std.testing.expectError(error.ReadFailed, aio.wait(id));
+        }
+        const elapsed = t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds;
+        try std.testing.expect(elapsed >= 10 * std.time.ns_per_ms and elapsed < std.time.ns_per_s);
+        try std.testing.expectEqual(before + accepted, aio.head);
+        if (accepted == 0) {
+            try std.testing.expectEqual(0, aio.batches.count());
+            try std.testing.expectEqual(0, aio.live.items.len);
+        } else {
+            const b = aio.batches.get(id).?;
+            try std.testing.expect(b.failed and b.touch);
+            try std.testing.expectEqual(accepted, b.left);
+            try std.testing.expectEqual(accepted, b.n);
+            try std.testing.expect(b.dst[0] == null and b.dst[1] == null);
+            try std.testing.expectError(error.ReadFailed, aio.touch(tab, &.{2}));
+            try std.testing.expectEqual(before + accepted, aio.head);
+            try std.testing.expectEqual(1, aio.batches.count());
+            var ptrs = [_]*Iocb{ &Delay.held[0], &Delay.held[1] };
+            try std.testing.expectEqual(@as(isize, @intCast(accepted)), ioSubmit(aio.ctx, accepted, &ptrs));
+        }
+        aio.timeout_ms = 1000;
+        var next_w: [100]u8 = undefined;
+        var next_s: [3]u8 = undefined;
+        try aio.wait(try aio.start(tab, &.{3}, &next_w, &next_s));
+        try std.testing.expectEqualSlices(u8, &@as([100]u8, @splat(0xaa)), &w);
+        try std.testing.expectEqualSlices(u8, &@as([3]u8, @splat(0xbb)), &s);
+        try tab.gather(&.{3}, &w, &s);
+        try std.testing.expectEqualSlices(u8, &w, &next_w);
+        try std.testing.expectEqualSlices(u8, &s, &next_s);
+        try std.testing.expectEqual(0, aio.batches.count());
+        try std.testing.expectEqual(0, aio.live.items.len);
+    }
+}
+
+test "AIO rows equal buffered preads, across a ring that wraps" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     const a = std.testing.allocator;
     const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    // a [rows, 100] weight table and its [rows, 3] scales, rows straddling block boundaries
     const rows = 300;
-    var json_buf: [256]u8 = undefined;
-    const json = try std.fmt.bufPrint(&json_buf, "{{\"layers.1.engram.embed.weight\":{{\"dtype\":\"U8\",\"shape\":[{d},100],\"data_offsets\":[0,{d}]}},\"layers.1.engram.embed.scale\":{{\"dtype\":\"U8\",\"shape\":[{d},3],\"data_offsets\":[{d},{d}]}}}}", .{ rows, rows * 100, rows, rows * 100, rows * 103 });
-    var file: std.ArrayList(u8) = .empty;
-    defer file.deinit(a);
-    var len: [8]u8 = undefined;
-    std.mem.writeInt(u64, &len, json.len, .little);
-    try file.appendSlice(a, &len);
-    try file.appendSlice(a, json);
-    for (0..rows * 103) |i| try file.append(a, @intCast((i * 7 + 3) % 251));
-    try tmp.dir.writeFile(io, .{ .sub_path = "engram.safetensors", .data = file.items });
-    const dir = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
-    defer a.free(dir);
-    var t = try engram_io.Tables.open(a, io, dir);
-    defer t.close();
-    const tab = t.layers.get(1).?;
-    const pool = try engram_io.Pool.init(a, io, 2);
-    defer pool.deinit(a);
+    const tab = try TestTable.open(rows);
+    defer tab.close();
     const aio = Aio.init(a, io, 16) catch |e| switch (e) {
         error.AioUnavailable => return error.SkipZigTest,
         else => return e,
@@ -294,7 +508,7 @@ test "AIO rows equal the pool's, across a ring that wraps" {
         for (&ids) |*x| x.* = prng.random().intRangeLessThan(i64, 0, rows);
         var want_w: [6 * 100]u8 = undefined;
         var want_s: [6 * 3]u8 = undefined;
-        try pool.gather(tab, &ids, &want_w, &want_s);
+        try tab.gather(&ids, &want_w, &want_s);
         var got_w: [6 * 100]u8 = @splat(0);
         var got_s: [6 * 3]u8 = @splat(0);
         if (round % 3 == 0) try aio.touch(tab, ids[0..2]);
@@ -312,24 +526,9 @@ test "AIO rows equal the pool's, across a ring that wraps" {
 test "a refused row id leaves the ring and its allocations as they were" {
     const a = std.testing.allocator;
     const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
     const rows = 40;
-    var json_buf: [256]u8 = undefined;
-    const json = try std.fmt.bufPrint(&json_buf, "{{\"layers.1.engram.embed.weight\":{{\"dtype\":\"U8\",\"shape\":[{d},100],\"data_offsets\":[0,{d}]}},\"layers.1.engram.embed.scale\":{{\"dtype\":\"U8\",\"shape\":[{d},3],\"data_offsets\":[{d},{d}]}}}}", .{ rows, rows * 100, rows, rows * 100, rows * 103 });
-    var file: std.ArrayList(u8) = .empty;
-    defer file.deinit(a);
-    var len: [8]u8 = undefined;
-    std.mem.writeInt(u64, &len, json.len, .little);
-    try file.appendSlice(a, &len);
-    try file.appendSlice(a, json);
-    for (0..rows * 103) |i| try file.append(a, @intCast((i * 7 + 3) % 251));
-    try tmp.dir.writeFile(io, .{ .sub_path = "engram.safetensors", .data = file.items });
-    const dir = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
-    defer a.free(dir);
-    var t = try engram_io.Tables.open(a, io, dir);
-    defer t.close();
-    const tab = t.layers.get(1).?;
+    const tab = try TestTable.open(rows);
+    defer tab.close();
     const aio = Aio.init(a, io, 16) catch |e| switch (e) {
         error.AioUnavailable => return error.SkipZigTest,
         else => return e,
@@ -340,12 +539,10 @@ test "a refused row id leaves the ring and its allocations as they were" {
     // an id past the table after a good one, and a negative id: refused before anything is allocated
     try std.testing.expectError(error.RowOutOfRange, aio.start(tab, &.{ 3, rows }, &w, &sc));
     try std.testing.expectError(error.RowOutOfRange, aio.start(tab, &.{-1}, w[0..100], sc[0..3]));
-    // the ring still reads: the same bytes as the pool
-    const pool = try engram_io.Pool.init(a, io, 2);
-    defer pool.deinit(a);
+    // the ring still reads: the same bytes as buffered reads
     var want_w: [2 * 100]u8 = undefined;
     var want_s: [2 * 3]u8 = undefined;
-    try pool.gather(tab, &.{ 3, rows - 1 }, &want_w, &want_s);
+    try tab.gather(&.{ 3, rows - 1 }, &want_w, &want_s);
     const id = try aio.start(tab, &.{ 3, rows - 1 }, &w, &sc);
     try aio.wait(id);
     try std.testing.expectEqualSlices(u8, &want_w, &w);
@@ -356,30 +553,13 @@ test "an allocation failure while submitting commits nothing and leaks nothing" 
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     const a = std.testing.allocator;
     const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
     const rows = 40;
-    var json_buf: [256]u8 = undefined;
-    const json = try std.fmt.bufPrint(&json_buf, "{{\"layers.1.engram.embed.weight\":{{\"dtype\":\"U8\",\"shape\":[{d},100],\"data_offsets\":[0,{d}]}},\"layers.1.engram.embed.scale\":{{\"dtype\":\"U8\",\"shape\":[{d},3],\"data_offsets\":[{d},{d}]}}}}", .{ rows, rows * 100, rows, rows * 100, rows * 103 });
-    var file: std.ArrayList(u8) = .empty;
-    defer file.deinit(a);
-    var len: [8]u8 = undefined;
-    std.mem.writeInt(u64, &len, json.len, .little);
-    try file.appendSlice(a, &len);
-    try file.appendSlice(a, json);
-    for (0..rows * 103) |i| try file.append(a, @intCast((i * 7 + 3) % 251));
-    try tmp.dir.writeFile(io, .{ .sub_path = "engram.safetensors", .data = file.items });
-    const dir = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
-    defer a.free(dir);
-    var t = try engram_io.Tables.open(a, io, dir);
-    defer t.close();
-    const tab = t.layers.get(1).?;
-    const pool = try engram_io.Pool.init(a, io, 2);
-    defer pool.deinit(a);
+    const tab = try TestTable.open(rows);
+    defer tab.close();
     var want_w: [3 * 100]u8 = undefined;
     var want_s: [3 * 3]u8 = undefined;
     const ids = [_]i64{ 5, 17, rows - 1 };
-    try pool.gather(tab, &ids, &want_w, &want_s);
+    try tab.gather(&ids, &want_w, &want_s);
 
     // fail the k-th allocation of one submission, for every k until the submission goes through
     inline for (.{ false, true }) |touch| {

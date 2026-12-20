@@ -53,6 +53,7 @@ pub const Streamer = struct {
 
     pub fn init(a: Allocator, tools: []const Value) Allocator.Error!Streamer {
         var s: Streamer = .{ .a = a, .schemas = try tool_params.schemas(a, tools) };
+        if (reply_text.nestedEnabled()) s.dsml.tools = tools;
         // the offered names as tool_parse.parse reads them for a DSML block
         for (tools) |tool| {
             const name = try tool_specs.toolName(a, tool);
@@ -188,16 +189,26 @@ pub const Streamer = struct {
 
     /// The deltas the reply's ``text`` (its whole answer so far, never the reasoning) adds to its DSML calls.
     pub fn feedDsml(s: *Streamer, t: []const u8, out: *std.ArrayList(Value)) Allocator.Error!void {
-        return s.feedDsmlTo(t, out, false);
+        return s.feedDsmlTo(t, out, false, false);
     }
 
     /// ``feedDsml`` that stops at the end of the block it is in: a round's prose after that block goes out after the
     /// block's last deltas and before the next block's first (``Dsml.midCall``).
     pub fn feedDsmlBlock(s: *Streamer, t: []const u8, out: *std.ArrayList(Value)) Allocator.Error!void {
-        return s.feedDsmlTo(t, out, true);
+        return s.feedDsmlTo(t, out, true, false);
     }
 
-    fn feedDsmlTo(s: *Streamer, text: []const u8, out: *std.ArrayList(Value), one_block: bool) Allocator.Error!void {
+    /// Finish the pending call before emitting any trailing prose.
+    pub fn finishDsmlBlock(s: *Streamer, t: []const u8, out: *std.ArrayList(Value)) Allocator.Error!void {
+        return s.feedDsmlTo(t, out, true, true);
+    }
+
+    /// EOF resolves a literal, unmatched opener inside an otherwise complete value.
+    pub fn finishDsml(s: *Streamer, t: []const u8, out: *std.ArrayList(Value)) Allocator.Error!void {
+        return s.feedDsmlTo(t, out, false, true);
+    }
+
+    fn feedDsmlTo(s: *Streamer, text: []const u8, out: *std.ArrayList(Value), one_block: bool, finished: bool) Allocator.Error!void {
         const d = &s.dsml;
         const a = s.a;
         // the saved positions hold only in a text that extends the one read before; a shorter one turns the streamer
@@ -212,6 +223,25 @@ pub const Streamer = struct {
         }
         defer d.shown = if (d.off) 0 else d.visible(text).len;
         while (!d.off) {
+            if (d.tools != null and d.state != .outside) {
+                const tag = d.tag;
+                d.walk.scan.advance(text, d.block_start, tag.close, finished);
+                // V4 requires validation of the entire block. For V4.1 stream
+                // normally up to the first nested or alternate tag, then wait
+                // until the outer close makes the remaining bytes unambiguous.
+                if (d.walk.scan.needs_nested or !std.mem.eql(u8, tag.open, tool_parse.dsml41_open)) {
+                    const end = if (d.walk.scan.end) |e| e + tag.close.len else if (finished) text.len else return;
+                    try d.complete(a, text[tag.at..end], out);
+                    d.pos = end;
+                    d.gap = end;
+                    d.from = end;
+                    d.cap = null;
+                    d.end_pending = false;
+                    d.state = .outside;
+                    s.streamed = s.streamed or d.released != 0;
+                    continue;
+                }
+            }
             d.bounds(text);
             // a closer the text has not yet said is the block's: the text is read as if it ended there
             const t = d.visible(text);
@@ -219,16 +249,21 @@ pub const Streamer = struct {
                 .outside => {
                     if (one_block) return;
                     // envelopes(): the next block from the end of the last, and only one that closes is the parse's
-                    const i = findIn(t, tool_parse.dsml41_open, @max(d.pos, d.from), null);
-                    if (i != .at) {
-                        d.from = @max(d.pos, t.len -| (tool_parse.dsml41_open.len - 1));
+                    const from = @max(d.pos, d.from);
+                    const tag = if (d.tools != null) reply_text.nextBlock(t, from) else if (reply_text.findTag(t, from, tool_parse.dsml41_open)) |at|
+                        reply_text.BlockTag{ .at = at, .open = tool_parse.dsml41_open, .close = tool_parse.dsml41_close }
+                    else
+                        null;
+                    d.tag = tag orelse {
+                        const len = if (d.tools != null) reply_text.functions_open.len else tool_parse.dsml41_open.len;
+                        d.from = @max(d.pos, t.len -| (len - 1));
                         return;
-                    }
-                    if ((d.sent.items.len == 0 and s.streamed) or foreignCall(t[d.gap..i.at])) {
+                    };
+                    if ((d.sent.items.len == 0 and s.streamed) or foreignCall(t[d.gap..d.tag.at])) {
                         d.off = true;
                         return;
                     }
-                    d.pos = i.at + tool_parse.dsml41_open.len;
+                    d.pos = d.tag.at + d.tag.open.len;
                     d.block_end = null;
                     d.cap = null;
                     d.block_start = d.pos;
@@ -483,6 +518,8 @@ fn foreignCall(text: []const u8) bool {
 /// character is held); any other value goes out when its parameter closes, as the parse writes it; a call's closing
 /// brace waits for the next header or for its block's closer.
 pub const Dsml = struct {
+    tools: ?[]const Value = null, // present only for the nested parser
+    tag: reply_text.BlockTag = undefined,
     known: std.StringArrayHashMapUnmanaged([]const u8) = .empty, // tool_parse.parse's offered names, lower-cased
     sent: std.ArrayList(SentCall) = .empty,
     off: bool = false, // another call form came first: the reply's calls go out when it ends, as without this patch
@@ -524,6 +561,49 @@ pub const Dsml = struct {
     wire_released: usize = 0, // the calls whose header went out when the block closed
     undo: std.ArrayList(Undo) = .empty, // each of the block's calls as it went out, before what is withheld
 
+    /// Only the first invoke can have reached the wire. Replace queued calls
+    /// and send just the missing suffix of that invoke, then later calls in order.
+    fn complete(d: *Dsml, a: Allocator, block: []const u8, out: *std.ArrayList(Value)) Allocator.Error!void {
+        const parsed = (try tool_parse.parse(a, block, d.tools.?, null)).calls orelse &.{};
+        d.sent.shrinkRetainingCapacity(d.released);
+        d.queue.clearRetainingCapacity();
+        d.holding = false;
+        d.late = null;
+        d.closing = null;
+        d.current = null;
+        if (d.released > d.block_first) {
+            const c = &d.sent.items[d.block_first];
+            if (parsed.len == 0) {
+                d.off = true;
+                return;
+            }
+            const f = parsed[0].get("function").?;
+            const args = f.strField("arguments").?;
+            if (c.held or !std.mem.eql(u8, c.name, f.strField("name").?) or !std.mem.startsWith(u8, args, c.arguments.items)) {
+                d.off = true;
+                return;
+            }
+            const tail = args[c.arguments.items.len..];
+            try out.append(a, try delta(a, d.block_first, tail));
+            try c.arguments.appendSlice(a, tail);
+            c.closed = true;
+        }
+        const rest = parsed[d.released - d.block_first ..];
+        for (try tool_parse.deltas(a, rest)) |event| {
+            const one = event.get("tool_calls").?.array[0];
+            const index: usize = @intCast(one.get("index").?.int64().?);
+            try one.object.put(a, "index", try json.intValue(a, d.released + index));
+            try out.append(a, event);
+        }
+        for (rest) |call| {
+            const f = call.get("function").?;
+            var c: SentCall = .{ .name = try a.dupe(u8, f.strField("name").?), .closed = true };
+            try c.arguments.appendSlice(a, f.strField("arguments").?);
+            try d.sent.append(a, c);
+        }
+        d.released = d.sent.items.len;
+    }
+
     fn visible(d: *const Dsml, text: []const u8) []const u8 {
         return if (d.cap) |c| text[0..@min(c, text.len)] else text;
     }
@@ -531,6 +611,10 @@ pub const Dsml = struct {
     /// A call is under way: its block opened, or its brace waits.
     pub fn midCall(d: *const Dsml) bool {
         return !d.off and (d.state != .outside or d.closing != null);
+    }
+
+    pub fn needsFinish(d: *const Dsml) bool {
+        return d.sent.items.len > 0 or (d.tools != null and d.midCall());
     }
 
     /// The calls the client got (their headers went out), for the finish to check against the parse.
@@ -932,7 +1016,7 @@ fn dsmlFeed(a: Allocator, text: []const u8, step: usize, chars: bool) !Streamer 
         }
         try s.feedDsml(text[0..end], &out);
     }
-    try s.feedDsml(text, &out);
+    try s.finishDsml(text, &out);
     // the reply's end, as the route settles it: what a block read past a closer inside a value withheld goes out only when
     // the parse takes the calls that went out
     const parsed = (try tool_parse.parse(a, text, (try json.parse(a, dsml_tools)).ok.array, null)).calls orelse &.{};
@@ -1033,12 +1117,17 @@ test "where the parse drops or changes what already went out, the stream says so
     try std.testing.expect((try tool_parse.parse(a, unclosed, tools, null)).calls == null);
     const u = try dsmlFeed(a, unclosed, 1, true);
     try std.testing.expect(u.dsml.sent.items.len == 1 and !u.dsml.sent.items[0].closed and u.dsml.cap != null);
-    // a value that holds an invoke's closer: the parse ends the invoke there and drops the value
+    // Only the legacy parser ends the invoke at a closer inside a value.
     const cut = comptime (calls_open ++ dsmlInvoke("Write", dsmlParam("file_path", " string=\"true\"", "/a") ++ "<" ++ D ++ " parameter name=\"content\" string=\"true\">x</" ++ D ++ " invoke>y</" ++ D ++ " parameter>\n") ++ calls_close);
     const w = (try tool_parse.parse(a, cut, tools, null)).calls.?;
-    try std.testing.expectEqualStrings("{\"file_path\":\"/a\"}", w[0].get("function").?.strField("arguments").?);
     const v = try dsmlFeed(a, cut, 1, true);
-    try std.testing.expect(v.dsml.sent.items[0].held and !v.dsml.sent.items[0].same(w[0]));
+    if (reply_text.nestedEnabled()) {
+        try std.testing.expectEqualStrings("{\"file_path\":\"/a\",\"content\":\"x</" ++ D ++ " invoke>y\"}", w[0].get("function").?.strField("arguments").?);
+        try std.testing.expect(v.dsml.sent.items[0].same(w[0]));
+    } else {
+        try std.testing.expectEqualStrings("{\"file_path\":\"/a\"}", w[0].get("function").?.strField("arguments").?);
+        try std.testing.expect(v.dsml.sent.items[0].held and !v.dsml.sent.items[0].same(w[0]));
+    }
     // another call form first: the stream leaves every call to the finish, as before
     const xml = comptime ("<tool_call>{\"name\":\"Bash\",\"arguments\":{\"command\":\"ls\"}}</tool_call>" ++ calls_open ++ dsmlInvoke("Bash", dsmlParam("command", " string=\"true\"", "pwd")) ++ calls_close);
     const x = try dsmlFeed(a, xml, 3, true);
@@ -1128,4 +1217,8 @@ test "a long value streams in time linear in its length: the search for the bloc
     try std.testing.expect(s.dsml.sent.items.len == 1 and s.dsml.sent.items[0].closed);
     // a scan from the block's start every round takes over 50 times longer at this size
     try std.testing.expect(took < 2.0);
+}
+
+test {
+    _ = @import("dsml_nested_test.zig");
 }

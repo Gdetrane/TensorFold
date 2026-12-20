@@ -21,6 +21,220 @@ pub const calls = [_][2][]const u8{
     .{ "<\u{ff5c}DSML\u{ff5c} calls>", "</\u{ff5c}DSML\u{ff5c} calls>" },
 };
 
+pub threadlocal var test_nested: ?bool = null;
+
+pub fn nestedEnabled() bool {
+    if (@import("builtin").is_test) if (test_nested) |on| return on;
+    const value = std.c.getenv("TF_SERVER_DSML_NESTED") orelse return false;
+    return std.mem.eql(u8, std.mem.span(value), "1");
+}
+
+const dsml = "\u{ff5c}DSML\u{ff5c}";
+pub const functions_open = "<" ++ dsml ++ "function_calls>";
+pub const functions_close = "</" ++ dsml ++ "function_calls>";
+const all_calls = calls ++ [_][2][]const u8{.{ functions_open, functions_close }};
+
+fn callTags() []const [2][]const u8 {
+    return if (nestedEnabled()) &all_calls else &calls;
+}
+
+/// A DSML block in the answer, without the template's optional leading newlines.
+pub const BlockTag = struct { at: usize, open: []const u8, close: []const u8 };
+pub fn nextBlock(text: []const u8, from: usize) ?BlockTag {
+    const tags = callTags()[2..];
+    var pos = from;
+    while (findTag(text, pos, "<" ++ dsml)) |at| {
+        for (tags) |pair| if (std.mem.startsWith(u8, text[at..], pair[0]))
+            return .{ .at = at, .open = pair[0], .close = pair[1] };
+        pos = at + 1;
+    }
+    return null;
+}
+
+/// Offsets only, so a growing answer can move. A tag split across rounds resumes
+/// at the next byte. No recursive descent or fixed limit on the nesting depth.
+pub const Nested = struct {
+    pos: usize = 0,
+    start: ?usize = null,
+    blocks: usize = 0,
+    invokes: usize = 0,
+    params: usize = 0,
+    json_value: bool = false,
+    quoted_blocks: usize = 0,
+    quoted_invokes: usize = 0,
+    special: bool = false, // includes a literal block closer in a value
+    needs_nested: bool = false, // a lone closer still permits the legacy tie rule once the value closes
+    nested_param: bool = false,
+    end: ?usize = null,
+    // At EOF only, a quoted opening parameter without its own closer is text.
+    value_start: usize = 0,
+    literal_from: ?usize = null,
+
+    pub const Tag = struct {
+        kind: enum { invoke, end_invoke, parameter, end_parameter, end_block },
+        at: usize,
+        after: usize,
+        name: []const u8 = "",
+        string: ?bool = null,
+    };
+
+    fn escaped(text: []const u8, at: usize) bool {
+        var i = at;
+        while (i > 0 and text[i - 1] == '\\') i -= 1;
+        return (at - i) % 2 != 0;
+    }
+
+    fn markNested(n: *Nested) void {
+        n.special = true;
+        n.needs_nested = true;
+    }
+
+    /// The next complete outer tag. Inside a parameter, only a matching
+    /// parameter close can return to the invoke, even for a literal invoke
+    /// or block closer with no corresponding opener in the value.
+    pub fn next(n: *Nested, text: []const u8, closer: []const u8) ?Tag {
+        if (n.end != null) return null;
+        const spaced = std.mem.eql(u8, closer, "</" ++ dsml ++ " calls>");
+        while (n.pos < text.len) {
+            if (n.start == null) {
+                n.pos = std.mem.indexOfScalarPos(u8, text, n.pos, '<') orelse text.len;
+                if (n.pos == text.len) return null;
+                n.start = n.pos;
+                n.pos += 1;
+            }
+            const at = n.start.?;
+            while (n.pos < text.len and text[n.pos] != '>' and text[n.pos] != '<') n.pos += 1;
+            if (n.pos == text.len) return null;
+            n.start = null;
+            if (text[n.pos] == '<') continue;
+            n.pos += 1;
+            const raw = text[at..n.pos];
+            const closing = raw[1] == '/';
+            const begin: usize = if (closing) 2 else 1;
+            if (!std.mem.startsWith(u8, raw[begin..], dsml)) continue;
+            var body = raw[begin + dsml.len .. raw.len - 1];
+            const space = body.len > 0 and body[0] == ' ';
+            if (space) body = body[1..];
+            if (escaped(text, at)) {
+                n.markNested();
+                continue;
+            }
+            if (n.params != 0 and !(closing and std.mem.eql(u8, body, "parameter"))) {
+                if (n.json_value) continue;
+                // A quoted header may have escaped attributes. Only the tag
+                // name matters here, as none of its attributes are decoded.
+                const word_end = std.mem.indexOfScalar(u8, body, ' ') orelse body.len;
+                const name = body[0..word_end];
+                if (!closing and std.mem.eql(u8, name, "parameter")) {
+                    n.markNested();
+                    n.nested_param = true;
+                    if (n.literal_from == null or n.value_start < n.literal_from.? or
+                        (n.quoted_blocks != 0 and n.quoted_invokes != 0)) n.params += 1;
+                } else if (std.mem.eql(u8, name, "invoke")) {
+                    n.markNested();
+                    if (!closing) n.quoted_invokes += 1 else n.quoted_invokes -|= 1;
+                } else if (isBlock(name)) {
+                    if (!closing) {
+                        n.markNested();
+                        n.quoted_blocks += 1;
+                    } else {
+                        n.special = true;
+                        n.quoted_blocks -|= 1;
+                    }
+                }
+                continue;
+            }
+            var tag: Tag = .{ .kind = undefined, .at = at, .after = n.pos };
+            if (isBlock(body)) {
+                if (!closing) {
+                    n.blocks += 1;
+                    n.markNested();
+                } else if (n.blocks != 0) {
+                    n.blocks -= 1;
+                } else if (n.invokes == 0 and std.mem.eql(u8, raw, closer)) {
+                    n.end = at;
+                    tag.kind = .end_block;
+                    return tag;
+                }
+                continue;
+            }
+            if (n.blocks != 0) continue;
+            const param = std.mem.startsWith(u8, body, "parameter");
+            const label = if (param) "parameter" else "invoke";
+            if (!std.mem.startsWith(u8, body, label)) continue;
+            const attrs = body[label.len..];
+            if (closing) {
+                if (attrs.len != 0) continue;
+            } else {
+                const prefix = " name=\"";
+                if (!std.mem.startsWith(u8, attrs, prefix)) continue;
+                const q = std.mem.indexOfScalarPos(u8, attrs, prefix.len, '"') orelse continue;
+                tag.name = attrs[prefix.len..q];
+                const flag = attrs[q + 1 ..];
+                if (param and std.mem.eql(u8, flag, " string=\"true\"")) {
+                    tag.string = true;
+                } else if (param and std.mem.eql(u8, flag, " string=\"false\"")) {
+                    tag.string = false;
+                } else if (flag.len != 0) continue;
+            }
+            if (space != spaced) n.markNested();
+            if (param) {
+                if (n.invokes != 1) continue;
+                if (!closing) {
+                    n.params = 1;
+                    n.value_start = n.pos;
+                    n.quoted_blocks = 0;
+                    n.quoted_invokes = 0;
+                    n.json_value = !(tag.string orelse true);
+                    tag.kind = .parameter;
+                } else {
+                    if (n.params == 0) continue;
+                    n.params -= 1;
+                    if (n.params != 0) continue;
+                    tag.kind = .end_parameter;
+                }
+            } else {
+                if (!closing) {
+                    n.invokes += 1;
+                    if (n.invokes > 1) {
+                        n.markNested();
+                        continue;
+                    }
+                    tag.kind = .invoke;
+                } else {
+                    if (n.invokes == 0) continue;
+                    n.invokes -= 1;
+                    if (n.invokes != 0) continue;
+                    tag.kind = .end_invoke;
+                }
+            }
+            return tag;
+        }
+        return null;
+    }
+
+    fn isBlock(name: []const u8) bool {
+        return std.mem.eql(u8, name, "calls") or std.mem.eql(u8, name, "tool_calls") or std.mem.eql(u8, name, "function_calls");
+    }
+
+    /// An inner closer in an unfinished value cannot end the outer block.
+    pub fn protectsValue(n: *const Nested) bool {
+        return n.nested_param or (n.special and n.params > 0);
+    }
+
+    pub fn advance(n: *Nested, text: []const u8, from: usize, closer: []const u8, finished: bool) void {
+        n.pos = @max(n.pos, from);
+        while (n.next(text, closer) != null) {}
+        // Keep earlier balanced values intact. Never borrow the end of a
+        // complete quoted call to complete an unfinished outer value.
+        if (finished and n.end == null and n.nested_param and n.params > 0) {
+            var retry: Nested = .{ .pos = from, .literal_from = n.value_start };
+            while (retry.next(text, closer) != null) {}
+            if (retry.end != null) n.* = retry;
+        }
+    }
+};
+
 /// ``text.find(tag, from)`` led by a vector scan for the tag's first byte: markup is rare in prose, so it is fast.
 pub fn findTag(text: []const u8, from: usize, tag: []const u8) ?usize {
     if (tag.len == 0) return if (from <= text.len) from else null;
@@ -147,17 +361,26 @@ fn wholeInvokes(region: []const u8, t: Dsml) usize {
 /// While the reply streams, a DSML block still being written stays hidden.
 pub fn blockEnd(text: []const u8, from: usize, opener: []const u8, closer: []const u8, finished: bool) ?usize {
     const first = findTag(text, from, closer) orelse return null; // with no closer every reading is undecided
+    if (nestedEnabled() and (dsmlTags(opener) != null or std.mem.eql(u8, opener, functions_open))) {
+        var scan: Nested = .{};
+        scan.advance(text, from, closer, finished);
+        if (!finished or scan.protectsValue() or (scan.needs_nested and scan.end != null) or std.mem.eql(u8, opener, functions_open)) return scan.end;
+    }
     const t = dsmlTags(opener) orelse return first;
     return decide(text, from, opener, closer, finished, first, walkDsml(text, from, t, closer, null), t);
 }
 
 /// Where a walk stopped: the start of the invoke it reads (each invoke before it is whole, so it stays read as the text
 /// grows) and where the search for that invoke's closer goes on.
-pub const WalkResume = struct { p: usize = 0, e_from: usize = 0 };
+pub const WalkResume = struct { p: usize = 0, e_from: usize = 0, scan: Nested = .{} };
 
 /// ``blockEnd`` while a reply streams (``finished`` false), its first closer ``first`` known, the walk resumed where the
 /// last call left it: a long value is read once, not once a round.
 pub fn blockEndResume(text: []const u8, from: usize, opener: []const u8, closer: []const u8, first: usize, r: *WalkResume) ?usize {
+    if (nestedEnabled() and (dsmlTags(opener) != null or std.mem.eql(u8, opener, functions_open))) {
+        r.scan.advance(text, from, closer, false);
+        return r.scan.end;
+    }
     const t = dsmlTags(opener) orelse return first;
     return decide(text, from, opener, closer, false, first, walkDsml(text, from, t, closer, r), t);
 }
@@ -211,7 +434,7 @@ pub fn splitThinking(a: Allocator, full: []const u8, finished: bool, m: Markers)
         };
         if (!finished) {
             var held = @max(partialTag(text, m.open), partialTag(text, m.close));
-            for (calls) |c| held = @max(held, partialTag(text, c[0]));
+            for (callTags()) |c| held = @max(held, partialTag(text, c[0]));
             return .{ .reasoning = "", .answer = text[0 .. text.len - held] };
         }
         return .{ .reasoning = "", .answer = text };
@@ -225,20 +448,21 @@ pub fn splitThinking(a: Allocator, full: []const u8, finished: bool, m: Markers)
     }
     if (find(text, m.close)) |end| return .{ .reasoning = text[0..end], .answer = trimNewlines(text[end + m.close.len ..]) };
     var call: ?usize = null;
-    for (calls) |c| if (find(text, c[0])) |at| {
+    for (callTags()) |c| if (find(text, c[0])) |at| {
         if (call == null or at < call.?) call = at;
     };
     if (call) |at| {
         // a call written before the block closes: held while the block may still close, the answer if the reply ends
         if (!finished) return .{ .reasoning = text[0..at], .answer = "" };
-        for (calls) |c| if (std.mem.startsWith(u8, text[at..], c[0]) and find(text[at..], c[1]) != null)
+        for (callTags()) |c| if (std.mem.startsWith(u8, text[at..], c[0]) and
+            (if (nestedEnabled()) blockEnd(text, at + c[0].len, c[0], c[1], true) else find(text[at..], c[1])) != null)
             return .{ .reasoning = text[0..at], .answer = text[at..] };
         return .{ .reasoning = text, .answer = "" };
     }
     var held: usize = 0;
     if (!finished) {
         held = partialTag(text, m.close);
-        for (calls) |c| held = @max(held, partialTag(text, c[0]));
+        for (callTags()) |c| held = @max(held, partialTag(text, c[0]));
     }
     return .{ .reasoning = text[0 .. text.len - held], .answer = "" };
 }
@@ -246,7 +470,7 @@ pub fn splitThinking(a: Allocator, full: []const u8, finished: bool, m: Markers)
 /// Where the first tool-call block of ``text`` opens (any form of ``calls``), or null.
 pub fn firstCall(text: []const u8) ?usize {
     var first: ?usize = null;
-    for (calls) |c| if (findTag(text, 0, c[0])) |at| {
+    for (callTags()) |c| if (findTag(text, 0, c[0])) |at| {
         if (first == null or at < first.?) first = at;
     };
     return first;
@@ -289,15 +513,15 @@ pub const Hide = struct {
             break :blk &h.opens.items[h.opens.items.len - 1];
         };
         if (o.at) |at| return at;
-        const tag = calls[which][0];
+        const tag = all_calls[which][0];
         o.at = findTag(text, o.from, tag);
         if (o.at == null) o.from = @max(o.from, text.len -| (tag.len - 1));
         return o.at;
     }
 
     fn end(h: *Hide, a: Allocator, text: []const u8, start: usize, which: usize) Allocator.Error!?usize {
-        const opener_tag = calls[which][0];
-        const closer = calls[which][1];
+        const opener_tag = all_calls[which][0];
+        const closer = all_calls[which][1];
         const b = for (h.blocks.items) |*b| {
             if (b.start == start and b.which == which) break b;
         } else blk: {
@@ -327,11 +551,12 @@ pub fn hideIntoResume(a: Allocator, out: *std.ArrayList(u8), text: []const u8, h
 
 fn hideWith(a: Allocator, out: *std.ArrayList(u8), text: []const u8, finished: bool, read_values: bool, h: ?*Hide) Allocator.Error![]const u8 {
     out.clearRetainingCapacity();
+    const tags = callTags();
     var pos: usize = 0;
     while (true) {
         var start: ?usize = null;
         var which: usize = 0;
-        for (calls, 0..) |c, i| if (if (h) |r| try r.opener(a, text, pos, i) else findTag(text, pos, c[0])) |at| {
+        for (tags, 0..) |c, i| if (if (h) |r| try r.opener(a, text, pos, i) else findTag(text, pos, c[0])) |at| {
             if (start == null or at < start.?) {
                 start = at;
                 which = i;
@@ -340,7 +565,7 @@ fn hideWith(a: Allocator, out: *std.ArrayList(u8), text: []const u8, finished: b
         if (start == null) {
             const tail = text[pos..];
             var held: usize = 0;
-            if (!finished) for (calls) |c| {
+            if (!finished) for (tags) |c| {
                 held = @max(held, partialTag(tail, c[0]));
             };
             if (pos == 0) return text[0 .. text.len - held];
@@ -348,10 +573,11 @@ fn hideWith(a: Allocator, out: *std.ArrayList(u8), text: []const u8, finished: b
             return out.items;
         }
         try out.appendSlice(a, text[pos..start.?]);
-        const opener = calls[which][0];
+        const opener = tags[which][0];
+        const closer = tags[which][1];
         const from = start.? + opener.len;
-        const end = (if (!read_values) findTag(text, from, calls[which][1]) else if (h) |r| try r.end(a, text, start.?, which) else blockEnd(text, from, opener, calls[which][1], finished)) orelse return out.items;
-        pos = end + calls[which][1].len;
+        const end = (if (!read_values and !nestedEnabled()) findTag(text, from, closer) else if (h) |r| try r.end(a, text, start.?, which) else blockEnd(text, from, opener, closer, finished)) orelse return out.items;
+        pos = end + closer.len;
     }
 }
 

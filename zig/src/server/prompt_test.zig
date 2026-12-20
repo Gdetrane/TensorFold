@@ -178,3 +178,55 @@ test "vision prep cache four simultaneous readers and evictions" {
     try testing.expectEqual(2, srv.vision_cache.lru.len());
     try testing.expect(v.calls.load(.monotonic) > 6);
 }
+
+test "none and auto render identical ids through chat, tokenize, Messages and count_tokens only when enabled" {
+    const Template = struct {
+        fn render(_: *anyopaque, a: Allocator, messages: server.json.Value, opts: server.model_text.RenderOptions, _: *[]const u8) server.model_text.Error![]u8 {
+            const schemas = if (opts.tools) |v| try server.json.stringify(a, v, .{}) else "";
+            return std.mem.concat(a, u8, &.{ schemas, try server.json.stringify(a, messages, .{}), if (opts.add_generation_prompt) ">" else "" });
+        }
+    };
+    var text: fixtures.DropLate = .{};
+    var model = text.text();
+    var vt = model.vtable.*;
+    vt.render = Template.render;
+    model.vtable = &vt;
+    var backend: fixtures.Capture = .{};
+    defer testing.allocator.free(backend.prompt);
+    const srv = try server.Server.init(testing.allocator, testing.io, backend.engine(), model, .{ .served_name = "m", .model_ids = &.{"m"} }, null);
+    defer srv.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    defer server.tool_specs.test_keep_none = null;
+    for ([_]bool{ false, true }) |anthropic| {
+        const base =
+            \\{"model":"m","max_tokens":4,"messages":[{"role":"user","content":"test"}],"tools":[
+        ;
+        const schema = if (anthropic)
+            \\{"name":"run","input_schema":{"type":"object"}}],"tool_choice":{"type":"
+        else
+            \\{"type":"function","function":{"name":"run","parameters":{"type":"object"}}}],"tool_choice":"
+        ;
+        const auto = try std.mem.concat(a, u8, &.{ base, schema, if (anthropic) "auto\"}}" else "auto\"}" });
+        const none = try std.mem.replaceOwned(u8, a, auto, "auto", "none");
+        const path = if (anthropic) "/v1/messages" else "/v1/chat/completions";
+        const reference = try fixtures.exchange(srv, path, auto);
+        defer testing.allocator.free(reference.body);
+        try testing.expectEqual(200, reference.status);
+        const ids = try a.dupe(u32, backend.prompt);
+        for ([_]bool{ false, true }) |on| {
+            server.tool_specs.test_keep_none = on;
+            const reply = try fixtures.exchange(srv, path, none);
+            defer testing.allocator.free(reply.body);
+            try testing.expectEqual(200, reply.status);
+            if (on) try testing.expectEqualSlices(u32, ids, backend.prompt) else try testing.expect(backend.prompt.len < ids.len);
+            const counted = try fixtures.exchange(srv, if (anthropic) "/v1/messages/count_tokens" else "/tokenize", none);
+            defer testing.allocator.free(counted.body);
+            try testing.expectEqual(200, counted.status);
+            const body = (try server.json.parse(a, counted.body)).ok;
+            try testing.expectEqual(@as(i64, @intCast(backend.prompt.len)), body.get(if (anthropic) "input_tokens" else "count").?.int64().?);
+            if (!anthropic) for (backend.prompt, body.get("tokens").?.array) |id, actual| try testing.expectEqual(id, actual.int64().?);
+        }
+    }
+}

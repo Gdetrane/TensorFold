@@ -129,7 +129,7 @@ fn feed(a: Allocator, tools: []const Value, text: []const u8, parsed: []const Va
         while (end < text.len and text[end] & 0xc0 == 0x80) end += 1;
         try s.feedDsml(text[0..end], &out);
     }
-    try s.feedDsml(text, &out);
+    try s.finishDsml(text, &out);
     const takes = tool_stream.parseTakes(s.dsml.streamed(), parsed);
     if (s.dsml.deferred and takes) try out.appendSlice(a, s.dsml.withheld.items);
     var called: std.ArrayList([]const u8) = .empty;

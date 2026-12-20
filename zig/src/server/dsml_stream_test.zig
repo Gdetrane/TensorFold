@@ -1928,8 +1928,8 @@ test "over HTTP, max_tokens: live mode ends every route as cut, whatever the cal
 
 // Live mode, a block the parse keeps as text: the end sends the whole reply's text past the prose that streamed when that
 // prose starts it and a header the parse drops went out, or the length cut the reply; ended by the model before any
-// header went out, only the prose before the opener, or the whole text when nothing streamed; a value that held the
-// block's closer leaves 0048's filter view.
+// header went out, only the prose before the opener, or the whole text when nothing streamed. Only the legacy
+// filter shows text after a block closer inside an unfinished value.
 test "over HTTP, live mode, a block the parse keeps as text: which text each route's stream ends with" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -1944,13 +1944,14 @@ test "over HTTP, live mode, a block the parse keeps as text: which text each rou
     const no_header = comptime ("Writing it.<" ++ BD ++ " calls><" ++ BD ++ " invoke name=\"Wri");
     const closer = comptime (header ++ "</" ++ BD ++ " calls>y");
     const bare = comptime ("<" ++ BD ++ " calls><" ++ BD ++ " invoke name=\"Wri"); // nothing streamed before the end
-    const cases = comptime [_]struct { answer: []const u8, by_length: bool, text: ?[]const u8 }{
+    const closer_view: ?[]const u8 = if (@import("reply_text.zig").nestedEnabled()) null else "Writing it.y";
+    const cases = [_]struct { answer: []const u8, by_length: bool, text: ?[]const u8 }{
         .{ .answer = header, .by_length = true, .text = null },
         .{ .answer = header, .by_length = false, .text = null },
         .{ .answer = no_header, .by_length = true, .text = null },
         .{ .answer = no_header, .by_length = false, .text = "Writing it." },
-        .{ .answer = closer, .by_length = true, .text = "Writing it.y" },
-        .{ .answer = closer, .by_length = false, .text = "Writing it.y" },
+        .{ .answer = closer, .by_length = true, .text = closer_view },
+        .{ .answer = closer, .by_length = false, .text = closer_view },
         .{ .answer = bare, .by_length = true, .text = null },
         .{ .answer = bare, .by_length = false, .text = null },
     };
@@ -2120,7 +2121,6 @@ test "over HTTP, prose with leading whitespace, then a DSML call cut by max_toke
     }
 }
 
-
 const output_diagnostics = @import("output_diagnostics.zig");
 
 /// `v` without what changes from one request to the next (ids, times); `warning` drops the diagnostic's field as well.
@@ -2151,7 +2151,7 @@ fn diagScrub(a: Allocator, v: json.Value, warning: bool) !json.Value {
 fn diagWire(a: Allocator, wire: []const u8, warning: bool) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     const body = wire[(std.mem.indexOf(u8, wire, "\r\n\r\n") orelse return error.NoBody) + 4 ..];
-    try out.appendSlice(a, wire[0 .. std.mem.indexOf(u8, wire, "\r\n").?]);
+    try out.appendSlice(a, wire[0..std.mem.indexOf(u8, wire, "\r\n").?]);
     try out.append(a, '\n');
     var lines = std.mem.splitScalar(u8, body, '\n');
     while (lines.next()) |raw| {
@@ -2242,4 +2242,99 @@ test "orphan DSML closers with tools: the warning on chat and Responses, and eve
             };
         };
     };
+}
+
+test "truncated write_file ends with length and no completed call over HTTP" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const reply_text = @import("reply_text.zig");
+    const cases = @import("dsml_nested_test.zig");
+    reply_text.test_nested = true;
+    defer reply_text.test_nested = null;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = "/v1/chat/completions";
+    for ([_]tool_streaming.Mode{ .live, .hold }) |mode| {
+        var bs: ByteServer = .{ .mode = mode };
+        try bs.init(false);
+        defer bs.deinit();
+        bs.backend.cut = true;
+        bs.backend.pattern = &.{1};
+        for ([_][]const u8{ cases.cut_nested_call, cases.cut_bare_closers }) |answer| {
+            const ids = try a.alloc(u32, answer.len);
+            for (answer, ids) |c, *id| id.* = c;
+            bs.backend.ids = ids;
+            const body = try std.fmt.allocPrint(a,
+                \\{{"model":"test-model","max_tokens":{d},"messages":[{{"role":"user","content":"x"}}],
+                \\"tools":[{{"type":"function","function":{{"name":"write_file"}}}},{{"type":"function","function":{{"name":"read"}}}}]}}
+            , .{answer.len});
+            for ([_]bool{ false, true }) |stream| {
+                const wire = try wirePost(a, bs.srv, path, try withStream(a, body, stream));
+                const got = try wireReply(a, wire, path, stream);
+                const reason = if (stream) try wireFinish(a, wire, path) else (try bodyOf(a, wire)).get("choices").?.array[0].strField("finish_reason").?;
+                try std.testing.expectEqualStrings("length", reason);
+                try std.testing.expectEqualStrings(answer, got.text);
+                if (stream and mode == .live) {
+                    try std.testing.expectEqual(1, got.names.len);
+                    try std.testing.expectEqualStrings("write_file", got.names[0]);
+                    try std.testing.expect((try json.parse(a, got.args[0])) == .err);
+                } else try std.testing.expectEqual(0, got.names.len);
+            }
+        }
+    }
+}
+
+test "nested write_file reaches chat and Messages intact, and none suppresses all calls" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const reply_text = @import("reply_text.zig");
+    reply_text.test_nested = true;
+    defer reply_text.test_nested = null;
+    server.tool_specs.test_keep_none = true;
+    defer server.tool_specs.test_keep_none = null;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const literal =
+        \\<｜DSML｜ parameter name="x" string="true">hello</｜DSML｜ parameter></｜DSML｜invoke></｜DSML｜tool_calls>
+    ;
+    const answer = "OK<｜DSML｜function_calls><｜DSML｜invoke name=\"write_file\"><｜DSML｜parameter name=\"content\" string=\"true\">" ++ literal ++ "</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>";
+    const ids = try a.alloc(u32, answer.len);
+    for (answer, ids) |c, *id| id.* = c;
+    for ([_]tool_streaming.Mode{ .live, .hold }) |mode| {
+        var bs: ByteServer = .{ .mode = mode };
+        try bs.init(false);
+        defer bs.deinit();
+        bs.backend.ids = ids;
+        bs.backend.pattern = &.{ 1, 3, 5 };
+        for ([_]bool{ false, true }) |messages| {
+            const path = if (messages) "/v1/messages" else "/v1/chat/completions";
+            const schema = if (messages)
+                \\,"tools":[{"name":"write_file","input_schema":{"type":"object"}}]
+            else
+                \\,"tools":[{"type":"function","function":{"name":"write_file","parameters":{"type":"object"}}}]
+            ;
+            for ([_]bool{ false, true }) |stream| for ([_]bool{ false, true }) |none| {
+                const choice = if (!none) "" else if (messages) ",\"tool_choice\":{\"type\":\"none\"}" else ",\"tool_choice\":\"none\"";
+                const body = try std.mem.concat(a, u8, &.{
+                    "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":4096,\"stream\":",
+                    if (stream) "true" else "false",
+                    schema,
+                    choice,
+                    "}",
+                });
+                const wire = try wirePost(a, bs.srv, path, body);
+                try std.testing.expect(std.mem.startsWith(u8, wire, "HTTP/1.1 200 "));
+                const got = try wireReply(a, wire, path, stream);
+                if (none) {
+                    try std.testing.expectEqual(0, got.names.len);
+                    try std.testing.expectEqualStrings(answer, got.text);
+                } else {
+                    try std.testing.expectEqual(1, got.names.len);
+                    try std.testing.expectEqualStrings("write_file", got.names[0]);
+                    try std.testing.expectEqualStrings(literal, (try json.parse(a, got.args[0])).ok.strField("content").?);
+                    try std.testing.expectEqualStrings("OK", got.text);
+                }
+            };
+        }
+    }
 }

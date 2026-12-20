@@ -412,7 +412,7 @@ pub const Rules = struct {
     planned: bool = false,
     /// A mark other than the history's is kept only this far from every other mark and the resume point.
     min_gap: u32 = 256,
-    /// Shorter prompts keep nothing: below it a mark's extra prompt call costs more than a later turn's reuse saves.
+    /// Minimum length for history, stable and shared marks. An opt-in pre-image mark can also serve shorter prompts.
     min_prompt: u32 = 4096,
     /// Rows a resumed pass must still run past its state (DeepSeek's sliding window): a state nearer the end is passed over.
     tail: u32 = 0,
@@ -527,6 +527,7 @@ pub const Store = struct {
     family: Snapshots,
     rules: Rules,
     budget: u64,
+    preimage_mark: bool = false,
     held: u64 = 0,
     clock: u64 = 0,
     entries: std.ArrayList(*Entry) = .empty,
@@ -546,7 +547,14 @@ pub const Store = struct {
     const SHARED_KEYS = 64;
 
     pub fn init(gpa: Allocator, family: Snapshots, rules: Rules, budget: u64) Store {
-        return .{ .gpa = gpa, .family = family, .rules = rules, .budget = budget };
+        const preimage = if (@import("builtin").link_libc) std.c.getenv("TF_DS_PREIMAGE_MARK") else null;
+        return .{ .gpa = gpa, .family = family, .rules = rules, .budget = budget, .preimage_mark = if (preimage) |v| std.mem.eql(u8, std.mem.span(v), "1") else false };
+    }
+
+    // pictureId uses only the first eight digest bytes. Bind image-bearing cuts to
+    // the full identity even on backends without decode-time snapshots.
+    fn checkMedia(s: *const Store) bool {
+        return s.preimage_mark or s.family.vtable.end_decode != null;
     }
 
     pub fn deinit(s: *Store) void {
@@ -655,7 +663,7 @@ pub const Store = struct {
         for (s.entries.items) |e| {
             if (e.prefix_tag != prefix_tag or e.tokens.len > prompt.len or e.at >= prompt.len or @as(usize, e.at) + s.rules.tail > prompt.len or !s.usable(e.at, starts)) continue;
             if (best != null and e.at <= best.?.at) continue;
-            if (s.family.vtable.end_decode != null and !e.matchesMedia(media)) continue;
+            if (s.checkMedia() and !e.matchesMedia(media)) continue;
             const n = e.tokens.len;
             if (prompt[n - 1] != e.tokens[n - 1] or !std.mem.eql(u32, prompt[0..n], e.tokens)) continue;
             if (!s.live(e, prompt.len)) continue; // stale or ineligible: never shadows a shorter usable state or a point
@@ -750,7 +758,7 @@ pub const Store = struct {
         errdefer s.gpa.destroy(r);
         const k = try s.gpa.dupe(u32, key[0..p.tokens]);
         errdefer s.gpa.free(k);
-        const media = if (s.family.vtable.end_decode != null) try s.gpa.dupe(Media, prefixMedia(o.media, p.at)) else &.{};
+        const media = if (s.checkMedia()) try s.gpa.dupe(Media, prefixMedia(o.media, p.at)) else &.{};
         errdefer s.gpa.free(media);
         try s.restoring.ensureUnusedCapacity(s.gpa, 1);
         const job = try t.vtable.begin(t.ptr, &p);
@@ -949,18 +957,28 @@ pub const Store = struct {
 
     pub fn lookupMediaTagged(s: *Store, a: Allocator, prompt: []const u32, history_len: u32, shared: []const u32, starts: []const u32, media: []const Media, prefix_tag: u64) !Lookup {
         const mem = s.findMediaTagged(prompt, starts, media, prefix_tag);
-        // Legacy learned files have no variant identity. The native spill tier does.
-        const e = if (prefix_tag == 0) s.recall(prompt, starts, mem) else mem;
+        // Legacy learned files have neither variant identity nor full picture digests.
+        const pictures = s.preimage_mark and media.len != 0;
+        const e = if (prefix_tag == 0 and !pictures) s.recall(prompt, starts, mem) else mem;
         if (e == null) s.counts.misses += 1;
-        const marks_ = try s.fitting(a, try s.marks(a, prompt, if (e) |x| x.at else 0, history_len, shared, starts, if (e) |x| x.last else &.{}));
-        for (shared) |w| { // the shared cuts this pass keeps: their states serve other conversations too
+        const preimage = if (pictures) blk: {
+            const first = media[0];
+            const rules = s.rules.forTag(prefix_tag);
+            const at = rules.floorGrid(first.start -| rules.lookahead);
+            if (first.len == 0 or first.start >= prompt.len or !rules.eligible(at, prompt.len) or
+                @as(usize, at) + rules.lookahead > first.start or !s.usable(at, starts)) break :blk null;
+            break :blk at;
+        } else null;
+        const marks_ = try s.fitting(a, try s.planMarks(a, prompt, if (e) |x| x.at else 0, history_len, shared, starts, if (e) |x| x.last else &.{}, preimage));
+        // A short prompt's pre-image mark stays private even if a shared cut coincides with it.
+        if (prompt.len >= s.rules.min_prompt) for (shared) |w| {
             // the mark as `marks` computed it (a chunk start, or the cut itself), and the state the family keeps for
             // it (a chunk start, or the cut on the family's grid: dsv41 keeps an off-grid mark at its chunk end)
             const m = if (s.rules.planned) floorStart(starts, w) else w;
             if (std.mem.indexOfScalar(u32, marks_, m) == null) continue;
             const at = if (s.rules.planned) m else s.rules.floorGrid(w);
             if (at > 0) s.noteShared(prompt[0 .. at + s.rules.lookahead], prefix_tag);
-        }
+        };
         s.reserve(prompt, e, marks_, prefix_tag);
         return .{ .entry = e, .marks = marks_ };
     }
@@ -1040,20 +1058,30 @@ pub const Store = struct {
 
     /// Where a pass from `from` keeps states: the history, then min_gap apart the stable prefix and shared blocks.
     pub fn marks(s: *const Store, a: Allocator, prompt: []const u32, from: u32, history_len: u32, shared: []const u32, starts: []const u32, previous: []const u32) ![]const u32 {
-        if (prompt.len < s.rules.min_prompt) return &.{};
+        return s.planMarks(a, prompt, from, history_len, shared, starts, previous, null);
+    }
+
+    fn planMarks(s: *const Store, a: Allocator, prompt: []const u32, from: u32, history_len: u32, shared: []const u32, starts: []const u32, previous: []const u32, preimage: ?u32) ![]const u32 {
+        const plan_history = prompt.len >= s.rules.min_prompt;
+        if (!plan_history and preimage == null) return &.{};
         var out: std.ArrayList(u32) = .empty;
         var want: std.ArrayList(u32) = .empty;
         defer want.deinit(a);
-        try want.append(a, history_len);
-        if (previous.len > 0) {
-            const stable: u32 = @intCast(std.mem.indexOfDiff(u32, previous, prompt) orelse @min(previous.len, prompt.len));
-            if (stable > 0 and stable < history_len and stable >= history_len / 2) try want.append(a, stable);
+        if (plan_history) {
+            try want.append(a, history_len);
+            if (previous.len > 0) {
+                const stable: u32 = @intCast(std.mem.indexOfDiff(u32, previous, prompt) orelse @min(previous.len, prompt.len));
+                if (stable > 0 and stable < history_len and stable >= history_len / 2) try want.append(a, stable);
+            }
+            try want.appendSlice(a, shared);
         }
-        try want.appendSlice(a, shared);
+        // Lowest priority, subject to the same resume, spacing and deduplication rules.
+        // User text before a picture is not a shared system prefix.
+        if (preimage) |at| try want.append(a, at);
         for (want.items, 0..) |w, k| {
             const at = if (s.rules.planned) floorStart(starts, w) else w;
             if (at <= from or at + s.rules.lookahead > prompt.len or at >= prompt.len or !s.usable(at, starts)) continue;
-            if (k > 0) { // the history's mark always; the others only away from it, each other and the resume point
+            if (!plan_history or k > 0) { // Only the history mark is exempt from min_gap.
                 if (at - from < s.rules.min_gap) continue;
                 const near = for (out.items) |o| {
                     if (@max(o, at) - @min(o, at) < s.rules.min_gap) break true;
@@ -1101,8 +1129,11 @@ pub const Store = struct {
     pub fn keepWith(s: *Store, prompt: []const u32, at: u32, owner: ?*anyopaque, starts: []const u32, info: KeepInfo) bool {
         const n = @as(usize, at) + s.rules.lookahead;
         if (at == 0 or n > prompt.len) return false;
-        const check_media = s.family.vtable.end_decode != null;
-        if (check_media and info.images and (info.media.len == 0 or !mediaKeys(prompt, at, info.media))) return false;
+        const check_media = s.checkMedia();
+        // Legacy backends without media metadata still use content-keyed spans.
+        // They cannot match a tagged image cut, whose digest list is nonempty.
+        if (info.images and s.family.vtable.end_decode != null and info.media.len == 0) return false;
+        if (check_media and info.images and info.media.len != 0 and !mediaKeys(prompt, at, info.media)) return false;
         s.clock += 1;
         const shared = std.mem.indexOfScalar(u64, s.shared_keys.items, sharedKey(prompt[0..n], info.prefix_tag)) != null;
         for (s.entries.items, 0..) |e, i| if (e.prefix_tag == info.prefix_tag and e.at == at and std.mem.eql(u32, e.tokens, prompt[0..n])) {
@@ -1520,4 +1551,154 @@ test "tagged spill lookup bounds use the new prompt's replay window on the nativ
         try std.testing.expect(!loop.eligible(4096, 4607));
     }
     try std.testing.expectEqual(@as(?u32, 4096), r.forTag(0).maxAt(4224));
+}
+
+test "pre-image mark follows the grid, spacing, resume and budget rules" {
+    const a = std.testing.allocator;
+    var key: [8192]u32 = @splat(1);
+    const media = [_]Media{
+        .{ .start = 4655, .len = 128, .digest = @splat(2) },
+        .{ .start = 6120, .len = 128, .digest = @splat(3) },
+    };
+    for (media) |m| for (key[m.start..][0..m.len], 0..) |*id, j| {
+        id.* = pictureId(&m.digest, @intCast(j));
+    };
+    var s = Store.init(a, TestFamily.snapshots(&key), .{ .grid = 512, .window = 128, .min_gap = 256 }, 16);
+    defer s.deinit();
+    s.preimage_mark = false;
+    const off = try s.lookupMediaTagged(a, &key, 7680, &.{1024}, &.{}, &media, 0);
+    defer a.free(off.marks);
+    try std.testing.expectEqualSlices(u32, &.{ 1024, 7680 }, off.marks);
+    s.preimage_mark = true;
+    const on = try s.lookupMediaTagged(a, &key, 7680, &.{ 2048, 1024 }, &.{}, &media, 0);
+    defer a.free(on.marks);
+    try std.testing.expectEqualSlices(u32, &.{ 1024, 2048, 4608, 7680 }, on.marks);
+    for ([_]u32{ 4608, 4607, 4863 }) |other| {
+        const near = try s.lookupMediaTagged(a, &key, 7680, &.{other}, &.{}, &media, 0);
+        defer a.free(near.marks);
+        try std.testing.expectEqualSlices(u32, &.{ other, 7680 }, near.marks);
+    }
+    const short = try s.lookup(a, key[0..3500], 3000, &.{1024}, &.{});
+    defer a.free(short.marks);
+    try std.testing.expectEqual(0, short.marks.len);
+    s.budget = 0;
+    const refused = try s.lookupMediaTagged(a, &key, 0, &.{}, &.{}, &media, 0);
+    defer a.free(refused.marks);
+    try std.testing.expectEqual(0, refused.marks.len);
+    try std.testing.expectEqual(1, s.counts.refused);
+}
+
+test "a 2461-token image swap below min_prompt resumes only the 1024-token text prefix" {
+    const a = std.testing.allocator;
+    const red: Media = .{ .start = 1350, .len = 211, .digest = @splat(1) };
+    const blue: Media = .{ .start = red.start, .len = red.len, .digest = @splat(2) };
+    var first: [2461]u32 = @splat(42);
+    var second = first;
+    for (0..red.len) |j| {
+        first[red.start + j] = pictureId(&red.digest, @intCast(j));
+        second[blue.start + j] = pictureId(&blue.digest, @intCast(j));
+    }
+    var s = Store.init(a, TestFamily.snapshots(&first), .{ .grid = 512, .window = 128 }, 16);
+    defer s.deinit();
+    try std.testing.expectEqual(4096, s.rules.min_prompt);
+    s.preimage_mark = false;
+    const off = try s.lookupMediaTagged(a, &first, 2048, &.{512}, &.{}, &.{red}, 0);
+    defer a.free(off.marks);
+    try std.testing.expectEqual(0, off.marks.len);
+
+    s.preimage_mark = true;
+    const cold = try s.lookupMediaTagged(a, &first, 2048, &.{512}, &.{}, &.{red}, 0);
+    defer a.free(cold.marks);
+    try std.testing.expect(cold.entry == null);
+    try std.testing.expectEqualSlices(u32, &.{1024}, cold.marks);
+    // Keep the text snapshot and the normal chunk end that includes the red image.
+    const info: KeepInfo = .{ .images = true, .media = &.{red} };
+    try std.testing.expect(s.keepWith(&first, cold.marks[0], &first, &.{}, info));
+    try std.testing.expect(s.keepWith(&first, 2048, &first, &.{}, info));
+
+    const swap = try s.lookupMediaTagged(a, &second, 2048, &.{512}, &.{}, &.{blue}, 0);
+    defer a.free(swap.marks);
+    const hit = swap.entry orelse return error.MissingTextPrefix;
+    try std.testing.expectEqual(1024, hit.at);
+    try std.testing.expect(!hit.shared);
+    try std.testing.expectEqualSlices(u32, second[0..1024], hit.tokens);
+    try std.testing.expectEqual(0, hit.media.len);
+    try std.testing.expectEqual(0, swap.marks.len);
+    try s.family.vtable.restore(s.family.ptr, &second, hit.saved);
+    s.resumed(hit, &second, true);
+    try std.testing.expectEqual(1, s.counts.hits);
+
+    const again = try s.lookupMediaTagged(a, &first, 2048, &.{512}, &.{}, &.{red}, 0);
+    defer a.free(again.marks);
+    try std.testing.expectEqual(2048, again.entry.?.at);
+    try std.testing.expect(red.eql(again.entry.?.media[0]));
+    try std.testing.expectEqual(0, again.marks.len);
+}
+
+test "a short prompt's only pre-image mark still respects min_gap from a warm prefix" {
+    const a = std.testing.allocator;
+    var key: [2461]u32 = @splat(1);
+    const image: Media = .{ .start = 1350, .len = 211, .digest = @splat(2) };
+    for (key[image.start..][0..image.len], 0..) |*id, j| id.* = pictureId(&image.digest, @intCast(j));
+    var s = Store.init(a, TestFamily.snapshots(&key), .{ .grid = 512, .window = 128, .min_gap = 513 }, 16);
+    defer s.deinit();
+    s.preimage_mark = true;
+    const cold = try s.lookupMediaTagged(a, &key, 2048, &.{1024}, &.{}, &.{image}, 0);
+    defer a.free(cold.marks);
+    try std.testing.expectEqualSlices(u32, &.{1024}, cold.marks);
+    try std.testing.expectEqual(0, s.shared_keys.items.len);
+    try std.testing.expect(s.keep(&key, 512, &key, &.{}));
+    const warm = try s.lookupMediaTagged(a, &key, 2048, &.{}, &.{}, &.{image}, 0);
+    defer a.free(warm.marks);
+    try std.testing.expectEqual(512, warm.entry.?.at);
+    try std.testing.expectEqual(0, warm.marks.len);
+}
+
+test "pre-image mark leaves room for lookahead before a grid-aligned image" {
+    const a = std.testing.allocator;
+    var key: [8192]u32 = @splat(1);
+    const image: Media = .{ .start = 4608, .len = 128, .digest = @splat(3) };
+    for (key[image.start..][0..image.len], 0..) |*id, j| id.* = pictureId(&image.digest, @intCast(j));
+    var s = Store.init(a, TestFamily.snapshots(&key), .{ .grid = 512, .lookahead = 1 }, 16);
+    defer s.deinit();
+    s.preimage_mark = true;
+    const lookup = try s.lookupMediaTagged(a, &key, 0, &.{}, &.{}, &.{image}, 0);
+    defer a.free(lookup.marks);
+    try std.testing.expectEqualSlices(u32, &.{4096}, lookup.marks);
+}
+
+test "swapping images resumes only text, even when shortened picture ids collide" {
+    const a = std.testing.allocator;
+    var key: [8192]u32 = @splat(1);
+    const image: Media = .{ .start = 4608, .len = 1024, .digest = @splat(3) };
+    for (key[image.start..][0..image.len], 0..) |*id, j| id.* = pictureId(&image.digest, @intCast(j));
+    var s = Store.init(a, TestFamily.snapshots(&key), .{ .grid = 512, .window = 128 }, 16);
+    defer s.deinit();
+    s.preimage_mark = true;
+    const cold = try s.lookupMediaTagged(a, &key, 0, &.{}, &.{}, &.{image}, 7);
+    defer a.free(cold.marks);
+    try std.testing.expectEqualSlices(u32, &.{4608}, cold.marks);
+    for ([_]u32{ cold.marks[0], 5120, 6144 }) |at| {
+        try std.testing.expect(s.keepWith(&key, at, &key, &.{}, .{ .images = true, .media = &.{image}, .prefix_tag = 7 }));
+        const warm = try s.lookupMediaTagged(a, &key, 0, &.{}, &.{}, &.{image}, 7);
+        defer a.free(warm.marks);
+        try std.testing.expectEqual(at, warm.entry.?.at);
+        try std.testing.expectEqual(0, warm.marks.len);
+    }
+    try std.testing.expect(s.findMediaTagged(&key, &.{}, &.{image}, 0) == null);
+    for ([_]usize{ 31, 0 }) |byte| {
+        var other = image;
+        other.digest[byte] ^= 1;
+        var swapped = key;
+        for (swapped[other.start..][0..other.len], 0..) |*id, j| id.* = pictureId(&other.digest, @intCast(j));
+        try std.testing.expectEqual(byte == 31, std.mem.eql(u32, &key, &swapped));
+        const hit = try s.lookupMediaTagged(a, &swapped, 0, &.{}, &.{}, &.{other}, 7);
+        defer a.free(hit.marks);
+        try std.testing.expectEqual(image.start, hit.entry.?.at);
+        try std.testing.expectEqual(0, hit.entry.?.media.len);
+        try std.testing.expectEqual(0, hit.marks.len);
+        try std.testing.expect(s.keepWith(&swapped, 6144, &swapped, &.{}, .{ .images = true, .media = &.{other}, .prefix_tag = 7 }));
+        try std.testing.expect(other.eql(s.findMediaTagged(&swapped, &.{}, &.{other}, 7).?.media[0]));
+        try std.testing.expect(image.eql(s.findMediaTagged(&key, &.{}, &.{image}, 7).?.media[0]));
+    }
 }

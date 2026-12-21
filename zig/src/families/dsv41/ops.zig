@@ -15,6 +15,21 @@ fn blocks(count: usize, threads: usize) u32 {
 /// tf_ds_l2_prefetch_kernel's argument: up to 16 device ranges (their first byte and length).
 pub const Prefetch = extern struct { ptr: [16]u64 = @splat(0), bytes: [16]u64 = @splat(0), n: c_int = 0 };
 
+pub fn enabled(comptime name: [:0]const u8) bool {
+    return std.mem.eql(u8, std.mem.span(std.c.getenv(name) orelse return false), "1");
+}
+
+pub const KeyFormat = enum { signed_keys, ordered_u32 };
+
+/// Radix V2 and compact scores share a cutoff on the current row width.
+pub const topk_min_width = 4096;
+
+pub const Compact = struct {
+    score: cuda.Function,
+    direct: cuda.Function,
+    gather: cuda.Function,
+};
+
 pub const Ops = struct {
     pointwise: cuda.Module,
     movement: cuda.Module,
@@ -28,7 +43,12 @@ pub const Ops = struct {
     hc_post_bf16: cuda.Function,
     hc_post_f16: cuda.Function,
     topk_i64: cuda.Function,
+    topk_i64_v2: ?cuda.Function,
     topk_indices: cuda.Function,
+    topk_indices_v2: ?cuda.Function,
+    topk_gather: ?cuda.Function,
+    compact: ?Compact,
+    topk_pdl: bool,
     scatter: cuda.Function,
     cand_fast: cuda.Function,
     iota_vis: cuda.Function,
@@ -51,6 +71,10 @@ pub const Ops = struct {
         errdefer mv.unload();
         var fm = try cuda.Module.load(d, family);
         errdefer fm.unload();
+        const radix = enabled("TF_DS_TOPK_RADIX_V2");
+        const fused = enabled("TF_DS_TOPK_FUSED_GATHER");
+        const compact = enabled("TF_DS_INDEX_SCORE_U32");
+        const indices = try fm.function("tf_ds_topk_indices_kernel");
         return .{
             .pointwise = pw,
             .movement = mv,
@@ -64,7 +88,16 @@ pub const Ops = struct {
             .hc_post_bf16 = try fm.function("tf_ds_hc_post_bf16_kernel"),
             .hc_post_f16 = try fm.function("tf_ds_hc_post_f16_kernel"),
             .topk_i64 = try fm.function("tf_ds_topk_i64_kernel"),
-            .topk_indices = try fm.function("tf_ds_topk_indices_kernel"),
+            .topk_i64_v2 = if (radix) try fm.function("tf_ds_topk_i64_v2_kernel") else null,
+            .topk_indices = indices,
+            .topk_indices_v2 = if (radix) try fm.function("tf_ds_topk_indices_v2_kernel") else null,
+            .topk_gather = if (fused) try fm.function("tf_ds_topk_gather_kernel") else null,
+            .compact = if (compact) .{
+                .score = try fm.function("dsv41_index_score_u32"),
+                .direct = try fm.function("tf_ds_topk_u32_kernel"),
+                .gather = try fm.function(if (fused) "tf_ds_topk_gather_u32_kernel" else "tf_ds_gather_u32_kernel"),
+            } else null,
+            .topk_pdl = (radix or fused or compact) and try indices.attribute(.binary_version) >= 90,
             .scatter = try fm.function("tf_ds_scatter_rows_kernel"),
             .cand_fast = try fm.function("tf_ds_cand_fast_kernel"),
             .iota_vis = try fm.function("tf_ds_iota_vis_kernel"),
@@ -188,7 +221,7 @@ pub const Ops = struct {
     /// keys.topk(k, sorted=False).values of unique int64 keys [rows, n] (row stride ks) into top [rows, k], the set in no
     /// particular order (_topk_finish sorts the indices).
     pub fn topkI64(o: *const Ops, s: cuda.Stream, keys: u64, ks: usize, rows: usize, n: usize, k: usize, top: u64) !void {
-        if (rows == 0) return;
+        if (rows == 0 or k == 0) return;
         if (k > n) return error.BadTopK;
         var a: cuda.Args = .{};
         a.add(keys);
@@ -196,14 +229,15 @@ pub const Ops = struct {
         a.add(@as(c_int, @intCast(n)));
         a.add(@as(c_int, @intCast(k)));
         a.add(top);
-        try cuda.launch.launch(o.topk_i64, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 1024 } }, s, &a);
+        const v2 = if (n >= topk_min_width and k <= 2048) o.topk_i64_v2 else null;
+        try cuda.launch.launch(v2 orelse o.topk_i64, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 1024 }, .pdl = v2 != null and o.topk_pdl }, s, &a);
     }
 
     /// kernels.topk_indices(score, k) with torch.where(top < vis, top, -1): each row's k highest fp32 scores' columns
     /// ascending (ties to the lower column), a column at or past vis[r] as -1. score [rows, n] (row stride ss), vis
     /// [rows] int64, out [rows, k] int64.
     pub fn topkIndices(o: *const Ops, s: cuda.Stream, score: u64, ss: usize, rows: usize, n: usize, k: usize, vis: u64, out: u64) !void {
-        if (rows == 0) return;
+        if (rows == 0 or k == 0) return;
         if (k > n or k > 2048) return error.BadTopK;
         var a: cuda.Args = .{};
         a.add(score);
@@ -212,7 +246,33 @@ pub const Ops = struct {
         a.add(@as(c_int, @intCast(k)));
         a.add(vis);
         a.add(out);
-        try cuda.launch.launch(o.topk_indices, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 1024 } }, s, &a);
+        const v2 = if (n >= topk_min_width) o.topk_indices_v2 else null;
+        try cuda.launch.launch(v2 orelse o.topk_indices, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 1024 }, .pdl = v2 != null and o.topk_pdl }, s, &a);
+    }
+
+    /// Direct compact selection, fused tile selection, or expansion of selected
+    /// compact tiles into the legacy candidate buffer when fusion is disabled.
+    pub fn selectKeys(o: *const Ops, s: cuda.Stream, format: KeyFormat, keys: u64, ks: usize, n: usize, k: usize, tpos: ?u64, vis: u64, out: u64, rows: usize) !void {
+        if (rows == 0 or k == 0) return;
+        if (k > n or k > 2048) return error.BadTopK;
+        const expand = tpos != null and o.topk_gather == null;
+        const f = switch (format) {
+            .signed_keys => o.topk_gather.?,
+            .ordered_u32 => if (tpos != null) o.compact.?.gather else o.compact.?.direct,
+        };
+        var a: cuda.Args = .{};
+        a.add(keys);
+        a.add(@as(c_longlong, @intCast(ks)));
+        a.add(@as(c_int, @intCast(n)));
+        a.add(@as(c_int, @intCast(k)));
+        if (tpos) |pos| a.add(pos);
+        if (!expand) a.add(vis);
+        a.add(out);
+        try cuda.launch.launch(f, .{
+            .grid = .{ .x = @intCast(rows), .y = if (expand) @intCast(k) else 1 },
+            .block = .{ .x = if (expand) 64 else 1024 },
+            .pdl = o.topk_pdl,
+        }, s, &a);
     }
 
     /// dst row idx[i] = src row i (`t[idx] = rows`, distinct int64 indices): `rows` rows of `bytes` bytes, src rows
@@ -285,7 +345,7 @@ pub const Ops = struct {
         a.add(out);
         a.add(@as(c_longlong, @intCast(os)));
         a.add(@as(c_int, @intCast(nb)));
-        try cuda.launch.launch(o.block_max, .{ .grid = .{ .x = blocks(nb, 256), .y = @intCast(rows) }, .block = .{ .x = 256 } }, s, &a);
+        try cuda.launch.launch(o.block_max, .{ .grid = .{ .x = blocks(nb, 8), .y = @intCast(rows) }, .block = .{ .x = 256 } }, s, &a);
     }
 
     /// The pool from each row's top blocks idx [rows, k] int64 of the block maxima bmax [rows, nb] (row stride bs):

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build and audit all 11 external runtime CUDA fatbins for DeepSeek-V4.1-Flash-1214
+# Build and audit all 12 external runtime CUDA fatbins for DeepSeek-V4.1-Flash-1214
 # on 2x NVIDIA DGX Spark (GB10, sm_121).
 #
 # Usage:
@@ -121,35 +121,39 @@ build_kernel dsv41_tfq3_join.fatbin zig/kernels/cuda/dsv41_exl3_opt/prompt_moe.c
 build_kernel dsv41_dense3.fatbin zig/kernels/cuda/dsv41_dense3/dense3.cu \
   -O3 -std=c++17
 
-# 4. Blackwell sm_121 prefill dense v4 (includes batched WO_A4)
+# 4. Blackwell sm_121 dense EXL3 decode v4 (bundles v3 + small-window banded decode kernels)
+build_kernel dsv41_dense3_v4.fatbin zig/kernels/cuda/dsv41_dense3/dense3_v4.cu \
+  -O3 -std=c++17
+
+# 5. Blackwell sm_121 prefill dense v4 (includes batched WO_A4)
 build_kernel dsv41_pfdense_v4.fatbin zig/kernels/cuda/dsv41_exl3_opt/pfdense_v4.cu \
   -O3 -std=c++17
 
-# 5. Blackwell sm_121 EXL3 prefill v2
+# 6. Blackwell sm_121 EXL3 prefill v2
 build_kernel dsv41_x3pf_v2.fatbin zig/kernels/cuda/dsv41_exl3_opt/x3pf.cu \
   -O3 -std=c++17 -DDSV41_X3PF_V2
 
-# 6. Prompt MoE EXL3 prefill (L20-L22 EXL3 layers)
+# 7. Prompt MoE EXL3 prefill (L20-L22 EXL3 layers)
 build_kernel dsv41_prompt_moe.fatbin zig/kernels/cuda/dsv41_exl3_opt/prompt_moe.cu \
   -O3 -std=c++17
 
-# 7. Fused TP2 mHC prefill v2
+# 8. Fused TP2 mHC prefill v2
 build_kernel dsv41_mhc_pf_v2.fatbin zig/kernels/cuda/dsv41_mhc/mhc_pf_v2.cu \
   -O3 -std=c++17 -frandom-seed=mhc_pf_v2
 
-# 8. Native packed FP4 prefill index scorer
+# 9. Native packed FP4 prefill index scorer
 build_kernel dsv41_index_score.fatbin zig/kernels/cuda/dsv41_index_score/score.cu \
   -O3 -std=c++17
 
-# 9. Native sparse MLA prefill (v1 + H32 + v2 LDGSTS)
+# 10. Native sparse MLA prefill (v1 + H32 + v2 LDGSTS + v2 EF)
 build_kernel dsv41_sparse_mla_pf.fatbin zig/kernels/cuda/dsv41_sparse_mla/prefill.cu \
   -O3 -std=c++17
 
-# 10. Engram prefill (IEEE exact: no contraction, no FTZ)
+# 11. Engram prefill (IEEE exact: no contraction, no FTZ)
 build_kernel dsv41_engram_pf.fatbin zig/kernels/cuda/dsv41_engram/prefill.cu \
   -O3 --fmad=false --ftz=false
 
-# 11. DSpark tree-speculation attention & mapped top-k readout
+# 12. DSpark tree-speculation attention & mapped top-k readout
 build_kernel dsv41_tree_attn.fatbin zig/kernels/cuda/dsv41_tree_attn.cu \
   -O3
 
@@ -159,6 +163,7 @@ build_kernel dsv41_tree_attn.fatbin zig/kernels/cuda/dsv41_tree_attn.cu \
     dsv41_tfq3.fatbin \
     dsv41_tfq3_join.fatbin \
     dsv41_dense3.fatbin \
+    dsv41_dense3_v4.fatbin \
     dsv41_pfdense_v4.fatbin \
     dsv41_x3pf_v2.fatbin \
     dsv41_prompt_moe.fatbin \
@@ -169,5 +174,5 @@ build_kernel dsv41_tree_attn.fatbin zig/kernels/cuda/dsv41_tree_attn.cu \
     dsv41_tree_attn.fatbin > SHA256SUMS.kernels
 )
 
-echo "[kernels] built and verified 11 ${ARCH} fatbins in ${OUT_DIR}:"
+echo "[kernels] built and verified 12 ${ARCH} fatbins in ${OUT_DIR}:"
 cat "$OUT_DIR/SHA256SUMS.kernels"

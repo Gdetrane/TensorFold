@@ -68,9 +68,122 @@ const Node = union(enum) {
     }
 };
 
+pub const gpt2_pattern = "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)|\\s+";
+
+fn deepseekPattern(comptime lines: []const u8) []const u8 {
+    return "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_\x60{|}~][A-Za-z]+|[^" ++ lines ++
+        "\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[" ++ lines ++
+        "]*|\\s*[" ++ lines ++ "]+|\\s+(?!\\S)|\\s+";
+}
+
+const AsciiKind = enum {
+    digits,
+    cjk,
+    deepseek,
+    gpt2,
+
+    fn recognize(pattern: []const u8) ?AsciiKind {
+        if (std.mem.eql(u8, pattern, "\\p{N}{1,3}")) return .digits;
+        if (std.mem.eql(u8, pattern, "[一-龥぀-ゟ゠-ヿ]+")) return .cjk;
+        if (std.mem.eql(u8, pattern, deepseekPattern("\r\n")) or
+            std.mem.eql(u8, pattern, deepseekPattern("\\r\\n"))) return .deepseek;
+        if (std.mem.eql(u8, pattern, gpt2_pattern)) return .gpt2;
+        return null;
+    }
+};
+
+/// Isolated splits keep both matches and the gaps between them. Only
+/// non-nullable, exactly recognized patterns can use this iterator.
+pub const AsciiPieces = struct {
+    kind: AsciiKind,
+    remaining: []const u8,
+
+    pub fn next(it: *AsciiPieces) ?[]const u8 {
+        const s = it.remaining;
+        if (s.len == 0) return null;
+        var n = matchLen(it.kind, s);
+        if (n == 0) {
+            n = 1;
+            while (n < s.len and matchLen(it.kind, s[n..]) == 0) n += 1;
+        }
+        it.remaining = s[n..];
+        return s[0..n];
+    }
+
+    fn newline(b: u8) bool {
+        return b == '\r' or b == '\n';
+    }
+
+    fn matchLen(kind: AsciiKind, s: []const u8) usize {
+        const a = std.ascii;
+        const b = s[0];
+        var i: usize = 0;
+        switch (kind) {
+            .cjk => return 0,
+            .digits => {
+                while (i < @min(3, s.len) and a.isDigit(s[i])) i += 1;
+                return i;
+            },
+            .deepseek => {
+                // In ASCII, P | S is exactly graphical non-alphanumerics.
+                // Either of the first two alternatives can take one leading
+                // non-letter (except CR/LF) before an alphabetic run.
+                if (!a.isAlphabetic(b) and !newline(b)) i = 1;
+                if (i < s.len and a.isAlphabetic(s[i])) {
+                    while (i < s.len and a.isAlphabetic(s[i])) i += 1;
+                    return i;
+                }
+                i = @intFromBool(b == ' ');
+                if (i < s.len and a.isPunctuation(s[i])) {
+                    while (i < s.len and a.isPunctuation(s[i])) i += 1;
+                    while (i < s.len and newline(s[i])) i += 1;
+                    return i;
+                }
+            },
+            .gpt2 => {
+                if (b == '\'') for ([_][]const u8{ "'s", "'t", "'re", "'ve", "'m", "'ll", "'d" }) |suffix| {
+                    if (std.mem.startsWith(u8, s, suffix)) return suffix.len;
+                };
+                i = @intFromBool(b == ' ');
+                if (i < s.len and !a.isWhitespace(s[i])) {
+                    if (a.isAlphabetic(s[i])) {
+                        while (i < s.len and a.isAlphabetic(s[i])) i += 1;
+                    } else if (a.isDigit(s[i])) {
+                        while (i < s.len and a.isDigit(s[i])) i += 1;
+                    } else {
+                        while (i < s.len and !a.isWhitespace(s[i]) and !a.isAlphanumeric(s[i])) i += 1;
+                    }
+                    return i;
+                }
+            },
+        }
+        // Greedy \s*[\r\n]+ ends at the final line break. Otherwise
+        // \s+(?!\S) gives back one byte before a non-space, if possible.
+        i = 0;
+        var line_end: usize = 0;
+        while (i < s.len and a.isWhitespace(s[i])) : (i += 1) {
+            if (kind == .deepseek and newline(s[i])) line_end = i + 1;
+        }
+        if (line_end != 0) return line_end;
+        return if (i > 1 and i < s.len) i - 1 else i;
+    }
+};
+
 pub const Regex = struct {
     prog: []const Inst,
     classes: []const Class,
+    ascii: ?AsciiKind = null,
+
+    pub fn isolatedAscii(re: *const Regex, s: []const u8) ?AsciiPieces {
+        const kind = re.ascii orelse return null;
+        var tail = s;
+        while (tail.len >= 16) : (tail = tail[16..]) {
+            const v: @Vector(16, u8) = tail[0..16].*;
+            if (@reduce(.Or, v) >= 128) return null;
+        }
+        for (tail) |b| if (b >= 128) return null;
+        return .{ .kind = kind, .remaining = s };
+    }
 
     /// Compiles `pattern`; the program lives in `a` (an arena owned by the tokenizer).
     pub fn compile(a: std.mem.Allocator, pattern: []const u8) Error!Regex {
@@ -85,7 +198,7 @@ pub const Regex = struct {
         for (p.classes.items) |*class| for (0..128) |cp| {
             if (class.slow(@intCast(cp))) class.ascii[cp >> 6] |= @as(u64, 1) << @intCast(cp & 63);
         };
-        return .{ .prog = try c.prog.toOwnedSlice(a), .classes = try p.classes.toOwnedSlice(a) };
+        return .{ .ascii = AsciiKind.recognize(pattern), .prog = try c.prog.toOwnedSlice(a), .classes = try p.classes.toOwnedSlice(a) };
     }
 
     /// Leftmost match starting at or after `from`, alternatives in priority order (Oniguruma search).
@@ -496,4 +609,39 @@ test "counted repetition, ranges and refusals" {
     try std.testing.expectEqualStrings("-abc", k[1]);
     for ([_][]const u8{ "\\w+", "(?i:ss)", "a(?<=b)", "\\bx", "(?i)a", "[a[b]]", "(a*)*", "\\p{Latin}", "a++" }) |bad|
         try std.testing.expectError(error.UnsupportedRegex, Regex.compile(a, bad));
+}
+
+fn checkAscii(re: *const Regex, m: *Matcher, s: []const u8) !void {
+    var it = re.isolatedAscii(s).?;
+    var at: usize = 0;
+    while (try re.find(m, s, at)) |hit| {
+        if (hit[0] != at) try std.testing.expectEqualStrings(s[at..hit[0]], it.next().?);
+        try std.testing.expectEqualStrings(s[hit[0]..hit[1]], it.next().?);
+        at = hit[1];
+    }
+    if (at != s.len) try std.testing.expectEqualStrings(s[at..], it.next().?);
+    try std.testing.expect(it.next() == null);
+}
+
+test "isolated ASCII splits match the VM on every byte pair and random runs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: Matcher = .{ .a = a };
+    var rng = std.Random.DefaultPrng.init(925);
+    const r = rng.random();
+    for ([_][]const u8{ "\\p{N}{1,3}", "[一-龥぀-ゟ゠-ヿ]+", deepseekPattern("\r\n"), gpt2_pattern }) |pattern| {
+        const re = try Regex.compile(a, pattern);
+        try std.testing.expect(re.isolatedAscii("x\x80") == null);
+        for (0..128) |x| for (0..128) |y| try checkAscii(&re, &m, &.{ @intCast(x), @intCast(y) });
+        var buf: [128]u8 = undefined;
+        const alphabet = "  \r\n\t\x0b\x0c  ABC123def's't'll_!?.=/\x00\x7f";
+        for (0..1024) |_| {
+            const s = buf[0..r.uintLessThan(usize, buf.len + 1)];
+            for (s) |*b| b.* = alphabet[r.uintLessThan(usize, alphabet.len)];
+            try checkAscii(&re, &m, s);
+        }
+    }
+    const custom = try Regex.compile(a, "\\p{N}{1,4}");
+    try std.testing.expect(custom.isolatedAscii("12345") == null);
 }

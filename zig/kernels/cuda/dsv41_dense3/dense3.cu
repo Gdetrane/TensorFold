@@ -172,7 +172,7 @@ __device__ __forceinline__ void finish_cluster(const GLayer& l, float* part, int
 }
 #endif
 
-template<int K2, int WK, int Tiles, bool Lanes, bool Cluster = false>
+template<int K2, int WK, int Tiles, bool Lanes, bool Cluster, bool EF>
 __device__ __forceinline__ void project(const GArgs& args) {
     int li = 0;
 #pragma unroll
@@ -203,19 +203,19 @@ __device__ __forceinline__ void project(const GArgs& args) {
         // one-tile CTA can afford a second buffer for the next weight group.
         constexpr bool pipeline = Tiles == 1 && WK == 8;
         uint32_t cur[GW], next[pipeline ? GW : 1];
-        if constexpr (pipeline) load_group(base, cur);
-        if constexpr (Tiles == 1 && WK == 4)
+        if constexpr (pipeline) load_group<EF>(base, cur);
+        if constexpr (Tiles == 1 && WK == 4 && !EF)
             asm volatile("prefetch.global.L2 [%0];" :: "l"(base));
         if (pass == 0) pdl_wait(); // only immutable weights can be read ahead of this dependency
 #pragma unroll 1
         for (int i = 0; i < steps; i += G) {
             const auto* p = base + (i / G) * stride;
             if constexpr (pipeline) {
-                if (i + G < steps) load_group(p + stride, next);
+                if (i + G < steps) load_group<EF>(p + stride, next);
             } else if constexpr (Lanes) {
-                load_group(p, cur);
+                load_group<EF>(p, cur);
             } else {
-                load_step<K2>(p, lane, cur);
+                load_step<K2, EF>(p, lane, cur);
             }
 #pragma unroll
             for (int s = 0; s < G; ++s) {
@@ -281,7 +281,10 @@ __device__ __forceinline__ void project(const GArgs& args) {
 
 #define PROJECT(NAME, K, W, T, L, B) \
     extern "C" __global__ void __launch_bounds__(W * 32, B) NAME##_##K##_##W(const __grid_constant__ GArgs args) { \
-        project<K, W, T, L>(args); \
+        project<K, W, T, L, false, false>(args); \
+    } \
+    extern "C" __global__ void __launch_bounds__(W * 32, B) NAME##_##K##_##W##_ef(const __grid_constant__ GArgs args) { \
+        project<K, W, T, L, false, true>(args); \
     }
 #define WIDTH(K) \
     PROJECT(lanes, K, 4, 1, true, 3) \
@@ -314,7 +317,10 @@ STRIPS(14)
 #if __CUDA_ARCH__ >= 900
 #define CLUSTER(NAME, K, T, L, B) \
     extern "C" __global__ void __launch_bounds__(128, B) NAME##_##K(const __grid_constant__ GArgs args) { \
-        project<K, 4, T, L, true>(args); \
+        project<K, 4, T, L, true, false>(args); \
+    } \
+    extern "C" __global__ void __launch_bounds__(128, B) NAME##_##K##_ef(const __grid_constant__ GArgs args) { \
+        project<K, 4, T, L, true, true>(args); \
     }
 #define CLUSTER_LANES(K) CLUSTER(lanesc, K, 1, true, 3) CLUSTER(lanes2c, K, 2, true, 2)
 #define CLUSTER_STRIPS(K) CLUSTER(stripsc, K, 1, false, 3) CLUSTER(strips2c, K, 2, false, 2)

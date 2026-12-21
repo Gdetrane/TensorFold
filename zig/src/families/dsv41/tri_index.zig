@@ -5,6 +5,8 @@ const cuda = @import("cuda");
 const tri = @import("tri.zig");
 const aot = cuda.aot;
 const Tri = tri.Tri;
+const Engine = @import("prompt.zig").Engine;
+const ops = @import("ops.zig");
 const u = tri.u;
 const p = aot.ptr;
 
@@ -98,6 +100,7 @@ pub fn indexScore(t: Tri, q: u64, k: IndexK, w: u64, vis: u64, n: usize, out: u6
 pub const NativeScore = struct {
     module: cuda.Module,
     function: cuda.Function,
+    compact: ?cuda.Function = null,
     digest: u64,
     flags: Flags,
 
@@ -106,7 +109,16 @@ pub const NativeScore = struct {
     pub fn load(d: *const cuda.Driver, image: []const u8, flags: Flags) !NativeScore {
         var module = try cuda.Module.load(d, image);
         errdefer module.unload();
-        return .{ .module = module, .function = try module.function(if (flags.r8) "dsv41_index_score_r8" else "dsv41_index_score"), .digest = std.hash.Wyhash.hash(0, image), .flags = flags };
+        return .{
+            .module = module,
+            .function = try module.function(if (flags.r8) "dsv41_index_score_r8" else "dsv41_index_score"),
+            .compact = if (ops.enabled("TF_DS_INDEX_SCORE_U32"))
+                try module.function(if (flags.r8) "dsv41_index_score_r8_u32" else "dsv41_index_score_u32")
+            else
+                null,
+            .digest = std.hash.Wyhash.hash(0, image),
+            .flags = flags,
+        };
     }
 
     const tag: u64 = (@as(u64, 1) << 63) | 1;
@@ -115,9 +127,13 @@ pub const NativeScore = struct {
     pub fn promptAgreement(previous: anyerror!u64, result: anyerror!?NativeScore) !u64 {
         const word = try previous;
         const optional = result catch return failed;
-        const loaded = optional orelse return word;
+        const loaded = optional orelse {
+            if (!ops.enabled("TF_DS_INDEX_SCORE_U32")) return word;
+            return (std.hash.Wyhash.hash(word, "embedded-index-u32") | tag) & ~@as(u64, 4);
+        };
         // Sparse MLA uses an even high-bit tag. Clear bit 2 to reserve both failure sentinels.
-        const legacy = (std.hash.Wyhash.hash(word, std.mem.asBytes(&loaded.digest)) | tag) & ~@as(u64, 4);
+        const seed = if (loaded.compact != null) std.hash.Wyhash.hash(word, "index-u32") else word;
+        const legacy = (std.hash.Wyhash.hash(seed, std.mem.asBytes(&loaded.digest)) | tag) & ~@as(u64, 4);
         // R8 has bit 2 set and bit 3 clear. Both failure sentinels have bit 3 set.
         if (!loaded.flags.r8) return legacy;
         // Bit 1 explicitly agrees TF_DS_INDEX_SCORE_CUDA even when R8 takes precedence.
@@ -130,15 +146,27 @@ pub const NativeScore = struct {
     }
 };
 
-/// Only the keyed prompt caller opts in. Round/rowwise, based and FP32 calls use indexScore.
+/// The public i64 scoring hook always produces packed keys.
 pub fn prefillKeys(t: Tri, native: ?*const NativeScore, q: u64, k: IndexK, w: u64, vis: u64, n: usize, out: u64, tmax: ?u64, rows: usize, ih: usize, id: usize) !void {
+    _ = try prefillScore(t, native, null, q, k, w, vis, n, out, tmax, rows, ih, id);
+}
+
+/// Return the format actually written for this sub-block. A tail falling back
+/// to AOT always produces i64, even after a compact native sub-block.
+pub fn prefillScore(t: Tri, native: ?*const NativeScore, available_compact: ?ops.Compact, q: u64, k: IndexK, w: u64, vis: u64, n: usize, out: u64, tmax: ?u64, rows: usize, ih: usize, id: usize) !ops.KeyFormat {
+    // The embedded scorer only writes u32. Without a native i64 scorer, small rows use AOT.
+    const compact = if (n >= ops.topk_min_width) available_compact else null;
     const r8 = if (native) |scorer| scorer.flags.r8 else false;
     const block_rows: usize = if (r8) 8 else 16;
     const block_keys: usize = if (r8) 128 else tile;
     const fits_grid = rows >= 64 and rows <= 65535 * block_rows and n > 0 and n <= std.math.maxInt(i32);
     const aligned_keys = k == .fp4 and k.fp4.codes % 8 == 0 and k.fp4.scales % 4 == 0;
-    if (native == null or !fits_grid or ih != 32 or id != 128 or !aligned_keys or q % 16 != 0 or w % 4 != 0)
-        return indexScore(t, q, k, w, vis, n, out, null, true, tmax, false, rows, ih, id);
+    if ((native == null and compact == null) or !fits_grid or ih != 32 or id != 128 or !aligned_keys or q % 16 != 0 or w % 4 != 0) {
+        try indexScore(t, q, k, w, vis, n, out, null, true, tmax, false, rows, ih, id);
+        return .signed_keys;
+    }
+    const narrow = if (compact) |c| (if (native) |scorer| scorer.compact else c.score) else null;
+    const function = narrow orelse native.?.function;
 
     var args: cuda.Args = .{};
     args.add(q);
@@ -150,7 +178,8 @@ pub fn prefillKeys(t: Tri, native: ?*const NativeScore, q: u64, k: IndexK, w: u6
     args.add(tmax orelse @as(u64, 0));
     args.add(@as(c_int, @intCast(rows)));
     args.add(@as(c_int, @intCast(n)));
-    return cuda.launch.launch(native.?.function, .{ .grid = .{ .x = tri.cdiv(n, block_keys), .y = tri.cdiv(rows, block_rows) }, .block = .{ .x = 256 } }, t.stream, &args);
+    try cuda.launch.launch(function, .{ .grid = .{ .x = tri.cdiv(n, block_keys), .y = tri.cdiv(rows, block_rows) }, .block = .{ .x = 256 } }, t.stream, &args);
+    return if (narrow != null) .ordered_u32 else .signed_keys;
 }
 
 /// index_keys: index_score's int64 keys (decode windows), apply_candidates' mask folded in; pruned_k: topk_select_pruned's k.
@@ -186,10 +215,11 @@ pub fn indexKeysCand(t: Tri, q: u64, k: IndexK, w: u64, vis: u64, n: usize, cblk
 /// torch's top-k, topk_select's one step that is no Triton launch: keys.topk(k, sorted=False).values into top [R, k] int64.
 pub const TopK = struct {
     top: u64,
+    format: ops.KeyFormat = .signed_keys,
     prefill512: ?cuda.Function = null,
     all_widths: bool = false,
-    ctx: ?*anyopaque = null,
-    run: *const fn (ctx: ?*anyopaque, t: Tri, keys: u64, ks: usize, rows: usize, n: usize, k: usize, top: u64) anyerror!void,
+    ctx: ?*const Engine = null,
+    run: *const fn (ctx: ?*const Engine, t: Tri, keys: u64, ks: usize, rows: usize, n: usize, k: usize, top: u64) anyerror!void,
 };
 
 /// True when `dsv41_prefill_topk512` (register-cached single-pass radix select) handles `(k, n)`.
@@ -226,11 +256,22 @@ pub const PrunedBufs = struct { tpos: u64, cand: u64, every: u64 };
 
 /// topk_select_pruned: topk_select(keys, k, vis) from the k 64-key tiles whose maxima tmax [R, cdiv(n, 64)] are largest.
 pub fn topkSelectPruned(t: Tri, keys: u64, ks: usize, tmax: u64, k: usize, vis: u64, out: u64, bufs: PrunedBufs, top: TopK, rows: usize, n: usize) !void {
+    if (k == 0 or rows == 0) return;
     // kernels.py also falls back to topk_select when keys.stride(1) != 1: every caller's keys have unit column stride
-    if (!prunes(n, k)) return topkSelect(t, keys, ks, k, vis, out, top, rows, n);
+    if (!prunes(n, k)) {
+        if (top.format == .ordered_u32)
+            return top.ctx.?.ops.selectKeys(t.stream, top.format, keys, ks, n, k, null, vis, out, rows);
+        return topkSelect(t, keys, ks, k, vis, out, top, rows, n);
+    }
     const nt = tri.cdiv(n, tile);
     try topkSelect(t, tmax, nt, k, bufs.every, bufs.tpos, top, rows, nt);
-    try t.run("_gather_tiles", .{ u(rows), u(k), 1 }, &.{
+    if (top.ctx) |e| {
+        if (e.ops.topk_gather != null and k <= 2048)
+            return e.ops.selectKeys(t.stream, top.format, keys, ks, n, k, bufs.tpos, vis, out, rows);
+    }
+    if (top.format == .ordered_u32) {
+        try top.ctx.?.ops.selectKeys(t.stream, top.format, keys, ks, n, k, bufs.tpos, vis, bufs.cand, rows);
+    } else try t.run("_gather_tiles", .{ u(rows), u(k), 1 }, &.{
         p("KEYS", "*i64", keys), p("TPOS", "*i64", bufs.tpos), p("OUT", "*i64", bufs.cand), int("n", n), int("ks", ks),
     }, &.{ ci("BN", tile), ci("KK", k), t.pdlConst() });
     try topkSelect(t, bufs.cand, k * tile, k, vis, out, top, rows, k * tile);
@@ -267,7 +308,7 @@ fn num(c: Case, name: []const u8) usize {
 }
 
 /// The tests' torch top-k: nothing (no Triton launch to check).
-fn noTopK(_: ?*anyopaque, _: Tri, _: u64, _: usize, _: usize, _: usize, _: usize, _: u64) anyerror!void {}
+fn noTopK(_: ?*const Engine, _: Tri, _: u64, _: usize, _: usize, _: usize, _: usize, _: u64) anyerror!void {}
 
 test "index_score and index_keys launch _index_score as recorded" {
     try tri.conform("_index_score", struct {
@@ -361,4 +402,160 @@ test "prefill topk512 width gate preserves default range and enables mid-context
     try std.testing.expect(canUsePrefillTopk512(all_top, 512, 32768));
     try std.testing.expect(!canUsePrefillTopk512(all_top, 512, 32769));
     try std.testing.expect(!canUsePrefillTopk512(all_top, 256, 8192));
+}
+
+const dispatch_widths = [_]usize{ 2048, 2305, 4095, 4096, 8192, 32768, 46592, 131072 };
+
+// Record the CUDA launches alongside tri.Log's Triton calls without loading a driver.
+const TopkTrace = struct {
+    const Id = enum(usize) { keys = 1, keys_v2, indices, indices_v2, score, score_u32, prefill512, direct_u32, gather, gather_u32 };
+    const Params = ?[*]?*anyopaque;
+    driver: cuda.Driver = undefined,
+    last: ?Id = null,
+    pdl: bool = false,
+
+    fn stream(self: *TopkTrace) cuda.Stream {
+        self.driver.api.cuLaunchKernel = launch;
+        self.driver.api.cuLaunchKernelEx = launchEx;
+        return .{ .d = &self.driver, .handle = @ptrCast(self) };
+    }
+
+    fn kernel(self: *TopkTrace, id: Id) cuda.Function {
+        return .{ .d = &self.driver, .handle = @ptrFromInt(@backingInt(id)) };
+    }
+
+    fn launch(f: cuda.abi.Function, _: u32, _: u32, _: u32, _: u32, _: u32, _: u32, _: u32, s: cuda.abi.Stream, _: Params, _: Params) callconv(.c) c_int {
+        const self: *TopkTrace = @ptrCast(@alignCast(s.?));
+        self.last = @fromBackingInt(@intFromPtr(f));
+        self.pdl = false;
+        return 0;
+    }
+
+    fn launchEx(cfg: *const cuda.abi.LaunchConfig, f: cuda.abi.Function, _: Params, _: Params) callconv(.c) c_int {
+        const self: *TopkTrace = @ptrCast(@alignCast(cfg.stream.?));
+        self.last = @fromBackingInt(@intFromPtr(f));
+        self.pdl = false;
+        for (cfg.attrs.?[0..cfg.num_attrs]) |attr| {
+            if (attr.id == .programmatic_stream_serialization) self.pdl = attr.value.int == 1;
+        }
+        return 0;
+    }
+
+    fn expect(self: *TopkTrace, id: ?Id, pdl: bool) !void {
+        try std.testing.expectEqual(id, self.last);
+        try std.testing.expectEqual(pdl, self.pdl);
+        self.last = null;
+        self.pdl = false;
+    }
+};
+
+test "radix V2 and PDL start at 4096 columns for both keys and indices" {
+    var trace: TopkTrace = .{};
+    const s = trace.stream();
+    var o: ops.Ops = undefined;
+    o.topk_i64 = trace.kernel(.keys);
+    o.topk_indices = trace.kernel(.indices);
+    o.topk_pdl = true;
+    for ([_]bool{ false, true }) |enabled| {
+        o.topk_i64_v2 = if (enabled) trace.kernel(.keys_v2) else null;
+        o.topk_indices_v2 = if (enabled) trace.kernel(.indices_v2) else null;
+        for (dispatch_widths) |n| {
+            const v2 = enabled and n >= 4096;
+            for ([_]usize{ 1, 4 }) |rows| {
+                try o.topkI64(s, 16, 131072, rows, n, 2048, 32);
+                try trace.expect(if (v2) .keys_v2 else .keys, v2);
+                try o.topkIndices(s, 16, 131072, rows, n, 2048, 32, 48);
+                try trace.expect(if (v2) .indices_v2 else .indices, v2);
+            }
+        }
+    }
+    try o.topkI64(s, 16, 8192, 1, 8192, 2049, 32);
+    try trace.expect(.keys, false);
+}
+
+test "prefill score writer and direct or pruned top-k reader agree across 4096 columns" {
+    var trace: TopkTrace = .{};
+    var log: tri.Log = .{ .gpa = std.testing.allocator };
+    defer log.deinit();
+    const t: Tri = .{ .stream = trace.stream(), .log = &log };
+    var o: ops.Ops = undefined;
+    o.topk_pdl = false;
+    o.topk_gather = trace.kernel(.gather);
+    var e: Engine = undefined;
+    e.ops = &o;
+    e.s = t.stream;
+    var top: TopK = .{ .top = 96, .prefill512 = trace.kernel(.prefill512), .all_widths = true, .ctx = &e, .run = @import("prompt.zig").torchTopk };
+    const bufs: PrunedBufs = .{ .cand = 112, .tpos = 128, .every = 144 };
+    const cache: IndexK = .{ .fp4 = .{ .codes = 160, .scales = 176 } };
+    for ([_]bool{ false, true }) |enabled| {
+        o.compact = if (enabled) .{ .score = trace.kernel(.score_u32), .direct = trace.kernel(.direct_u32), .gather = trace.kernel(.gather_u32) } else null;
+        for ([_]enum { legacy, r8, embedded }{ .legacy, .r8, .embedded }) |layout| {
+            const native: NativeScore = .{
+                .module = undefined,
+                .function = trace.kernel(.score),
+                .compact = if (enabled) trace.kernel(.score_u32) else null,
+                .digest = 0,
+                .flags = .{ .legacy = layout == .legacy, .r8 = layout == .r8 },
+            };
+            const scorer = if (layout == .embedded) null else &native;
+            for (dispatch_widths) |n| {
+                const narrow = enabled and n >= 4096;
+                top.format = try prefillScore(t, scorer, o.compact, 16, cache, 32, 48, n, 64, 80, 64, 32, 128);
+                if (scorer == null and !narrow) {
+                    try trace.expect(null, false);
+                    const score = log.items.getLast();
+                    try std.testing.expectEqualStrings("_index_score_rows", score.name);
+                    try std.testing.expectEqualStrings("*i64", score.args[5].value.ptr.ty);
+                } else try trace.expect(if (narrow) .score_u32 else .score, false);
+                try std.testing.expectEqual(if (narrow) ops.KeyFormat.ordered_u32 else ops.KeyFormat.signed_keys, top.format);
+                try topkSelectPruned(t, 64, n, 80, 512, 48, 192, bufs, top, 64, n);
+                if (n > 32768) {
+                    try trace.expect(if (narrow) .gather_u32 else .gather, false);
+                } else if (narrow) {
+                    try trace.expect(.direct_u32, false);
+                } else if (n == 2048 or n == 4096) {
+                    try trace.expect(null, false);
+                    const sel = log.items.getLast();
+                    try std.testing.expectEqualStrings("_topk_sel", sel.name);
+                    try std.testing.expectEqualStrings("*i64", sel.args[0].value.ptr.ty);
+                } else try trace.expect(.prefill512, false);
+            }
+        }
+    }
+}
+
+test "compact score tails and unaligned views always return signed AOT keys" {
+    const f: cuda.Function = .{ .d = undefined, .handle = null };
+    const compact: ops.Compact = .{ .score = f, .direct = f, .gather = f };
+    var log: tri.Log = .{ .gpa = std.testing.allocator };
+    defer log.deinit();
+    const t: Tri = .{ .log = &log };
+    const cache: IndexK = .{ .fp4 = .{ .codes = 128, .scales = 256 } };
+    for ([_]usize{ 1, 4, 63, 64 }, 0..) |rows, i| {
+        const q: u64 = if (rows == 64) 18 else 16;
+        const format = try prefillScore(t, null, compact, q, cache, 32, 48, 32769, 64, 80, rows, 32, 128);
+        try std.testing.expectEqual(ops.KeyFormat.signed_keys, format);
+        try std.testing.expectEqualStrings(if (rows <= tri.decode_rows) "_index_score" else "_index_score_rows", log.items.items[i].name);
+    }
+}
+
+test "index agreement distinguishes compact and signed keys in both native layouts" {
+    const f: cuda.Function = .{ .d = undefined, .handle = null };
+    for ([_]bool{ false, true }) |r8| {
+        var native: NativeScore = .{ .module = undefined, .function = f, .digest = 121, .flags = .{ .legacy = !r8, .r8 = r8 } };
+        const legacy = try NativeScore.promptAgreement(16, native);
+        native.compact = f;
+        const compact = try NativeScore.promptAgreement(16, native);
+        try NativeScore.checkAgreement(compact, compact);
+        try std.testing.expectError(error.IndexScoreConfigMismatch, NativeScore.checkAgreement(legacy, compact));
+    }
+}
+
+test "empty compact selections skip launches and pruning requires more than k tiles" {
+    const top: TopK = .{ .format = .ordered_u32, .top = 0, .run = noTopK };
+    const bufs: PrunedBufs = .{ .cand = 0, .tpos = 0, .every = 0 };
+    try topkSelectPruned(.{}, 0, 0, 0, 0, 0, 0, bufs, top, 4, 0);
+    try topkSelectPruned(.{}, 0, 32769, 0, 512, 0, 0, bufs, top, 0, 32769);
+    try std.testing.expect(!prunes(32768, 512));
+    try std.testing.expect(prunes(32769, 512));
 }

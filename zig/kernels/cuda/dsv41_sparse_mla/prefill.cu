@@ -310,7 +310,59 @@ struct PackedTile {
     alignas(16) uint8_t scales[32][32];
 };
 
-template <bool v2>
+// Only Q and the final output are one-shot. Keep the gathered K/V and
+// indices on the normal cache policy. .cs also works on the Turing proxy.
+template <bool ef>
+__device__ __forceinline__ uint4 load_query(const uint4* src) {
+    if constexpr (!ef) return *src;
+    uint4 v;
+#if __CUDA_ARCH__ >= 800
+    asm volatile("{ .reg .b64 policy; createpolicy.fractional.L2::evict_first.b64 policy, 1.0;\n"
+                 "ld.global.cs.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], policy; }"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(src));
+#else
+    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(src));
+#endif
+    return v;
+}
+
+template <bool ef>
+__device__ __forceinline__ void store_output(u32* dst, u32 pair) {
+    if constexpr (!ef) {
+        *dst = pair;
+    } else {
+#if __CUDA_ARCH__ >= 800
+        asm volatile("{ .reg .b64 policy; createpolicy.fractional.L2::evict_first.b64 policy, 1.0;\n"
+                     "st.global.cs.L2::cache_hint.u32 [%0], %1, policy; }"
+                     :: "l"(dst), "r"(pair) : "memory");
+#else
+        asm volatile("st.global.cs.u32 [%0], %1;" :: "l"(dst), "r"(pair) : "memory");
+#endif
+    }
+}
+
+// sm_121 supports REDUX.MAX.S32. The running maximum starts at -1e30f
+// and fmaxf drops any NaN score, so no NaN ever enters the integer order.
+// Reverse the magnitude bits of negatives (including -0). This involution
+// orders -inf ... -0 < +0 ... +inf exactly, including all subnormals.
+__device__ __forceinline__ int flip_negative(int bits) {
+    return bits ^ ((bits >> 31) & 0x7fffffff);
+}
+
+__device__ __forceinline__ float reduce_max(float m) {
+    int key = flip_negative(__float_as_int(m));
+#if __CUDA_ARCH__ >= 800
+    key = __reduce_max_sync(mask, key);
+#else
+#pragma unroll
+    for (int off = 16; off; off /= 2)
+        key = max(key, __shfl_xor_sync(mask, key, off));
+#endif
+    return __int_as_float(flip_negative(key));
+}
+
+template <bool v2, bool ef = false>
 __device__ __forceinline__ void prefill_h32(
     const u16* __restrict__ q, const u16* __restrict__ win, const int64_t* wlo,
     const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales, const int64_t* __restrict__ idx,
@@ -352,9 +404,9 @@ __device__ __forceinline__ void prefill_h32(
     for (int i = 0; i < 2; ++i) {
         const int h = i * 4 + ltid / 64, col8 = ltid % 64;
         const uint4* src = reinterpret_cast<const uint4*>(q + base) + h * 64 + col8;
-        saved[i] = operands(*src);
+        saved[i] = operands(load_query<ef>(src));
         if constexpr (async_stage) my.lower[h][col8 ^ (h & 7)] = saved[i];
-        my.upper[h][col8 ^ (h & 7)] = operands(src[8 * 64]);
+        my.upper[h][col8 ^ (h & 7)] = operands(load_query<ef>(src + 8 * 64));
     }
 
     float output[8][4] = {};
@@ -482,9 +534,13 @@ __device__ __forceinline__ void prefill_h32(
                                            : (soft.dot[0][h][lane] + soft.dot[1][h][lane]) *
                                                  __uint_as_float(0x3d3504f3);
             float m = fmaxf(maximum[j], score);
+            if constexpr (ef) {
+                m = reduce_max(m);
+            } else {
 #pragma unroll
-            for (int off = 16; off; off /= 2)
-                m = fmaxf(m, __shfl_xor_sync(mask, m, off));
+                for (int off = 16; off; off /= 2)
+                    m = fmaxf(m, __shfl_xor_sync(mask, m, off));
+            }
             const float alpha = __expf(maximum[j] - m), p = __expf(score - m);
             float tile_sum = p;
 #pragma unroll
@@ -532,7 +588,7 @@ __device__ __forceinline__ void prefill_h32(
             const int h = g + 8 * j;
             const float inv = soft.inverse_sum[h];
             u32 pair = bf16(output[n][2 * j] * inv) | (u32(bf16(output[n][2 * j + 1] * inv)) << 16);
-            *reinterpret_cast<u32*>(out + base + h * dim + col) = pair;
+            store_output<ef>(reinterpret_cast<u32*>(out + base + h * dim + col), pair);
         }
     }
 }
@@ -549,4 +605,11 @@ extern "C" __global__ __launch_bounds__(512, 1) void dsv41_sparse_mla_pf_v2(
     const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales, const int64_t* __restrict__ idx,
     const int64_t* pos, const float* sink, u16* __restrict__ out, int ring_size) {
     prefill_h32<true>(q, win, wlo, codes, scales, idx, pos, sink, out, ring_size);
+}
+
+extern "C" __global__ __maxnreg__(124) void dsv41_sparse_mla_pf_v2_ef(
+    const u16* __restrict__ q, const u16* __restrict__ win, const int64_t* wlo,
+    const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales, const int64_t* __restrict__ idx,
+    const int64_t* pos, const float* sink, u16* __restrict__ out, int ring_size) {
+    prefill_h32<true, true>(q, win, wlo, codes, scales, idx, pos, sink, out, ring_size);
 }

@@ -29,6 +29,35 @@ fn isPow2(n: usize) bool {
 /// sparse_attn's compressed keys: none, bf16 rows [N, HD], or a packed FP4 pair (codes u8 [N, HD/2], scales u8 [N, HD/16]).
 pub const Comp = union(enum) { none, bf16: u64, fp4: struct { codes: u64, scales: u64 } };
 
+// Keep the original three XOR tags. Bit 0 stays clear for NativeScore
+// and the load-failure sentinels. EF uses the same launch ABI as V2.
+const PrefillVariant = enum(u64) {
+    original = 0,
+    h32 = 2,
+    v2 = 4,
+    v2_ef = 4 | 8,
+
+    fn select(h32: bool, v2: bool, ef: bool) PrefillVariant {
+        if (ef) return .v2_ef;
+        if (v2) return .v2;
+        return if (h32) .h32 else .original;
+    }
+
+    fn symbol(v: PrefillVariant) [:0]const u8 {
+        return switch (v) {
+            .original => "dsv41_sparse_mla_pf",
+            .h32 => "dsv41_sparse_mla_pf_h32",
+            .v2 => "dsv41_sparse_mla_pf_v2",
+            .v2_ef => "dsv41_sparse_mla_pf_v2_ef",
+        };
+    }
+
+    fn agreement(v: PrefillVariant, image: []const u8, gemm_rows: usize) u64 {
+        const base = (std.hash.Wyhash.hash(gemm_rows, image) | (@as(u64, 1) << 63)) & ~@as(u64, 1);
+        return base ^ @backingInt(v);
+    }
+};
+
 /// Optional final-pass module. The agreement word is the existing prompt GEMM row count
 /// when disabled. An enabled rank hashes that count and the actual image, including a tag
 /// outside the valid row-count range. Both configurations use the existing wire size.
@@ -45,18 +74,19 @@ pub const Prefill = struct {
         errdefer module.unload();
         const h32 = if (std.c.getenv("TF_DS_SPARSE_MLA_H32")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
         const v2 = if (std.c.getenv("TF_DS_SPARSE_MLA_V2")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
-        const all_heads = h32 or v2;
-        const func = try module.function(if (v2) "dsv41_sparse_mla_pf_v2" else if (h32) "dsv41_sparse_mla_pf_h32" else "dsv41_sparse_mla_pf");
+        const ef = if (std.c.getenv("TF_DS_SPARSE_MLA_EF")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+        const variant = PrefillVariant.select(h32, v2, ef);
+        const all_heads = variant != .original;
+        const func = try module.function(variant.symbol());
         const shared: u32 = if (all_heads) 65536 else 0;
         if (shared > 48 * 1024) try func.allowDynamicShared(shared);
-        const base_agree = (std.hash.Wyhash.hash(gemm_rows, image) | (@as(u64, 1) << 63)) & ~@as(u64, 1);
         return .{
             .module = module,
             .function = func,
             .grid_y = if (all_heads) 1 else 2,
             .block_x = if (all_heads) 512 else 256,
             .shared = shared,
-            .agreement = if (v2) (base_agree ^ 0x4) else if (h32) (base_agree ^ 0x2) else base_agree,
+            .agreement = variant.agreement(image, gemm_rows),
         };
     }
 };
@@ -210,6 +240,35 @@ pub fn fp4QdP2(t: Tri, x: u64, out: u64, numel: usize) !void {
 // -- conformance with the recorded launches ----------------------------------------------------------------------
 
 const Case = tri.Case;
+
+test "sparse MLA EF selects the V2 ABI and preserves the three original TP2 digests when off" {
+    const base = (std.hash.Wyhash.hash(128, "image") | (@as(u64, 1) << 63)) & ~@as(u64, 1);
+    try std.testing.expectEqual(base, PrefillVariant.select(false, false, false).agreement("image", 128));
+    try std.testing.expectEqual(base ^ 2, PrefillVariant.select(true, false, false).agreement("image", 128));
+    for ([_]bool{ false, true }) |h32| {
+        const v2 = PrefillVariant.select(h32, true, false);
+        try std.testing.expectEqualStrings("dsv41_sparse_mla_pf_v2", v2.symbol());
+        try std.testing.expectEqual(base ^ 4, v2.agreement("image", 128));
+        for ([_]bool{ false, true }) |v| {
+            const ef = PrefillVariant.select(h32, v, true);
+            try std.testing.expectEqualStrings("dsv41_sparse_mla_pf_v2_ef", ef.symbol());
+            try std.testing.expectEqual(base ^ 12, ef.agreement("image", 128));
+        }
+    }
+}
+
+test "TP2 prompt agreement separates sparse variants, image bytes and GEMM rows" {
+    const variants = [_]PrefillVariant{ .original, .h32, .v2, .v2_ef };
+    var words: [4]u64 = undefined;
+    for (&words, variants, 0..) |*word, variant, i| {
+        word.* = variant.agreement("image", 128);
+        try std.testing.expectEqual(word.*, variant.agreement("image", 128));
+        try std.testing.expect(word.* >> 63 == 1 and word.* & 1 == 0);
+        try std.testing.expect(word.* != variant.agreement("image", 256));
+        try std.testing.expect(word.* != variant.agreement("other", 128));
+        for (words[0..i]) |peer| try std.testing.expect(word.* != peer);
+    }
+}
 
 fn dtype(c: Case, tensor: []const u8) []const u8 {
     return c.v.get("tensors").?.object.get(tensor).?.array.items[0].string;

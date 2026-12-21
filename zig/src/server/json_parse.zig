@@ -13,12 +13,31 @@ const max_depth = 900; // nesting past this answers as Python's RecursionError d
 
 const Failure = error{ Syntax, OutOfMemory };
 
+// Process startup setting shared with SSE. Avoid scanning environ per
+// streamed token. The atomic value itself is the entire shared state.
+pub fn fastEnabled() bool {
+    if (!@import("builtin").link_libc) return false;
+    const State = struct {
+        var flag: std.atomic.Value(u8) = .init(0);
+    };
+    const flag = State.flag.load(.monotonic);
+    if (flag != 0) return flag == 2;
+    const value = std.c.getenv("TF_DS_TOK_FAST");
+    const enabled = value != null and std.mem.eql(u8, std.mem.span(value.?), "1");
+    State.flag.store(if (enabled) 2 else 1, .monotonic);
+    return enabled;
+}
+
 /// Decode ``bytes`` as UTF-8 (a BOM dropped, surrogates passed) and parse one JSON document.
 pub fn parse(a: Allocator, bytes: []const u8) Allocator.Error!Result {
+    return parseWith(a, bytes, fastEnabled());
+}
+
+fn parseWith(a: Allocator, bytes: []const u8, fast: bool) Allocator.Error!Result {
     var text = bytes;
     if (std.mem.startsWith(u8, text, "\xef\xbb\xbf")) text = text[3..];
-    if (try utf8Error(a, text, if (text.ptr == bytes.ptr) 0 else 3)) |message| return .{ .err = message };
-    var p: Parser = .{ .a = a, .s = text };
+    if (try utf8Error(a, text, if (text.ptr == bytes.ptr) 0 else 3, fast)) |message| return .{ .err = message };
+    var p: Parser = .{ .a = a, .s = text, .fast = fast };
     const start = p.skip(0);
     const value = p.value(start, 0) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -36,9 +55,18 @@ pub fn parseText(a: Allocator, text: []const u8) Allocator.Error!Result {
 }
 
 /// CPython's UnicodeDecodeError text for the first bad sequence, or null when ``s`` decodes.
-fn utf8Error(a: Allocator, s: []const u8, offset: usize) Allocator.Error!?[]const u8 {
+fn utf8Error(a: Allocator, s: []const u8, offset: usize, fast: bool) Allocator.Error!?[]const u8 {
     var i: usize = 0;
     while (i < s.len) {
+        if (fast and s[i] < 0x80) {
+            while (s.len - i >= 16) : (i += 16) {
+                const v: @Vector(16, u8) = s[i..][0..16].*;
+                if (@reduce(.Or, v) >= 0x80) break;
+            }
+            // Resume at the first non-ASCII byte for exact error offsets.
+            while (i < s.len and s[i] < 0x80) i += 1;
+            if (i == s.len) break;
+        }
         const c = s[i];
         if (c < 0x80) {
             i += 1;
@@ -71,6 +99,7 @@ fn decodeError(a: Allocator, byte: u8, start: usize, end: usize, reason: []const
 const Parser = struct {
     a: Allocator,
     s: []const u8,
+    fast: bool,
     pos: usize = 0,
     message: []const u8 = "",
 
@@ -186,6 +215,16 @@ const Parser = struct {
         var i = begin;
         while (true) {
             const chunk_start = i;
+            // UTF-8 was validated above. Only JSON delimiters and controls
+            // can interrupt a plain chunk, including a multibyte one.
+            if (p.fast) while (s.len - i >= 16) : (i += 16) {
+                const V = @Vector(16, u8);
+                const v: V = s[i..][0..16].*;
+                const control: u16 = @bitCast(v < @as(V, @splat(0x20)));
+                const quote: u16 = @bitCast(v == @as(V, @splat('"')));
+                const escape: u16 = @bitCast(v == @as(V, @splat('\\')));
+                if (control | quote | escape != 0) break;
+            };
             while (i < s.len and s[i] != '"' and s[i] != '\\' and s[i] >= 0x20) i += 1;
             if (i >= s.len) return p.syntax("Unterminated string starting at", begin - 1);
             if (s[i] < 0x20) return p.syntax("Invalid control character at", i);
@@ -332,5 +371,64 @@ test "python messages" {
     for (cases) |c| {
         const r = try parse(a, c[0]);
         try std.testing.expectEqualStrings(c[1], r.err);
+    }
+}
+
+fn compareParse(a: Allocator, text: []const u8) !void {
+    const slow = try parseWith(a, text, false);
+    const fast = try parseWith(a, text, true);
+    switch (slow) {
+        .err => |err| try std.testing.expectEqualStrings(err, fast.err),
+        .ok => |v| try std.testing.expectEqualStrings(try json.stringify(a, v, .{}), try json.stringify(a, fast.ok, .{})),
+    }
+}
+
+test "SIMD JSON agrees at all alignments on escapes, controls and invalid UTF-8" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var rng = std.Random.DefaultPrng.init(4321);
+    const r = rng.random();
+    var buf: [256]u8 = undefined;
+    const cases = [_][]const u8{
+        "\\uD800\\uDC05", "\\udead",      "\\ud827\\uZZZZ",   "\\u0000",  "\\\"\\r\\n\\t\\\\", "\\q", "\x00", "\x1f", "\xed\xa0\x80",
+        "\xc2",           "\xe0\x80\x80", "\xf4\x90\x80\x80", "\xe2\x82",
+        "🎵",
+        "字",
+        "\xff",
+    };
+    for (0..4096) |i| {
+        _ = arena.reset(.retain_capacity);
+        const prefix = if (i % 3 == 0) "\xef\xbb\xbf{\"x\":\"" else "{\"x\":\"";
+        @memcpy(buf[0..prefix.len], prefix);
+        const start = prefix.len + (i / cases.len) % 97;
+        @memset(buf[prefix.len..start], 'q');
+        const special = cases[i % cases.len];
+        @memcpy(buf[start..][0..special.len], special);
+        const end = start + special.len + r.uintLessThan(usize, 97);
+        @memset(buf[start + special.len .. end], 'T');
+        buf[end..][0..2].* = "\"}".*;
+        if (i >= 2048) buf[r.uintLessThan(usize, end + 2)] = r.int(u8);
+        try compareParse(a, buf[0 .. end + 2]);
+    }
+}
+
+test "W1-F benchmark JSON 10 MiB base64" {
+    if (@import("builtin").mode != .fast) return;
+    const a = std.testing.allocator;
+    const buf = try a.alloc(u8, (10 << 20) + 2);
+    defer a.free(buf);
+    buf[0] = '"';
+    @memset(buf[1 .. buf.len - 1], 'A');
+    buf[buf.len - 1] = '"';
+    for ([_]bool{ false, true }) |fast| {
+        const begin = std.Io.Clock.awake.now(std.testing.io);
+        for (0..10) |_| {
+            const parsed = try parseWith(a, buf, fast);
+            try std.testing.expectEqual(buf.len - 2, parsed.ok.string.len);
+            try std.testing.expect(parsed.ok.string.ptr == buf[1..].ptr);
+        }
+        const ns = begin.durationTo(std.Io.Clock.awake.now(std.testing.io)).nanoseconds;
+        std.debug.print("JSON fast={} {d} ns/parse\n", .{ fast, @divTrunc(ns, 10) });
     }
 }

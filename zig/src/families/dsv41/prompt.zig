@@ -1899,7 +1899,7 @@ fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usi
     if (rb * n_comp_end > key_elems) return error.ChunkTooLong;
     const keyed = li != c.candidate_source and !(c.candidate_source < li) and kk & (kk - 1) == 0;
     const k: tri_index.IndexK = .{ .fp4 = .{ .codes = cs.idx_codes[src], .scales = cs.idx_scales[src] } };
-    const torch_topk: tri_index.TopK = .{ .top = ch.ktop, .prefill512 = if (n >= 256) e.pf.prefill_topk else null, .all_widths = idx_split_balanced, .ctx = @ptrCast(@constCast(e)), .run = torchTopk };
+    var torch_topk: tri_index.TopK = .{ .top = ch.ktop, .prefill512 = if (n >= 256) e.pf.prefill_topk else null, .all_widths = idx_split_balanced, .ctx = e, .run = torchTopk };
     if (keyed and tri_index.prunes(n_comp_end, kk) and (rb > pruned_rows or ch.pbufs.cand == 0)) return error.ChunkTooLong;
     // the candidate source and the layers after it: fp32 scores, the pool (_candidates at the source, apply_candidates
     // after it), topk_indices and -1 past vis. While every block of the scores fits in the pool (cand_blocks of them)
@@ -1932,7 +1932,7 @@ fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usi
         const vr = try visBlock(e, ch, r0, m);
         const out = ch.cidx + r0 * kk * 8;
         if (keyed) {
-            try tri_index.prefillKeys(e.t, e.index_score, q, k, wb, vr, n_comp_end, ch.keys, ch.tmax, m, ih, id);
+            torch_topk.format = try tri_index.prefillScore(e.t, e.index_score, e.ops.compact, q, k, wb, vr, n_comp_end, ch.keys, ch.tmax, m, ih, id);
             try tri_index.topkSelectPruned(e.t, ch.keys, n_comp_end, ch.tmax, kk, vr, out, ch.pbufs, torch_topk, m, n_comp_end);
         } else {
             try tri_index.indexScore(e.t, q, k, wb, vr, n_comp_end, ch.score, null, false, null, false, m, ih, id);
@@ -1970,8 +1970,8 @@ fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usi
 }
 
 /// topk_select's torch step, keys.topk(k).values: the top-k set of the unique int64 keys (ops.topkI64).
-pub fn torchTopk(ctx: ?*anyopaque, _: tri.Tri, keys: u64, ks: usize, rows: usize, n: usize, k: usize, top: u64) anyerror!void {
-    const e: *const Engine = @ptrCast(@alignCast(ctx.?));
+pub fn torchTopk(ctx: ?*const Engine, _: tri.Tri, keys: u64, ks: usize, rows: usize, n: usize, k: usize, top: u64) anyerror!void {
+    const e = ctx.?;
     try e.ops.topkI64(e.s, keys, ks, rows, n, k, top);
 }
 

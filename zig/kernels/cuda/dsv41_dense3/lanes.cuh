@@ -44,12 +44,33 @@ __device__ __forceinline__ void pair_frags(const uint32_t (&R)[gwords<K2>()], in
     }
 }
 
+// Only the immutable trellis stream uses this policy. SASS .EF is the L1
+// hint; the L2 hint is encoded in the load's uniform descriptor.
+template <bool EF, class T>
+__device__ __forceinline__ T weight_load(const T* p) {
+#if __CUDA_ARCH__ >= 800
+    if constexpr (EF) {
+        uint64_t policy;
+        asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+        T v;
+        if constexpr (sizeof(T) == 16)
+            asm("ld.global.nc.L1::evict_first.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p), "l"(policy));
+        else
+            asm("ld.global.nc.L1::evict_first.L2::cache_hint.u32 %0, [%1], %2;"
+                : "=r"(v) : "l"(p), "l"(policy));
+        return v;
+    }
+#endif
+    return __ldg(p);
+}
+
 // a lane's chunks of one group: GW / 4 coalesced 16-byte loads (warp: 512 contiguous bytes each)
-template <int GW>
+template <bool EF = false, int GW>
 __device__ __forceinline__ void load_group(const uint32_t* lane_base, uint32_t (&R)[GW]) {
 #pragma unroll
     for (int c = 0; c < GW / 4; ++c) {
-        const uint4 u = __ldg(reinterpret_cast<const uint4*>(lane_base + c * 128));
+        const uint4 u = weight_load<EF>(reinterpret_cast<const uint4*>(lane_base + c * 128));
         R[4 * c] = u.x; R[4 * c + 1] = u.y; R[4 * c + 2] = u.z; R[4 * c + 3] = u.w;
     }
 }

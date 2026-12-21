@@ -80,12 +80,48 @@ const Trie = struct {
 
 const Segment = struct { start: usize, end: usize, id: ?u32 };
 
+// Per-encode open addressing. The key must outlive the step arenas,
+// which reset after each piece. Store output offsets across ids growth.
+const WordCache = struct {
+    const Entry = struct {
+        word: [64]u8 = undefined,
+        len: u8 = 0,
+        start: usize = undefined,
+        count: usize = undefined,
+    };
+    entries: []Entry = &.{},
+
+    fn init(a: Allocator, size: usize) !WordCache {
+        if (size < 64) return .{};
+        const cap = std.math.ceilPowerOfTwoAssert(usize, @min(2048, size / 8));
+        const entries = try a.alloc(Entry, cap);
+        for (entries) |*e| e.len = 0;
+        return .{ .entries = entries };
+    }
+
+    fn probe(cache: WordCache, word: []const u8) ?*Entry {
+        if (cache.entries.len == 0 or word.len == 0 or word.len > 64) return null;
+        const mask = cache.entries.len - 1;
+        const start: usize = @intCast(std.hash.Wyhash.hash(0, word) & mask);
+        for (0..4) |i| {
+            const e = &cache.entries[(start + i) & mask];
+            if (e.len == 0 or std.mem.eql(u8, e.word[0..e.len], word)) return e;
+        }
+        // All four entries are occupied. Mark the replacement as a miss.
+        cache.entries[start].len = 0;
+        return &cache.entries[start];
+    }
+};
+
 /// A pre-tokenizer's steps run depth first: step d's parts of one piece in arena d, reset before the next piece, and
 /// the model's scratch for one part in the last arena, reset for each part. Every step maps a piece to its own parts
 /// alone, in order (PreTokenizer.apply's loop), so the parts and their order are those of the steps over every piece
 /// at once; only the scratch is one piece's a step. `n` is 0 when the steps do not fit (nested deeper than max_steps).
 const Walk = struct {
     backing: Allocator,
+    fast: bool = false,
+    raw_bytes: bool = false,
+    cache: WordCache = .{},
     steps: [max_steps]*const steps.PreTokenizer = undefined,
     n: usize = 0,
     arenas: [max_steps + 1]?std.heap.ArenaAllocator = @splat(null),
@@ -114,15 +150,69 @@ const Walk = struct {
 
     /// `piece` through steps d.. and the model, its ids appended to `ids` (grown in `ids_a`).
     fn run(w: *Walk, t: *const Tokenizer, d: usize, piece: steps.Piece, ids: *std.ArrayList(u32), ids_a: Allocator) Error!void {
+        if (d == w.n) return w.word(t, piece.text, ids, ids_a);
+        const step = w.steps[d];
+        if (w.fast) {
+            if (step.isolatedAscii(piece.text)) |iter| {
+                var it = iter;
+                var first = piece.first;
+                while (it.next()) |text| {
+                    try w.run(t, d + 1, .{ .text = text, .first = first }, ids, ids_a);
+                    first = false;
+                }
+                return;
+            }
+            if (w.raw_bytes and d + 1 == w.n) {
+                const b = step.byte_level;
+                if (!b.add_prefix_space and b.regex == null) return w.word(t, piece.text, ids, ids_a);
+                var cx = w.context(d, ids_a);
+                const input = try step.byteInput(&cx, piece);
+                const re = b.regex orelse return w.word(t, input.text, ids, ids_a);
+                if (re.isolatedAscii(input.text)) |iter| {
+                    var it = iter;
+                    while (it.next()) |text| try w.word(t, text, ids, ids_a);
+                    return;
+                }
+                var words: std.ArrayList(steps.Piece) = .empty;
+                try step.bytePieces(&cx, &words, input);
+                for (words.items) |x| try w.word(t, x.text, ids, ids_a);
+                return;
+            }
+        }
+        var cx = w.context(d, ids_a);
+        var parts: std.ArrayList(steps.Piece) = .empty;
+        try parts.append(cx.a, piece);
+        try step.apply(&cx, &parts);
+        for (parts.items) |x| try w.run(t, d + 1, x, ids, ids_a);
+    }
+
+    fn word(w: *Walk, t: *const Tokenizer, text: []const u8, ids: *std.ArrayList(u32), ids_a: Allocator) Error!void {
+        const entry = w.cache.probe(text);
+        if (entry) |e| {
+            if (e.len != 0) {
+                try ids.ensureUnusedCapacity(ids_a, e.count);
+                ids.appendSliceAssumeCapacity(ids.items[e.start..][0..e.count]);
+                return;
+            }
+        }
+        const start = ids.items.len;
+        var cx = w.context(w.n, ids_a);
+        if (w.raw_bytes) {
+            try t.model.byteBpe(&cx, text, ids);
+        } else try t.model.tokenize(&cx, &t.vocab, text, ids);
+        if (entry) |e| {
+            e.len = @intCast(text.len);
+            @memcpy(e.word[0..e.len], text);
+            e.start = start;
+            e.count = ids.items.len - start;
+        }
+    }
+
+    fn context(w: *Walk, d: usize, ids_a: Allocator) steps.Context {
         if (w.arenas[d] == null) w.arenas[d] = .init(w.backing);
         const ar = &w.arenas[d].?;
         _ = ar.reset(.retain_capacity);
-        var cx = steps.Context{ .a = ar.allocator(), .matcher = .{ .a = ar.allocator() }, .out = ids_a };
-        if (d == w.n) return t.model.tokenize(&cx, &t.vocab, piece.text, ids);
-        var parts: std.ArrayList(steps.Piece) = .empty;
-        try parts.append(cx.a, piece);
-        try w.steps[d].apply(&cx, &parts);
-        for (parts.items) |x| try w.run(t, d + 1, x, ids, ids_a);
+        return .{ .a = ar.allocator(), .matcher = .{ .a = ar.allocator() }, .out = ids_a };
     }
 };
 
@@ -214,7 +304,13 @@ pub const Tokenizer = struct {
 
     /// How encode works: where its scratch comes from, and whether pre-tokenization walks depth first (tests compare
     /// the two walks and count the scratch).
-    pub const EncodeOptions = struct { scratch: Allocator = std.heap.page_allocator, depth_first: bool = true };
+    pub const EncodeOptions = struct { scratch: Allocator = std.heap.page_allocator, depth_first: bool = true, fast: ?bool = null };
+
+    fn fastEnabled() bool {
+        if (!@import("builtin").link_libc) return false;
+        const flag = std.c.getenv("TF_DS_TOK_FAST") orelse return false;
+        return std.mem.eql(u8, std.mem.span(flag), "1");
+    }
 
     pub fn encodeWith(t: *const Tokenizer, a: Allocator, text: []const u8, o: EncodeOptions) Error![]u32 {
         var arena = std.heap.ArenaAllocator.init(o.scratch);
@@ -223,6 +319,11 @@ pub const Tokenizer = struct {
         var walk: Walk = .{ .backing = o.scratch };
         defer walk.deinit();
         if (t.pre_tokenizer) |*p| if (o.depth_first) walk.flatten(p);
+        walk.fast = o.fast orelse fastEnabled();
+        if (walk.fast and t.model.kind == .bpe) {
+            walk.cache = try WordCache.init(ctx.a, text.len);
+            walk.raw_bytes = walk.n > 0 and walk.steps[walk.n - 1].* == .byte_level and t.model.byte_lut != null;
+        }
         var valid = text;
         if (!std.unicode.utf8ValidateSlice(text)) {
             var fixed: std.ArrayList(u8) = .empty;
@@ -694,4 +795,92 @@ test "encode's ids are the breadth-first walk's, and it keeps no scratch in the 
     try std.testing.expectEqual(@as(usize, 0), deep.live);
     try std.testing.expect(deep.peak * 4 < wide.peak);
     try std.testing.expect(deep.peak < 40 * text.len);
+}
+
+fn compareEncode(t: *const Tokenizer, text: []const u8) !void {
+    const a = std.testing.allocator;
+    const slow = try t.encodeWith(a, text, .{ .fast = false });
+    defer a.free(slow);
+    const fast = try t.encodeWith(a, text, .{ .fast = true });
+    defer a.free(fast);
+    try std.testing.expectEqualSlices(u32, slow, fast);
+}
+
+test "fast DeepSeek and GPT-2 BPE match on cache churn, merge boundaries and mixed text" {
+    const a = std.testing.allocator;
+    var t = try deepseekLike(a, &.{ "the", "a", "aaaa", "another", "abc", "ab", "bab", "bb", "01", "xyz", "😀", "中文", "\r\n", "  ", "!!", "abcdefghijklmnopqrstuvwxyz" });
+    defer t.deinit();
+    try std.testing.expect(t.model.byte_lut != null);
+    for (t.pre_tokenizer.?.sequence[0..3]) |*step| try std.testing.expect(step.isolatedAscii("123") != null);
+    const gpt = try @import("regex.zig").Regex.compile(t.arena.?.allocator(), @import("regex.zig").gpt2_pattern);
+    var rng = std.Random.DefaultPrng.init(1214);
+    const r = rng.random();
+    var buf: [384]u8 = undefined;
+    for ([_]bool{ false, true }) |gpt2| {
+        if (gpt2) t.pre_tokenizer = .{ .byte_level = .{ .add_prefix_space = true, .regex = gpt } };
+        for ([_][]const u8{ "", "const the = a + 01;\r\n// comment", "{\"the\": \"a\\n\", \"abc\":12345}", "we'll try another, it's THE!", "中文😀e\u{301} <｜User｜> abc", "  \t\r\n   \n!!\r\r\n", "\xff\xee broken\x00" }) |text| try compareEncode(&t, text);
+        @memset(&buf, 'a');
+        for (1..130) |len| try compareEncode(&t, buf[0..len]);
+        const alphabet = "aaabbc the another xyz01234!!  \t\n\r.,*{}()";
+        for (0..1024) |i| {
+            const text = buf[0..r.uintLessThan(usize, buf.len + 1)];
+            for (text) |*b| b.* = if (i % 5 == 0) r.int(u8) else alphabet[r.uintLessThan(usize, alphabet.len)];
+            try compareEncode(&t, text);
+        }
+    }
+}
+
+test "four parallel encodes share only the immutable tokenizer" {
+    if (@import("builtin").single_threaded) return;
+    const a = std.testing.allocator;
+    var t = try deepseekLike(a, &test_words);
+    defer t.deinit();
+    const text = try longText(a, &test_words, 16384);
+    defer a.free(text);
+    const want = try t.encodeWith(a, text, .{ .fast = false });
+    defer a.free(want);
+    const Worker = struct {
+        fn run(tok: *const Tokenizer, input: []const u8, ids: []const u32, ok: *bool) void {
+            const local = std.heap.page_allocator;
+            const got = tok.encodeWith(local, input, .{ .fast = true }) catch return;
+            defer local.free(got);
+            ok.* = std.mem.eql(u32, got, ids);
+        }
+    };
+    var results: [4]bool = @splat(false);
+    var threads: [4]std.Thread = undefined;
+    var started: usize = 0;
+    {
+        defer for (threads[0..started]) |thread| thread.join();
+        for (&threads, &results) |*thread, *ok| {
+            thread.* = try std.Thread.spawn(.{}, Worker.run, .{ &t, text, want, ok });
+            started += 1;
+        }
+    }
+    for (results) |ok| try std.testing.expect(ok);
+}
+
+test "W1-F benchmark DeepSeek 128K encoded tokens" {
+    if (@import("builtin").mode != .fast) return;
+    const a = std.testing.allocator;
+    var t = try deepseekLike(a, &.{ "another", "tokens", "prompt", "stream" });
+    defer t.deinit();
+    const line = "another.tokens.prompt.stream\n";
+    const text = try a.alloc(u8, 16384 * line.len);
+    defer a.free(text);
+    for (0..16384) |i| @memcpy(text[i * line.len ..][0..line.len], line);
+    const want = try t.encodeWith(a, text, .{ .fast = false });
+    defer a.free(want);
+    try std.testing.expectEqual(128 * 1024, want.len);
+    for ([_]bool{ false, true }) |fast| {
+        var ns: i96 = 0;
+        for (0..3) |_| {
+            const start = std.Io.Clock.awake.now(std.testing.io);
+            const ids = try t.encodeWith(a, text, .{ .fast = fast });
+            defer a.free(ids);
+            ns += start.durationTo(std.Io.Clock.awake.now(std.testing.io)).nanoseconds;
+            try std.testing.expectEqualSlices(u32, want, ids);
+        }
+        std.debug.print("BPE {d} bytes {d} tokens fast={} {d} ns\n", .{ text.len, want.len, fast, @divTrunc(ns, 3) });
+    }
 }

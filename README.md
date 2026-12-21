@@ -1,19 +1,22 @@
 # TensorFold (`v1214-spark` Fork)
 
-> **2× DGX Spark `DeepSeek-V4.1-Flash-1214` Release Fork** (tag `v1214-spark-rc2.4`): builds on Bertholomus AI's
+> **2× DGX Spark `DeepSeek-V4.1-Flash-1214` Release Fork** (tag `v1214-spark-rc2.5`): builds on Bertholomus AI's
 > TensorFold 1.0.2 `dsv41` fork (`fbbc97132`) and community stability fixes with Direct-FP8 37L MoE kernels on
 > Blackwell `sm_121` + Grace ARMv9.2, opt-in multi-depth `D = 1, 2, 3` adaptive `@auto` looping & tree verification
 > (`TF_DS_R63B_TREE3=1`, `TF_DS_LOOP_AUTO_ONLY=1`), KV-slab hardening (`TF_DS_SLAB_INIT_HEADROOM=16384`),
-> `1214` grounding token boundaries, and opt-in `v1214-spark-rc2.4` agentic & I/O hardening
-> (`TF_DS_ENGRAM_AIO_TIMEOUT_MS`, `TF_SERVER_KEEP_NONE_TOOLS`, `TF_SERVER_DSML_NESTED`, `TF_DS_PREIMAGE_MARK`)
+> `1214` grounding token boundaries, opt-in `v1214-spark-rc2.4` agentic & I/O hardening
+> (`TF_DS_ENGRAM_AIO_TIMEOUT_MS`, `TF_SERVER_KEEP_NONE_TOOLS`, `TF_SERVER_DSML_NESTED`, `TF_DS_PREIMAGE_MARK`),
+> and opt-in `v1214-spark-rc2.5` Blackwell `sm_121` & algorithmic speedups (warp-radix/fused top-k & `u32` streaming
+> index scores, `4 MiB` persisting L2 + PDL, prefix/spill tries & fast slab placement, fast BPE/vision/suffix/JSON/SSE
+> paths, `dense3_v4` small-window decode, sparse MLA `.EF`, 2-GPU data-parallel ViT, and async Engram prefill comm)
 > inside a 100% source-built Podman/Docker [`Containerfile`](Containerfile) (compiling `tensorfold-native`,
-> `tf-dsv41-lanes`, `tf-dsv41-rank-cache`, `tf-dsv41-tfq3-check`, and all 11 external `sm_121` runtime fatbins into
+> `tf-dsv41-lanes`, `tf-dsv41-rank-cache`, `tf-dsv41-tfq3-check`, and all 12 external `sm_121` runtime fatbins into
 > `/opt/tensorfold/kernels/`).
 >
 > - **Full provenance, feature-flag reference & upstream stability audit:**
 >   [`docs/PROVENANCE_AND_UPSTREAM_AUDIT.md`](docs/PROVENANCE_AND_UPSTREAM_AUDIT.md)
 > - **Reproducible container build (Podman default, Docker compatible):**
->   `podman build -f Containerfile -t localhost/tensorfold-dsv41:v1214-spark-rc2.4 .`
+>   `podman build -f Containerfile -t localhost/tensorfold-dsv41:v1214-spark-rc2.5 .`
 >
 > ---
 >

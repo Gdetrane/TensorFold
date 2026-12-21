@@ -37,6 +37,8 @@ pub const DeviceAttribute = enum(c_int) {
     compute_capability_minor = 76,
     max_shared_memory_per_multiprocessor = 81,
     max_shared_memory_per_block_optin = 97,
+    max_persisting_l2_cache_size = 108,
+    max_access_policy_window_size = 109,
 };
 
 pub const FunctionAttribute = enum(c_int) {
@@ -53,7 +55,18 @@ pub const FunctionAttribute = enum(c_int) {
 
 pub const func_cache_prefer_shared: c_int = 1;
 
+pub const Limit = enum(c_uint) { persisting_l2_cache_size = 6 };
+pub const AccessProperty = enum(c_uint) { normal = 0, streaming = 1, persisting = 2 };
+pub const AccessPolicyWindow = extern struct {
+    base_ptr: DevicePtr = 0,
+    num_bytes: usize = 0,
+    hit_ratio: f32 = 0,
+    hit_prop: AccessProperty = .normal,
+    miss_prop: AccessProperty = .normal,
+};
+
 pub const LaunchAttributeId = enum(c_uint) {
+    access_policy_window = 1,
     cooperative = 2,
     cluster_dimension = 4,
     cluster_scheduling_policy_preference = 5,
@@ -68,10 +81,12 @@ pub const Dim3 = extern struct { x: c_uint = 1, y: c_uint = 1, z: c_uint = 1 };
 /// CUlaunchAttributeValue: a 64-byte union aligned for its pointer members.
 pub const LaunchAttributeValue = extern union {
     pad: [64]u8,
-    align8: ?*anyopaque,
+    access_policy_window: AccessPolicyWindow,
     int: c_int,
     cluster_dim: extern struct { x: c_uint, y: c_uint, z: c_uint },
 };
+
+pub const StreamAttrValue = LaunchAttributeValue;
 
 pub const LaunchAttribute = extern struct {
     id: LaunchAttributeId,
@@ -136,6 +151,25 @@ const R = Result;
 const Ptr = ?*anyopaque;
 const CPtr = ?*const anyopaque;
 const Params = ?[*]?*anyopaque;
+
+/// Kept separate from Api, whose loader requires every entry even on old drivers.
+/// Resolve the policy as a unit so a successful set always has a matching reset.
+pub const L2Api = struct {
+    cuCtxGetLimit: *const fn (*usize, Limit) callconv(.c) R,
+    cuCtxSetLimit: *const fn (Limit, usize) callconv(.c) R,
+    cuCtxResetPersistingL2Cache: *const fn () callconv(.c) R,
+    cuStreamSetAttribute: *const fn (Stream, LaunchAttributeId, *const StreamAttrValue) callconv(.c) R,
+    cuGraphNodeGetType: *const fn (GraphNode, *c_uint) callconv(.c) R,
+    cuGraphKernelNodeSetAttribute: *const fn (GraphNode, LaunchAttributeId, *const LaunchAttributeValue) callconv(.c) R,
+
+    pub fn load(lib: anytype) ?L2Api {
+        var api: L2Api = undefined;
+        const info = @typeInfo(L2Api).@"struct";
+        inline for (info.field_names, info.field_types) |name, T|
+            @field(api, name) = lib.lookup(T, name) orelse return null;
+        return api;
+    }
+};
 
 /// Each field is the exact exported symbol, so the ABI is the one that symbol version documents.
 pub const Api = struct {
@@ -213,7 +247,12 @@ pub const Api = struct {
 
 comptime {
     const std = @import("std");
-    std.debug.assert(@sizeOf(LaunchAttribute) == 72 and @offsetOf(LaunchAttribute, "value") == 8);
+    std.debug.assert(@sizeOf(AccessPolicyWindow) == 32 and @alignOf(AccessPolicyWindow) == 8);
+    std.debug.assert(@offsetOf(AccessPolicyWindow, "base_ptr") == 0 and @offsetOf(AccessPolicyWindow, "num_bytes") == 8);
+    std.debug.assert(@offsetOf(AccessPolicyWindow, "hit_ratio") == 16 and @offsetOf(AccessPolicyWindow, "hit_prop") == 20 and @offsetOf(AccessPolicyWindow, "miss_prop") == 24);
+    std.debug.assert(@sizeOf(StreamAttrValue) == 64 and @alignOf(StreamAttrValue) == 8 and @typeInfo(StreamAttrValue).@"union".layout == .@"extern");
+    std.debug.assert(@sizeOf(LaunchAttribute) == 72 and @alignOf(LaunchAttribute) == 8 and @offsetOf(LaunchAttribute, "id") == 0 and @offsetOf(LaunchAttribute, "value") == 8);
+    std.debug.assert(@offsetOf(LaunchConfig, "attrs") == 40 and @offsetOf(LaunchConfig, "num_attrs") == 48);
     std.debug.assert(@sizeOf(LaunchConfig) == 56 and @offsetOf(LaunchConfig, "stream") == 32);
     std.debug.assert(@sizeOf(KernelNodeParams) == 72 and @offsetOf(KernelNodeParams, "params") == 40);
     std.debug.assert(@sizeOf(ExecUpdateResultInfo) == 24);

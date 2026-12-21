@@ -1,6 +1,6 @@
-# TensorFold (2× DGX Spark DeepSeek-V4.1-Flash Fork — `v1214-spark-rc2.4`)
+# TensorFold (2× DGX Spark DeepSeek-V4.1-Flash Fork — `v1214-spark-rc2.5`)
 
-Audited Zig/CUDA TensorFold fork for `DeepSeek-V4.1-Flash-1214` on 2× NVIDIA DGX Spark (GB10, `sm_121`), carrying Direct-FP8 37L MoE kernels, opt-in multi-depth `D = 1, 2, 3` adaptive `@auto` tree verification, KV-slab headroom hardening, `1214` grounding boundaries, opt-in `rc2.4` agentic/AIO hardening (`TF_DS_ENGRAM_AIO_TIMEOUT_MS`, `TF_SERVER_KEEP_NONE_TOOLS`, `TF_SERVER_DSML_NESTED`, `TF_DS_PREIMAGE_MARK`), and reproducible Podman/Docker container builds.
+Audited Zig/CUDA TensorFold fork for `DeepSeek-V4.1-Flash-1214` on 2× NVIDIA DGX Spark (GB10, `sm_121`), carrying Direct-FP8 37L MoE kernels, opt-in multi-depth `D = 1, 2, 3` adaptive `@auto` tree verification, KV-slab hardening, `1214` grounding boundaries, opt-in `rc2.4` agentic/AIO hardening, opt-in `rc2.5` Blackwell `sm_121` + algorithmic speedups (radix/fused top-k, `4 MiB` persisting L2 + PDL, prefix/spill tries, fast host paths, `dense3_v4`, sparse MLA `.EF`, 2-GPU Vision DP2), and reproducible Podman/Docker container builds.
 
 ## Build, test, lint
 
@@ -9,12 +9,12 @@ Audited Zig/CUDA TensorFold fork for `DeepSeek-V4.1-Flash-1214` on 2× NVIDIA DG
   - `ZIG=zig zig/tests/server/zig_test.sh`
   - `zig test -lc zig/src/families/dsv41/tree_spec.zig`
   - `zig test -lc zig/src/families/dsv41/graph_cache.zig`
-- Build all 11 external `sm_121` runtime CUDA fatbins with zero-spill/zero-FP64 `cuobjdump` audit:
+- Build all 12 external `sm_121` runtime CUDA fatbins with zero-spill/zero-FP64 `cuobjdump` audit:
   - `tools/dsv41-zig/build_spark_kernels.sh zig-out/kernels`
 - Cross-compile or native-compile serving binaries (`tensorfold-native`, `tf-dsv41-lanes`, `tf-dsv41-rank-cache`, `tf-dsv41-tfq3-check`):
   - `zig build -Dnvcc=/usr/local/cuda/bin/nvcc -Dsm=121 -Doptimize=fast --prefix /opt/tensorfold install native`
 - Build reproducible OCI container image (Podman default, Docker compatible):
-  - `podman build -f Containerfile -t tensorfold-dsv41:v1214-spark-rc2.4 .`
+  - `podman build -f Containerfile -t tensorfold-dsv41:v1214-spark-rc2.5 .`
 
 ## Conventions
 

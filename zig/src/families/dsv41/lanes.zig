@@ -129,6 +129,14 @@ const SuffixFill = struct {
 
 /// The image rows a fill_images frame carries at most.
 pub const image_piece = 32 << 10;
+const vision_mod = @import("vision.zig");
+const ImageSpan = @import("prompt.zig").Span;
+const Image = lanes.stream.Image;
+
+fn bulkImages(world: usize) bool {
+    return world == 2 and (std.mem.eql(u8, getenv("TF_DS_VISION_DP2") orelse "", "1") or
+        std.mem.eql(u8, getenv("TF_DS_VISION_ASYNC") orelse "", "1"));
+}
 
 /// A gate's diagnostic (the tools' --logits-sha 1): each prompt's logits' sha256 on stderr.
 pub var logits_sha = false;
@@ -142,7 +150,7 @@ pub var decode_logits_sha = false;
 /// shard_xfer/shard_finish, the digest checks). Both on together share one rank_wire Leader (Lanes.rw, rank 0) and
 /// one Follower a follower (PairFollower): one Tracker sees every frame of the pair. (Kind 11, the untracked spill
 /// notes of round 2, is gone: a frame of it is BadFrame.)
-pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, rank_wire = 10, fill_resume = 12, copy_verify = 13, tree_verify = 14, tree_commit = 15, tree_pass = 16, tree_commit_pass = 17, extent_copy = 18 };
+pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, rank_wire = 10, fill_resume = 12, copy_verify = 13, tree_verify = 14, tree_commit = 15, tree_pass = 16, tree_commit_pass = 17, extent_copy = 18, vision_pair = 19 };
 
 comptime {
     std.debug.assert(@backingInt(Kind.rank_wire) == @import("rank_wire.zig").lanes_kind);
@@ -458,19 +466,135 @@ test "pictures in a resumed pass: spans dead in the sequence, rows only for thos
 /// A fixed token allowance for the next turn, independent of cache block size.
 pub const growth_rows = 16 * model.chunk_rows;
 
+fn fastPlacement() bool {
+    return std.mem.eql(u8, getenv("TF_DS_SLAB_FAST_PLACE") orelse "0", "1");
+}
+
+// Sort once by start. The three end policies and every eviction probe have
+// the same order. Age zero is immovable, other ages retain snapshot order.
+const Sweep = struct {
+    const Interval = struct {
+        start: usize,
+        rows: usize,
+        extent: usize,
+        age: usize,
+
+        fn less(_: void, a: Interval, b: Interval) bool {
+            return a.start < b.start;
+        }
+    };
+    const Mode = enum { growth, extent, rows };
+    const hard_only = std.math.maxInt(usize);
+    const Small = [128]Interval;
+
+    buf: []Interval,
+    len: usize = 0,
+    kept: usize = 0,
+
+    fn hard(s: *Sweep, start: usize, end: usize) void {
+        s.buf[s.len] = .{ .start = start, .rows = end, .extent = end, .age = 0 };
+        s.len += 1;
+    }
+
+    fn keep(s: *Sweep, start: usize, rows: usize, extent: usize) void {
+        s.kept += 1;
+        s.buf[s.len] = .{ .start = start, .rows = start + rows, .extent = @max(extent, start + rows), .age = s.kept };
+        s.len += 1;
+    }
+
+    fn sort(s: Sweep) void {
+        const rows = s.buf[0..s.len];
+        if (rows.len < 2) return;
+        var varying: usize = 0;
+        var sorted = true;
+        for (rows[1..], rows[0 .. rows.len - 1]) |cur, prev| {
+            varying |= cur.start ^ prev.start;
+            sorted = sorted and prev.start <= cur.start;
+        }
+        if (sorted) return;
+        // A small fragmented slab often fits in a byte after discarding
+        // common alignment bits. Count just the occupied range in that case.
+        var tmp: Small = undefined;
+        const shift: std.math.Log2Int(usize) = @intCast(@ctz(varying));
+        const hi = varying >> shift;
+        if (rows.len <= tmp.len and hi < 256) {
+            var offsets: [256]u8 = undefined;
+            @memset(offsets[0 .. hi + 1], 0);
+            for (rows) |u| offsets[(u.start >> shift) & hi] += 1;
+            var count: u8 = 0;
+            for (offsets[0 .. hi + 1]) |*v| {
+                const n = v.*;
+                v.* = count;
+                count += n;
+            }
+            for (rows) |u| {
+                const off = &offsets[(u.start >> shift) & hi];
+                tmp[off.*] = u;
+                off.* += 1;
+            }
+            @memcpy(rows, tmp[0..rows.len]);
+        } else std.mem.sortUnstable(Interval, rows, {}, Interval.less);
+    }
+
+    fn fit(s: Sweep, size: usize, cap: usize, grid: usize, mode: Mode, skip: usize) ?usize {
+        if (size > cap) return null;
+        var base: usize = 0;
+        for (s.buf[0..s.len]) |u| {
+            if (u.start >= base + size) break;
+            if (u.age != 0 and u.age <= skip) continue;
+            const end = if (u.age == 0) u.rows else switch (mode) {
+                .growth => u.extent +| growth_rows,
+                .extent => u.extent,
+                .rows => u.rows,
+            };
+            if (end <= base) continue;
+            // All lower aligned starts now overlap this interval or a
+            // previous one. No later start can repair a fit past the cap.
+            if (end > cap - size) return null;
+            base = std.mem.alignForward(usize, end, grid);
+            if (base > cap - size) return null;
+        }
+        return base;
+    }
+
+    fn soft(s: Sweep, size: usize, cap: usize, grid: usize) ?usize {
+        inline for (.{ Mode.growth, Mode.extent, Mode.rows }) |mode| {
+            if (s.fit(size, cap, grid, mode, 0)) |b| return b;
+        }
+        return null;
+    }
+};
+
 /// The first fit of `size` clear of `live` and of kept extents plus growth_rows, else of their extents, else of their rows.
 pub fn placeSoft(gpa: std.mem.Allocator, live: []const [2]usize, kept: []const [3]usize, size: usize, cap: usize, grid: usize) !?usize {
+    if (fastPlacement()) {
+        // Standalone callers have no lane-owned scratch. Live lanes use
+        // placement() below, including for sets larger than the inline buffer.
+        var small: Sweep.Small = undefined;
+        const n = live.len + kept.len;
+        const buf = if (n <= small.len) small[0..n] else try gpa.alloc(Sweep.Interval, n);
+        defer if (n > small.len) gpa.free(buf);
+        var sweep: Sweep = .{ .buf = buf };
+        for (live) |u| sweep.hard(u[0], u[1]);
+        for (kept) |k| sweep.keep(k[0], k[1], k[2]);
+        sweep.sort();
+        return sweep.soft(size, cap, grid);
+    }
+    return placeSoftScan(gpa, live, kept, size, cap, grid);
+}
+
+fn placeSoftScan(gpa: std.mem.Allocator, live: []const [2]usize, kept: []const [3]usize, size: usize, cap: usize, grid: usize) !?usize {
     var used: std.ArrayList([2]usize) = .empty;
     defer used.deinit(gpa);
     try used.appendSlice(gpa, live);
     for (kept) |k| try used.append(gpa, .{ k[0], @max(k[2], k[0] + k[1]) + growth_rows });
-    if (place(used.items, size, cap, grid)) |b| return b;
+    if (placeScan(used.items, size, cap, grid)) |b| return b;
     used.shrinkRetainingCapacity(live.len);
     for (kept) |k| try used.append(gpa, .{ k[0], @max(k[2], k[0] + k[1]) });
-    if (place(used.items, size, cap, grid)) |b| return b;
+    if (placeScan(used.items, size, cap, grid)) |b| return b;
     used.shrinkRetainingCapacity(live.len);
     for (kept) |k| try used.append(gpa, .{ k[0], k[0] + k[1] });
-    return place(used.items, size, cap, grid);
+    return placeScan(used.items, size, cap, grid);
 }
 
 test "a placement leaves a kept state room to grow while one fits so" {
@@ -517,6 +641,18 @@ test "a copy that fills the pool leaves no room for another request of its size"
 
 /// First grid-aligned extent of `size` positions in [0, cap) clear of `used`.
 pub fn place(used: []const [2]usize, size: usize, cap: usize, grid: usize) ?usize {
+    if (!fastPlacement()) return placeScan(used, size, cap, grid);
+    var small: Sweep.Small = undefined;
+    const a = std.heap.page_allocator;
+    const buf = if (used.len <= small.len) small[0..used.len] else a.alloc(Sweep.Interval, used.len) catch return placeScan(used, size, cap, grid);
+    defer if (used.len > small.len) a.free(buf);
+    var sweep: Sweep = .{ .buf = buf };
+    for (used) |u| sweep.hard(u[0], u[1]);
+    sweep.sort();
+    return sweep.fit(size, cap, grid, .rows, 0);
+}
+
+fn placeScan(used: []const [2]usize, size: usize, cap: usize, grid: usize) ?usize {
     var base: usize = 0;
     while (base + size <= cap) {
         var clash: ?usize = null;
@@ -1126,6 +1262,8 @@ const Trial = struct {
 };
 
 pub const Lanes = struct {
+    fast_place: bool = false,
+    placement_buf: std.ArrayList(Sweep.Interval) = .empty,
     decode_cache_commit: bool = false,
     finished: [max_streams]*lanes.Stream = undefined,
     nfinished: usize = 0,
@@ -1192,6 +1330,7 @@ pub const Lanes = struct {
 
     pub fn initDepth(gpa: std.mem.Allocator, m: *Model, default_depth: u8) Lanes {
         var ln: Lanes = .{ .gpa = gpa, .m = m, .loop_max_depth = loopMaxDepth(m), .peer = if (m.world > 1) m.peer() else null };
+        ln.fast_place = fastPlacement();
         ln.decode_cache_commit = decodeCacheOn(getenv("TF_DS_DECODE_CACHE_COMMIT"));
         if (std.mem.eql(u8, getenv("TF_DS_SAMPLED_CAL") orelse "0", "1")) ln.split_cal = .{};
         ln.tree_path_sample = std.mem.eql(u8, getenv("TF_DS_TREE_PATH_SAMPLE") orelse "0", "1");
@@ -1239,6 +1378,7 @@ pub const Lanes = struct {
             self.gpa.destroy(sn);
         }
         self.snaps.deinit(self.gpa);
+        self.placement_buf.deinit(self.gpa);
         if (self.peer != null) self.send(.done) catch {};
         if (self.rw) |l| self.gpa.destroy(l); // (after the tier and the planner that borrowed it)
         self.rw = null;
@@ -1798,11 +1938,12 @@ pub const Lanes = struct {
         try seq.resize(gpa, len);
         for (seq.items, ids) |*q, id| q.* = @intCast(id);
         // images: each span's positions dead in the sequence (negative: no Engram n-gram reaches into or across one),
-        // its rows ready (a gate's) or the tower's (rank 0), all of them sent to rank 1 after the fill's start
+        // its rows ready (a gate's) or the tower's. Bulk transfers run after both ranks bind this fill.
         var spans: std.ArrayList(@import("prompt.zig").Span) = .empty;
         defer spans.deinit(gpa);
         var rows: std.ArrayList(u8) = .empty;
         defer rows.deinit(gpa);
+        const bulk = s.images.len != 0 and self.peer != null and bulkImages(m.world);
         if (s.images.len > 0) {
             const image_id = m.cfg.image_token orelse return error.NoVision;
             const row_bytes = m.cfg.hidden * 2;
@@ -1816,11 +1957,11 @@ pub const Lanes = struct {
                 if (!pictureNeedsRows(img.at, img.tokens, resume_at)) continue;
                 if (img.rows) {
                     if (img.bytes.len != img.tokens * row_bytes) return error.BadImageRows;
-                    try rows.appendSlice(gpa, img.bytes);
+                    if (!bulk) try rows.appendSlice(gpa, img.bytes);
                 } else {
                     // a prepared picture (vision.zig): the tower's span rows, here on rank 0
                     const v = self.vision orelse return error.NoVisionTower;
-                    if (try v.rows(img.bytes, gpa, &rows) != img.tokens) return error.BadImageSpan;
+                    if (!bulk and try v.rows(img.bytes, gpa, &rows) != img.tokens) return error.BadImageSpan;
                 }
                 try spans.append(gpa, .{ .at = img.at, .len = img.tokens, .row = at_row });
                 at_row += img.tokens;
@@ -1844,10 +1985,12 @@ pub const Lanes = struct {
         // chunk, until the next fill or its release: the first decode round's untwin unbinds on both)
         if (parted) |pp| try kv.?.fillBegin(pp.id, base);
         if (spans.items.len > 0) {
-            // the spans and their rows, image_piece bytes of rows a frame (a follower's frame buffer holds 64 KiB and
-            // the ids of a full pool)
+            // Legacy fill_images repeats the spans every 32 KiB. Bulk mode streams the
+            // rows directly and uses the control buffer only for the pair header.
             var off: usize = 0;
-            while (off < rows.items.len) {
+            if (bulk) {
+                try VisionPair.lead(self, self.vision, s.images, spans.items, &rows, m.cfg.hidden * 2);
+            } else while (off < rows.items.len) {
                 const n = @min(image_piece, rows.items.len - off);
                 if (try self.begin(.fill_images)) {
                     try self.wire.int(gpa, u32, @intCast(spans.items.len));
@@ -1932,6 +2075,28 @@ pub const Lanes = struct {
         }
     };
 
+    // Reserve alongside snapshots, outside placement. Include the extra
+    // tentative copy used to check whether a patient request can be admitted.
+    fn reservePlacement(self: *Lanes) !void {
+        if (!self.fast_place or self.kv != null) return;
+        const n = self.snaps.items.len + max_streams + 2;
+        if (n > @typeInfo(Sweep.Small).array.len) try self.placement_buf.ensureTotalCapacity(self.gpa, n);
+    }
+
+    fn placement(self: *Lanes, small: *Sweep.Small) Sweep {
+        return .{ .buf = if (self.placement_buf.capacity != 0) self.placement_buf.allocatedSlice() else small };
+    }
+
+    fn sortedPlacement(self: *Lanes, small: *Sweep.Small, live: []const [2]usize, except: ?*const Snap) Sweep {
+        var sweep = self.placement(small);
+        for (live) |u| sweep.hard(u[0], u[1]);
+        for (self.snaps.items) |sn| if (!sn.stale and sn != except) {
+            sweep.keep(sn.base, sn.at, sn.end);
+        };
+        sweep.sort();
+        return sweep;
+    }
+
     const Growth = struct { base: usize, end: usize };
 
     /// Plan without evicting anything. The old extent can be part of the destination,
@@ -1939,37 +2104,42 @@ pub const Lanes = struct {
     fn planGrowth(self: *Lanes, l: *Lane, own: OwnSnaps, want: usize, minimum: usize) !Growth {
         const m = self.m;
         const grid = m.cache_grid;
+        var small: Sweep.Small = undefined;
+        var sweep = self.placement(&small);
+        const fast = self.fast_place;
+        var right = @min(m.pool_cap, l.base + want);
+        var free = right;
         var hard: std.ArrayList([2]usize) = .empty;
         defer hard.deinit(self.gpa);
         var it = self.streams.valueIterator();
         while (it.next()) |other| {
-            if (other != l) try hard.append(self.gpa, .{ other.base, other.end });
+            if (other == l) continue;
+            if (other.end > l.base) right = @min(right, other.base);
+            if (fast) sweep.hard(other.base, other.end) else try hard.append(self.gpa, .{ other.base, other.end });
         }
         var kept: std.ArrayList([3]usize) = .empty;
         defer kept.deinit(self.gpa);
         for (self.snaps.items) |sn| {
             if (sn.stale or own.contains(sn)) continue;
             if (sn.loading) {
-                try hard.append(self.gpa, .{ sn.base, sn.base + sn.at });
-            } else try kept.append(self.gpa, .{ sn.base, sn.at, sn.end });
+                if (sn.base + sn.at > l.base) right = @min(right, sn.base);
+                if (fast) sweep.hard(sn.base, sn.base + sn.at) else try hard.append(self.gpa, .{ sn.base, sn.base + sn.at });
+            } else {
+                if (sn.base + sn.at > l.end) free = @min(free, sn.base);
+                if (fast) sweep.keep(sn.base, sn.at, sn.end) else try kept.append(self.gpa, .{ sn.base, sn.at, sn.end });
+            }
         }
-        const minimum_base = place(hard.items, minimum, m.pool_cap, grid) orelse return error.ContextFull;
+        if (fast) sweep.sort();
+        const minimum_base = (if (fast) sweep.fit(minimum, m.pool_cap, grid, .rows, Sweep.hard_only) else placeScan(hard.items, minimum, m.pool_cap, grid)) orelse return error.ContextFull;
 
         // Prefer a full right extension, then the same eviction-free search as placeFree.
         // A shorter extension up to the nearest obstacle can save a second search.
-        var right = @min(m.pool_cap, l.base + want);
-        for (hard.items) |h| {
-            if (h[1] > l.base) right = @min(right, h[0]);
-        }
-        var free = right;
-        for (kept.items) |k| {
-            if (k[0] + k[1] > l.end) free = @min(free, k[0]);
-        }
+        free = @min(free, right);
         if (free >= l.base + want) return .{ .base = l.base, .end = l.base + want };
-        if (try placeSoft(self.gpa, hard.items, kept.items, want, m.pool_cap, grid)) |b| return .{ .base = b, .end = b + want };
+        if (if (fast) sweep.soft(want, m.pool_cap, grid) else try placeSoftScan(self.gpa, hard.items, kept.items, want, m.pool_cap, grid)) |b| return .{ .base = b, .end = b + want };
         if (free >= l.base + minimum) return .{ .base = l.base, .end = std.mem.alignBackward(usize, free, grid) };
         if (minimum < want) {
-            if (try placeSoft(self.gpa, hard.items, kept.items, minimum, m.pool_cap, grid)) |b| return .{ .base = b, .end = b + minimum };
+            if (if (fast) sweep.soft(minimum, m.pool_cap, grid) else try placeSoftScan(self.gpa, hard.items, kept.items, minimum, m.pool_cap, grid)) |b| return .{ .base = b, .end = b + minimum };
         }
         if (right >= l.base + minimum) return .{ .base = l.base, .end = std.mem.alignBackward(usize, right, grid) };
 
@@ -1979,16 +2149,16 @@ pub const Lanes = struct {
         defer obs.deinit(self.gpa);
         for (kept.items) |k| try obs.append(self.gpa, .{ k[0], k[0] + k[1] });
         try obs.appendSlice(self.gpa, hard.items);
-        const wanted_base = place(hard.items, want, m.pool_cap, grid);
+        const wanted_base = if (fast) sweep.fit(want, m.pool_cap, grid, .rows, Sweep.hard_only) else placeScan(hard.items, want, m.pool_cap, grid);
         const target = if (wanted_base != null) want else minimum;
         var base = wanted_base orelse minimum_base;
         // Fit is monotone as the ignored prefix grows. Find the shortest such
         // prefix without retrying a first-fit scan for every kept checkpoint.
         var lo: usize = 0;
-        var hi = kept.items.len;
+        var hi = if (fast) sweep.kept else kept.items.len;
         while (lo + 1 < hi) {
             const skip = lo + (hi - lo) / 2;
-            if (place(obs.items[skip..], target, m.pool_cap, grid)) |b| {
+            if (if (fast) sweep.fit(target, m.pool_cap, grid, .rows, skip) else placeScan(obs.items[skip..], target, m.pool_cap, grid)) |b| {
                 hi = skip;
                 base = b;
             } else lo = skip;
@@ -2768,16 +2938,28 @@ pub const Lanes = struct {
         const in_place_ok = if (source) |sn| !sn.stale and self.canResumeInPlace(live, sn, size) else false;
         while (true) {
             if (in_place_ok and !self.keptOver(source.?.base + source.?.at, source.?.base + size, source.?)) return source.?.base;
-            kept.clearRetainingCapacity();
-            rows.clearRetainingCapacity();
-            try rows.appendSlice(gpa, live);
-            for (self.snaps.items) |sn| if (!sn.stale) {
-                try kept.append(gpa, .{ sn.base, sn.at, sn.end });
-                try rows.append(gpa, .{ sn.base, sn.base + sn.at });
+            var small: Sweep.Small = undefined;
+            var sweep: Sweep = undefined;
+            const got = if (self.fast_place) blk: {
+                sweep = self.sortedPlacement(&small, live, null);
+                break :blk sweep.soft(size, self.m.pool_cap, self.m.cache_grid);
+            } else blk: {
+                kept.clearRetainingCapacity();
+                rows.clearRetainingCapacity();
+                try rows.appendSlice(gpa, live);
+                for (self.snaps.items) |sn| if (!sn.stale) {
+                    try kept.append(gpa, .{ sn.base, sn.at, sn.end });
+                    try rows.append(gpa, .{ sn.base, sn.base + sn.at });
+                };
+                break :blk try placeSoftScan(gpa, live, kept.items, size, self.m.pool_cap, self.m.cache_grid);
             };
-            const got = try placeSoft(gpa, live, kept.items, size, self.m.pool_cap, self.m.cache_grid);
             if (held and self.patient(source.?)) {
                 const b = got orelse return error.ContextFull;
+                if (self.fast_place) {
+                    sweep.hard(b, b + size);
+                    sweep.sort();
+                    return if (sweep.fit(size, self.m.pool_cap, self.m.cache_grid, .rows, 0) != null) b else error.ContextFull;
+                }
                 return if (try roomAfter(gpa, rows.items, b, size, self.m.pool_cap, self.m.cache_grid)) b else error.ContextFull;
             }
             if (got) |b| return b;
@@ -2810,7 +2992,11 @@ pub const Lanes = struct {
             !self.loadingOver(sn.base + sn.at, sn.base + size);
     }
 
-    fn placeOverSource(self: *const Lanes, live: []const [2]usize, size: usize, source: *const Snap) !?usize {
+    fn placeOverSource(self: *Lanes, live: []const [2]usize, size: usize, source: *const Snap) !?usize {
+        if (self.fast_place) {
+            var small: Sweep.Small = undefined;
+            return self.sortedPlacement(&small, live, source).fit(size, self.m.pool_cap, self.m.cache_grid, .rows, 0);
+        }
         var obs: std.ArrayList([2]usize) = .empty;
         defer obs.deinit(self.gpa);
         try obs.appendSlice(self.gpa, live);
@@ -2904,6 +3090,7 @@ pub const Lanes = struct {
         sn.* = .{ .id = self.next_snap, .prefix_tag = prefix_tag, .at = at, .base = l.base, .end = l.end, .part = l.part, .buf = try cuda.DeviceBuffer.alloc(self.m.ctx.d, self.m.snapBytes()), .slot = @intCast(l.slot) };
         sn.decoded = decoded;
         errdefer sn.buf.free();
+        try self.reservePlacement();
         try self.snaps.ensureUnusedCapacity(self.gpa, 1);
         self.next_snap += 1;
         try self.m.snapCopy(l.slot, sn.buf.ptr, true);
@@ -2973,6 +3160,7 @@ pub const Lanes = struct {
         errdefer self.gpa.destroy(sn);
         sn.* = .{ .id = self.next_snap, .at = at, .base = base, .end = base + (if (roomy != null) want else at), .buf = try cuda.DeviceBuffer.alloc(self.m.ctx.d, self.m.snapBytes()), .loading = true };
         errdefer sn.buf.free();
+        try self.reservePlacement();
         try self.snaps.append(self.gpa, sn);
         self.next_snap += 1;
         return .{ .saved = sn, .id = sn.id, .base = base, .buf = sn.buf.ptr };
@@ -3004,6 +3192,10 @@ pub const Lanes = struct {
     /// An extent of `size` around the live streams and the kept states' rows (placeSoft's rules: their held extents
     /// first), staling nobody: null when none.
     fn placeFree(self: *Lanes, live: []const [2]usize, size: usize) !?usize {
+        if (self.fast_place) {
+            var small: Sweep.Small = undefined;
+            return self.sortedPlacement(&small, live, null).soft(size, self.m.pool_cap, self.m.cache_grid);
+        }
         var kept: std.ArrayList([3]usize) = .empty;
         defer kept.deinit(self.gpa);
         for (self.snaps.items) |sn| if (!sn.stale) try kept.append(self.gpa, .{ sn.base, sn.at, sn.end });
@@ -3505,6 +3697,11 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
     var slot: usize = 0;
     var img_rows: std.ArrayList(u8) = .empty; // a prompt's image rows as their pieces come
     defer img_rows.deinit(gpa);
+    var img_spans: std.ArrayList(ImageSpan) = .empty;
+    defer img_spans.deinit(gpa);
+    var tower: ?*vision_mod.Vision = null;
+    defer if (tower) |v| v.close();
+    var vision_hello = false;
     var kept: std.AutoHashMapUnmanaged(u64, FollowerSnap) = .empty; // rank 0's kept states, this rank's part
     defer {
         var ki = kept.valueIterator();
@@ -3543,6 +3740,12 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
         // the next primitive, polled for 20 ms before the read blocks (rank 0 sends it a fraction of a millisecond
         // after this rank's GPU goes idle in a decode; a sleeping thread would add its core's wake-up to every frame)
         var r: Reader = .{ .b = try peer.recvSpin(buf, 20 * std.time.ns_per_ms) };
+        if (r.b.len != 0 and r.b[0] == vision_mod.hello_tag) {
+            if (vision_hello) return error.BadFrame;
+            vision_hello = true;
+            tower = try vision_mod.Vision.answer(gpa, m, r.b);
+            continue;
+        }
         const kind: Kind = switch (try r.int(u8)) {
             1 => .fill_begin,
             2 => .fill_chunk,
@@ -3561,13 +3764,14 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
             16 => .tree_pass,
             17 => .tree_commit_pass,
             18 => .extent_copy,
+            19 => .vision_pair,
             else => return error.BadFrame,
         };
         if (try r.int(u64) != step) return error.OutOfStep;
         step += 1;
         if (spill) |sd| sd.service(std.time.ns_per_ms); // (rank 0 pumps between its primitives alike)
         // a chunk's read-ahead of the next is done before anything but that chunk (a prompt's ids may change)
-        if (kind != .fill_chunk and kind != .snap_save and kind != .snap_restore and kind != .fill_images and kind != .rank_wire) {
+        if (kind != .fill_chunk and kind != .snap_save and kind != .snap_restore and kind != .fill_images and kind != .vision_pair and kind != .rank_wire) {
             m.joinAhead();
             m.fill_seq = &.{};
         }
@@ -3577,6 +3781,7 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
                 const base = try r.int(u64);
                 if (slot >= max_streams) return error.BadSlot;
                 img_rows.clearRetainingCapacity();
+                img_spans.clearRetainingCapacity();
                 try r.ids(gpa, &seqs[slot]);
                 slot_params[slot] = try r.loopParams();
                 if (slot_params[slot].depth > max_depth) return error.LoopEngineUnavailable;
@@ -3723,6 +3928,10 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
                     continue;
                 };
                 if (m.capture) |c| try c.stage(m, step - 1, slots[0..n], q0[0..n], tokens[0..n]);
+            },
+            .vision_pair => {
+                if (m.world != 2) return error.BadFrame;
+                try VisionPair.follow(gpa, peer, &r, tower, m, seqs[slot].items, &img_spans, &img_rows, m.cfg.hidden * 2);
             },
             .fill_images => {
                 const count = try r.int(u32);
@@ -6342,7 +6551,7 @@ const SlabDevice = struct {
         s.prompt_len = 64;
         s.max_new = 140;
         s.cache_len = 115; // 13 rows left, needs 20, copy through the last pair
-        var ln: Lanes = .{ .gpa = std.testing.allocator, .m = &d.m, .peer = null, .slab_init_headroom = 32 };
+        var ln: Lanes = .{ .gpa = std.testing.allocator, .m = &d.m, .peer = null, .slab_init_headroom = 32, .fast_place = fastPlacement() };
         try ln.streams.put(ln.gpa, s, .{ .base = base, .end = base + 128, .slot = 0 });
         return ln;
     }
@@ -6676,4 +6885,442 @@ test "extent_copy shifts an odd-length decode left on both ranks through the rea
     try local.expectCopy(32, 0, 116);
     try remote.expectCopy(32, 0, 116);
     try std.testing.expectEqual(local.calls, remote.calls);
+}
+
+test "slab sweep differential for 12000 fragmented placements and growth plans" {
+    var rng = std.Random.DefaultPrng.init(25104);
+    const rand = rng.random();
+    var d: SlabDevice = .{};
+    d.init(8192);
+    var stream: lanes.Stream = undefined;
+    var ln = try d.growing(&stream, 0);
+    defer SlabDevice.finish(&ln);
+    var obstacle: [160]Snap = undefined;
+    ln.fast_place = true;
+    for (&obstacle, 0..) |*sn, i| {
+        sn.* = d.snapshot(i + 1, 0, 0);
+        try ln.reservePlacement();
+        try ln.snaps.append(ln.gpa, sn);
+    }
+    const l = ln.streams.getPtr(&stream).?;
+    const own: Lanes.OwnSnaps = .{ .base = 0, .at = 115, .tag = 0 };
+    var scratch: [64 * 1024]u8 = undefined;
+    var small: Sweep.Small = undefined;
+    var live: [16][2]usize = undefined;
+    var kept: [64][3]usize = undefined;
+    for (0..12000) |step| {
+        var mem = std.heap.FixedBufferAllocator.init(&scratch);
+        const grid = @as(usize, 1) << rand.uintLessThan(u3, 7);
+        const cap = rand.intRangeAtMost(usize, 1, 8192);
+        const size = rand.intRangeAtMost(usize, 1, 1024);
+        const hard = live[0..rand.uintLessThan(usize, live.len + 1)];
+        const soft = kept[0..rand.uintLessThan(usize, kept.len + 1)];
+        var sweep: Sweep = .{ .buf = &small };
+        for (hard) |*u| {
+            const start = rand.uintLessThan(usize, cap);
+            u.* = .{ start, start + rand.uintLessThan(usize, 512) };
+            sweep.hard(u[0], u[1]);
+        }
+        for (soft) |*k| {
+            const start = rand.uintLessThan(usize, cap);
+            k.* = .{ start, rand.uintLessThan(usize, 256), start + rand.uintLessThan(usize, 512) };
+            sweep.keep(k[0], k[1], k[2]);
+        }
+        sweep.sort();
+        try std.testing.expectEqual(placeScan(hard, size, cap, grid), sweep.fit(size, cap, grid, .rows, Sweep.hard_only));
+        try std.testing.expectEqual(try placeSoftScan(mem.allocator(), hard, soft, size, cap, grid), sweep.soft(size, cap, grid));
+
+        const n = if (step % 17 == 0) obstacle.len else rand.uintLessThan(usize, 65);
+        ln.snaps.items.len = n;
+        for (obstacle[0..n]) |*sn| {
+            sn.base = rand.uintLessThan(usize, 256) * 32;
+            sn.at = rand.intRangeAtMost(usize, 1, 12) * 32;
+            sn.end = sn.base + sn.at + rand.uintLessThan(usize, 8) * 32;
+            sn.loading = rand.uintLessThan(u8, 6) == 0;
+            sn.stale = rand.uintLessThan(u8, 7) == 0;
+        }
+        const minimum = rand.intRangeAtMost(usize, 5, 40) * 32;
+        const want = minimum + rand.uintLessThan(usize, 60) * 32;
+        const original = ln.gpa;
+        defer ln.gpa = original;
+        mem.reset();
+        ln.gpa = mem.allocator();
+        ln.fast_place = false;
+        const expected = ln.planGrowth(l, own, want, minimum);
+        var empty = std.heap.FixedBufferAllocator.init(&.{});
+        ln.gpa = empty.allocator();
+        ln.fast_place = true;
+        const actual = ln.planGrowth(l, own, want, minimum);
+        if (expected) |g| {
+            try std.testing.expectEqualDeep(g, try actual);
+        } else |err| {
+            try std.testing.expectEqual(error.ContextFull, err);
+            try std.testing.expectError(error.ContextFull, actual);
+        }
+    }
+}
+
+test "slab sweep scaling" {
+    if (getenv("TF_DS_DSA_BENCH") == null) return;
+    var used: [64][2]usize = undefined;
+    for (&used, 0..) |*u, i| u.* = .{ i * 64, i * 64 + 48 };
+    var rng = std.Random.DefaultPrng.init(25104);
+    rng.random().shuffle([2]usize, &used);
+    var buf: Sweep.Small = undefined;
+    var sweep: Sweep = .{ .buf = &buf };
+    const rounds = 20000;
+    for (0..3) |case| {
+        const start = std.Io.Clock.awake.now(std.testing.io).toNanoseconds();
+        for (0..rounds) |_| {
+            std.mem.doNotOptimizeAway(&used);
+            if (case == 1) {
+                sweep.len = 0;
+                for (used) |u| sweep.hard(u[0], u[1]);
+                sweep.sort();
+            }
+            std.mem.doNotOptimizeAway(sweep.buf.ptr);
+            const got = if (case == 0) placeScan(&used, 64, 8192, 32) else sweep.fit(64, 8192, 32, .rows, 0);
+            try std.testing.expectEqual(@as(?usize, 4096), got);
+        }
+        const ns = std.Io.Clock.awake.now(std.testing.io).toNanoseconds() - start;
+        std.debug.print("slab K=64 case={d} ns/op={d}\n", .{ case, @divTrunc(ns, rounds) });
+    }
+}
+// A vision_pair step owns the link until the exchange completes. A small stepped
+// header fits the existing control buffer. Subsequent length-prefixed chunks go
+// straight to their final offsets, never through Wire or the control buffer.
+// The local and remote pictures are optional individually (a resumed prefix
+// can leave the odd picture alone). Ready-made rows always come from rank 0.
+const VisionPair = struct {
+    const chunk = 4 << 20;
+    const timeout = 120 * std.time.ns_per_s;
+
+    fn sendBytes(peer: link.Link, bytes: []const u8) !void {
+        var offset: usize = 0;
+        while (offset < bytes.len) : (offset += chunk) {
+            try peer.send(bytes[offset..@min(offset + chunk, bytes.len)]);
+        }
+    }
+
+    fn receiveBytes(peer: link.Link, bytes: []u8) !void {
+        var offset: usize = 0;
+        while (offset < bytes.len) : (offset += chunk) {
+            const dest = bytes[offset..@min(offset + chunk, bytes.len)];
+            const got = peer.recvWithin(dest, timeout) catch return error.PairBroken;
+            if (got.len != dest.len) return error.PairBroken;
+        }
+    }
+
+    fn status(peer: link.Link, ok: bool) !void {
+        try peer.send(&.{@intFromBool(ok)});
+    }
+
+    fn accepted(peer: link.Link) !bool {
+        var buf: [1]u8 = undefined;
+        const got = peer.recvWithin(&buf, timeout) catch return error.PairBroken;
+        if (got.len != 1 or buf[0] > 1) return error.PairBroken;
+        return buf[0] == 1;
+    }
+
+    fn encode(encoder: anytype, img: Image, gpa: std.mem.Allocator, rows: *std.ArrayList(u8), stride: usize) !void {
+        const before = rows.items.len;
+        if (img.rows) {
+            try rows.appendSlice(gpa, img.bytes);
+        } else {
+            const v = encoder orelse return error.NoVisionTower;
+            if (try v.rows(img.bytes, gpa, rows) != img.tokens) return error.BadImageSpan;
+        }
+        if (rows.items.len != before + img.tokens * stride) return error.BadImageRows;
+    }
+
+    fn lead(ln: *Lanes, encoder: anytype, images: []const Image, spans: []const ImageSpan, rows: *std.ArrayList(u8), stride: usize) !void {
+        if (spans.len == 0) return;
+        const gpa = ln.gpa;
+        const peer = ln.peer.?;
+        // Only a prefix can be wholly cached. Verify the suffix before reserving
+        // space and preserve each image's original parity across the cut.
+        if (images.len < spans.len) return error.BadImageSpan;
+        const first = images.len - spans.len;
+        var total: usize = 0;
+        for (images[first..], spans) |img, sp| {
+            if (sp.at != img.at or sp.len != img.tokens or sp.row != total or sp.len == 0) return error.BadImageSpan;
+            total += sp.len;
+        }
+        try rows.ensureTotalCapacityPrecise(gpa, total * stride);
+        // Once the step advances no header allocation can fail.
+        try ln.wire.buf.ensureTotalCapacity(gpa, 1 + 8 + 7 * @sizeOf(u32));
+        const split = images.len >= 2 and encoder != null and encoder.?.dp2;
+        var i = first;
+        while (i < images.len) {
+            const local: ?Image = if (!split or i % 2 == 0 or images[i].rows) images[i] else null;
+            if (local != null) i += 1;
+            const remote: ?Image = if (split and i < images.len and i % 2 == 1 and !images[i].rows) images[i] else null;
+            if (remote != null) i += 1;
+            const start = rows.items.len;
+            if (remote) |img| {
+                if (img.bytes.len == 0 or img.bytes.len > vision_mod.max_payload) return error.BadImagePayload;
+            } else try encode(encoder, local.?, gpa, rows, stride);
+
+            _ = try ln.begin(.vision_pair);
+            try ln.wire.int(gpa, u32, @intCast(total));
+            try ln.wire.int(gpa, u32, @intCast(start / stride));
+            for ([_]?Image{ local, remote }) |item| {
+                try ln.wire.int(gpa, u32, if (item) |img| img.at else 0);
+                try ln.wire.int(gpa, u32, if (item) |img| img.tokens else 0);
+            }
+            try ln.wire.int(gpa, u32, if (remote) |img| @intCast(img.bytes.len) else 0);
+            try ln.flush();
+            if (!try accepted(peer)) return error.VisionPeerRefused;
+            if (remote) |odd| {
+                try sendBytes(peer, odd.bytes);
+                // Both towers now run concurrently. The follower waits for our
+                // status before writing any rows, even if its own encode failed.
+                if (local) |even| encode(encoder, even, gpa, rows, stride) catch |err| {
+                    try status(peer, false);
+                    return err;
+                };
+                try status(peer, true);
+                if (!try accepted(peer)) return error.VisionPeerRefused;
+                const dest = rows.addManyAsSliceAssumeCapacity(odd.tokens * stride);
+                try receiveBytes(peer, dest);
+            }
+            if (local) |img| try sendBytes(peer, rows.items[start..][0 .. img.tokens * stride]);
+        }
+        if (!try accepted(peer)) return error.VisionPeerRefused; // follower setImages
+    }
+
+    fn follow(gpa: std.mem.Allocator, peer: link.Link, r: *Reader, encoder: anytype, m: anytype, seq: []const i32, spans: *std.ArrayList(ImageSpan), rows: *std.ArrayList(u8), stride: usize) !void {
+        const total = try r.int(u32);
+        var row: usize = try r.int(u32);
+        if (total == 0 or total > seq.len or row * stride != rows.items.len) return error.BadFrame;
+        var parts_buf: [2]Image = undefined;
+        var end: usize = if (spans.getLastOrNull()) |sp| sp.at + sp.len else 0;
+        for (&parts_buf) |*img| {
+            img.* = .{ .at = try r.int(u32), .tokens = try r.int(u32), .bytes = "" };
+            if (img.tokens == 0) continue;
+            const at: usize = img.at;
+            if (at < end or at + img.tokens > seq.len or row + img.tokens > total) return error.BadFrame;
+            end = at + img.tokens;
+            for (seq[at..end]) |id| if (id != -1) return error.BadFrame;
+            row += img.tokens;
+        }
+        const payload = try r.int(u32);
+        const local = parts_buf[0].tokens * stride;
+        const remote = parts_buf[1].tokens * stride;
+        if (r.rest().len != 0 or local + remote == 0 or (payload != 0) != (remote != 0) or payload > vision_mod.max_payload) return error.BadFrame;
+        // All fallible setup precedes the ready byte. A refusal leaves both
+        // readers at a step boundary, including under memory pressure.
+        const raw = blk: {
+            if (remote != 0 and encoder == null) return status(peer, false);
+            rows.ensureTotalCapacityPrecise(gpa, total * stride) catch return status(peer, false);
+            spans.ensureUnusedCapacity(gpa, 2) catch return status(peer, false);
+            break :blk gpa.alignedAlloc(u8, .@"16", payload) catch return status(peer, false);
+        };
+        defer gpa.free(raw);
+        try status(peer, true);
+        const start = rows.items.len;
+        // A refused pair must never expose even a partial set on this rank.
+        var keep = false;
+        defer if (!keep) {
+            rows.clearRetainingCapacity();
+            spans.clearRetainingCapacity();
+        };
+        var offset = start / stride;
+        for (parts_buf) |img| {
+            if (img.tokens == 0) continue;
+            spans.appendAssumeCapacity(.{ .at = img.at, .len = img.tokens, .row = offset });
+            offset += img.tokens;
+        }
+        _ = rows.addManyAsSliceAssumeCapacity(local);
+        if (remote != 0) {
+            try receiveBytes(peer, raw);
+            parts_buf[1].bytes = raw;
+            const result = encode(encoder, parts_buf[1], gpa, rows, stride);
+            if (!try accepted(peer)) return;
+            result catch |err| {
+                refused(err);
+                return status(peer, false);
+            };
+            try status(peer, true);
+            try sendBytes(peer, rows.items[start + local ..]);
+        }
+        try receiveBytes(peer, rows.items[start..][0..local]);
+        if (row == total) {
+            m.setImages(spans.items, rows.items) catch |err| {
+                refused(err);
+                return status(peer, false);
+            };
+            try status(peer, true);
+        } else keep = true;
+    }
+};
+
+// Exercise the actual staged headers, payloads, replies and assembly on a stream
+// socket. Only the tower and device upload are fakes. A following "done" must
+// arrive at the right step even if either rank refuses its image.
+const VisionProbe = struct {
+    const t = std.testing;
+    const Tower = struct {
+        dp2: bool,
+        stride: usize,
+        mask: u32 = 0,
+        fail: bool = false,
+        barrier: ?*std.atomic.Value(usize) = null,
+
+        fn rows(v: *Tower, bytes: []const u8, gpa: std.mem.Allocator, out: *std.ArrayList(u8)) !usize {
+            if (v.barrier) |both| {
+                _ = both.fetchAdd(1, .acq_rel);
+                const start = std.Io.Timestamp.now(t.io, .awake);
+                while (both.load(.acquire) < 2) {
+                    if (start.durationTo(.now(t.io, .awake)).toSeconds() >= 3) return error.NoOverlap;
+                    std.Thread.yield() catch {};
+                }
+            }
+            if (v.fail) return error.BadImagePayload;
+            const i = bytes[0];
+            const bit = @as(u32, 1) << @intCast(i);
+            if (v.mask & bit != 0 or bytes[bytes.len - 1] != ~i) return error.BadImagePayload;
+            v.mask |= bit;
+            const n = std.mem.readInt(u16, bytes[1..3], .little);
+            try out.appendNTimes(gpa, i + 1, n * v.stride);
+            return n;
+        }
+    };
+    peer: link.Link,
+    seq: []const i32,
+    tower: Tower,
+    expected: []const ImageSpan,
+    serial: []const u8,
+    installed: bool = false,
+    err: ?anyerror = null,
+
+    fn setImages(p: *VisionProbe, spans: []const ImageSpan, bytes: []const u8) !void {
+        try t.expect(!p.installed);
+        try t.expectEqualDeep(p.expected, spans);
+        try t.expectEqualSlices(u8, p.serial, bytes);
+        p.installed = true;
+    }
+
+    fn run(p: *VisionProbe) void {
+        defer p.peer.close();
+        p.loop() catch |err| {
+            p.err = err;
+        };
+    }
+
+    fn loop(p: *VisionProbe) !void {
+        const a = t.allocator;
+        var spans: std.ArrayList(ImageSpan) = .empty;
+        defer spans.deinit(a);
+        var rows: std.ArrayList(u8) = .empty;
+        defer rows.deinit(a);
+        var step: u64 = 0;
+        var buf: [128]u8 = undefined;
+        while (true) : (step += 1) {
+            var r: Reader = .{ .b = try p.peer.recvWithin(&buf, 10 * std.time.ns_per_s) };
+            const kind = try r.int(u8);
+            try t.expectEqual(step, try r.int(u64));
+            if (kind == @backingInt(Kind.done)) return;
+            try t.expectEqual(@backingInt(Kind.vision_pair), kind);
+            const tower: ?*Tower = if (p.tower.dp2) &p.tower else null;
+            try VisionPair.follow(a, p.peer, &r, tower, p, p.seq, &spans, &rows, p.tower.stride);
+        }
+    }
+
+    const Options = struct {
+        n: usize,
+        cached: usize = 0,
+        ready: bool = false,
+        dp2: bool = true,
+        large: bool = false,
+        fail: ?u1 = null,
+    };
+
+    fn check(o: Options) !void {
+        const a = t.allocator;
+        const stride: usize = if (o.large) 5120 * 2 else 8;
+        var arena: std.heap.ArenaAllocator = .init(a);
+        defer arena.deinit();
+        const inputs = arena.allocator();
+        const images = try inputs.alloc(Image, o.n);
+        var expected: std.ArrayList(ImageSpan) = .empty;
+        var serial: std.ArrayList(u8) = .empty;
+        const seq = try inputs.alloc(i32, o.n * 420);
+        @memset(seq, 79);
+        var at: usize = 1;
+        var masks = [2]u32{ 0, 0 };
+        var cut: usize = 0;
+        for (images, 0..) |*img, i| {
+            const n = if (o.large) 411 + i else 4 + i % 5;
+            const ready = o.ready and i % 3 == 0;
+            const data = try inputs.alloc(u8, if (ready) n * stride else if (o.large) VisionPair.chunk + 73 else 4);
+            @memset(data, @intCast(i + 1));
+            if (!ready) {
+                data[0] = @intCast(i);
+                std.mem.writeInt(u16, data[1..3], @intCast(n), .little);
+                data[data.len - 1] = ~data[0];
+            }
+            img.* = .{ .at = @intCast(at), .tokens = @intCast(n), .bytes = data, .rows = ready };
+            try markPicture(seq, at, n, 79);
+            if (i < o.cached) cut = at + n;
+            if (pictureNeedsRows(at, n, cut)) {
+                if (!ready) masks[if (o.dp2) i % 2 else 0] |= @as(u32, 1) << @intCast(i);
+                try expected.append(inputs, .{ .at = at, .len = n, .row = serial.items.len / stride });
+                try serial.appendNTimes(inputs, @intCast(i + 1), stride * n);
+            }
+            at += n + 1;
+        }
+        var pair: [2]std.c.fd_t = undefined;
+        if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &pair) != 0) return error.SocketPair;
+        var leader: link.Link = .{ .fd = pair[0] };
+        defer leader.close();
+        var m: Model = undefined;
+        m.world = 2;
+        m.fan = .{ .links = .{ leader, null, null } };
+        var ln = testLanes(&m);
+        ln.peer = leader;
+        defer ln.wire.deinit(a);
+        var rows: std.ArrayList(u8) = .empty;
+        defer rows.deinit(a);
+        var both: std.atomic.Value(usize) = .init(0);
+        var local: Tower = .{ .dp2 = o.dp2, .stride = stride, .barrier = if (o.large and o.dp2) &both else null };
+        var remote: VisionProbe = .{ .peer = .{ .fd = pair[1] }, .seq = seq, .tower = local, .expected = expected.items, .serial = serial.items };
+        local.fail = o.fail == 0;
+        remote.tower.fail = o.fail == 1;
+        {
+            const thread = try std.Thread.spawn(.{}, run, .{&remote});
+            defer thread.join();
+            errdefer _ = std.c.shutdown(leader.fd, std.c.SHUT.RDWR);
+            const result = VisionPair.lead(&ln, @as(?*Tower, &local), images, expected.items, &rows, stride);
+            if (o.fail) |rank| {
+                try t.expectError(if (rank == 0) error.BadImagePayload else error.VisionPeerRefused, result);
+            } else {
+                try result;
+                try t.expectEqualSlices(u8, serial.items, rows.items);
+            }
+            try ln.send(.done);
+        }
+        if (remote.err) |err| return err;
+        try t.expectEqual(o.fail == null and o.cached < o.n, remote.installed);
+        if (o.fail == null) try t.expectEqual(masks, [2]u32{ local.mask, remote.tower.mask });
+    }
+};
+
+test "vision DP2 parity over a stream socket: original odd indices, prefix hits and ready rows" {
+    for ([_]usize{ 0, 1, 2, 3, 17 }) |n| {
+        try VisionProbe.check(.{ .n = n });
+        try VisionProbe.check(.{ .n = n, .cached = @min(1, n), .ready = true });
+        try VisionProbe.check(.{ .n = n, .cached = n });
+        try VisionProbe.check(.{ .n = n, .dp2 = false });
+    }
+}
+
+test "vision DP2 overlaps both encoders and chunks large transfers in both directions" {
+    try VisionProbe.check(.{ .n = 2, .large = true });
+    try VisionProbe.check(.{ .n = 1, .large = true, .dp2 = false });
+}
+
+test "vision DP2 refuses a failed encode on either rank without losing the next step" {
+    try VisionProbe.check(.{ .n = 2, .fail = 0 });
+    try VisionProbe.check(.{ .n = 2, .fail = 1 });
 }

@@ -6,7 +6,13 @@ const std = @import("std");
 pub fn Lru(comptime K: type, comptime V: type) type {
     return struct {
         const Self = @This();
-        const Slot = struct { v: V, used: u64 };
+        // Link by key so a map growth or a move of the owner cannot
+        // invalidate the list. Only capped, opt-in caches maintain it.
+        const Slot = struct { v: V, used: u64, older: ?K = null, newer: ?K = null };
+
+        linked: bool,
+        oldest: ?K = null,
+        newest: ?K = null,
 
         map: std.AutoHashMapUnmanaged(K, Slot) = .empty,
         cap: usize, // the entries kept at most (0: no cap)
@@ -14,7 +20,8 @@ pub fn Lru(comptime K: type, comptime V: type) type {
         evicted: u64 = 0, // the entries put has handed back so far
 
         pub fn init(cap: usize) Self {
-            return .{ .cap = cap };
+            const flag = if (@import("builtin").link_libc) std.c.getenv("TF_DS_SUFFIX_FLAT") else null;
+            return .{ .cap = cap, .linked = cap != 0 and flag != null and std.mem.eql(u8, std.mem.span(flag.?), "1") };
         }
 
         pub fn deinit(self: *Self, gpa: std.mem.Allocator) void {
@@ -26,11 +33,27 @@ pub fn Lru(comptime K: type, comptime V: type) type {
             return self.map.count();
         }
 
+        fn unlink(self: *Self, s: *Slot) void {
+            if (s.older) |k| self.map.getPtr(k).?.newer = s.newer else self.oldest = s.newer;
+            if (s.newer) |k| self.map.getPtr(k).?.older = s.older else self.newest = s.older;
+        }
+
+        fn append(self: *Self, k: K, s: *Slot) void {
+            s.older = self.newest;
+            s.newer = null;
+            if (self.newest) |last| self.map.getPtr(last).?.newer = k else self.oldest = k;
+            self.newest = k;
+        }
+
         /// The entry of `k`, now the most recently used.
         pub fn get(self: *Self, k: K) ?*V {
             const s = self.map.getPtr(k) orelse return null;
             self.tick += 1;
             s.used = self.tick;
+            if (self.linked and s.newer != null) {
+                self.unlink(s);
+                self.append(k, s);
+            }
             return &s.v;
         }
 
@@ -40,18 +63,27 @@ pub fn Lru(comptime K: type, comptime V: type) type {
             try self.map.ensureUnusedCapacity(gpa, 1);
             var out: ?V = null;
             if (self.cap != 0 and self.map.count() >= self.cap) {
-                // a scan, on a miss only (each costs a capture anyway): the cap keeps it short
-                var it = self.map.iterator();
-                var lru = it.next().?;
-                while (it.next()) |en| if (en.value_ptr.used < lru.value_ptr.used) {
-                    lru = en;
-                };
-                out = lru.value_ptr.v;
-                self.map.removeByPtr(lru.key_ptr);
+                if (self.linked) {
+                    const oldest = self.oldest.?;
+                    const slot = self.map.getPtr(oldest).?;
+                    self.unlink(slot);
+                    out = slot.v;
+                    _ = self.map.remove(oldest);
+                } else {
+                    // a scan, on a miss only (each costs a capture anyway): the cap keeps it short
+                    var it = self.map.iterator();
+                    var lru = it.next().?;
+                    while (it.next()) |en| if (en.value_ptr.used < lru.value_ptr.used) {
+                        lru = en;
+                    };
+                    out = lru.value_ptr.v;
+                    self.map.removeByPtr(lru.key_ptr);
+                }
                 self.evicted += 1;
             }
             self.tick += 1;
             self.map.putAssumeCapacityNoClobber(k, .{ .v = v, .used = self.tick });
+            if (self.linked) self.append(k, self.map.getPtr(k).?);
             return out;
         }
 
@@ -142,4 +174,31 @@ test "over days of new shapes the cache stays at its cap and hands back each old
     }
     try std.testing.expectEqual(@as(usize, 128), c.count());
     try std.testing.expectEqual(@as(u64, 472), c.evicted);
+}
+
+test "linked LRU matches scan on growth, hits, misses and evictions" {
+    const a = std.testing.allocator;
+    var rng = std.Random.DefaultPrng.init(61);
+    const r = rng.random();
+    for ([_]usize{ 1, 3, 17, 512 }) |cap| {
+        var scan = Lru(Key, u32).init(cap);
+        defer scan.deinit(a);
+        scan.linked = false;
+        var list = Lru(Key, u32).init(cap);
+        defer list.deinit(a);
+        list.linked = true;
+        for (0..4096) |i| {
+            const k = key(32, r.uintLessThan(usize, 2 * cap), 0);
+            const want = scan.get(k);
+            const got = list.get(k);
+            if (want) |v| {
+                try std.testing.expectEqual(v.*, got.?.*);
+            } else {
+                try std.testing.expect(got == null);
+                try std.testing.expectEqual(try scan.put(a, k, @intCast(i)), try list.put(a, k, @intCast(i)));
+            }
+        }
+        try std.testing.expectEqual(scan.evicted, list.evicted);
+        try std.testing.expectEqual(scan.count(), list.count());
+    }
 }

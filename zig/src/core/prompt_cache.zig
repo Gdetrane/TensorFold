@@ -470,6 +470,25 @@ pub const Entry = struct {
     restored: bool = false, // read back from the tier: not a turn's own state (it counts against no conversation)
     lineage: []Fork = &.{}, // the computation its rows belong to (store-owned; empty without a tier)
 
+    // Intrusive links are dormant without TF_DS_PROMPT_CACHE_TRIE.
+    node: *PrefixIndex.Node = undefined,
+    terminal: List.Node = .{},
+    twin: List.Node = .{},
+    fingerprint: u64 = 0,
+    lru: List.Node = .{},
+    age: AgeTree.Node = undefined,
+    queue: u1 = 0,
+    serial: u64 = 0,
+    slot: usize = 0,
+
+    fn earlier(_: void, x: *Entry, y: *Entry) bool {
+        return x.serial < y.serial;
+    }
+
+    fn rank(e: *const Entry) u128 {
+        return (@as(u128, e.used) << 64) | e.serial;
+    }
+
     fn extendedBy(e: *const Entry, tokens: []const u32, born: usize, tag: u64) bool {
         const n = e.tokens.len;
         return e.prefix_tag == tag and born > e.born and tokens.len > n and
@@ -522,7 +541,257 @@ pub const KeepInfo = struct {
     lineage: []const Fork = &.{}, // the pass's (Store.passLineage), copied into the entry
 };
 
+// Compressed binary trie of birth lengths of strict descendants. Two children
+// only at a differing bit, so a rank query takes at most 32 steps, even when
+// a short state arrives last. A single distinct birth needs no allocation.
+const Births = struct {
+    sample: u32 = 0,
+    bit: u32 = 0,
+    count: usize = 0,
+    kids: ?*[2]Births = null,
+
+    fn deinit(b: *Births, a: Allocator) void {
+        if (b.kids) |k| {
+            for (k) |*c| c.deinit(a);
+            a.destroy(k);
+        }
+    }
+
+    fn add(b: *Births, a: Allocator, n: u32) !void {
+        if (b.count == 0) b.sample = n;
+        const diff = b.sample ^ n;
+        if ((diff & ~b.bit) > b.bit) {
+            const bit = @as(u32, 1) << std.math.log2_int(u32, diff);
+            const k = try a.create([2]Births);
+            k[@intFromBool(n & bit == 0)] = b.*;
+            k[@intFromBool(n & bit != 0)] = .{ .sample = n, .count = 1 };
+            b.bit = bit;
+            b.kids = k;
+        } else if (b.kids) |k| try k[@intFromBool(n & b.bit != 0)].add(a, n);
+        b.count += 1;
+    }
+
+    fn drop(b: *Births, a: Allocator, n: u32) void {
+        b.count -= 1;
+        if (b.kids) |k| {
+            const i = @intFromBool(n & b.bit != 0);
+            k[i].drop(a, n);
+            if (k[i].count == 0) {
+                b.* = k[1 - i];
+                a.destroy(k);
+            }
+        }
+    }
+
+    fn longer(b: Births, n: u32) usize {
+        const k = b.kids orelse return if (b.sample > n) b.count else 0;
+        if ((b.sample ^ n) & ~b.bit > b.bit) return if (b.sample > n) b.count else 0;
+        return if (n & b.bit == 0) k[1].count + k[0].longer(n) else k[1].longer(n);
+    }
+};
+
+const List = std.DoublyLinkedList;
+const AgeTree = std.Treap(u128, std.math.order);
+
+// Reclassification must retain the old timestamp. The tree locates the
+// predecessor on a class change, the intrusive queue exposes both oldest
+// choices (including a skipped head) in constant time.
+const Recency = struct {
+    list: List = .{},
+    ages: AgeTree = .{},
+
+    fn add(q: *Recency, e: *Entry) void {
+        var slot = q.ages.getEntryFor(e.rank());
+        slot.set(&e.age);
+        if (e.age.prev()) |prev| {
+            const older: *Entry = @fieldParentPtr("age", prev);
+            q.list.insertAfter(&older.lru, &e.lru);
+        } else q.list.prepend(&e.lru);
+    }
+
+    fn unlink(q: *Recency, e: *Entry) void {
+        var slot = q.ages.getEntryForExisting(&e.age);
+        slot.set(null);
+        q.list.remove(&e.lru);
+    }
+
+    fn oldest(q: *const Recency, skip: ?*Entry) ?*Entry {
+        const head = q.list.first orelse return null;
+        const e: *Entry = @alignCast(@fieldParentPtr("lru", head));
+        if (e != skip) return e;
+        return @alignCast(@fieldParentPtr("lru", head.next orelse return null));
+    }
+};
+
+const PrefixIndex = struct {
+    const Edge = struct { parent: ?*Node, tag: u64, block: []const u32 };
+    const Context = struct {
+        pub fn hash(_: Context, k: Edge) u64 {
+            return std.hash.Wyhash.hash(k.tag ^ @intFromPtr(k.parent), std.mem.sliceAsBytes(k.block));
+        }
+        pub fn eql(_: Context, x: Edge, y: Edge) bool {
+            return x.parent == y.parent and x.tag == y.tag and std.mem.eql(u32, x.block, y.block);
+        }
+    };
+    const Node = struct {
+        parent: ?*Node,
+        children: List = .{},
+        sibling: List.Node = .{},
+        ends: List = .{},
+        births: Births = .{},
+        witness: *Entry,
+    };
+    const Edges = std.HashMapUnmanaged(Edge, *Node, Context, 80);
+    edges: Edges = .empty,
+    exact: std.AutoHashMapUnmanaged(u64, List) = .empty,
+    stride: usize = 0,
+    serial: u64 = 0,
+    queues: [2]Recency = .{ .{}, .{} },
+
+    fn clear(t: *PrefixIndex, a: Allocator) void {
+        var it = t.edges.valueIterator();
+        while (it.next()) |p| {
+            p.*.births.deinit(a);
+            a.destroy(p.*);
+        }
+        t.edges.deinit(a);
+        t.edges = .empty;
+    }
+
+    fn deinit(t: *PrefixIndex, a: Allocator) void {
+        t.clear(a);
+        t.exact.deinit(a);
+    }
+
+    fn child(t: *const PrefixIndex, parent: ?*Node, tag: u64, block: []const u32) ?*Node {
+        return t.edges.get(.{ .parent = parent, .tag = tag, .block = block });
+    }
+
+    fn walk(t: *const PrefixIndex, tokens: []const u32, tag: u64) ?*Node {
+        var node: ?*Node = null;
+        if (t.stride == 0) return null;
+        var blocks = std.mem.window(u32, tokens, t.stride, t.stride);
+        while (blocks.next()) |block| {
+            if (block.len < t.stride) break;
+            node = t.child(node, tag, block) orelse break;
+        }
+        return node;
+    }
+
+    fn link(t: *PrefixIndex, a: Allocator, e: *Entry) !void {
+        var parent: ?*Node = null;
+        var blocks = std.mem.window(u32, e.tokens, t.stride, t.stride);
+        while (blocks.next()) |block| {
+            const key: Edge = .{ .parent = parent, .tag = e.prefix_tag, .block = block };
+            if (parent) |p| try p.births.add(a, e.born);
+            if (t.edges.get(key)) |n| {
+                parent = n;
+            } else {
+                const n = try a.create(Node);
+                errdefer a.destroy(n);
+                n.* = .{ .parent = parent, .witness = e };
+                try t.edges.putNoClobber(a, key, n);
+                if (parent) |p| p.children.append(&n.sibling);
+                parent = n;
+            }
+        }
+        e.node = parent.?;
+        e.node.ends.append(&e.terminal);
+    }
+
+    fn refresh(t: *PrefixIndex, e: *Entry) void {
+        t.queues[e.queue].unlink(e);
+        e.queue = @intFromBool(!e.shared and e.extensions != 0);
+        t.queues[e.queue].add(e);
+    }
+
+    fn change(t: *PrefixIndex, n: *Node, born: usize, adding: bool) void {
+        var it = n.ends.first;
+        while (it) |p| : (it = p.next) {
+            const e: *Entry = @alignCast(@fieldParentPtr("terminal", p));
+            if (born <= e.born) continue;
+            if (adding) e.extensions += 1 else e.extensions -= 1;
+            if (e.extensions == @intFromBool(adding)) t.refresh(e);
+        }
+    }
+
+    fn add(t: *PrefixIndex, s: *Store, e: *Entry) !void {
+        // Off-grid cuts and lookahead keys can require finer boundaries.
+        // Each refinement at least halves the stride, down to exact tokens.
+        if (t.stride == 0) t.stride = if (s.rules.grid != 0) s.rules.grid else 64;
+        if (e.tokens.len % t.stride != 0) {
+            t.clear(s.gpa);
+            t.stride = std.math.gcd(t.stride, e.tokens.len);
+            std.mem.sort(*Entry, s.entries.items, {}, Entry.earlier);
+            for (s.entries.items, 0..) |old, i| {
+                old.slot = i;
+                try t.link(s.gpa, old);
+            }
+        }
+        try t.link(s.gpa, e);
+        e.fingerprint = Store.sharedKey(e.tokens, e.prefix_tag);
+        const slot = try t.exact.getOrPut(s.gpa, e.fingerprint);
+        if (!slot.found_existing) slot.value_ptr.* = .{};
+        slot.value_ptr.append(&e.twin);
+        e.extensions = e.node.births.longer(e.born);
+        var up = e.node.parent;
+        while (up) |n| : (up = n.parent) t.change(n, e.born, true);
+        t.serial += 1;
+        e.serial = t.serial;
+        e.slot = s.entries.items.len;
+        e.queue = @intFromBool(!e.shared and e.extensions != 0);
+        t.queues[e.queue].add(e);
+    }
+
+    fn unlink(t: *PrefixIndex, a: Allocator, e: *Entry) void {
+        t.queues[e.queue].unlink(e);
+        const twins = t.exact.getPtr(e.fingerprint).?;
+        twins.remove(&e.twin);
+        if (twins.first == null) _ = t.exact.remove(e.fingerprint);
+        e.node.ends.remove(&e.terminal);
+        var up: ?*Node = e.node;
+        var end = e.tokens.len;
+        while (up) |n| : (end -= t.stride) {
+            up = n.parent;
+            if (n != e.node) {
+                n.births.drop(a, e.born);
+                t.change(n, e.born, false);
+            }
+            if (n.witness != e) continue;
+            // Map keys borrow immutable blocks. Rebind before releasing the
+            // witness, bottom up so a child's replacement is already valid.
+            const kv = t.edges.getEntry(.{ .parent = up, .tag = e.prefix_tag, .block = e.tokens[end - t.stride .. end] }).?;
+            if (n.ends.first) |p| {
+                n.witness = @alignCast(@fieldParentPtr("terminal", p));
+            } else if (n.children.first) |p| {
+                const c: *Node = @fieldParentPtr("sibling", p);
+                n.witness = c.witness;
+            } else {
+                if (up) |parent| parent.children.remove(&n.sibling);
+                t.edges.removeByPtr(kv.key_ptr);
+                a.destroy(n);
+                continue;
+            }
+            kv.key_ptr.block = n.witness.tokens[end - t.stride .. end];
+        }
+    }
+
+    // Treat the incoming prompt as one temporary extension. A room-making
+    // loop can only remove entries, so walking again on exit undoes exactly
+    // the surviving increments. No dangling node crosses a removal.
+    fn incoming(t: *PrefixIndex, prompt: []const u32, tag: u64, adding: bool) void {
+        var up = t.walk(prompt[0..prompt.len -| 1], tag);
+        while (up) |n| : (up = n.parent) t.change(n, prompt.len, adding);
+    }
+
+    fn victim(t: *const PrefixIndex, skip: ?*Entry) ?usize {
+        const chosen = t.queues[1].oldest(skip) orelse t.queues[0].oldest(skip) orelse return null;
+        return chosen.slot;
+    }
+};
+
 pub const Store = struct {
+    index: ?PrefixIndex = null,
     gpa: Allocator,
     family: Snapshots,
     rules: Rules,
@@ -548,7 +817,8 @@ pub const Store = struct {
 
     pub fn init(gpa: Allocator, family: Snapshots, rules: Rules, budget: u64) Store {
         const preimage = if (@import("builtin").link_libc) std.c.getenv("TF_DS_PREIMAGE_MARK") else null;
-        return .{ .gpa = gpa, .family = family, .rules = rules, .budget = budget, .preimage_mark = if (preimage) |v| std.mem.eql(u8, std.mem.span(v), "1") else false };
+        const trie = if (@import("builtin").link_libc) std.c.getenv("TF_DS_PROMPT_CACHE_TRIE") else null;
+        return .{ .index = if (trie != null and std.mem.eql(u8, std.mem.span(trie.?), "1")) .{} else null, .gpa = gpa, .family = family, .rules = rules, .budget = budget, .preimage_mark = if (preimage) |v| std.mem.eql(u8, std.mem.span(v), "1") else false };
     }
 
     // pictureId uses only the first eight digest bytes. Bind image-bearing cuts to
@@ -560,6 +830,7 @@ pub const Store = struct {
     pub fn deinit(s: *Store) void {
         while (s.restoring.items.len > 0) s.restoreCancel(s.restoring.items[s.restoring.items.len - 1]);
         s.restoring.deinit(s.gpa);
+        if (s.index) |*t| t.deinit(s.gpa);
         for (s.entries.items) |e| s.free(e);
         s.entries.deinit(s.gpa);
         s.shared_keys.deinit(s.gpa);
@@ -592,6 +863,17 @@ pub const Store = struct {
     // directions at insertion since a restore can bring back a shorter prefix.
     fn insert(s: *Store, e: *Entry) !void {
         try s.entries.ensureUnusedCapacity(s.gpa, 1);
+        if (s.index) |*t| {
+            t.add(s, e) catch |err| {
+                // Allocation failed before any extension counts were changed.
+                // Restore serial order for the scan fallback.
+                t.deinit(s.gpa);
+                s.index = null;
+                std.mem.sort(*Entry, s.entries.items, {}, Entry.earlier);
+                return err;
+            };
+            return s.entries.appendAssumeCapacity(e);
+        }
         for (s.entries.items) |other| {
             if (other.extendedBy(e.tokens, e.born, e.prefix_tag)) other.extensions += 1;
             if (e.extendedBy(other.tokens, other.born, other.prefix_tag)) e.extensions += 1;
@@ -600,6 +882,13 @@ pub const Store = struct {
     }
 
     fn remove(s: *Store, i: usize) void {
+        if (s.index) |*t| {
+            const e = s.entries.swapRemove(i);
+            if (i < s.entries.items.len) s.entries.items[i].slot = i;
+            t.unlink(s.gpa, e);
+            s.held -= e.bytes;
+            return s.free(e);
+        }
         const e = s.entries.orderedRemove(i);
         for (s.entries.items) |other| {
             if (other.extensions != 0 and other.extendedBy(e.tokens, e.born, e.prefix_tag)) other.extensions -= 1;
@@ -622,6 +911,8 @@ pub const Store = struct {
     /// is in the way trimmed first, then states evicted (never `skip`; `prompt`'s superseded ones first), trimming
     /// again after each since a dropped state's storage may come back spare. False: the budget cannot hold it.
     fn makeRoom(s: *Store, bytes: u64, skip: ?*Entry, prompt: []const u32, prefix_tag: u64) bool {
+        var ev: Evictions = .{ .store = s, .prompt = prompt, .tag = prefix_tag };
+        defer ev.finish();
         // never evict for room that evicting everything evictable could not make
         if (s.restoring_bytes + bytes + (if (skip) |e| e.bytes else 0) > s.budget) return false;
         while (true) {
@@ -631,7 +922,7 @@ pub const Store = struct {
                 f(s.family.ptr, s.budget -| s.held -| s.restoring_bytes -| bytes);
                 if (s.spare() < free_) continue;
             };
-            s.remove(s.victimBut(skip, prompt, prefix_tag) orelse return false);
+            s.remove(ev.victimBut(skip) orelse return false);
             s.counts.evicted += 1;
         }
     }
@@ -659,6 +950,20 @@ pub const Store = struct {
     }
 
     pub fn findMediaTagged(s: *Store, prompt: []const u32, starts: []const u32, media: []const Media, prefix_tag: u64) ?*Entry {
+        if (s.index) |*t| {
+            // Every block on this path was compared exactly by Context.eql.
+            var up = t.walk(prompt, prefix_tag);
+            while (up) |n| : (up = n.parent) {
+                var it = n.ends.first;
+                while (it) |p| : (it = p.next) {
+                    const e: *Entry = @alignCast(@fieldParentPtr("terminal", p));
+                    if (e.at >= prompt.len or @as(usize, e.at) + s.rules.tail > prompt.len or !s.usable(e.at, starts)) continue;
+                    if (s.checkMedia() and !e.matchesMedia(media)) continue;
+                    if (s.live(e, prompt.len)) return e;
+                }
+            }
+            return null;
+        }
         var best: ?*Entry = null;
         for (s.entries.items) |e| {
             if (e.prefix_tag != prefix_tag or e.tokens.len > prompt.len or e.at >= prompt.len or @as(usize, e.at) + s.rules.tail > prompt.len or !s.usable(e.at, starts)) continue;
@@ -818,6 +1123,22 @@ pub const Store = struct {
         s.gpa.destroy(r);
     }
 
+    fn duplicate(s: *Store, tag: u64, at: u32, key: []const u32, fingerprint: u64, media: ?[]const Media) ?usize {
+        if (s.index) |*t| {
+            const bucket = t.exact.get(fingerprint) orelse return null;
+            var it = bucket.first;
+            while (it) |p| : (it = p.next) {
+                const e: *Entry = @alignCast(@fieldParentPtr("twin", p));
+                if (e.prefix_tag == tag and e.at == at and (media == null or e.matchesMedia(media.?)) and std.mem.eql(u32, e.tokens, key)) return e.slot;
+            }
+            return null;
+        }
+        for (s.entries.items, 0..) |e, i| {
+            if (e.prefix_tag == tag and e.at == at and std.mem.eql(u32, e.tokens, key) and (media == null or e.matchesMedia(media.?))) return i;
+        }
+        return null;
+    }
+
     /// An installed restore as a memory entry, room made as for any keep; false: dropped (no room, or memory had it).
     /// Its reservation moves from the restores' charge to the kept states'. A memory twin of the same point that is
     /// no longer usable (the family staled it: KV sharding's placements give a kept state's rows away, an overwrite) is
@@ -826,12 +1147,11 @@ pub const Store = struct {
         const bytes = if (bytes0 > 0) bytes0 else s.pointBytes(r.point);
         s.restoring_bytes -= r.bytes; // (zeroed: endRestore then releases nothing more)
         r.bytes = 0;
-        for (s.entries.items, 0..) |e, i| if (e.prefix_tag == r.point.prefix_tag and e.at == r.point.at and std.mem.eql(u32, e.tokens, r.key)) {
-            if (!e.matchesMedia(r.media)) continue;
+        if (s.duplicate(r.point.prefix_tag, r.point.at, r.key, if (s.index != null) sharedKey(r.key, r.point.prefix_tag) else 0, r.media)) |i| {
+            const e = s.entries.items[i];
             if (s.live(e, r.key.len)) return s.unadopted(saved); // a usable copy came meanwhile: it wins
             s.remove(i); // the stale twin goes (its storage back to the family), the restore takes its place
-            break;
-        };
+        }
         if (!s.makeRoom(bytes, null, r.key, r.point.prefix_tag)) return s.unadopted(saved);
         const e = s.gpa.create(Entry) catch return s.unadopted(saved);
         const tokens = s.gpa.dupe(u32, r.key) catch {
@@ -985,10 +1305,12 @@ pub const Store = struct {
 
     /// Room for every state the pass keeps, made before it: a peer that mirrors the keeps hears of these evictions with the request.
     fn reserve(s: *Store, prompt: []const u32, from: ?*Entry, marks_: []const u32, prefix_tag: u64) void {
+        var ev: Evictions = .{ .store = s, .prompt = prompt, .tag = prefix_tag };
+        defer ev.finish();
         var need: u64 = 0;
         for (marks_) |at| need += s.family.vtable.bytes(s.family.ptr, at);
         while (s.held + s.restoring_bytes + need > s.budget) {
-            const i = s.victimBut(from, prompt, prefix_tag) orelse return;
+            const i = ev.victimBut(from) orelse return;
             s.remove(i);
             s.counts.evicted += 1;
         }
@@ -1000,6 +1322,17 @@ pub const Store = struct {
     }
 
     pub fn forgetTagged(s: *Store, prompt: []const u32, at: u32, prefix_tag: u64) void {
+        if (s.index != null) {
+            const n = @as(usize, at) + s.rules.lookahead;
+            if (n <= prompt.len) {
+                const key = prompt[0..n];
+                if (s.duplicate(prefix_tag, at, key, sharedKey(key, prefix_tag), null)) |i| {
+                    s.counts.failed += 1;
+                    s.remove(i);
+                }
+            }
+            return;
+        }
         for (s.entries.items, 0..) |e, i| if (e.prefix_tag == prefix_tag and e.at == at and e.tokens.len <= prompt.len and std.mem.eql(u32, e.tokens, prompt[0..e.tokens.len])) {
             s.counts.failed += 1;
             return s.remove(i);
@@ -1040,6 +1373,7 @@ pub const Store = struct {
         }
         s.clock += 1;
         e.used = s.clock;
+        if (s.index) |*t| t.refresh(e);
         s.counts.hits += 1;
         if (s.tier) |t| {
             if (e.point) |p| {
@@ -1135,15 +1469,16 @@ pub const Store = struct {
         if (info.images and s.family.vtable.end_decode != null and info.media.len == 0) return false;
         if (check_media and info.images and info.media.len != 0 and !mediaKeys(prompt, at, info.media)) return false;
         s.clock += 1;
-        const shared = std.mem.indexOfScalar(u64, s.shared_keys.items, sharedKey(prompt[0..n], info.prefix_tag)) != null;
-        for (s.entries.items, 0..) |e, i| if (e.prefix_tag == info.prefix_tag and e.at == at and std.mem.eql(u32, e.tokens, prompt[0..n])) {
-            if (check_media and !e.matchesMedia(info.media)) continue;
+        const fingerprint = sharedKey(prompt[0..n], info.prefix_tag);
+        const shared = std.mem.indexOfScalar(u64, s.shared_keys.items, fingerprint) != null;
+        if (s.duplicate(info.prefix_tag, at, prompt[0..n], fingerprint, if (check_media) info.media else null)) |i| duplicate: {
+            const e = s.entries.items[i];
             // A decode key ends exactly at the cut. Test liveness with the
             // minimum eligible future tail, not this deliberately truncated key.
             const len: u32 = if (info.decode != null) at +| @max(1, s.rules.forTag(info.prefix_tag).window) else @intCast(prompt.len);
             if (s.family.vtable.usable) |usable_fn| if (!usable_fn(s.family.ptr, e.saved, len, info.prefix_tag)) {
                 s.remove(i);
-                break;
+                break :duplicate;
             };
             e.used = s.clock; // the same state again: no copy
             if (shared and !e.shared) if (e.point) |p| if (s.tier) |t| if (t.vtable.share) |f| { // now a shared prefix, on disk too
@@ -1151,28 +1486,33 @@ pub const Store = struct {
                 s.stats.shared_promoted += 1;
             };
             e.shared = e.shared or shared;
+            if (s.index) |*t| t.refresh(e);
             if (e.group == 0) e.group = info.group;
             // A duplicate belongs to its original writer. Never claim it for
             // this stream's next supersession.
             if (info.decode) |d| if (d.latest != e.decode_id) s.supersede(d, 0);
             return true;
-        };
+        }
         const bytes = s.family.vtable.bytes(s.family.ptr, at);
         if (bytes > s.budget) {
             s.counts.refused += 1;
             note("kept nothing at {d} tokens: {d} MiB passes the {d} MiB budget", .{ at, bytes >> 20, s.budget >> 20 });
             return false;
         }
-        while (s.entries.items.len > 0) { // room: spare storage this save can take, else new storage inside the budget
-            if (s.family.vtable.reuses) |f| if (f(s.family.ptr, at)) break;
-            const free_ = s.spare();
-            if (s.held + s.restoring_bytes + free_ + bytes <= s.budget) break;
-            if (free_ > 0) {
-                if (s.family.vtable.trim) |f| f(s.family.ptr, s.budget -| s.held -| s.restoring_bytes -| bytes); // spare that cannot take this state goes before any state
-                if (s.spare() < free_) continue;
+        {
+            var ev: Evictions = .{ .store = s, .prompt = prompt, .tag = info.prefix_tag };
+            defer ev.finish();
+            while (s.entries.items.len > 0) { // room: spare storage this save can take, else new storage inside the budget
+                if (s.family.vtable.reuses) |f| if (f(s.family.ptr, at)) break;
+                const free_ = s.spare();
+                if (s.held + s.restoring_bytes + free_ + bytes <= s.budget) break;
+                if (free_ > 0) {
+                    if (s.family.vtable.trim) |f| f(s.family.ptr, s.budget -| s.held -| s.restoring_bytes -| bytes); // spare that cannot take this state goes before any state
+                    if (s.spare() < free_) continue;
+                }
+                s.remove(ev.victimBut(null).?); // its storage may come back spare and take this state
+                s.counts.evicted += 1;
             }
-            s.remove(s.victimBut(null, prompt, info.prefix_tag).?); // its storage may come back spare and take this state
-            s.counts.evicted += 1;
         }
         if (s.entries.items.len == 0) if (s.family.vtable.trim) |f| f(s.family.ptr, s.budget -| s.restoring_bytes -| bytes);
         if (s.restoring_bytes > 0 and s.held + s.restoring_bytes + bytes > s.budget) { // restores in flight hold the rest
@@ -1296,8 +1636,37 @@ pub const Store = struct {
         return false;
     }
 
-    /// The entry to free first, never `skip` (a pass's resume): one a later prompt extends (never a shared cut), oldest first; else the oldest.
-    fn victimBut(s: *const Store, skip: ?*Entry, prompt: []const u32, prefix_tag: u64) ?usize {
+    const Evictions = struct {
+        store: *Store,
+        prompt: []const u32,
+        tag: u64,
+        prepared: bool = false,
+
+        fn finish(ev: *Evictions) void {
+            if (ev.prepared) ev.store.index.?.incoming(ev.prompt, ev.tag, false);
+        }
+
+        // Lazily prepare only when trimming and reuse could not make room.
+        fn victimBut(ev: *Evictions, skip: ?*Entry) ?usize {
+            if (ev.store.index) |*t| {
+                if (!ev.prepared) {
+                    t.incoming(ev.prompt, ev.tag, true);
+                    ev.prepared = true;
+                }
+                return t.victim(skip);
+            }
+            return ev.store.victimScan(skip, ev.prompt, ev.tag);
+        }
+    };
+
+    fn victimBut(s: *Store, skip: ?*Entry, prompt: []const u32, prefix_tag: u64) ?usize {
+        var ev: Evictions = .{ .store = s, .prompt = prompt, .tag = prefix_tag };
+        defer ev.finish();
+        return ev.victimBut(skip);
+    }
+
+    /// The entry to free first, never skip. Prefer superseded private entries, then the oldest.
+    fn victimScan(s: *const Store, skip: ?*Entry, prompt: []const u32, prefix_tag: u64) ?usize {
         var best: ?usize = null;
         var oldest: ?usize = null;
         for (s.entries.items, 0..) |e, i| {
@@ -1363,7 +1732,7 @@ pub const Store = struct {
             const root = s.roots.get(c.group) orelse continue;
             const n = @as(usize, root) + chat_match;
             if (c.last.len < n or prompt.len < n or c.last[n - 1] != prompt[n - 1] or !std.mem.eql(u32, c.last[0..n], prompt[0..n])) continue;
-            if (best == null or c.used >= best.?.used) best = c;
+            if (best == null or c.rank() >= best.?.rank()) best = c;
         }
         return best;
     }
@@ -1478,13 +1847,13 @@ test "linear eviction matches the original ordered scan with 2048 entries and af
             var oldest: ?usize = null;
             for (entries, 0..) |e, i| {
                 if (e == skip) continue;
-                if (oldest == null or e.used < entries[oldest.?].used) oldest = i;
+                if (oldest == null or e.rank() < entries[oldest.?].rank()) oldest = i;
                 if (e.shared) continue;
                 const now = e.prefix_tag == tag and prompt.len > e.born and prompt.len > e.tokens.len and std.mem.startsWith(u32, prompt, e.tokens);
                 const moved = now or for (entries) |o| {
                     if (o.prefix_tag == e.prefix_tag and o.born > e.born and o.tokens.len > e.tokens.len and std.mem.startsWith(u32, o.tokens, e.tokens)) break true;
                 } else false;
-                if (moved and (best == null or e.used < entries[best.?].used)) best = i;
+                if (moved and (best == null or e.rank() < entries[best.?].rank())) best = i;
             }
             return best orelse oldest;
         }
@@ -1503,6 +1872,7 @@ test "linear eviction matches the original ordered scan with 2048 entries and af
         const e = s.entries.items[i];
         e.shared = i % 7 == 0;
         e.used = i % 13;
+        if (s.index) |*t| t.refresh(e);
     }
     try std.testing.expectEqual(2048, s.entries.items.len);
     while (s.entries.items.len > 0) {
@@ -1700,5 +2070,98 @@ test "swapping images resumes only text, even when shortened picture ids collide
         try std.testing.expect(s.keepWith(&swapped, 6144, &swapped, &.{}, .{ .images = true, .media = &.{other}, .prefix_tag = 7 }));
         try std.testing.expect(other.eql(s.findMediaTagged(&swapped, &.{}, &.{other}, 7).?.media[0]));
         try std.testing.expect(image.eql(s.findMediaTagged(&key, &.{}, &.{image}, 7).?.media[0]));
+    }
+}
+
+test "prefix index differential on 12000 keeps, media swaps, marks, touches and victims" {
+    const a = std.testing.allocator;
+    var rng = std.Random.DefaultPrng.init(25104);
+    const rand = rng.random();
+    var tokens: [96]u32 = @splat(1);
+    var baseline = Store.init(a, TestFamily.snapshots(&tokens), .{ .grid = 4, .window = 1, .min_gap = 2, .min_prompt = 64 }, 32);
+    baseline.index = null;
+    baseline.preimage_mark = true;
+    defer baseline.deinit();
+    var fast = baseline;
+    fast.index = .{};
+    defer fast.deinit();
+    var owners: [12000]u8 = undefined;
+    for (&owners, 0..) |*owner, tick| {
+        tokens[0] = rand.uintLessThan(u32, 3);
+        tokens[32] = rand.uintLessThan(u32, 3);
+        const tag = rand.uintLessThan(u64, 2);
+        const prompt = tokens[0..rand.intRangeAtMost(usize, 24, tokens.len)];
+        var img: Media = .{ .start = 18, .len = 2, .digest = @splat(7) };
+        img.digest[31] = rand.uintLessThan(u8, 3); // same shortened picture IDs
+        for (0..2) |j| tokens[18 + j] = pictureId(&img.digest, @intCast(j));
+        const cut = if (tick % 73 == 0) 7 else 4 * rand.intRangeAtMost(u32, 1, @intCast(prompt.len / 4));
+        const info: KeepInfo = .{ .images = true, .media = &.{img}, .prefix_tag = tag };
+        if (rand.boolean()) {
+            try std.testing.expectEqual(baseline.keepWith(prompt, cut, owner, &.{}, info), fast.keepWith(prompt, cut, owner, &.{}, info));
+        } else if (tick % 7 == 0) {
+            baseline.forgetTagged(prompt, cut, tag);
+            fast.forgetTagged(prompt, cut, tag);
+        }
+        const x = try baseline.lookupMediaTagged(a, prompt, 12, &.{8}, &.{}, &.{img}, tag);
+        defer a.free(x.marks);
+        const y = try fast.lookupMediaTagged(a, prompt, 12, &.{8}, &.{}, &.{img}, tag);
+        defer a.free(y.marks);
+        try std.testing.expectEqualSlices(u32, x.marks, y.marks);
+        try std.testing.expectEqual(x.entry == null, y.entry == null);
+        const i = baseline.victimBut(x.entry, prompt, tag);
+        const j = fast.victimBut(y.entry, prompt, tag);
+        try std.testing.expectEqual(i == null, j == null);
+        if (i) |k| try std.testing.expectEqual(baseline.entries.items[k].saved, fast.entries.items[j.?].saved);
+        if (x.entry) |hit| {
+            try std.testing.expectEqual(hit.saved, y.entry.?.saved);
+            baseline.resumed(hit, prompt, tick % 23 != 0);
+            fast.resumed(y.entry.?, prompt, tick % 23 != 0);
+        }
+        try std.testing.expectEqualDeep(baseline.counts, fast.counts);
+        try std.testing.expectEqual(baseline.held, fast.held);
+        for (fast.entries.items, 0..) |e, slot| {
+            try std.testing.expectEqual(slot, e.slot);
+            const ref = for (baseline.entries.items) |old| {
+                if (old.saved == e.saved) break old;
+            } else return error.ResidentMismatch;
+            try std.testing.expectEqual(ref.extensions, e.extensions);
+            try std.testing.expectEqual(ref.used, e.used);
+        }
+    }
+}
+
+test "prompt prefix scaling" {
+    if (!@import("builtin").link_libc or std.c.getenv("TF_DS_DSA_BENCH") == null) return;
+    const a = std.heap.page_allocator;
+    for ([_]usize{ 4096, 32768, 131072 }) |len| {
+        const query = try a.alloc(u32, len + 1);
+        defer a.free(query);
+        @memset(query, 1);
+        var s = Store.init(a, TestFamily.snapshots(query.ptr), .{ .grid = 512 }, 4000);
+        s.index = .{};
+        defer s.deinit();
+        for ([_]usize{ 100, 1000, 4000 }) |count| {
+            for (s.entries.items.len..count) |j| {
+                // All entries share the prefix except for the penultimate token.
+                const tokens = try a.dupe(u32, query[0..len]);
+                tokens[len - 2] = @intCast(j + 2);
+                const e = try a.create(Entry);
+                e.* = .{ .at = @intCast(len), .tokens = tokens, .last = &.{}, .born = @intCast(len), .bytes = 0, .used = j, .saved = query.ptr };
+                try s.insert(e);
+            }
+            const indexed = s.index;
+            for ([_]bool{ false, true }) |on| {
+                s.index = if (on) indexed else null;
+                defer s.index = indexed;
+                const rounds: usize = if (on) 256 else @max(3, (32 << 20) / (len * count));
+                const start = std.Io.Clock.awake.now(std.testing.io).toNanoseconds();
+                for (0..rounds) |_| {
+                    std.mem.doNotOptimizeAway(query.ptr);
+                    try std.testing.expect(s.find(query, &.{}) == null);
+                }
+                const ns = std.Io.Clock.awake.now(std.testing.io).toNanoseconds() - start;
+                std.debug.print("prompt N={d} L={d} fast={} ns/op={d}\n", .{ count, len, on, @divTrunc(ns, rounds) });
+            }
+        }
     }
 }

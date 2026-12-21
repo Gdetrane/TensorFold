@@ -7,6 +7,13 @@
 //! patches are the lane's byte for byte (gate: tf-dsv41-picture against the recorded `decode` points).
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const builtin = @import("builtin");
+
+fn fastEnabled() bool {
+    if (!builtin.link_libc) return false;
+    const value = std.c.getenv("TF_DS_VISION_FAST") orelse return false;
+    return std.mem.eql(u8, std.mem.span(value), "1");
+}
 
 /// The vision settings the grid depends on (config.json vision_config; DeepSeek-V4.1-Flash's values by default).
 pub const Config = struct {
@@ -155,10 +162,52 @@ pub fn pixels(data: []const u8) ?usize {
     return @as(usize, std.mem.readInt(u32, data[16..20], .big)) * std.mem.readInt(u32, data[20..24], .big);
 }
 
+fn hasArmCrc() bool {
+    if (builtin.cpu.arch != .aarch64) return false;
+    if (builtin.os.tag != .linux) return builtin.cpu.has(.aarch64, .crc);
+    const linux = std.os.linux;
+    const caps = if (builtin.link_libc) std.c.getauxval(std.elf.AT.HWCAP) else linux.getauxval(std.elf.AT.HWCAP);
+    return caps & linux.HWCAP.CRC32 != 0;
+}
+
+// IEEE CRC-32 over the contiguous chunk type and body, as in the spill
+// reader. CRC32X consumes the least significant byte first.
+noinline fn armCrc(bytes: []const u8) u32 {
+    var rest = bytes;
+    var state: u32 = 0xffffffff;
+    while (rest.len >= 8) : (rest = rest[8..]) {
+        state = asm (
+            \\.arch_extension crc
+            \\crc32x %[r:w], %[crc:w], %[x]
+            : [r] "=r" (-> u32),
+            : [crc] "r" (state),
+              [x] "r" (std.mem.readInt(u64, rest[0..8], .little)),
+        );
+    }
+    for (rest) |b| {
+        state = asm (
+            \\.arch_extension crc
+            \\crc32b %[r:w], %[crc:w], %[b:w]
+            : [r] "=r" (-> u32),
+            : [crc] "r" (state),
+              [b] "r" (@as(u32, b)),
+        );
+    }
+    return ~state;
+}
+
+const adam7: [7][4]usize = .{ .{ 0, 0, 8, 8 }, .{ 4, 0, 8, 8 }, .{ 0, 4, 4, 8 }, .{ 2, 0, 4, 4 }, .{ 0, 2, 2, 4 }, .{ 1, 0, 2, 2 }, .{ 0, 1, 1, 2 } };
+const single_pass: [1][4]usize = .{.{ 0, 0, 1, 1 }};
+
 /// PNG bytes to RGB as PIL's open(...).convert("RGB") gives them: 8-bit samples as they are, 16-bit ones by their high
 /// byte, grey of 1, 2 and 4 bits scaled to 0..255 (0 / 255, x 85, x 17), 16-bit grey clipped at 255 (PIL's I;16 to L),
 /// palette indices through PLTE (missing entries black), alpha dropped. Chunk CRCs are checked, as PIL does.
 pub fn decodePng(a: Allocator, data: []const u8) Error!Rgb {
+    return decodePngWith(a, data, fastEnabled());
+}
+
+fn decodePngWith(a: Allocator, data: []const u8, fast: bool) Error!Rgb {
+    const hardware_crc = fast and hasArmCrc();
     if (data.len < 8 or !std.mem.eql(u8, data[0..8], signature)) return error.NotPng;
     var at: usize = 8;
     var w: usize = 0;
@@ -168,6 +217,7 @@ pub fn decodePng(a: Allocator, data: []const u8) Error!Rgb {
     var interlace: u8 = 0;
     var palette: [256][3]u8 = @splat(.{ 0, 0, 0 });
     var have_ihdr = false;
+    var borrowed: ?[]const u8 = null;
     var idat: std.ArrayList(u8) = .empty;
     defer idat.deinit(a);
     while (true) {
@@ -177,10 +227,14 @@ pub fn decodePng(a: Allocator, data: []const u8) Error!Rgb {
         if (len > data.len - at - 12) return error.BadPng;
         const body = data[at + 8 .. at + 8 + len];
         const crc = be32(data[at + 8 + len ..]);
-        var hc = std.hash.Crc32.init();
-        hc.update(kind);
-        hc.update(body);
-        if (hc.final() != crc) return error.BadPng;
+        if (builtin.cpu.arch == .aarch64 and hardware_crc) {
+            if (armCrc(data[at + 4 .. at + 8 + len]) != crc) return error.BadPng;
+        } else {
+            var hc = std.hash.Crc32.init();
+            hc.update(kind);
+            hc.update(body);
+            if (hc.final() != crc) return error.BadPng;
+        }
         at += 12 + len;
         if (std.mem.eql(u8, kind, "IHDR")) {
             if (len != 13) return error.BadPng;
@@ -195,7 +249,13 @@ pub fn decodePng(a: Allocator, data: []const u8) Error!Rgb {
             if (len % 3 != 0 or len > 768) return error.BadPng;
             for (0..len / 3) |i| palette[i] = .{ body[3 * i], body[3 * i + 1], body[3 * i + 2] };
         } else if (std.mem.eql(u8, kind, "IDAT")) {
-            try idat.appendSlice(a, body);
+            if (fast and borrowed == null and idat.items.len == 0) {
+                borrowed = body;
+            } else {
+                if (borrowed) |first| try idat.appendSlice(a, first);
+                borrowed = null;
+                try idat.appendSlice(a, body);
+            }
         } else if (std.mem.eql(u8, kind, "IEND")) {
             break;
         }
@@ -223,18 +283,18 @@ pub fn decodePng(a: Allocator, data: []const u8) Error!Rgb {
     var raw: std.Io.Writer.Allocating = .init(a);
     defer raw.deinit();
     {
-        var in: std.Io.Reader = .fixed(idat.items);
+        var in: std.Io.Reader = .fixed(borrowed orelse idat.items);
         var z: std.compress.flate.Decompress = .init(&in, .zlib, &.{});
         _ = z.reader.streamRemaining(&raw.writer) catch return error.BadPng;
     }
     const zdata = raw.written();
 
-    // samples per pixel at full depth for the whole image: [h][w][channels] as u16
-    const samples = try a.alloc(u16, w * h * channels);
+    const list: []const [4]usize = if (interlace == 1) &adam7 else &single_pass;
+    const direct = fast and depth == 8;
+    const samples = try a.alloc(u16, if (direct) 0 else w * h * channels);
     defer a.free(samples);
-    const passes: [7][4]usize = .{ .{ 0, 0, 8, 8 }, .{ 4, 0, 8, 8 }, .{ 0, 4, 4, 8 }, .{ 2, 0, 4, 4 }, .{ 0, 2, 2, 4 }, .{ 1, 0, 2, 2 }, .{ 0, 1, 1, 2 } };
-    const one: [1][4]usize = .{.{ 0, 0, 1, 1 }};
-    const list: []const [4]usize = if (interlace == 1) &passes else &one;
+    const pixels8 = if (direct) try a.alloc(u8, w * h * 3) else null;
+    errdefer if (pixels8) |px| a.free(px);
     var off: usize = 0;
     var prev: std.ArrayList(u8) = .empty;
     defer prev.deinit(a);
@@ -249,14 +309,36 @@ pub fn decodePng(a: Allocator, data: []const u8) Error!Rgb {
         const pw = (w - x0 + dx - 1) / dx;
         const ph = (h - y0 + dy - 1) / dy;
         const stride = (pw * bits + 7) / 8;
-        try prev.resize(a, stride);
-        @memset(prev.items, 0);
-        try cur.resize(a, stride);
+        if (!direct) {
+            try prev.resize(a, stride);
+            @memset(prev.items, 0);
+            try cur.resize(a, stride);
+        }
+        var prior: ?[]const u8 = null;
         for (0..ph) |row| {
             if (off + 1 + stride > zdata.len) return error.BadPng;
             const filter = zdata[off];
             const line = zdata[off + 1 .. off + 1 + stride];
             off += 1 + stride;
+            if (pixels8) |px| {
+                // Undo the filter in the inflated bytes. The preceding
+                // row remains available until this Adam7 pass ends.
+                try unfilter8(line, prior, bpp, filter);
+                prior = line;
+                const base = ((y0 + row * dy) * w + x0) * 3;
+                if (ctype == 2 and dx == 1) {
+                    @memcpy(px[base..][0..stride], line);
+                } else for (0..pw) |col| {
+                    const src = line[col * channels ..];
+                    px[base + col * dx * 3 ..][0..3].* = switch (ctype) {
+                        0, 4 => @splat(src[0]),
+                        2, 6 => src[0..3].*,
+                        3 => palette[src[0]],
+                        else => unreachable,
+                    };
+                }
+                continue;
+            }
             const c = cur.items;
             const p = prev.items;
             for (0..stride) |i| {
@@ -285,6 +367,7 @@ pub fn decodePng(a: Allocator, data: []const u8) Error!Rgb {
         }
     }
 
+    if (pixels8) |px| return .{ .w = w, .h = h, .px = px };
     const px = try a.alloc(u8, w * h * 3);
     errdefer a.free(px);
     for (0..w * h) |i| {
@@ -305,6 +388,29 @@ pub fn decodePng(a: Allocator, data: []const u8) Error!Rgb {
         px[i * 3 ..][0..3].* = rgb;
     }
     return .{ .w = w, .h = h, .px = px };
+}
+
+fn unfilter8(row: []u8, prior: ?[]const u8, bpp: usize, filter: u8) Error!void {
+    switch (filter) {
+        0 => {},
+        1 => for (bpp..row.len) |i| {
+            row[i] +%= row[i - bpp];
+        },
+        2 => if (prior) |up| {
+            for (row, up) |*v, b| v.* +%= b;
+        },
+        3 => for (row, 0..) |*v, i| {
+            const left: u16 = if (i < bpp) 0 else row[i - bpp];
+            const up = if (prior) |p| p[i] else 0;
+            v.* +%= @intCast((left + up) / 2);
+        },
+        4 => {
+            const up = prior orelse return unfilter8(row, null, bpp, 1);
+            for (0..bpp) |i| row[i] +%= up[i];
+            for (bpp..row.len) |i| row[i] +%= paeth(row[i - bpp], up[i], up[i - bpp]);
+        },
+        else => return error.BadPng,
+    }
 }
 
 fn paeth(a: u8, b: u8, c: u8) u8 {
@@ -456,10 +562,98 @@ fn passV(src: Rgb, out: *Rgb, c: Coeffs) void {
     }
 }
 
+const rounding = 1 << (precision_bits - 1);
+
+// Verify the bound for every partial sum, including negative lobes and
+// rounding. Unusual scale factors can always use the original i64 pass.
+fn fitsI32(c: Coeffs) bool {
+    for (0..c.bounds.len / 2) |i| {
+        var sum: u64 = 0;
+        for (c.k[i * c.ksize ..][0..c.bounds[2 * i + 1]]) |k| sum += @abs(k);
+        if (sum > (std.math.maxInt(i32) - rounding) / 255) return false;
+    }
+    return true;
+}
+
+inline fn clipped(comptime n: usize, s: @Vector(n, i32)) [n]u8 {
+    const V = @Vector(n, i32);
+    const v = s >> @as(@Vector(n, u5), @splat(precision_bits));
+    return @as(@Vector(n, u8), @intCast(@min(@as(V, @splat(255)), @max(@as(V, @splat(0)), v))));
+}
+
+const Pass = struct {
+    src: Rgb,
+    out: Rgb,
+    c: Coeffs,
+    horizontal: bool,
+    y0: usize = 0,
+
+    fn horizontalRow(p: Pass, y: usize, dest: []u8) void {
+        const row = p.src.px[(p.y0 + y) * p.src.w * 3 ..];
+        for (0..p.out.w) |xx| {
+            const start = p.c.bounds[2 * xx];
+            const count = p.c.bounds[2 * xx + 1];
+            const weights = p.c.k[xx * p.c.ksize ..][0..count];
+            var sum: @Vector(3, i32) = @splat(rounding);
+            for (weights, start..) |k, x| {
+                const rgb: @Vector(3, u8) = row[x * 3 ..][0..3].*;
+                sum += @as(@Vector(3, i32), @intCast(rgb)) * @as(@Vector(3, i32), @splat(k));
+            }
+            dest[3 * xx ..][0..3].* = clipped(3, sum);
+        }
+    }
+
+    fn verticalRow(p: Pass, y: usize, dest: []u8) void {
+        const start = p.c.bounds[2 * y];
+        const count = p.c.bounds[2 * y + 1];
+        const weights = p.c.k[y * p.c.ksize ..][0..count];
+        const V = @Vector(16, i32);
+        var x: usize = 0;
+        while (dest.len - x >= 16) : (x += 16) {
+            var sum: V = @splat(rounding);
+            for (weights, start..) |k, row| {
+                const bytes: @Vector(16, u8) = p.src.px[row * dest.len + x ..][0..16].*;
+                sum += @as(V, @intCast(bytes)) * @as(V, @splat(k));
+            }
+            dest[x..][0..16].* = clipped(16, sum);
+        }
+        while (x < dest.len) : (x += 1) {
+            var sum: i32 = rounding;
+            for (weights, start..) |k, row| sum += @as(i32, p.src.px[row * dest.len + x]) * k;
+            dest[x] = clip8(sum);
+        }
+    }
+
+    fn rows(p: Pass, from: usize, to: usize) void {
+        const stride = 3 * p.out.w;
+        for (from..to) |y| {
+            const dest = p.out.px[y * stride ..][0..stride];
+            if (p.horizontal) p.horizontalRow(y, dest) else p.verticalRow(y, dest);
+        }
+    }
+
+    // Workers never allocate. Each owns disjoint rows and joins before
+    // the next pass reads the image or releases its coefficients.
+    fn run(p: Pass) void {
+        if (builtin.single_threaded) return p.rows(0, p.out.h);
+        const workers = @min(4, p.out.h, 1 + p.out.w * p.out.h / (128 * 1024));
+        var threads: [3]std.Thread = undefined;
+        var started: usize = 0;
+        var first: usize = 0;
+        while (started + 1 < workers) : (started += 1) {
+            const end = p.out.h * (started + 1) / workers;
+            threads[started] = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, rows, .{ p, first, end }) catch break;
+            first = end;
+        }
+        p.rows(first, p.out.h);
+        for (threads[0..started]) |thread| thread.join();
+    }
+};
+
 /// ImagingResampleInner with BICUBIC over the box (x0, y0, x1, y1) of the source: the horizontal pass first (on the
 /// rows the vertical one reads), then the vertical one, each only when that side changes (Resample.c's need_horizontal
 /// and need_vertical, compared as it compares them).
-fn resampleBox(a: Allocator, src: Rgb, xsize: usize, ysize: usize, box: [4]f64) !Rgb {
+fn resampleBox(a: Allocator, src: Rgb, xsize: usize, ysize: usize, box: [4]f64, fast: bool) !Rgb {
     const need_h = xsize != src.w or box[0] != 0 or box[2] != @as(f64, @floatFromInt(xsize));
     const need_v = ysize != src.h or box[1] != 0 or box[3] != @as(f64, @floatFromInt(ysize));
     var ch = try Coeffs.init(a, src.w, box[0], box[2], xsize);
@@ -474,13 +668,17 @@ fn resampleBox(a: Allocator, src: Rgb, xsize: usize, ysize: usize, box: [4]f64) 
     if (need_h) {
         for (0..ysize) |i| cv.bounds[i * 2] -= ybox_first;
         var tmp: Rgb = .{ .w = xsize, .h = ybox_last - ybox_first, .px = try a.alloc(u8, xsize * (ybox_last - ybox_first) * 3) };
-        passH(src, ybox_first, &tmp, ch);
+        if (fast and fitsI32(ch)) {
+            (Pass{ .src = src, .out = tmp, .c = ch, .horizontal = true, .y0 = ybox_first }).run();
+        } else passH(src, ybox_first, &tmp, ch);
         owned = tmp;
         cur = tmp;
     }
     if (need_v) {
         var out: Rgb = .{ .w = cur.w, .h = ysize, .px = try a.alloc(u8, cur.w * ysize * 3) };
-        passV(cur, &out, cv);
+        if (fast and fitsI32(cv)) {
+            (Pass{ .src = cur, .out = out, .c = cv, .horizontal = false }).run();
+        } else passV(cur, &out, cv);
         if (owned) |*o| o.deinit(a);
         return out;
     }
@@ -491,20 +689,28 @@ fn resampleBox(a: Allocator, src: Rgb, xsize: usize, ysize: usize, box: [4]f64) 
 /// Image.resize(size, BICUBIC) of an RGB image (the whole source as the box), with PIL's two steps for a source more
 /// than 100 times taller than wide being shortened.
 pub fn resize(a: Allocator, src: Rgb, w: usize, h: usize) !Rgb {
+    return resizeWith(a, src, w, h, fastEnabled());
+}
+
+fn resizeWith(a: Allocator, src: Rgb, w: usize, h: usize, fast: bool) !Rgb {
     if (w == src.w and h == src.h) return .{ .w = w, .h = h, .px = try a.dupe(u8, src.px) };
     const fw: f64 = @floatFromInt(src.w);
     const fh: f64 = @floatFromInt(src.h);
     if (src.h > src.w * 100 and h < src.h) {
-        var tall = try resampleBox(a, src, src.w, h, .{ 0, 0, fw, fh });
+        var tall = try resampleBox(a, src, src.w, h, .{ 0, 0, fw, fh }, fast);
         defer tall.deinit(a);
-        return resampleBox(a, tall, w, h, .{ 0, 0, fw, @floatFromInt(h) });
+        return resampleBox(a, tall, w, h, .{ 0, 0, fw, @floatFromInt(h) }, fast);
     }
-    return resampleBox(a, src, w, h, .{ 0, 0, fw, fh });
+    return resampleBox(a, src, w, h, .{ 0, 0, fw, fh }, fast);
 }
 
 /// ImageOps.pad(image, (w, h), color=(127, 127, 127)): contain() (the aspect kept, Python's round of the scaled side),
 /// then pasted centred (Python's round of half the gap) on a grey canvas.
 pub fn pad(a: Allocator, src: Rgb, w: usize, h: usize) !Rgb {
+    return padWith(a, src, w, h, fastEnabled());
+}
+
+fn padWith(a: Allocator, src: Rgb, w: usize, h: usize, fast: bool) !Rgb {
     const im_ratio = @as(f64, @floatFromInt(src.w)) / @as(f64, @floatFromInt(src.h));
     const dest_ratio = @as(f64, @floatFromInt(w)) / @as(f64, @floatFromInt(h));
     var cw = w;
@@ -518,7 +724,7 @@ pub fn pad(a: Allocator, src: Rgb, w: usize, h: usize) !Rgb {
             if (nw != w) cw = nw;
         }
     }
-    var fit = try resize(a, src, cw, chh);
+    var fit = try resizeWith(a, src, cw, chh, fast);
     if (fit.w == w and fit.h == h) return fit;
     defer fit.deinit(a);
     const px = try a.alloc(u8, w * h * 3);
@@ -632,4 +838,157 @@ test "a span's token types" {
     var t: [10]Type = undefined;
     spanTypes(g, &t);
     try std.testing.expectEqualSlices(Type, &.{ .start, .image, .image, .image, .newline, .image, .image, .image, .newline, .end }, &t);
+}
+
+fn testChunk(w: *std.Io.Writer, kind: *const [4]u8, body: []const u8) !void {
+    var crc = std.hash.Crc32.init();
+    crc.update(kind);
+    crc.update(body);
+    try w.writeInt(u32, @intCast(body.len), .big);
+    try w.writeAll(kind);
+    try w.writeAll(body);
+    try w.writeInt(u32, crc.final(), .big);
+}
+
+// Arbitrary filtered bytes are valid residuals. Use stored DEFLATE blocks
+// to make the filter, CRC and resampling costs reproducible.
+fn testPng(a: Allocator, w: usize, h: usize, color: u8, depth: u8, interlace: bool, seed: u64) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    try out.writer.writeAll(signature);
+    var header: [13]u8 = @splat(0);
+    std.mem.writeInt(u32, header[0..4], @intCast(w), .big);
+    std.mem.writeInt(u32, header[4..8], @intCast(h), .big);
+    header[8] = depth;
+    header[9] = color;
+    header[12] = @intFromBool(interlace);
+    try testChunk(&out.writer, "IHDR", &header);
+    var rng = std.Random.DefaultPrng.init(seed);
+    const r = rng.random();
+    if (color == 3) {
+        var palette: [768]u8 = undefined;
+        r.bytes(&palette);
+        try testChunk(&out.writer, "PLTE", &palette);
+    }
+    const channels: usize = switch (color) {
+        0, 3 => 1,
+        2 => 3,
+        4 => 2,
+        6 => 4,
+        else => unreachable,
+    };
+    var compressed: std.Io.Writer.Allocating = .init(a);
+    defer compressed.deinit();
+    var buf: [32768]u8 = undefined;
+    var z = try std.compress.flate.Compress.Raw.init(&compressed.writer, &buf, .zlib);
+    const line = try a.alloc(u8, (w * channels * depth + 7) / 8);
+    defer a.free(line);
+    const passes: []const [4]usize = if (interlace) &adam7 else &single_pass;
+    for (passes) |ps| {
+        if (ps[0] >= w or ps[1] >= h) continue;
+        const pw = (w - ps[0] + ps[2] - 1) / ps[2];
+        const ph = (h - ps[1] + ps[3] - 1) / ps[3];
+        const row = line[0 .. (pw * channels * depth + 7) / 8];
+        for (0..ph) |y| {
+            try z.writer.writeByte(@intCast((y + seed) % 5));
+            r.bytes(row);
+            try z.writer.writeAll(row);
+        }
+    }
+    try z.finish();
+    const idat = compressed.written();
+    if (seed % 2 == 0) {
+        try testChunk(&out.writer, "IDAT", idat);
+    } else {
+        try testChunk(&out.writer, "IDAT", idat[0 .. idat.len / 2]);
+        try testChunk(&out.writer, "IDAT", idat[idat.len / 2 ..]);
+    }
+    try testChunk(&out.writer, "IEND", "");
+    return out.toOwnedSlice();
+}
+
+fn pixelDigest(rgb: Rgb) [32]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(rgb.px, &digest, .{});
+    return digest;
+}
+
+fn compareRgb(slow: Rgb, fast: Rgb) !void {
+    try std.testing.expectEqual(slow.w, fast.w);
+    try std.testing.expectEqual(slow.h, fast.h);
+    try std.testing.expectEqualSlices(u8, slow.px, fast.px);
+    try std.testing.expectEqual(pixelDigest(slow), pixelDigest(fast));
+}
+
+test "PNG and bicubic parity for all depths, Adam7, all filters, odd strides and SIMD tails" {
+    const a = std.testing.allocator;
+    var rng = std.Random.DefaultPrng.init(121);
+    const r = rng.random();
+    const formats = [_][2]u8{
+        .{ 0, 1 }, .{ 0, 2 },  .{ 0, 4 }, .{ 0, 8 }, .{ 0, 16 },
+        .{ 2, 8 }, .{ 2, 16 }, .{ 3, 8 }, .{ 4, 8 }, .{ 4, 16 },
+        .{ 6, 8 }, .{ 6, 16 },
+    };
+    for (formats) |fmt| for (0..16) |i| {
+        const w = 1 + r.uintLessThan(usize, 66);
+        const h = 1 + r.uintLessThan(usize, 65);
+        const png = try testPng(a, w, h, fmt[0], fmt[1], i % 4 >= 2, i);
+        defer a.free(png);
+        var slow = try decodePngWith(a, png, false);
+        defer slow.deinit(a);
+        var fast = try decodePngWith(a, png, true);
+        defer fast.deinit(a);
+        try compareRgb(slow, fast);
+        const ow = if (i == 0) w else 1 + r.uintLessThan(usize, 101);
+        const oh = if (i == 1) h else 1 + r.uintLessThan(usize, 99);
+        var expected = try resizeWith(a, slow, ow, oh, false);
+        defer expected.deinit(a);
+        var actual = try resizeWith(a, fast, ow, oh, true);
+        defer actual.deinit(a);
+        try compareRgb(expected, actual);
+        png[png.len - 1] ^= 1;
+        try std.testing.expectError(error.BadPng, decodePngWith(a, png, true));
+    };
+}
+
+test "threaded and tall two-pass resizes match the scalar reference" {
+    const a = std.testing.allocator;
+    for ([_][4]usize{ .{ 2, 513, 15, 101 }, .{ 809, 731, 771, 635 } }) |dims| {
+        const src: Rgb = .{ .w = dims[0], .h = dims[1], .px = try a.alloc(u8, dims[0] * dims[1] * 3) };
+        defer a.free(src.px);
+        var rng = std.Random.DefaultPrng.init(16);
+        rng.random().bytes(src.px);
+        var want = try resizeWith(a, src, dims[2], dims[3], false);
+        defer want.deinit(a);
+        var got = try resizeWith(a, src, dims[2], dims[3], true);
+        defer got.deinit(a);
+        try compareRgb(want, got);
+    }
+}
+
+test "W1-F benchmark 1080p RGBA decode and bicubic pad" {
+    if (builtin.mode != .fast) return;
+    const a = std.testing.allocator;
+    const png = try testPng(a, 1920, 1080, 6, 8, false, 20);
+    defer a.free(png);
+    const grid = plan(1920, 1080, .{});
+    var expected: [2][32]u8 = undefined;
+    for ([_]bool{ false, true }) |fast| {
+        var decode_ns: i96 = 0;
+        var pad_ns: i96 = 0;
+        for (0..3) |_| {
+            const start = std.Io.Clock.awake.now(std.testing.io);
+            var src = try decodePngWith(a, png, fast);
+            defer src.deinit(a);
+            const decoded = std.Io.Clock.awake.now(std.testing.io);
+            var padded = try padWith(a, src, grid.best_w, grid.best_h, fast);
+            defer padded.deinit(a);
+            const end = std.Io.Clock.awake.now(std.testing.io);
+            decode_ns += start.durationTo(decoded).nanoseconds;
+            pad_ns += decoded.durationTo(end).nanoseconds;
+            const digests = [2][32]u8{ pixelDigest(src), pixelDigest(padded) };
+            if (fast) try std.testing.expectEqual(expected, digests) else expected = digests;
+        }
+        std.debug.print("1080p fast={} decode {d} ns pad {d} ns sha256 {s}\n", .{ fast, @divTrunc(decode_ns, 3), @divTrunc(pad_ns, 3), std.fmt.bytesToHex(expected[1], .lower) });
+    }
 }

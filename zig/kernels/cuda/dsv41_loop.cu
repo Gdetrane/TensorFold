@@ -4,6 +4,21 @@
 #include <cuda_fp16.h>
 #include <stdint.h>
 
+// The host sets this module-local switch once, before the first launch.
+// Wait before any dependent load (including on paths that return early).
+// Releasing here lets the next grid start its prologue while this one runs.
+// Its wait still orders memory visibility after all of our stores.
+extern "C" { __device__ __constant__ int tf_loop_pdl = 0; }
+
+__device__ __forceinline__ void loop_dependency() {
+#if __CUDA_ARCH__ >= 900
+    if (tf_loop_pdl) {
+        asm volatile("griddepcontrol.wait;" ::: "memory");
+        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+    }
+#endif
+}
+
 using bf16 = __nv_bfloat16;
 constexpr int D = 5120, HC = 4, ER = 128;
 constexpr float EPS = 1e-6f;
@@ -49,6 +64,7 @@ __device__ float row_rms(Read read, float *shared, float factor) {
 
 extern "C" __global__ void tf_dsv41_loop_norm(const bf16 *anchor, const bf16 *state,
                                                float *stats, float factor) {
+    loop_dependency();
     __shared__ float shared[128];
     const int row = blockIdx.x;
     auto a = [&](int j) { return __bfloat162float(anchor[row * D + j]); };
@@ -105,6 +121,7 @@ __device__ void project(const void *x, const float *a, float *mid, int rows, int
 // the panel sums in registers instead of allocating a split-K workspace.
 extern "C" __global__ void tf_dsv41_entry_project_tiled(const bf16 *state, const bf16 *anchor,
         const float *stats, const float *a, float *mid, int rows) {
+    loop_dependency();
     constexpr int M = 16, N = 32, K = 16;
     __shared__ float xt[M][K + 1], at[K][N];
     const int tid = threadIdx.x, tx = tid % 16, ty = tid / 16;
@@ -148,6 +165,7 @@ extern "C" __global__ void tf_dsv41_entry_project_tiled(const bf16 *state, const
 
 extern "C" __global__ void tf_dsv41_entry_project(const bf16 *state, const bf16 *anchor,
         const float *stats, const float *a, float *mid) {
+    loop_dependency();
     // Four HC streams of one token share a 256x32 weight panel. Normalize
     // their input once per panel, retaining the original eight K stripes.
     constexpr int parts = 2 * D / 256;
@@ -181,6 +199,7 @@ extern "C" __global__ void tf_dsv41_entry_project(const bf16 *state, const bf16 
 
 extern "C" __global__ void tf_dsv41_lora_project(const void *x, const float *a, float *mid,
         int rows, int k, int x_row, int x_group, int dtype, int parts) {
+    loop_dependency();
     project(x, a + blockIdx.z * k * 16, mid, rows, k, x_row, x_group, dtype, parts);
 }
 
@@ -276,16 +295,19 @@ __device__ void decode_project(const bf16 *x, const float *a, const float *a2, f
 
 extern "C" __global__ void tf_dsv41_decode_project(const bf16 *x, const float *a, float *mid,
         int rows, int xs, int xg) {
+    loop_dependency();
     decode_project<false>(x, a, nullptr, mid, rows, xs, xg);
 }
 
 extern "C" __global__ void tf_dsv41_qkv_project(const bf16 *x, const float *qa, const float *kv,
         float *mid, int rows) {
+    loop_dependency();
     decode_project<true>(x, qa, kv, mid, rows, D, 0);
 }
 
 extern "C" __global__ void tf_dsv41_owner_project(const bf16 *o, const float *a, float *mid,
         const half *suh, half *xh, int rows) {
+    loop_dependency();
     decode_project<false, true>(o, a, nullptr, mid, rows, 4 * 4096, 4096, suh, xh);
 }
 
@@ -293,6 +315,7 @@ extern "C" __global__ void tf_dsv41_owner_project(const bf16 *o, const float *a,
 // grid's Z dimension to select the matrix and its own [row,part,16] scratch.
 extern "C" __global__ void tf_dsv41_shared_project(const bf16 *x, const float *gate_a,
         const float *up_a, float *mid, int rows, int parts) {
+    loop_dependency();
     project(x, blockIdx.z ? up_a : gate_a, mid, rows, D, D, 0, 0, parts);
 }
 
@@ -358,12 +381,14 @@ __device__ void entry_rows_dispatch(const bf16 *anchor, const bf16 *state,
 extern "C" __global__ void tf_dsv41_entry_rows(const bf16 *anchor, const bf16 *state,
         const float *gs, const float *gm, const float *b, const float *stats,
         const float *mid, HCOutput *out, int parts) {
+    loop_dependency();
     entry_rows_dispatch(anchor, state, gs, gm, b, stats, mid, out, parts);
 }
 
 extern "C" __global__ void tf_dsv41_loop_entry_bf16(const bf16 *anchor, const bf16 *state,
         const float *gs, const float *gm, const float *b, const float *stats,
         const float *mid, HCOutput *out, int parts) {
+    loop_dependency();
 #ifdef TF_LOOP_TEST_FP32
     // The Zig/PyTorch probe substitutes this FP32 entry point for either
     // production image's epilogue and retains the caller's launch geometry.
@@ -411,6 +436,7 @@ extern "C" __global__ void tf_dsv41_loop_entry_bf16(const bf16 *anchor, const bf
 
 extern "C" __global__ void tf_dsv41_loop_cd_bf16(const bf16 *final, const bf16 *ref,
         HCOutput *out, float omega, float factor) {
+    loop_dependency();
     __shared__ float shared[128];
     const int off = blockIdx.x * D;
     auto m = [&](int j) { return __bfloat162float(final[off + j]); };
@@ -456,6 +482,7 @@ __device__ void lora_add(const float *mid, const float *b, void *y, int n,
 
 extern "C" __global__ void tf_dsv41_lora_add(const float *mid, const float *b, void *y,
         int n, int y_row, int y_group, int fp32_out, int parts, float scale) {
+    loop_dependency();
     int g = blockIdx.z;
     char *dst = static_cast<char *>(y) + g * y_group * (fp32_out ? sizeof(float) : sizeof(bf16));
     lora_add(mid, b + g * 16 * n, dst, n, y_row, fp32_out, parts, scale);
@@ -466,6 +493,7 @@ extern "C" __global__ void tf_dsv41_lora_add(const float *mid, const float *b, v
 // (the last has 128 elements), retaining the eight original FMA stripes.
 extern "C" __global__ void tf_dsv41_shared_down(const bf16 *act, const float *a,
         const float *b, float *out, float scale) {
+    loop_dependency();
     constexpr int width = 1152, parts = 5;
     __shared__ float sums[parts][8][16], partial[parts][16], z[16];
     int tid = threadIdx.x;
@@ -501,6 +529,7 @@ extern "C" __global__ void tf_dsv41_shared_down(const bf16 *act, const float *a,
 
 extern "C" __global__ void tf_dsv41_shared_add(const float *mid, const float *gate_b,
         const float *up_b, bf16 *gate_up, int n, int parts, float scale) {
+    loop_dependency();
     bool u = blockIdx.z != 0;
     lora_add(mid, u ? up_b : gate_b, gate_up + blockIdx.z * n, n, 2 * n, 0, parts, scale);
 }
@@ -508,12 +537,14 @@ extern "C" __global__ void tf_dsv41_shared_add(const float *mid, const float *ga
 // Overwrite both BF16 delta planes, including zeros, on every graph replay.
 extern "C" __global__ void tf_dsv41_shared_delta(const float *mid, const float *gate_b,
         const float *up_b, bf16 *delta, int n, int parts, float scale) {
+    loop_dependency();
     lora_add<true>(mid, blockIdx.z ? up_b : gate_b, delta + blockIdx.z * n, n, 2 * n, 0, parts, scale);
 }
 
 // Two disjoint destinations. A block covers 128 columns of either wq_a or wkv.
 extern "C" __global__ void tf_dsv41_qkv_add(const float *mid, const float *qb,
         const float *kvb, bf16 *qa, bf16 *kv, float scale) {
+    loop_dependency();
     constexpr int parts = D / 256;
     bool key = blockIdx.x >= 1280 / 128;
     int n = key ? 512 : 1280;
@@ -541,6 +572,7 @@ __device__ bf16 q_rope(bf16 v, int j, const float *cs, const float *sn, const in
 // the rotary tail. All loads precede the in-place store for that pair.
 extern "C" __global__ void tf_dsv41_q_add_rope(const float *mid, const float *b, bf16 *q,
         const float *cs, const float *sn, const int64_t *pos, float scale) {
+    loop_dependency();
     constexpr int n = 16384;
     __shared__ float z[16];
     int r = blockIdx.y, j = blockIdx.x * blockDim.x + threadIdx.x;
@@ -554,6 +586,7 @@ extern "C" __global__ void tf_dsv41_q_add_rope(const float *mid, const float *b,
 // latent; decode reduces the same five partials as q_add_rope.
 extern "C" __global__ void tf_dsv41_q_rows(const float *mid, const float *b, bf16 *q,
         const float *cs, const float *sn, const int64_t *pos, float scale, int rows, int parts) {
+    loop_dependency();
     constexpr int tile = 4, n = 16384;
     __shared__ float z[tile][16];
     int first = blockIdx.y * tile, tid = threadIdx.x, j = blockIdx.x * blockDim.x + tid;
@@ -589,6 +622,7 @@ extern "C" __global__ void tf_dsv41_q_rows(const float *mid, const float *b, bf1
 // materializes u; the decode chain writes the wo_b A partial in its place.
 extern "C" __global__ void tf_dsv41_wo_add_rotate(const float *mid, const float *b,
         bf16 *u, const half *suh, half *xb, float scale, const float *next_a, float *next_mid) {
+    loop_dependency();
     constexpr int n = 1024, groups = 4;
     int r = blockIdx.y, g = blockIdx.z, i = threadIdx.x;
     int j = blockIdx.x * 256 + i, col = g * n + j, idx = r * groups * n + col;
@@ -623,6 +657,7 @@ extern "C" __global__ void tf_dsv41_wo_add_rotate(const float *mid, const float 
 // Refresh the base wo_b input after adding LoRA to the stored BF16 wo_a output.
 // BF16 * FP16 is exactly representable in FP32 before the FWHT butterflies.
 extern "C" __global__ void tf_dsv41_loop_rotate(const bf16 *u, const half *suh, half *xb) {
+    loop_dependency();
     __shared__ float tile[128];
     int i = threadIdx.x, col = blockIdx.x * 128 + i;
     int idx = blockIdx.y * gridDim.x * 128 + col;
@@ -639,6 +674,7 @@ extern "C" __global__ void tf_dsv41_loop_rotate(const bf16 *u, const half *suh, 
 // ropeHeads' adjacent pairs in the final rd channels of each BF16 head.
 extern "C" __global__ void tf_dsv41_loop_rope(bf16 *q, const float *cs, const float *sn,
         const int64_t *pos, int hd, int rd) {
+    loop_dependency();
     int r = blockIdx.y, h = blockIdx.x, j = threadIdx.x;
     if (2 * j >= rd) return;
     bf16 *p = q + (r * gridDim.x + h) * hd + hd - rd + 2 * j;

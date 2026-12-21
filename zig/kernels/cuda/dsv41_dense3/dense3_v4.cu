@@ -24,7 +24,7 @@ __device__ __forceinline__ void five_bit_frag(const uint32_t (&words)[20], int t
 
 // Compute W-transpose * X-transpose. A single m16n8k16 covers 16 output
 // columns and eight token rows. Each K stripe still belongs to the same warp.
-template<int K2, int WK, int Bands>
+template<int K2, int WK, int Bands, bool EF>
 __device__ __forceinline__ void small_project(const GArgs& args, int phase) {
     constexpr bool folded = WK == 8 && Bands == 3;
     constexpr int physical = folded ? 4 : WK;
@@ -39,26 +39,31 @@ __device__ __forceinline__ void small_project(const GArgs& args, int phase) {
     const unsigned lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const int steps = WK == 8 ? 10 : l.K / 16 / l.SK / WK, kt0 = (split * WK + phase * physical + warp) * steps;
     constexpr int G = group_steps(K2);
-    const auto stride = WK == 8 ? 32 * K2 : l.stride_k;
-    const auto stride_nb = WK == 8 ? 80 * 32 * K2 : l.stride_nb;
+    // Packed groups always have 32*K2 words per K step. The served row
+    // offsets fit in 32 bits, including the final partial eight-row band.
+    constexpr int stride = 32 * K2;
+    const int ldx = WK == 8 ? 1280 : l.K;
+    const int stride_nb = ldx * (2 * K2); // K/16 packed steps, xh is contiguous
     const uint32_t* w = l.T + nb * stride_nb + kt0 * stride + 4 * lane;
     const half* x[Bands];
 #pragma unroll
     for (int u = 0; u < Bands; ++u)
-        x[u] = l.xh + min(8 * u + int(lane / 4), args.M - 1) * (WK == 8 ? 1280 : l.ldx) + kt0 * 16 + 2 * (lane % 4);
+        x[u] = l.xh + min(8 * u + int(lane / 4), args.M - 1) * ldx + kt0 * 16 + 2 * (lane % 4);
     float acc[Bands][8][4] = {};
-    asm volatile("prefetch.global.L2 [%0];" :: "l"(w));
+    if constexpr (!EF) asm volatile("prefetch.global.L2 [%0];" :: "l"(w));
     if (!phase) pdl_wait();
 #pragma unroll 1
     for (int i = 0; i < steps; i += G) {
         uint32_t raw[gwords<K2>()];
-        load_group(w + i * stride, raw);
+        load_group<EF>(w + i * stride, raw);
 #pragma unroll
         for (int s = 0; s < G; ++s) {
             uint32_t a[Bands][2];
 #pragma unroll
             for (int u = 0; u < Bands; ++u) {
-                const half* p = x[u] + (i + s) * 16;
+                // In the three-band case the first two bands are full. Share
+                // their base instead of keeping a third live row pointer.
+                const half* p = (Bands == 3 && u == 1 ? x[0] + 8 * ldx : x[u]) + (i + s) * 16;
                 a[u][0] = __ldg(reinterpret_cast<const uint32_t*>(p));
                 a[u][1] = __ldg(reinterpret_cast<const uint32_t*>(p + 8));
             }
@@ -97,12 +102,21 @@ __device__ __forceinline__ void small_project(const GArgs& args, int phase) {
 }
 }
 
-#define SMALL(K, W, B) \
-    extern "C" __global__ void __launch_bounds__((W == 8 && B == 3 ? 4 : W) * 32, W == 4 || B == 3 ? 3 : 2) \
-    small##B##_##K##_##W(const __grid_constant__ GArgs args) { \
+// The three-band kernels all use four physical warps. Their 96 accumulators
+// need a larger budget than R<=16, including on the folded Q_B path. Keep
+// Turing's paired K8 implementation out of the Blackwell register budget.
+#if __CUDA_ARCH__ >= 1200
+#define SMALL_BOUNDS(W, B) __maxnreg__(B == 3 ? 144 : 124)
+#else
+#define SMALL_BOUNDS(W, B) __launch_bounds__((B == 3 ? 4 : W) * 32, 2)
+#endif
+#define SMALL_ENTRY(K, W, B, EF, SUFFIX) \
+    extern "C" __global__ void SMALL_BOUNDS(W, B) \
+    small##B##_##K##_##W##SUFFIX(const __grid_constant__ GArgs args) { \
         _Pragma("unroll 1") \
-        for (int phase = 0; phase < (W == 8 && B == 3 ? 2 : 1); ++phase) small_project<K, W, B>(args, phase); \
+        for (int phase = 0; phase < (W == 8 && B == 3 ? 2 : 1); ++phase) small_project<K, W, B, EF>(args, phase); \
     }
+#define SMALL(K, W, B) SMALL_ENTRY(K, W, B, false, ) SMALL_ENTRY(K, W, B, true, _ef)
 
 #define SMALL_WIDTH(K) \
     SMALL(K, 4, 1) SMALL(K, 8, 1) \

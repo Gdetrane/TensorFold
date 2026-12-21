@@ -4,8 +4,13 @@
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include <stdint.h>
+#include <cub/block/block_radix_sort.cuh>
 #include "dsv41_dspark_opt.cu"
 #include "dsv41_dspark_window.cu"
+// TF_DS_INDEX_SCORE_U32 also works without either optional external scorer.
+#define TF_DS_EMBED_SCORE_U32
+#include "dsv41_index_score/score.cu"
+#undef TF_DS_EMBED_SCORE_U32
 
 // `.float()` of fp16 values (exact): the MoE gate's weights before torch's fp32 GEMM (model.py moe, prompt rows).
 extern "C" __global__ void tf_ds_f16_to_f32_kernel(const __half* input, float* output, uint64_t count) {
@@ -369,6 +374,272 @@ extern "C" __global__ void __launch_bounds__(1024) tf_ds_topk_indices_kernel(con
     for (int i = threadIdx.x; i < k; i += blockDim.x) o[i] = cols[i] < v ? cols[i] : -1;
 }
 
+namespace tf_ds_radix {
+using Key = unsigned long long;
+constexpr Key sign = 1ull << 63;
+constexpr int threads = 1024, capacity = 2048, bins = 4096;
+constexpr unsigned full = 0xffffffffu;
+using Sort = cub::BlockRadixSort<unsigned, threads, 2>;
+
+struct State {
+    unsigned hist[bins], sums[32];
+    unsigned digit, want, mass, above, equal;
+    Key small[64], winners[capacity];
+};
+
+union Scratch {
+    State state;
+    Sort::TempStorage sort;
+};
+
+__device__ __forceinline__ unsigned scan(unsigned x) {
+#pragma unroll
+    for (int step = 1; step < 32; step *= 2) {
+        const unsigned prev = __shfl_up_sync(full, x, step);
+        if ((threadIdx.x & 31) >= step) x += prev;
+    }
+    return x;
+}
+
+// Descending inclusive sum over 32 warps of 32 four-bin groups. Only
+// the group straddling rank 'want' publishes the next digit and residual.
+__device__ __forceinline__ void choose(State& s, unsigned want) {
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const unsigned last = bins - 1 - tid * 4;
+    const uint4 group = reinterpret_cast<const uint4*>(s.hist)[bins / 4 - 1 - tid];
+    const unsigned total = group.w + group.z + group.y + group.x;
+    const unsigned end = scan(total);
+    if (lane == 31) s.sums[warp] = end;
+    __syncthreads();
+    const unsigned sum = s.sums[lane];
+    const unsigned offset = scan(sum) - sum;
+    const unsigned after = __shfl_sync(full, offset, warp) + end;
+    unsigned before = after - total;
+    if (before < want && want <= after) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const unsigned mass = s.hist[last - j];
+            if (want <= before + mass) {
+                s.digit = last - j;
+                s.want = want - before;
+                s.mass = mass;
+                break;
+            }
+            before += mass;
+        }
+    }
+    __syncthreads();
+}
+
+__device__ __forceinline__ unsigned reserve(unsigned* counter) {
+    const unsigned active = __activemask();
+    const int leader = __ffs(active) - 1;
+    unsigned base = 0;
+    if ((threadIdx.x & 31) == leader) base = atomicAdd(counter, __popc(active));
+    const unsigned lower = (1u << (threadIdx.x & 31)) - 1;
+    return __shfl_sync(active, base, leader) + __popc(active & lower);
+}
+
+// Merge a register tile with the preceding top-k. All further digits,
+// including the low word for arbitrary i64 keys, stay on chip. Zero padding
+// is the least possible biased key, interchangeable with a real INT64_MIN.
+template<int Items>
+__device__ __forceinline__ void select(State& s, const Key (&keys)[Items], unsigned k) {
+    const unsigned tid = threadIdx.x;
+    Key prefix = 0, mask = 0;
+    unsigned want = k, mass;
+    if (!tid) s.above = s.equal = 0;
+    for (int shift = 52;; shift = max(shift - 12, 0)) {
+#pragma unroll
+        for (int i = 0; i < bins; i += threads) s.hist[i + tid] = 0;
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < Items; ++i) {
+            const Key key = keys[i];
+            if ((key & mask) == prefix) {
+                const unsigned digit = (key >> shift) & (bins - 1);
+                const unsigned peers = __match_any_sync(__activemask(), digit);
+                if ((tid & 31) == __ffs(peers) - 1) atomicAdd(s.hist + digit, __popc(peers));
+            }
+        }
+        __syncthreads();
+        choose(s, want);
+        prefix |= Key(s.digit) << shift;
+        mask |= Key(bins - 1) << shift;
+        mass = s.mass;
+        want = s.want;
+        if (mass == want || mass <= 64 || !shift) break;
+    }
+    const bool refine = mass != want && mass <= 64 && mask != ~Key(0);
+#pragma unroll
+    for (int i = 0; i < Items; ++i) {
+        const Key key = keys[i];
+        if ((key & mask) > prefix) {
+            s.winners[reserve(&s.above)] = key;
+        } else if ((key & mask) == prefix) {
+            const unsigned j = reserve(&s.equal);
+            if (refine) s.small[j] = key;
+            else if (j < want) s.winners[k - want + j] = key;
+        }
+    }
+    __syncthreads();
+    // Exact local rank for a small cutoff bin. Break identical i64 keys by
+    // slot only to give each copy a unique destination.
+    if (refine) {
+        if (tid < mass) {
+            const Key x = s.small[tid];
+            unsigned rank = 0;
+            for (unsigned j = 0; j < mass; ++j)
+                rank += s.small[j] > x || (s.small[j] == x && j < tid);
+            if (rank < want) s.winners[k - want + rank] = x;
+        }
+        __syncthreads();
+    }
+}
+
+struct Packed {
+    const long long* keys;
+    __device__ Key operator()(int i) const { return Key(keys[i]) ^ sign; }
+};
+
+struct Compact {
+    const unsigned* words;
+    __device__ Key operator()(int i) const { return (Key(words[i]) << 32) | ~unsigned(i); }
+};
+
+struct Scores {
+    const float* scores;
+    __device__ Key operator()(int i) const { return tf_ds_score_key(scores[i], i); }
+};
+
+__device__ __forceinline__ void wait_inputs() {
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+}
+
+// tpos is the decoded original column of the winning key in each selected
+// 64-column tile. Cache its aligned base once, including partial last tiles.
+template<class Row>
+struct Tiles {
+    Row row;
+    const unsigned* bases;
+    unsigned n;
+
+    __device__ Key operator()(int i) const {
+        const unsigned col = bases[i / 64] + i % 64;
+        return col < n ? row(col) : 0;
+    }
+};
+
+// Only the best k prior keys can survive a merge, so each global key is
+// fetched once even when many adjacent keys tie all the way to the last bit.
+template<class Row, bool Indices>
+__device__ __forceinline__ void run(Row row, int width, int n, int k, const long long* vis, long long* out) {
+    __shared__ Scratch tmp;
+    constexpr int batch = 8 * threads;
+    const int tid = threadIdx.x;
+    if (!k) return;
+    for (int start = 0; start < width; start += batch) {
+        Key keys[batch / threads + 2];
+#pragma unroll
+        for (int j = 0; j < batch / threads; ++j) {
+            const int i = start + j * threads + tid;
+            keys[j] = i < width ? row(i) : 0;
+        }
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int i = j * threads + tid;
+            keys[batch / threads + j] = start && i < k ? tmp.state.winners[i] : 0;
+        }
+        select(tmp.state, keys, k);
+    }
+    out += (long long)blockIdx.x * k;
+#if __CUDA_ARCH__ >= 900
+    // Consumers using programmatic serialization wait before reading out.
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+    if constexpr (Indices) {
+        unsigned cols[2];
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int i = 2 * tid + j;
+            cols[j] = i < k ? ~unsigned(tmp.state.winners[i]) : ~0u;
+        }
+        __syncthreads(); // exchange the selection scratch for radix sort
+        Sort(tmp.sort).SortBlockedToStriped(cols, 0, 32 - __clz(n));
+        const long long limit = vis[blockIdx.x];
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int i = j * threads + tid;
+            if (i < k) out[i] = cols[j] < limit ? (long long)cols[j] : -1;
+        }
+    } else {
+        for (int i = tid; i < k; i += threads) out[i] = (long long)(tmp.state.winners[i] ^ sign);
+    }
+}
+
+template<class Row>
+__device__ __forceinline__ void gather(Row row, int n, int k, const long long* tpos,
+                                       const long long* vis, long long* out) {
+    __shared__ unsigned bases[capacity];
+    wait_inputs();
+    for (int i = threadIdx.x; i < k; i += threads)
+        bases[i] = unsigned(tpos[(long long)blockIdx.x * k + i]) & ~63u;
+    __syncthreads();
+    run<Tiles<Row>, true>({row, bases, unsigned(n)}, k * 64, n, k, vis, out);
+}
+} // namespace tf_ds_radix
+
+extern "C" __global__ __launch_bounds__(1024)
+void tf_ds_topk_i64_v2_kernel(const long long* keys, long long ks, int n, int k, long long* top) {
+    using namespace tf_ds_radix;
+    wait_inputs();
+    run<Packed, false>({keys + blockIdx.x * ks}, n, n, k, nullptr, top);
+}
+
+extern "C" __global__ __launch_bounds__(1024)
+void tf_ds_topk_indices_v2_kernel(const float* score, long long ss, int n, int k, const long long* vis,
+                                  long long* out) {
+    using namespace tf_ds_radix;
+    wait_inputs();
+    run<Scores, true>({score + blockIdx.x * ss}, n, n, k, vis, out);
+}
+
+extern "C" __global__ __launch_bounds__(1024)
+void tf_ds_topk_gather_kernel(const long long* keys, long long ks, int n, int k, const long long* tpos,
+                              const long long* vis, long long* out) {
+    using namespace tf_ds_radix;
+    gather(Packed{keys + blockIdx.x * ks}, n, k, tpos, vis, out);
+}
+
+extern "C" __global__ __launch_bounds__(1024)
+void tf_ds_topk_u32_kernel(const unsigned* words, long long stride, int n, int k, const long long* vis,
+                           long long* out) {
+    using namespace tf_ds_radix;
+    wait_inputs();
+    run<Compact, true>({words + blockIdx.x * stride}, n, n, k, vis, out);
+}
+
+extern "C" __global__ __launch_bounds__(1024)
+void tf_ds_topk_gather_u32_kernel(const unsigned* words, long long stride, int n, int k, const long long* tpos,
+                                  const long long* vis, long long* out) {
+    using namespace tf_ds_radix;
+    gather(Compact{words + blockIdx.x * stride}, n, k, tpos, vis, out);
+}
+
+// Compact scores with fusion disabled: reconstruct the original signed keys
+// only for the selected tiles so the existing second-stage selector can run.
+extern "C" __global__ void tf_ds_gather_u32_kernel(const unsigned* words, long long stride, int n, int k,
+                                                   const long long* tpos, long long* cand) {
+    using namespace tf_ds_radix;
+    wait_inputs();
+    const long long tile = (long long)blockIdx.x * k + blockIdx.y;
+    const unsigned col = (unsigned(tpos[tile]) & ~63u) + threadIdx.x;
+    const Compact row{words + blockIdx.x * stride};
+    cand[tile * 64 + threadIdx.x] = (long long)((col < n ? row(col) : 0) ^ sign);
+}
+
 // The next kernels' weights touched into L2 ahead of them (the served build's paced l2_prefetch, as its trace shows it:
 // a block of 128 threads on a stream of its own, up to 16 ranges a launch): every 128-byte line of each range, the
 // ranges in order. It writes nothing.
@@ -395,12 +666,16 @@ extern "C" __global__ void __launch_bounds__(128) tf_ds_l2_prefetch_kernel(TfDsP
             __nanosleep(500);
         }
     }
-    long long end[16];
-    long long total = 0;
-    for (int t = 0; t < a.n; ++t) {
-        total += ((long long)(a.bytes[t] / 16 * 16) + chunk - 1) / chunk;
-        end[t] = total;
+    __shared__ long long end[16];
+    if (threadIdx.x == 0) {
+        long long total = 0;
+        for (int t = 0; t < a.n; ++t) {
+            total += ((long long)(a.bytes[t] / 16 * 16) + chunk - 1) / chunk;
+            end[t] = total;
+        }
     }
+    __syncthreads();
+    const long long total = a.n ? end[a.n - 1] : 0;
     const long long stride = (long long)gridDim.x * blockDim.x;
     int r = 0;
     unsigned long long t0;
@@ -468,6 +743,27 @@ extern "C" __global__ void tf_ds_cand_fast_kernel(const float* score, long long 
     }
 }
 
+// Compare finite values (and infinities) by the same zero-normalized high word
+// as top-k. Keep the winning position separately so -0/+0 retain the first bits.
+__device__ __forceinline__ unsigned tf_ds_warp_best(float value, unsigned index) {
+    const unsigned word = tf_ds_score_key(value, 0) >> 32;
+#if __CUDA_ARCH__ >= 800
+    const unsigned best = __reduce_max_sync(0xffffffffu, word);
+    return __reduce_min_sync(0xffffffffu, word == best ? index : ~0u);
+#else
+    unsigned best = word;
+    for (int d = 16; d; d >>= 1) {
+        const unsigned other = __shfl_xor_sync(0xffffffffu, best, d);
+        const unsigned j = __shfl_xor_sync(0xffffffffu, index, d);
+        if (other > best || (other == best && j < index)) {
+            best = other;
+            index = j;
+        }
+    }
+    return index;
+#endif
+}
+
 // model.py _candidates / rounds.py _candidate_blocks, their first step: a row's block maxima of the scores (amax over
 // blocks of bsize, the last block padded with -inf, a NaN wins), its newest block, (vis - 1) // bsize (floor
 // division), pinned to +inf. score [rows, width] fp32 (row stride ss), vis [rows] int64, out [rows, nb] fp32 (row
@@ -477,19 +773,26 @@ extern "C" __global__ void tf_ds_block_max_kernel(const float* score, long long 
     const int r = blockIdx.y;
     const long long t = vis[r] - 1;
     const long long last = t >= 0 ? t / bsize : -((-t + bsize - 1) / bsize);
-    const float ninf = -__int_as_float(0x7f800000);
-    for (int b = blockIdx.x * blockDim.x + threadIdx.x; b < nb; b += gridDim.x * blockDim.x) {
+    const int lane = threadIdx.x & 31;
+    const int stride = gridDim.x * (blockDim.x / 32);
+    for (int b = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; b < nb; b += stride) {
         const float* s = score + (long long)r * ss + (long long)b * bsize;
-        float m = ninf;
+        float m = -CUDART_INF_F;
+        unsigned pos = ~0u;
         bool nan = false;
-        for (int j = 0; j < bsize && b * bsize + j < width; ++j) {
+        for (int j = lane; j < min(bsize, width - b * bsize); j += 32) {
             const float x = s[j];
             if (x != x) nan = true;
-            else if (x > m) m = x;
+            else if (x > m || pos == ~0u) {
+                m = x;
+                pos = j;
+            }
         }
-        float v = nan ? __int_as_float(0x7fc00000) : m;
-        if (b == last) v = __int_as_float(0x7f800000);
-        out[(long long)r * os + b] = v;
+        const unsigned first = tf_ds_warp_best(m, pos);
+        const float best = __shfl_sync(0xffffffffu, m, first & 31);
+        const bool any_nan = __any_sync(0xffffffffu, nan);
+        if (!lane)
+            out[(long long)r * os + b] = b == last ? CUDART_INF_F : any_nan ? __int_as_float(0x7fc00000) : best;
     }
 }
 
@@ -550,54 +853,106 @@ extern "C" __global__ void __launch_bounds__(1024) tf_ds_argmax_rows_kernel(cons
             bi = i;
         }
     }
-    for (int off = 16; off > 0; off >>= 1) {
-        const float ov = __shfl_down_sync(0xffffffffu, bv, off);
-        const int oi = __shfl_down_sync(0xffffffffu, bi, off);
-        if (ov > bv || (ov == bv && oi < bi)) {
-            bv = ov;
-            bi = oi;
-        }
-    }
     __shared__ float sv[32];
-    __shared__ int si[32];
+    __shared__ unsigned si[32];
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
-    if (lane == 0) {
-        sv[warp] = bv;
-        si[warp] = bi;
+    const unsigned first = tf_ds_warp_best(bv, bi);
+    const float best = __shfl_sync(0xffffffffu, bv, first & 31);
+    if (!lane) {
+        sv[warp] = best;
+        si[warp] = first;
     }
     __syncthreads();
     if (warp != 0) return;
-    const int nw = (blockDim.x + 31) >> 5;
-    bv = lane < nw ? sv[lane] : ninf;
-    bi = lane < nw ? si[lane] : 0x7fffffff;
-    for (int off = 16; off > 0; off >>= 1) {
-        const float ov = __shfl_down_sync(0xffffffffu, bv, off);
-        const int oi = __shfl_down_sync(0xffffffffu, bi, off);
-        if (ov > bv || (ov == bv && oi < bi)) {
-            bv = ov;
-            bi = oi;
-        }
-    }
-    if (lane == 0) out[blockIdx.x] = row[0] != row[0] ? 0u : (unsigned)bi;
+    const int nw = blockDim.x / 32;
+    const unsigned result = tf_ds_warp_best(lane < nw ? sv[lane] : ninf, lane < nw ? si[lane] : ~0u);
+    if (!lane) out[blockIdx.x] = row[0] != row[0] ? 0u : result;
 }
 
 // ---- the vision tower (vit.zig): DeepSeek's ViT and aligner as the served lane runs them on torch, each torch op its
 // own rounding point (this file builds with --fmad=false, so a product and a sum stay two roundings).
 
+// The generic sinf/cosf slow path materializes an indexed local array and
+// multiplies in double precision. Reduce once for both functions. In the
+// Payne-Hanek path take the quadrant and fraction from x * (2/pi) in registers.
+__device__ __forceinline__ unsigned long long tf_ds_round_shift(unsigned long long x, int n) {
+    const unsigned long long q = x >> n;
+    return q + ((x & ((1ull << n) - 1)) + (q & 1) > (1ull << (n - 1)));
+}
+
+__device__ __forceinline__ float tf_ds_large_angle(float x, int& quadrant) {
+    using U = unsigned long long;
+    const unsigned bits = __float_as_uint(x);
+    const unsigned exp = (bits >> 23) & 255;
+    if (exp == 255) {
+        quadrant = 0;
+        return x * 0.0f;
+    }
+    // Six limbs of floor(2^192 * 2/pi), least significant first.
+    constexpr unsigned limbs[] = {0x3c439041, 0xdb629599, 0xf534ddc0, 0xfc2757d1, 0x4e441529, 0xa2f9836e};
+    const U mant = (bits << 8) | 0x80000000u;
+    const int top = 6 - int((exp - 128) / 32);
+    U carry = 0;
+    unsigned a = 0, b = 0, c = 0;
+#pragma unroll
+    for (int i = 0; i <= 6; ++i) {
+        if (i < 6) carry += mant * limbs[i];
+        if (i == top) a = unsigned(carry);
+        if (i == top - 1) b = unsigned(carry);
+        if (i == top - 2) c = unsigned(carry);
+        carry >>= 32;
+    }
+    const int shift = exp & 31;
+    const U window = (U(__funnelshift_l(b, a, shift)) << 32) | __funnelshift_l(c, b, shift);
+    const int up = (window >> 61) & 1;
+    quadrant = int(window >> 62) + up;
+    if (bits >> 31) quadrant = -quadrant;
+    const U mag = (window << 2) ^ (up ? ~0ull : 0ull);
+    // Match the two 53-bit roundings before conversion to float. Normalizing
+    // the fraction makes the product 105 or 106 bits, with its low cut at 52 or 53.
+    const int z = __clzll(mag);
+    const U sig = mag ? tf_ds_round_shift(mag << z, 11) : 0;
+    constexpr U pi_half = 0x1921fb54442d19ull;
+    const U hi = __umul64hi(sig, pi_half), lo = sig * pi_half;
+    const int extra = int(hi >> 41);
+    const U rounded = (hi << (12 - extra)) + tf_ds_round_shift(lo, 52 + extra);
+    const float r = float(tf_ds_round_shift(rounded, 29)) * __uint_as_float((103 + extra - z) << 23);
+    return ((bits >> 31) ^ up) ? -r : r;
+}
+
+__device__ __forceinline__ void tf_ds_vision_sincos(float x, float& cosine, float& sine) {
+    // CUDA precise fp32 range reduction and polynomial rounding points.
+    int q = __float2int_rn(x * __uint_as_float(0x3f22f983));
+    float r = __fmaf_rn(float(q), __uint_as_float(0xbfc90fda), x);
+    r = __fmaf_rn(float(q), __uint_as_float(0xb3a22168), r);
+    r = __fmaf_rn(float(q), __uint_as_float(0xa7c234c5), r);
+    if (fabsf(x) >= __uint_as_float(0x47ce4780)) r = tf_ds_large_angle(x, q);
+    const float t = r * r;
+    float s = __fmaf_rn(__uint_as_float(0xb94d4153), t, __uint_as_float(0x3c0885e4));
+    s = __fmaf_rn(s, t, __uint_as_float(0xbe2aaaa8));
+    s = __fmaf_rn(s, __fmaf_rn(t, r, 0.0f), r);
+    float c = __fmaf_rn(t, __uint_as_float(0x37cbac00), __uint_as_float(0xbab607ed));
+    c = __fmaf_rn(c, t, __uint_as_float(0x3d2aaabb));
+    c = __fmaf_rn(c, t, __uint_as_float(0xbeffffff));
+    c = __fmaf_rn(c, t, 1.0f);
+    if (q & 1) { const float tmp = s; s = c; c = tmp; }
+    cosine = (q + 1) & 2 ? 0.0f - c : c;
+    sine = q & 2 ? 0.0f - s : s;
+}
+
 // get_vision_cos_sin on the GPU: a patch at grid row h, column w (row-major over n_w columns) gets
 // freqs[c] = float(c < 16 ? h : w) * inv_freq[c % 16], inv_freq[j] = 1 / powf(theta, float(2j) / 32), then cosf, sinf;
 // out [n, 32] fp32 each.
 extern "C" __global__ void tf_ds_vrope_kernel(float* cos_out, float* sin_out, int n, int nw, float theta) {
+    __shared__ float inv_freq[16];
+    if (threadIdx.x < 16) inv_freq[threadIdx.x] = 1.0f / powf(theta, float(threadIdx.x) / 16.0f);
+    __syncthreads();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n * 32) return;
     const int r = i / 32, c = i % 32, j = c % 16;
-    const float t = float(2 * j) / 32.0f;
-    const float inv = 1.0f / powf(theta, t);
     const float pos = float(c < 16 ? r / nw : r % nw);
-    const float f = pos * inv;
-    cos_out[i] = cosf(f);
-    sin_out[i] = sinf(f);
+    tf_ds_vision_sincos(pos * inv_freq[j], cos_out[i], sin_out[i]);
 }
 
 // The attention's inputs from wqkv's output qkv bf16 [n, 3 * 16 * 64]: q and k rotated (apply_rotary: x.float(), halves

@@ -14,9 +14,10 @@ struct Tile {
 
 } // namespace
 
-extern "C" __global__ __launch_bounds__(256, 2) void dsv41_index_score(
+template<class Output>
+__device__ __forceinline__ void score_tile(
     const u16 *__restrict__ q, const uint8_t *__restrict__ codes, const uint8_t *__restrict__ scales,
-    const u16 *__restrict__ w, const int64_t *__restrict__ vis, int64_t *__restrict__ out,
+    const u16 *__restrict__ w, const int64_t *__restrict__ vis, Output *__restrict__ out,
     int64_t *__restrict__ tmax, int rows, int n) {
     __shared__ Tile s;
     const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
@@ -99,7 +100,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void dsv41_index_score(
             const int c = i * 32 + lane, col = col0 + c;
             if (col < n) {
                 int64_t v = key(col < limit ? s.scores[r][c] : -INFINITY, col);
-                out[size_t(r0 + r) * n + col] = v;
+                store_score(out + size_t(r0 + r) * n + col, v);
                 best = max(best, v);
             }
         }
@@ -111,4 +112,20 @@ extern "C" __global__ __launch_bounds__(256, 2) void dsv41_index_score(
                 tmax[size_t(r0 + r) * gridDim.x + blockIdx.x] = best;
         }
     }
+}
+
+#ifndef TF_DS_EMBED_SCORE_U32
+extern "C" __global__ __launch_bounds__(256, 2) void dsv41_index_score(
+    const u16 *__restrict__ q, const uint8_t *__restrict__ codes, const uint8_t *__restrict__ scales,
+    const u16 *__restrict__ w, const int64_t *__restrict__ vis, int64_t *__restrict__ out,
+    int64_t *__restrict__ tmax, int rows, int n) {
+    score_tile(q, codes, scales, w, vis, out, tmax, rows, n);
+}
+#endif
+
+extern "C" __global__ __launch_bounds__(256, 2) void dsv41_index_score_u32(
+    const u16 *__restrict__ q, const uint8_t *__restrict__ codes, const uint8_t *__restrict__ scales,
+    const u16 *__restrict__ w, const int64_t *__restrict__ vis, u32 *__restrict__ out,
+    int64_t *__restrict__ tmax, int rows, int n) {
+    score_tile(q, codes, scales, w, vis, out, tmax, rows, n);
 }

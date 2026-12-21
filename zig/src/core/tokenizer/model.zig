@@ -21,6 +21,7 @@ pub const Model = struct {
     max_chars: usize = 100,
     merges: std.AutoHashMapUnmanaged(u64, Merge) = .empty,
     byte_ids: [256]?u32 = @splat(null),
+    byte_lut: ?[256]u32 = null,
     /// Ids at or past this are added tokens unless the model's vocabulary holds them.
     size: u32 = 0,
     added_only: std.StringHashMapUnmanaged(void) = .empty,
@@ -59,6 +60,55 @@ pub const Model = struct {
 
     fn pair(m: *const Model, left: u32, right: u32) ?Merge {
         return m.merges.get(@as(u64, left) << 32 | right);
+    }
+
+    // A missing byte must still follow BPE's normal unk/byte-fallback
+    // rules. Whole-word lookup and affixes likewise need encoded text.
+    fn byteTable(m: *const Model, vocab: *const Vocab) ?[256]u32 {
+        if (m.prefix != null or m.suffix != null or m.ignore_merges) return null;
+        var ids: [256]u32 = undefined;
+        for (steps.byte_chars, &ids) |cp, *slot| {
+            var buf: [4]u8 = undefined;
+            const len = std.unicode.utf8Encode(cp, &buf) catch unreachable;
+            slot.* = m.id(vocab, buf[0..len]) orelse return null;
+        }
+        return ids;
+    }
+
+    pub fn byteBpe(m: *const Model, ctx: *steps.Context, bytes: []const u8, out: *std.ArrayList(u32)) Error!void {
+        const lut = &m.byte_lut.?;
+        if (bytes.len <= 16) {
+            var ids: [16]u32 = undefined;
+            for (bytes, 0..) |b, i| ids[i] = lut[b];
+            var n = bytes.len;
+            // Keep the first minimum rank, just like (rank, position)
+            // in the heap. Only the two adjacent pairs can change.
+            var pairs: [15]?Merge = undefined;
+            for (0..n -| 1) |i| pairs[i] = m.pair(ids[i], ids[i + 1]);
+            while (n > 1) {
+                var best: ?usize = null;
+                for (pairs[0 .. n - 1], 0..) |candidate, i| {
+                    const hit = candidate orelse continue;
+                    if (best == null or hit.rank < pairs[best.?].?.rank) best = i;
+                }
+                const at = best orelse break;
+                ids[at] = pairs[at].?.id;
+                std.mem.copyForwards(u32, ids[at + 1 ..], ids[at + 2 .. n]);
+                std.mem.copyForwards(?Merge, pairs[at..], pairs[at + 1 .. n - 1]);
+                n -= 1;
+                if (at > 0) pairs[at - 1] = m.pair(ids[at - 1], ids[at]);
+                if (at + 1 < n) pairs[at] = m.pair(ids[at], ids[at + 1]);
+            }
+            return out.appendSlice(steps.outOf(ctx), ids[0..n]);
+        }
+        var storage: [64]Symbol = undefined;
+        const syms = if (bytes.len <= storage.len) storage[0..bytes.len] else try ctx.a.alloc(Symbol, bytes.len);
+        for (syms, bytes) |*s, b| s.* = .{ .id = lut[b], .prev = 0, .next = 0 };
+        // At most n-1 initial candidates and at most one net addition
+        // per successful merge (pop one, enqueue up to two).
+        var candidates: [128]Candidate = undefined;
+        const buf: []Candidate = if (bytes.len <= storage.len) &candidates else &.{};
+        return m.mergeSymbols(ctx, syms, out, buf);
     }
 
     fn bpe(m: *const Model, ctx: *steps.Context, vocab: *const Vocab, word: []const u8, out: *std.ArrayList(u32)) Error!void {
@@ -102,12 +152,16 @@ pub const Model = struct {
             }
         }
         if (pending_unk) |u| try symbols.append(a, .{ .id = u, .prev = 0, .next = 0 });
-        const syms = symbols.items;
+        return m.mergeSymbols(ctx, symbols.items, out, &.{});
+    }
+
+    fn mergeSymbols(m: *const Model, ctx: *steps.Context, syms: []Symbol, out: *std.ArrayList(u32), buf: []Candidate) Error!void {
+        const a = ctx.a;
         for (syms, 0..) |*s, k| {
             s.prev = @as(i32, @intCast(k)) - 1;
             s.next = if (k + 1 < syms.len) @intCast(k + 1) else -1;
         }
-        var queue = std.PriorityQueue(Candidate, void, order).empty;
+        var queue: std.PriorityQueue(Candidate, void, order) = .{ .items = buf[0..0], .cap = buf.len, .context = {} };
         for (0..syms.len -| 1) |k| if (m.pair(syms[k].id, syms[k + 1].id)) |hit|
             try queue.push(a, .{ .rank = hit.rank, .pos = @intCast(k), .id = hit.id });
         while (queue.pop()) |top| {
@@ -276,6 +330,7 @@ pub fn load(keep: Allocator, scratch: Allocator, scanner: *std.json.Scanner, voc
         var name_buf: [6]u8 = undefined;
         slot.* = vocab.get(std.fmt.bufPrint(&name_buf, "<0x{X:0>2}>", .{b}) catch unreachable);
     };
+    model.byte_lut = model.byteTable(vocab);
     const skip = if (model.prefix) |p| p.len else 0;
     var joined: std.ArrayList(u8) = .empty;
     try model.merges.ensureTotalCapacity(keep, @intCast(merges.items.len));

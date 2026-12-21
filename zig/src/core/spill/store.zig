@@ -265,6 +265,8 @@ const BlockInfo = struct { crc: u32, sha: Digest, ino: u64, bytes: u64 };
 const Inode = struct { bytes: u64, names: std.ArrayList(Digest) = .empty };
 
 const Point = struct {
+    node: *ChainIndex.Node = undefined,
+    terminal: std.DoublyLinkedList.Node = .{},
     prefix_tag: u64 = 0,
     key: Digest,
     at: u32,
@@ -359,7 +361,127 @@ const Task = union(enum) {
 
 const RTask = struct { job: *ReadJob, index: ?u32, slot: Slot };
 
+// Full blocks and partial tails use different edges. A tail can only be
+// compared to another tail after exactly the same number of whole blocks.
+// Parent links between trie nodes implicitly adopt every descendant when a
+// previously missing intermediate checkpoint becomes resident.
+const ChainIndex = struct {
+    const Label = union(enum) { tag: u64, block: Digest, token: u32 };
+    const Edge = struct { parent: ?*Node, label: Label };
+    const Node = struct {
+        edge: Edge,
+        blocks: usize = 0,
+        tails: usize = 0,
+        ends: std.DoublyLinkedList = .{},
+
+        fn first(n: *Node, s: *Store) ?*Point {
+            var it = n.ends.first;
+            var best: ?*Point = null;
+            while (it) |p| : (it = p.next) {
+                const q: *Point = @alignCast(@fieldParentPtr("terminal", p));
+                if (best == null or s.earlier(q, best.?)) best = q;
+            }
+            return best;
+        }
+    };
+    edges: std.AutoHashMapUnmanaged(Edge, *Node) = .empty,
+    // Equal token chains with different full media IDs can have two parents
+    // of equal length. Preserve historical choices across removal and rehash.
+    explicit: bool = false,
+    generation: u64 = 0,
+
+    fn deinit(t: *ChainIndex, a: Allocator) void {
+        var it = t.edges.valueIterator();
+        while (it.next()) |p| a.destroy(p.*);
+        t.edges.deinit(a);
+    }
+
+    fn child(t: *const ChainIndex, parent: ?*Node, label: Label) ?*Node {
+        return t.edges.get(.{ .parent = parent, .label = label });
+    }
+
+    fn ensure(t: *ChainIndex, a: Allocator, parent: ?*Node, label: Label) !*Node {
+        const edge: Edge = .{ .parent = parent, .label = label };
+        if (t.edges.get(edge)) |n| return n;
+        const n = try a.create(Node);
+        errdefer a.destroy(n);
+        n.* = .{ .edge = edge };
+        try t.edges.putNoClobber(a, edge, n);
+        if (parent) |up| {
+            if (label == .block) up.blocks += 1 else up.tails += 1;
+        }
+        return n;
+    }
+
+    fn prune(t: *ChainIndex, a: Allocator, leaf: *Node) void {
+        var up: ?*Node = leaf;
+        while (up) |n| {
+            if (n.blocks != 0 or n.tails != 0 or n.ends.first != null) break;
+            up = n.edge.parent;
+            if (up) |p| {
+                if (n.edge.label == .block) p.blocks -= 1 else p.tails -= 1;
+            }
+            _ = t.edges.remove(n.edge);
+            a.destroy(n);
+        }
+    }
+
+    fn link(t: *ChainIndex, a: Allocator, p: *Point) !void {
+        var n = try t.ensure(a, null, .{ .tag = p.prefix_tag });
+        errdefer t.prune(a, n);
+        for (p.chain) |d| n = try t.ensure(a, n, .{ .block = d });
+        for (p.tail) |id| n = try t.ensure(a, n, .{ .token = id });
+        if (n.ends.first != null) t.explicit = true;
+        n.ends.append(&p.terminal);
+        p.node = n;
+        t.generation +%= 1;
+    }
+
+    fn unlink(t: *ChainIndex, a: Allocator, p: *Point) void {
+        p.node.ends.remove(&p.terminal);
+        t.prune(a, p.node);
+        t.generation +%= 1;
+    }
+
+    fn parentOf(t: *const ChainIndex, s: *Store, p: *const Point) ?Digest {
+        var n = t.child(null, .{ .tag = p.prefix_tag }) orelse return null;
+        var best: ?Digest = null;
+        for (p.chain) |d| {
+            if (n.first(s)) |q| best = q.key;
+            n = t.child(n, .{ .block = d }) orelse return best;
+        }
+        for (p.tail) |id| {
+            if (n.first(s)) |q| best = q.key;
+            n = t.child(n, .{ .token = id }) orelse return best;
+        }
+        return best;
+    }
+
+    fn candidate(t: *const ChainIndex, s: *Store, q: Query, node: *Node, whole: usize, limit: usize) ?Hit {
+        var n = node;
+        if (n.tails != 0) {
+            for (q.keyed[whole..@min(limit, whole + s.cfg.limits.block_tokens - 1)]) |id| {
+                n = t.child(n, .{ .token = id }) orelse break;
+                if (n.tails == 0) break;
+            }
+        }
+        while (true) {
+            var best: ?*Point = null;
+            var it = n.ends.first;
+            while (it) |p| : (it = p.next) {
+                const x: *Point = @alignCast(@fieldParentPtr("terminal", p));
+                if (!Store.eligible(x, q) or !Store.mediaMatch(x, q.media) or !s.complete_(x)) continue;
+                if (best == null or x.used > best.?.used or (x.used == best.?.used and s.earlier(x, best.?))) best = x;
+            }
+            if (best) |x| return .{ .key = x.key, .at = x.at, .shared = x.shared, .group = x.group, .part = x.lineage.part };
+            if (n == node) return null;
+            n = n.edge.parent.?;
+        }
+    }
+};
+
 pub const Store = struct {
+    index: ?ChainIndex = null,
     gpa: Allocator,
     io: std.Io,
     cfg: Config,
@@ -437,6 +559,11 @@ pub const Store = struct {
             .block_slot = std.mem.alignForward(usize, @intCast(l.block_bytes), fsio.alignment),
             .small_slot = std.mem.alignForward(usize, @intCast(@max(l.max_small_bytes, 1)), fsio.alignment),
         };
+        if (builtin.link_libc) {
+            if (std.c.getenv("TF_DS_SPILL_TRIE")) |v| {
+                if (std.mem.eql(u8, std.mem.span(v), "1")) s.index = .{};
+            }
+        }
         s.writer = fsio.Writer.init(&s.hooks, cfg.direct);
         errdefer s.destroy();
         s.slots = try slots_mod.Slots.init(gpa, cfg.staging, s.block_slot, s.small_slot);
@@ -501,6 +628,7 @@ pub const Store = struct {
         s.reads.deinit(gpa);
         var pit = s.points.valueIterator();
         while (pit.next()) |p| p.*.deinit(gpa);
+        if (s.index) |*t| t.deinit(gpa);
         s.points.deinit(gpa);
         s.have.deinit(gpa);
         s.content.deinit(gpa);
@@ -700,6 +828,16 @@ pub const Store = struct {
                 fsio.unlinkAt(s.blocks_fd, blockName(&bb, e.key_ptr));
                 s.counters.orphans_removed += 1;
             }
+        }
+        if (s.index) |*t| {
+            s.clock = 0;
+            pit = s.points.valueIterator();
+            while (pit.next()) |pp| {
+                try t.link(gpa, pp.*);
+                s.clock = @max(s.clock, pp.*.used);
+            }
+            if (t.explicit) try s.materialize(null);
+            return;
         }
         // parents, shortest first
         var order: std.ArrayList(*Point) = .empty;
@@ -923,6 +1061,21 @@ pub const Store = struct {
         const kv = s.points.fetchRemove(key) orelse return;
         const p = kv.value;
         s.ref(p.blocks, -1);
+        s.detach(p);
+        s.stored_bytes -= p.files;
+        s.pending_free += p.files;
+        s.queue(.{ .unlink_point = .{ .key = key, .bytes = p.files } });
+        @field(s.counters, why) += 1;
+        s.gc(p.blocks);
+        if (p.pins > 0) p.removed = true else p.deinit(s.gpa);
+    }
+
+    fn detach(s: *Store, p: *Point) void {
+        if (s.index) |*t| {
+            t.unlink(s.gpa, p);
+            if (!t.explicit) return;
+        }
+        const key = p.key;
         const up = if (s.parent.fetchRemove(key)) |e| e.value else null;
         var it = s.parent.iterator();
         while (it.next()) |e| {
@@ -930,12 +1083,6 @@ pub const Store = struct {
                 e.value_ptr.* = up;
             };
         }
-        s.stored_bytes -= p.files;
-        s.pending_free += p.files;
-        s.queue(.{ .unlink_point = .{ .key = key, .bytes = p.files } });
-        @field(s.counters, why) += 1;
-        s.gc(p.blocks);
-        if (p.pins > 0) p.removed = true else p.deinit(s.gpa);
     }
 
     /// Whether `p`'s ids strictly extend `q`'s (block chains, then q's tail). A tail of q inside one of p's whole
@@ -951,7 +1098,33 @@ pub const Store = struct {
         return std.mem.eql(u32, p.tail[0..q.tail.len], q.tail);
     }
 
+    // valueIterator traverses the slots in address order. Compare current
+    // slots only under the lock, never retaining pointers across a rehash.
+    fn earlier(s: *Store, x: *Point, y: *Point) bool {
+        return @intFromPtr(s.points.getPtr(x.key).?) < @intFromPtr(s.points.getPtr(y.key).?);
+    }
+
+    fn parentKey(s: *Store, k: Digest) ?Digest {
+        if (s.index) |*t| if (!t.explicit) {
+            var up = s.points.get(k).?.node.edge.parent;
+            while (up) |n| : (up = n.edge.parent) {
+                if (n.first(s)) |p| return p.key;
+            }
+            return null;
+        };
+        return s.parent.get(k) orelse null;
+    }
+
+    fn materialize(s: *Store, except: ?*Point) !void {
+        try s.parent.ensureTotalCapacity(s.gpa, s.points.count());
+        var it = s.points.valueIterator();
+        while (it.next()) |pp| {
+            if (pp.* != except) s.parent.putAssumeCapacity(pp.*.key, s.parentOf(pp.*));
+        }
+    }
+
     fn parentOf(s: *Store, p: *const Point) ?Digest {
+        if (s.index) |*t| return t.parentOf(s, p);
         var best: ?*Point = null;
         var it = s.points.valueIterator();
         while (it.next()) |qq| {
@@ -963,7 +1136,20 @@ pub const Store = struct {
     }
 
     /// `p` just entered the index: its parent, and the points it now stands between.
-    fn adopt(s: *Store, p: *Point) void {
+    fn adopt(s: *Store, p: *Point) !void {
+        if (s.index) |*t| {
+            const explicit = t.explicit;
+            try t.link(s.gpa, p);
+            if (!t.explicit) return;
+            if (!explicit) {
+                // Capture previous choices before allowing the new tied point
+                // to compete as a parent.
+                t.unlink(s.gpa, p);
+                t.explicit = false;
+                try s.materialize(p);
+                try t.link(s.gpa, p);
+            }
+        }
         s.parent.put(s.gpa, p.key, s.parentOf(p)) catch {};
         var it = s.points.valueIterator();
         while (it.next()) |qq| {
@@ -1027,21 +1213,36 @@ pub const Store = struct {
         errdefer gpa.free(conv);
         var groups: std.AutoHashMapUnmanaged(u64, usize) = .empty;
         defer groups.deinit(gpa);
+        if (s.index != null) @memset(conv, null);
         for (keys, 0..) |k, j| {
+            if (s.index != null and conv[j] != null) continue;
             const p = s.points.get(k).?;
             if (p.shared) {
                 conv[j] = null;
                 continue;
             }
             var top = j;
-            var cur = s.parent.get(k) orelse null;
+            var cur = s.parentKey(k);
             while (cur) |ck| {
                 const q = s.points.get(ck) orelse break;
                 if (q.shared) break;
                 top = index.get(ck).?;
-                cur = s.parent.get(ck) orelse null;
+                if (s.index != null) if (conv[top]) |known| {
+                    top = known;
+                    break;
+                };
+                cur = s.parentKey(ck);
             }
-            conv[j] = top;
+            if (s.index != null) {
+                // Memoize the entire path before merging groups. Each
+                // non-shared point needs at most two parent traversals.
+                var pos = j;
+                while (conv[pos] == null) {
+                    conv[pos] = top;
+                    if (pos == top) break;
+                    pos = index.get(s.parentKey(keys[pos]).?).?;
+                }
+            } else conv[j] = top;
         }
         for (keys, 0..) |k, j| {
             const top = conv[j] orelse continue;
@@ -1093,7 +1294,7 @@ pub const Store = struct {
             const p = s.points.get(k).?;
             used[j] = p.used;
             at[j] = p.at;
-            par[j] = if (s.parent.get(k) orelse null) |pk| t.index.get(pk) else null;
+            par[j] = if (s.parentKey(k)) |pk| t.index.get(pk) else null;
         }
         for (0..n) |j| if (par[j]) |pj| {
             if (t.conv[j] != null and t.conv[pj] == t.conv[j]) has_kid[pj] = true;
@@ -1108,31 +1309,52 @@ pub const Store = struct {
         defer seen.deinit(gpa);
         const on_path = try gpa.alloc(bool, n);
         defer gpa.free(on_path);
+        // Conversation IDs are positions in digest-sorted keys. Reverse
+        // prepend preserves strict newest comparisons and all stable ties.
+        const first = if (s.index != null) try gpa.alloc(usize, n) else null;
+        defer if (first) |buf| gpa.free(buf);
+        const next = if (s.index != null) try gpa.alloc(usize, n) else null;
+        defer if (next) |buf| gpa.free(buf);
+        if (first) |head| {
+            @memset(head, n);
+            @memset(on_path, false);
+            var j = n;
+            while (j != 0) {
+                j -= 1;
+                const cv = t.conv[j] orelse continue;
+                next.?[j] = head[cv];
+                head[cv] = j;
+            }
+        }
         for (0..n) |j0| {
             const cv = t.conv[j0] orelse continue;
-            if ((try seen.getOrPut(gpa, cv)).found_existing) continue;
+            if (first) |head| {
+                if (head[cv] != j0) continue;
+            } else if ((try seen.getOrPut(gpa, cv)).found_existing) continue;
             if (only != null and only.? != cv) continue;
             var newest: ?usize = null;
             var newest_any: ?usize = null;
             var last: i96 = std.math.minInt(i96);
-            for (0..n) |j| {
+            var j = if (first != null) j0 else 0;
+            while (j < n) : (j = if (next) |links| links[j] else j + 1) {
                 if (t.conv[j] != cv) continue;
                 last = @max(last, used[j]);
                 if (newest_any == null or used[j] > used[newest_any.?]) newest_any = j;
                 if (!has_kid[j] and (newest == null or used[j] > used[newest.?])) newest = j;
             }
-            @memset(on_path, false);
+            if (first == null) @memset(on_path, false);
             var path_len: usize = 0;
             var cur: ?usize = newest orelse newest_any;
             const keep_n = @max(1, s.cfg.turns);
-            while (cur) |j| {
-                if (t.conv[j] != cv) break;
-                on_path[j] = true;
-                if (path_len >= keep_n) kind[j] = 1;
+            while (cur) |pos| {
+                if (t.conv[pos] != cv) break;
+                on_path[pos] = true;
+                if (path_len >= keep_n) kind[pos] = 1;
                 path_len += 1;
-                cur = par[j];
+                cur = par[pos];
             }
-            for (0..n) |j| {
+            j = if (first != null) j0 else 0;
+            while (j < n) : (j = if (next) |links| links[j] else j + 1) {
                 if (t.conv[j] != cv or on_path[j]) continue;
                 kind[j] = if (has_kid[j]) 1 else 2;
             }
@@ -1174,7 +1396,10 @@ pub const Store = struct {
         defer rest.deinit(gpa);
         for (wholes.items) |w| {
             rest.clearRetainingCapacity();
-            for (0..n) |j| if (t.conv[j] == w.conv and kind[j] == 0) try rest.append(gpa, .{ .j = j, .used = used[j], .at = at[j] });
+            var j = if (first) |head| head[w.conv] else 0;
+            while (j < n) : (j = if (next) |links| links[j] else j + 1) {
+                if (t.conv[j] == w.conv and kind[j] == 0) try rest.append(gpa, .{ .j = j, .used = used[j], .at = at[j] });
+            }
             std.mem.sort(Ent, rest.items, {}, struct {
                 fn longer(_: void, a: Ent, b: Ent) bool {
                     return a.at > b.at;
@@ -1219,7 +1444,7 @@ pub const Store = struct {
             const q = s.points.get(k) orelse break;
             if (q.shared) break;
             path.append(s.gpa, k) catch return;
-            cur = s.parent.get(k) orelse null;
+            cur = s.parentKey(k);
         }
         if (path.items.len <= s.cfg.turns) return;
         for (path.items[s.cfg.turns..]) |k| {
@@ -2226,8 +2451,12 @@ pub const Store = struct {
             s.queue(.{ .unlink_point = .{ .key = p.key, .bytes = 0 } });
             return s.failPoint(j, .io);
         };
+        s.adopt(p) catch {
+            _ = s.points.remove(p.key);
+            s.queue(.{ .unlink_point = .{ .key = p.key, .bytes = 0 } });
+            return s.failPoint(j, .io);
+        };
         s.ref(p.blocks, 1); // its own reference; the waiting one goes in endJob
-        s.adopt(p);
         s.stored_bytes += p.files;
         s.counters.committed += 1;
         s.counters.written_small_bytes += p.small_bytes;
@@ -2313,6 +2542,53 @@ pub const Store = struct {
     /// null. Points being written do not count. The prompt's block chain is hashed outside the lock, only as far as
     /// the longest candidate needs; the comparison under it is digests and a tail of ids.
     pub fn lookup(s: *Store, q: Query) ?Hit {
+        if (s.index != null) return s.lookupIndexed(q);
+        return s.lookupScan(q);
+    }
+
+    fn lookupIndexed(s: *Store, q: Query) ?Hit {
+        const block = s.cfg.limits.block_tokens;
+        const limit = @min(q.max_at, q.keyed.len);
+        s.lockS();
+        defer s.unlockS();
+        s.counters.disk_lookups += 1;
+        const t = &s.index.?;
+        // Never hold the writer lock over SHA. A generation change invalidates
+        // every borrowed node. Retry once, then use the bounded scan on churn.
+        retry: for (0..2) |_| {
+            var n = t.child(null, .{ .tag = q.prefix_tag }) orelse return null;
+            const generation = t.generation;
+            var prev = format.chainSeed(q.prefix_tag);
+            var whole: usize = 0;
+            while (n.blocks != 0 and whole + block <= limit) {
+                s.unlockS();
+                var h = std.crypto.hash.sha2.Sha256.init(.{});
+                h.update(&prev);
+                h.update(std.mem.sliceAsBytes(q.keyed[whole..][0..block]));
+                h.final(&prev);
+                s.lockS();
+                if (generation != t.generation) continue :retry;
+                n = t.child(n, .{ .block = prev }) orelse break;
+                whole += block;
+            }
+            while (true) {
+                if (t.candidate(s, q, n, whole, limit)) |hit| {
+                    s.counters.disk_hits += 1;
+                    return hit;
+                }
+                if (whole == 0 or whole <= q.longer_than) return null;
+                whole -= block;
+                n = n.edge.parent.?;
+            }
+        }
+        s.counters.disk_lookups -= 1;
+        s.unlockS();
+        const hit = s.lookupScan(q);
+        s.lockS();
+        return hit;
+    }
+
+    fn lookupScan(s: *Store, q: Query) ?Hit {
         const gpa = s.gpa;
         const block = s.cfg.limits.block_tokens;
         var need: usize = 0;
@@ -3075,10 +3351,172 @@ pub const Store = struct {
                 const p = s.points.get(k) orelse break;
                 if (p.shared) break;
                 len += 1;
-                cur = s.parent.get(k) orelse null;
+                cur = s.parentKey(k);
             }
             out.turns_kept_max = @max(out.turns_kept_max, len);
         }
         return out;
     }
 };
+
+// In-memory point fixtures exercise the production index under the store
+// mutex without starting disk threads or timing NVMe in the scaling proxy.
+fn testStore(a: Allocator, block: u32) Store {
+    return .{
+        .gpa = a,
+        .io = std.testing.io,
+        .cfg = .{ .root = "", .rank = 0, .compat = format.zero_digest, .cap_bytes = 1 << 30, .staging = .{}, .limits = .{ .max_tokens = 131072, .block_tokens = block, .block_bytes = 1, .max_small_bytes = 1 } },
+        .write_crc = .scalar,
+        .read_crc = .scalar,
+        .hooks = .{},
+        .block_slot = 0,
+        .small_slot = 0,
+    };
+}
+
+fn testPoint(s: *Store, key: []const u32, tag: u64, media: []const Media) !*Point {
+    const block = s.cfg.limits.block_tokens;
+    const ch = try Store.chainOf(s.gpa, key, block, tag);
+    errdefer s.gpa.free(ch);
+    return s.makePoint(key, ch, media, .{ .root = @splat(1) }, .{
+        .prefix_tag = tag,
+        .key = format.pointKeyChainedTagged(ch, key, block, media, tag),
+        .at = @intCast(key.len),
+        .shared = false,
+        .group = 0,
+        .created_ns = 0,
+        .has_raw = false,
+        .mutable_tail = false,
+        .origin = null,
+    });
+}
+
+fn testDropStore(s: *Store) void {
+    const a = s.gpa;
+    if (s.index) |*t| t.deinit(a);
+    var it = s.points.valueIterator();
+    while (it.next()) |p| p.*.deinit(a);
+    s.points.deinit(a);
+    s.parent.deinit(a);
+    s.have.deinit(a);
+}
+
+test "spill differential on 12000 mutations, bounded lookups, parent links and victim sequences" {
+    var rng = std.Random.DefaultPrng.init(250104);
+    const rand = rng.random();
+    var buf: [128 * 1024]u8 = undefined;
+    for (0..100) |batch| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var slow = testStore(a, 4);
+        defer testDropStore(&slow);
+        var fast = testStore(a, 4);
+        fast.index = .{};
+        defer testDropStore(&fast);
+        const stores = [_]*Store{ &slow, &fast };
+        var ids: [24]u32 = @splat(1);
+        for (0..120) |step| {
+            const tag = rand.uintLessThan(u64, 2);
+            ids[0] = rand.uintLessThan(u32, 3);
+            ids[13] = rand.uintLessThan(u32, 2);
+            var img: Media = .{ .start = 6, .len = 1, .digest = @splat(1) };
+            img.digest[31] = if (batch % 2 == 0) 0 else rand.uintLessThan(u8, 3);
+            ids[6] = format.pictureId(&img.digest, 0);
+            const cut = rand.intRangeAtMost(usize, 1, ids.len);
+            const media: []const Media = if (cut > 6) &.{img} else &.{};
+            if (slow.points.count() >= 32 or (slow.points.count() > 0 and rand.uintLessThan(u8, 3) == 0)) {
+                var it = slow.points.keyIterator();
+                for (0..rand.uintLessThan(u32, slow.points.count())) |_| _ = it.next();
+                const key = it.next().?.*;
+                for (stores) |s| {
+                    const p = s.points.fetchRemove(key).?.value;
+                    s.detach(p);
+                    p.deinit(a);
+                }
+            } else {
+                const group = rand.uintLessThan(u64, 6);
+                const shared = rand.uintLessThan(u8, 5) == 0;
+                for (stores) |s| {
+                    const p = try testPoint(s, ids[0..cut], tag, media);
+                    if (s.points.get(p.key)) |old| {
+                        old.used = step % 7;
+                        old.shared = old.shared or shared;
+                        p.deinit(a);
+                    } else {
+                        p.used = step % 7;
+                        p.group = group;
+                        p.shared = shared;
+                        for (p.blocks) |b| {
+                            if (step % 11 == 0) continue; // some points are incomplete
+                            try s.have.put(a, b.name, .{ .ino = 1, .crc = 0, .bytes = 1, .sha = format.zero_digest });
+                        }
+                        try s.points.put(a, p.key, p);
+                        try s.adopt(p);
+                    }
+                }
+            }
+            if (rand.boolean()) img.digest[31] ^= 1;
+            const q: Query = .{ .keyed = &ids, .media = &.{img}, .prefix_tag = tag, .grid = rand.uintLessThan(u32, 5), .max_at = rand.uintLessThan(u32, 26), .longer_than = rand.uintLessThan(u32, 9) };
+            try std.testing.expectEqualDeep(slow.lookup(q), fast.lookup(q));
+            var it = slow.points.keyIterator();
+            while (it.next()) |k| try std.testing.expectEqualDeep(slow.parentKey(k.*), fast.parentKey(k.*));
+            slow.cfg.turns = rand.uintLessThan(u32, 6);
+            fast.cfg.turns = slow.cfg.turns;
+            const only = if (step % 4 == 0) rand.uintLessThan(usize, 12) else null;
+            var scratch = std.heap.FixedBufferAllocator.init(&buf);
+            for (stores) |s| s.gpa = scratch.allocator();
+            defer for (stores) |s| {
+                s.gpa = a;
+            };
+            var x = try slow.victims(only);
+            defer x.deinit(slow.gpa);
+            var y = try fast.victims(only);
+            defer y.deinit(fast.gpa);
+            try std.testing.expectEqualDeep(x.items, y.items);
+        }
+    }
+}
+
+test "spill prefix scaling" {
+    if (!builtin.link_libc or c.getenv("TF_DS_DSA_BENCH") == null) return;
+    const a = std.heap.smp_allocator;
+    for ([_]usize{ 4096, 32768, 131072 }) |len| {
+        var s = testStore(a, 512);
+        s.index = .{};
+        defer testDropStore(&s);
+        const ids = try a.alloc(u32, len);
+        defer a.free(ids);
+        @memset(ids, 1);
+        for ([_]usize{ 100, 1000, 4000 }) |count| {
+            for (s.points.count()..count) |j| {
+                ids[0] = @intCast(j + 2);
+                const p = try testPoint(&s, ids, 0, &.{});
+                try s.points.put(a, p.key, p);
+                try s.adopt(p);
+                try s.parent.put(a, p.key, null); // disjoint conversations for the scan oracle
+            }
+            ids[0] = 1;
+            const indexed = s.index;
+            for ([_]bool{ false, true }) |on| {
+                s.index = if (on) indexed else null;
+                defer s.index = indexed;
+                const rounds: usize = if (on) 2048 else 32;
+                const start = std.Io.Clock.awake.now(std.testing.io).toNanoseconds();
+                for (0..rounds) |_| try std.testing.expect(s.lookup(.{ .keyed = ids, .max_at = @intCast(len) }) == null);
+                const ns = std.Io.Clock.awake.now(std.testing.io).toNanoseconds() - start;
+                std.debug.print("spill N={d} L={d} fast={} ns/op={d}\n", .{ count, len, on, @divTrunc(ns, rounds) });
+                if (len == 4096) {
+                    const before = std.Io.Clock.awake.now(std.testing.io).toNanoseconds();
+                    for (0..5) |_| {
+                        var order = try s.victims(null);
+                        defer order.deinit(a);
+                        try std.testing.expectEqual(count, order.items.len);
+                    }
+                    const elapsed = std.Io.Clock.awake.now(std.testing.io).toNanoseconds() - before;
+                    std.debug.print("victims N={d} fast={} ns/op={d}\n", .{ count, on, @divTrunc(elapsed, 5) });
+                }
+            }
+        }
+    }
+}

@@ -166,7 +166,7 @@ pub fn rotMany(k: *const Kernels, stream: cuda.Stream, calls: []const Call, m: u
     var a: RArgs = .{ .n = @intCast(calls.len), .M = @intCast(m) };
     var warps: usize = 0;
     for (calls, 0..) |c, i| {
-        a.l[i] = .{ .x = c.x, .suh = c.layer.suh, .xh = c.xh, .ldx = c.ldx, .x_dtype = @intFromEnum(c.x_dtype), .K = @intCast(c.layer.k), .first = @intCast(warps) };
+        a.l[i] = .{ .x = c.x, .suh = c.layer.suh, .xh = c.xh, .ldx = c.ldx, .x_dtype = @backingInt(c.x_dtype), .K = @intCast(c.layer.k), .first = @intCast(warps) };
         warps += m * (c.layer.k / 128);
     }
     var args: cuda.Args = .{};
@@ -202,7 +202,7 @@ pub fn glinearRows(k: *const Kernels, stream: cuda.Stream, calls: []const Call, 
             if (mode.v4) attention = attention or dense3.attentionProjection(c.layer.k, c.layer.n);
             const s = strides(c.layer);
             const n: usize = @intCast(a.n);
-            a.l[n] = .{ .xh = c.xh, .ldx = @intCast(c.layer.k), .T = c.layer.words, .stride_k = s[0], .stride_nb = s[1], .svh = c.layer.svh, .y = c.y, .y_dtype = @intFromEnum(c.y_dtype), .ldy = c.ldy, .K = @intCast(c.layer.k), .N = @intCast(c.layer.n), .SK = @intCast(pj.sk), .counters = if (cluster == 0) c.counters else 0, .first = @intCast(blocks) };
+            a.l[n] = .{ .xh = c.xh, .ldx = @intCast(c.layer.k), .T = c.layer.words, .stride_k = s[0], .stride_nb = s[1], .svh = c.layer.svh, .y = c.y, .y_dtype = @backingInt(c.y_dtype), .ldy = c.ldy, .K = @intCast(c.layer.k), .N = @intCast(c.layer.n), .SK = @intCast(pj.sk), .counters = if (cluster == 0) c.counters else 0, .first = @intCast(blocks) };
             if (c.rot) |r| {
                 a.l[n].rsuh = r.suh;
                 a.l[n].rxh = r.xh;
@@ -228,10 +228,11 @@ pub fn glinearRows(k: *const Kernels, stream: cuda.Stream, calls: []const Call, 
         const w: usize = @intFromBool(pf.wk == 8);
         const v = dense3.variant(mode, first.layer.lanes, first.layer.k2, variant_rows);
         const cf = dense3.clusterVariant(mode, first.layer.lanes, variant_rows);
-        // Preserve grouped Q/KV and WO_A launches, even when a compressor
-        // projection shares the same packed width and warp plan.
+        // A clustered grid numbers split peers consecutively. Keep its
+        // reduction and shared layout separate from the V4 bands. SK=1
+        // Q_B can still use V4 when other groups in this round cluster.
         const small_shape = if (pf.wk == 8) a.n == 1 and first.layer.k == 1280 and first.layer.n == 16384 else attention;
-        const band = if (small_shape) dense3.smallBand(mode, first.layer.lanes, first.layer.k2, m, copy_exact) else null;
+        const band = if (cluster == 0 and small_shape) dense3.smallBand(mode, first.layer.lanes, first.layer.k2, m, copy_exact) else null;
         const f = (if (cluster != 0)
             k.dense.?.clustered[@backingInt(cf)][first.layer.k2]
         else if (band) |b|
@@ -243,7 +244,7 @@ pub fn glinearRows(k: *const Kernels, stream: cuda.Stream, calls: []const Call, 
         var args: cuda.Args = .{};
         args.add(a);
         const cluster_rows = if (cluster == 0) 0 else @min(m, @as(usize, if (cf == .lanes2c or cf == .strips2c) 32 else 16));
-        const folded = cluster == 0 and band == 2 and pf.wk == 8;
+        const folded = band == 2 and pf.wk == 8;
         const physical: u32 = if (folded) 4 else pf.wk;
         const carry_rows = if (folded) m else cluster_rows;
         const smem: u32 = @intCast((physical * @min(m, 8) + carry_rows) * 128 * 4);
@@ -274,12 +275,12 @@ test "plans as linear.py makes them" {
 test "plans and strides equal every recorded glinear layer of the served build" {
     // (K, N, SK, WK, K2, stride_k, stride_nb) of each distinct layer the recording's glinear calls passed
     const seen = [_][7]u32{
-        .{ 512, 128, 1, 4, 16, 512, 16384 },       .{ 1280, 4096, 2, 4, 10, 320, 25600 },     .{ 1280, 16384, 1, 8, 8, 256, 20480 },
-        .{ 1280, 16384, 1, 8, 10, 320, 25600 },    .{ 3072, 25600, 1, 8, 8, 256, 49152 },     .{ 3072, 25600, 1, 8, 10, 320, 61440 },
-        .{ 4096, 1024, 8, 4, 8, 256, 65536 },      .{ 4096, 1024, 8, 4, 10, 320, 81920 },     .{ 4096, 5120, 8, 4, 8, 256, 65536 },
-        .{ 4096, 5120, 8, 4, 10, 320, 81920 },     .{ 5120, 512, 8, 4, 8, 256, 81920 },       .{ 5120, 512, 8, 4, 10, 320, 102400 },
-        .{ 5120, 512, 8, 4, 12, 384, 122880 },     .{ 5120, 1280, 8, 4, 8, 256, 81920 },      .{ 5120, 1280, 8, 4, 10, 320, 102400 },
-        .{ 5120, 1280, 8, 4, 12, 384, 122880 },    .{ 5120, 64640, 1, 8, 12, 384, 122880 },   .{ 15360, 5120, 8, 4, 8, 256, 245760 },
+        .{ 512, 128, 1, 4, 16, 512, 16384 },    .{ 1280, 4096, 2, 4, 10, 320, 25600 },   .{ 1280, 16384, 1, 8, 8, 256, 20480 },
+        .{ 1280, 16384, 1, 8, 10, 320, 25600 }, .{ 3072, 25600, 1, 8, 8, 256, 49152 },   .{ 3072, 25600, 1, 8, 10, 320, 61440 },
+        .{ 4096, 1024, 8, 4, 8, 256, 65536 },   .{ 4096, 1024, 8, 4, 10, 320, 81920 },   .{ 4096, 5120, 8, 4, 8, 256, 65536 },
+        .{ 4096, 5120, 8, 4, 10, 320, 81920 },  .{ 5120, 512, 8, 4, 8, 256, 81920 },     .{ 5120, 512, 8, 4, 10, 320, 102400 },
+        .{ 5120, 512, 8, 4, 12, 384, 122880 },  .{ 5120, 1280, 8, 4, 8, 256, 81920 },    .{ 5120, 1280, 8, 4, 10, 320, 102400 },
+        .{ 5120, 1280, 8, 4, 12, 384, 122880 }, .{ 5120, 64640, 1, 8, 12, 384, 122880 }, .{ 15360, 5120, 8, 4, 8, 256, 245760 },
     };
     for (seen) |r| {
         const p = plan(r[0], r[1]);
@@ -325,8 +326,8 @@ test "grouped split-K dispatch passes the cluster and PDL to cuLaunchKernelEx" {
     const clustered: cuda.Function = .{ .d = &d, .handle = @ptrFromInt(1) };
     const plain: cuda.Function = .{ .d = &d, .handle = @ptrFromInt(2) };
     var dk: dense3.Kernels = .{ .module = undefined, .mode = .{ .cluster = true, .lin2 = true } };
-    dk.clustered[@intFromEnum(dense3.ClusterVariant.strips2c)][10] = clustered;
-    dk.project[@intFromEnum(dense3.Variant.strips2)][10][0] = plain;
+    dk.clustered[@backingInt(dense3.ClusterVariant.strips2c)][10] = clustered;
+    dk.project[@backingInt(dense3.Variant.strips2)][10][0] = plain;
     const k: Kernels = .{ .module = undefined, .dense = &dk, .rot_many = undefined };
     var calls: [4]Call = undefined;
     for (&calls, [_]u32{ 5120, 1280, 512, 5120 }, [_]u32{ 1280, 4096, 128, 512 }) |*c, K, N| {
@@ -362,9 +363,18 @@ test "24-row Q_B folds eight ordered K stripes and four WO_A views stay grouped"
         var cfg: cuda.abi.LaunchConfig = undefined;
         var function: cuda.abi.Function = undefined;
         var args: GArgs = undefined;
+        var cluster: u32 = 0;
         fn launch(c: *const cuda.abi.LaunchConfig, f: cuda.abi.Function, params: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) c_int {
             count += 1;
             cfg = c.*;
+            cluster = 0;
+            var pdl = false;
+            for (c.attrs.?[0..c.num_attrs]) |attr| switch (attr.id) {
+                .programmatic_stream_serialization => pdl = attr.value.int == 1,
+                .cluster_dimension => cluster = attr.value.cluster_dim.x,
+                else => unreachable,
+            };
+            if (!pdl) unreachable;
             function = f;
             args = @as(*const GArgs, @ptrCast(@alignCast(params.?[0].?))).*;
             return 0;
@@ -403,4 +413,34 @@ test "24-row Q_B folds eight ordered K stripes and four WO_A views stay grouped"
     try std.testing.expectEqual(32 * 512, Seen.cfg.shared_bytes);
     try std.testing.expectEqual(3 * 64, Seen.args.l[3].first);
     try std.testing.expectEqual(4096 + 3 * 8 * 24 * 1024 * 4, Seen.args.l[3].Z);
+
+    // Cover every band boundary under both launch policies. The loader
+    // supplies these same slots for the ordinary and EF symbols.
+    const clustered: cuda.Function = .{ .d = &d, .handle = @ptrFromInt(3) };
+    for (0..3) |b| dk.small[b][10] = @splat(.{ .d = &d, .handle = @ptrFromInt(4 + b) });
+    dk.clustered[@backingInt(dense3.ClusterVariant.lanesc)][10] = clustered;
+    dk.clustered[@backingInt(dense3.ClusterVariant.lanes2c)][10] = clustered;
+    dk.project[@backingInt(dense3.Variant.lanes)][10][1] = legacy;
+    for ([_]bool{ false, true }) |cluster| {
+        dk.mode.cluster = cluster;
+        for (1..25) |rows| {
+            const b = (rows - 1) / 8;
+            const physical: usize = if (rows > 16) 4 else 8;
+            try glinear(&k, stream, &.{qb}, rows, 42, true, true);
+            try std.testing.expectEqual(dk.small[b][10][1].?.handle, Seen.function);
+            try std.testing.expectEqual(0, Seen.cluster);
+            try std.testing.expectEqual(physical * 32, Seen.cfg.block_x);
+            try std.testing.expectEqual((physical * @min(8, rows) + (if (rows > 16) rows else 0)) * 512, Seen.cfg.shared_bytes);
+            try glinearRows(&k, stream, &.{qb}, rows, 42, true, true, true);
+            try std.testing.expectEqual(legacy.handle, Seen.function);
+            try std.testing.expectEqual(256, Seen.cfg.block_x);
+            try glinear(&k, stream, &.{wo}, rows, 4096, true, true);
+            try std.testing.expectEqual(if (cluster) clustered.handle else dk.small[b][10][0].?.handle, Seen.function);
+            try std.testing.expectEqual(@as(u32, if (cluster) 8 else 0), Seen.cluster);
+            const red_rows: usize = @min(8, rows);
+            try std.testing.expectEqual((4 * red_rows + (if (cluster) rows else 0)) * 512, Seen.cfg.shared_bytes);
+            try std.testing.expectEqual(@as(u64, if (cluster) 0 else 4096), Seen.args.l[0].Z);
+            try std.testing.expectEqual(@intFromBool(!cluster), Seen.args.discard);
+        }
+    }
 }

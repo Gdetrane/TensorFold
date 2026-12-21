@@ -195,6 +195,22 @@ fn markovQ8Agreement(value: ?[]const u8) u64 {
     return @as(u64, 1) << 63; // existing startup error sentinel, checked by both ranks
 }
 
+fn foldDenseAgreement(tq_digest: u64, dense_agreement: u64) u64 {
+    if (dense_agreement == 0) return tq_digest;
+    return std.hash.Wyhash.hash(tq_digest, std.mem.asBytes(&dense_agreement));
+}
+
+test "foldDenseAgreement preserves legacy tq_digest and binds non-zero dense3 digests" {
+    try std.testing.expectEqual(@as(u64, 0), foldDenseAgreement(0, 0));
+    try std.testing.expectEqual(@as(u64, 0x123456789abcdef0), foldDenseAgreement(0x123456789abcdef0, 0));
+    const a = foldDenseAgreement(0x123456789abcdef0, 0x55aa0001);
+    const b = foldDenseAgreement(0x123456789abcdef0, 0x55aa0003);
+    try std.testing.expect(a != 0x123456789abcdef0);
+    try std.testing.expect(a != b);
+    try std.testing.expectEqual(a, foldDenseAgreement(0x123456789abcdef0, 0x55aa0001));
+    try std.testing.expect(foldDenseAgreement(0, 0x55aa0001) != 0);
+}
+
 test "MARKOV_Q8 preserves stock startup words, composes with hedge, and fails closed on mismatch" {
     const base = tree.Config.agreement(@as(?tree.Config, .{ .prices = .{}, .mvt_delta = 313, .max_streams = 4, .hedge_weight = 0.5 })) | 1;
     for ([_]?[]const u8{ null, "0" }) |off| try std.testing.expectEqual(base, base | markovQ8Agreement(off));
@@ -280,6 +296,7 @@ pub const Model = struct {
     rings: []u64, // each layer's window rings, max_streams slots
     ring_view: []u64, // a filling stream's slot of them
     rd: round.Round,
+    l2: ?cuda.Context.L2Reservation,
     graphs: ?round.Graphs = null,
     capture: ?*draft.Capture = null,
     pgraphs: ?draft.PassGraphs = null, // the drafter pass as CUDA graphs (with graphs)
@@ -450,9 +467,14 @@ pub const Model = struct {
         const tq_cfg = try tfq3.fromEnv(c.layers);
         if (tq_cfg != null and (o.world != 2 or sp.pair != null)) return error.Tfq3NeedsTp2;
         var tq_got: tfq3.Loaded = .{};
-        const dense_mode: dense3.Mode = .{ .lanes = try dense3.flag(envOf("TF_DS_DENSE_V3")), .lin2 = try dense3.flag(envOf("TF_DS_LIN2")), .cluster = try dense3.flag(envOf("TF_DS_DENSE_CLUSTER")) };
+        const dense_mode: dense3.Mode = .{
+            .lanes = try dense3.flag(envOf("TF_DS_DENSE_V3")),
+            .lin2 = try dense3.flag(envOf("TF_DS_LIN2")),
+            .cluster = try dense3.flag(envOf("TF_DS_DENSE_CLUSTER")),
+            .v4 = try dense3.flag(envOf("TF_DS_DENSE_V4")),
+        };
         m.dense = null;
-        if (dense_mode.lanes or dense_mode.lin2 or dense_mode.cluster) {
+        if (dense_mode.lanes or dense_mode.lin2 or dense_mode.cluster or dense_mode.v4) {
             if (o.world != 2) return error.Dense3NeedsTp2;
             m.dense = try dense3.Kernels.open(d, gpa, io, o.kit_dir, envOf("TF_DS_DENSE3_FATBIN"), dense_mode);
         }
@@ -544,7 +566,19 @@ pub const Model = struct {
             break :failed null;
         };
         errdefer if (m.loop_adapter) |*ad| ad.deinit();
-        if (m.loop_adapter) |*ad| m.loop_digest = ad.digest;
+        if (m.loop_adapter) |*ad| {
+            m.loop_digest = ad.digest;
+            if (std.mem.eql(u8, envOf("TF_DS_LOOP_PDL") orelse "0", "1") and (try ctx.capability()) >= 90) {
+                if (try cuda.Stream.Pdl.init(a, ad.module, "tf_loop_pdl")) |pdl| {
+                    inline for (@typeInfo(@TypeOf(ad.kernels)).@"struct".field_names) |name| {
+                        const field = &@field(ad.kernels, name);
+                        if (@TypeOf(field.*) == ?cuda.Function) {
+                            if (field.*) |*f| try pdl.bind(f);
+                        } else try pdl.bind(field);
+                    }
+                }
+            }
+        }
         const copying = @import("lanes").copy_index.Config.parse(envOf("TF_DS_COPY_ROWS"), envOf("TF_DS_COPY_MATCH"));
         m.copy_config = copying catch .{};
         const hybrid_word = hybridAgreement(envOf("TF_DS_HYBRID_SPARK"));
@@ -614,6 +648,12 @@ pub const Model = struct {
         };
         var tree_kernels = loaded_tree catch null;
         errdefer if (tree_kernels) |*k| k.module.unload();
+        if (tree_kernels) |*k| {
+            if (std.mem.eql(u8, envOf("TF_DS_TREE_PDL") orelse "0", "1") and (try ctx.capability()) >= 90) {
+                if (try cuda.Stream.Pdl.init(a, k.module, "tf_tree_pdl")) |pdl|
+                    try draft.enableTreePdl(pdl, k, &proposal_kernels);
+            }
+        }
         const tree_config: anyerror!?tree.Config = if (loaded_tree) |_| parsed_tree else |err| err;
         m.tree_config = tree_config catch null;
         m.tree_storage = null;
@@ -980,6 +1020,11 @@ pub const Model = struct {
         m.vocab = sp.world * (if (m.two) |t| t.hw[0] + t.hw[1] else m.w.head.n); // 2D: both pairs' vocabulary parts
         m.logits = try a.alloc(f32, round.max_rows * m.vocab);
         m.capture = try m.openCapture();
+        m.l2 = null;
+        if (std.mem.eql(u8, envOf("TF_DS_L2_PERSIST") orelse "0", "1")) {
+            m.l2 = ctx.reserveL2(4 << 20);
+            if (m.l2) |*reservation| m.eng.s.l2 = &reservation.api;
+        }
         if (mode != .off or window != pool) m.notePlan(mode, pl);
         return m;
     }
@@ -1091,7 +1136,7 @@ pub const Model = struct {
             prompt_word catch std.math.maxInt(u64),
             @backingInt(identity.state),
             identity.digest,
-            m.tq_digest, // arm T: the TFQ3 layers, their files' shared headers and the codebook (0: off)
+            foldDenseAgreement(m.tq_digest, if (m.dense) |dk| dk.agreement else 0), // arm T + optional dense3 V4/cluster agreement (0 when off)
             (if (replay_config) |r| @as(u64, @intFromBool(r.cut)) else |_| @as(u64, 2)) | tree.Config.agreement(tree_config) | hybrid_word,
             m.loop_replay.window,
         };
@@ -1327,6 +1372,7 @@ pub const Model = struct {
         if (m.capture) |c| c.file.close(m.io);
         m.joinAhead();
         m.stream.synchronize() catch {};
+        if (m.l2) |l2| l2.release();
         if (m.pf_tbo) |*side| {
             side.s.synchronize() catch {};
             side.deinit();
@@ -2443,7 +2489,25 @@ pub const Model = struct {
         const t0 = m.now();
         if (m.loop_adapter != null) try m.prepareExtraRings(rows.slots, p);
         const graph = if (rows.copy_exact and !m.copy_config.captureWidth(rows.ids.len)) null else if (m.graphs) |*g| g else null;
-        try round.forwardLoop(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.request_cap, null, graph, p);
+        {
+            // Set before any stretch begins capture and clear after endCapture,
+            // including error exits. Prefill, absorb and passTrees never inherit it.
+            const original = e.tq;
+            var scratch: tfq3.Engine = undefined;
+            if (m.l2) |l2| if (rows.ids.len > 0 and rows.ids.len <= e.round_rows) {
+                const win = round.DecodeWindow.plan(e, &m.rd, rows.ids.len, l2.bytes, &scratch);
+                if (original != null) e.tq = &scratch;
+                if (e.s.setL2PersistWindow(win.ptr, win.bytes, 1)) m.rd.l2_window = win;
+            };
+            defer {
+                e.tq = original;
+                if (m.rd.l2_window != null) {
+                    _ = e.s.clearL2PersistWindow();
+                    m.rd.l2_window = null;
+                }
+            }
+            try round.forwardLoop(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.request_cap, null, graph, p);
+        }
         if (p.logitCd()) m.roundLogitCd(rows, p) catch |err| return m.readoutError(err);
         if (m.prof) {
             m.t_enqueue = m.now() - t0;
@@ -2476,6 +2540,7 @@ pub const Model = struct {
             if (n > 0) try dr.absorbMany(e, &m.ch, &m.dpool.?, items[0..n]);
         };
         try m.stream.synchronize();
+        if (m.l2) |l2| l2.reset(); // the existing verify join retired every access
         if (m.prof) m.t_absorb = m.now() - t1;
     }
 

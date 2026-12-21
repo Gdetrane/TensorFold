@@ -78,6 +78,24 @@ __device__ __forceinline__ int64_t key(float score, int col) {
         bits ^= 0x7fffffffu;
     return int64_t((uint64_t(bits) << 32) | ~u32(col));
 }
+
+// Keep the full signed maximum for tile selection. The compact stream omits
+// the column and biases the sign bit for direct unsigned radix comparison.
+__device__ __forceinline__ void store_score(int64_t* out, int64_t value) {
+    *out = value;
+}
+
+__device__ __forceinline__ void store_score(u32* out, int64_t value) {
+    const u32 high = u32(uint64_t(value) >> 32) ^ 0x80000000u;
+#if __CUDA_ARCH__ >= 800
+    asm volatile("{ .reg .b64 policy; createpolicy.fractional.L2::evict_first.b64 policy, 1.0; "
+                 "st.global.L1::evict_first.L2::cache_hint.u32 [%0], %1, policy; }"
+                 :: "l"(out), "r"(high) : "memory");
+#else
+    asm volatile("st.global.cs.u32 [%0], %1;" :: "l"(out), "r"(high) : "memory");
+#endif
+}
+
 // Preserve the pinned TP2 weighting and shuffle tree in either key tile layout.
 __device__ __forceinline__ void add_heads(float (&total)[2][2], const float (&dot)[2][4],
                                           const u16 *weights, int lane, int half) {

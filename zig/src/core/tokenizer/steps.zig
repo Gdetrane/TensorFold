@@ -210,8 +210,6 @@ const char_bytes: [0x144]i16 = blk: {
     break :blk table;
 };
 
-const gpt2_pattern = "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)|\\s+";
-
 fn scheme(v: Value) Error!Scheme {
     if (string(v, "prepend_scheme")) |s| return std.meta.stringToEnum(Scheme, s) orelse error.InvalidTokenizer;
     return if (flag(v, "add_prefix_space", true)) .always else .never;
@@ -236,7 +234,7 @@ pub const PreTokenizer = union(enum) {
             return .{ .split = .{ .pattern = try Pattern.parse(a, field(v, "pattern")), .behavior = @fromBackingInt(@intCast(index)), .invert = flag(v, "invert", false) } };
         }
         if (std.mem.eql(u8, kind, "ByteLevel"))
-            return .{ .byte_level = .{ .add_prefix_space = flag(v, "add_prefix_space", true), .regex = if (flag(v, "use_regex", true)) try regex.Regex.compile(a, gpt2_pattern) else null } };
+            return .{ .byte_level = .{ .add_prefix_space = flag(v, "add_prefix_space", true), .regex = if (flag(v, "use_regex", true)) try regex.Regex.compile(a, regex.gpt2_pattern) else null } };
         if (std.mem.eql(u8, kind, "Metaspace")) {
             const replacement = string(v, "replacement") orelse return error.InvalidTokenizer;
             _ = try char(replacement);
@@ -267,6 +265,22 @@ pub const PreTokenizer = union(enum) {
         }
     }
 
+    pub fn isolatedAscii(p: *const PreTokenizer, text: []const u8) ?regex.AsciiPieces {
+        if (p.* != .split or p.split.behavior != .isolated or p.split.pattern != .regex) return null;
+        return p.split.pattern.regex.isolatedAscii(text);
+    }
+
+    // Before mapping bytes to the GPT-2 alphabet. A final ByteLevel
+    // followed by a complete BPE byte table can consume these directly.
+    pub fn byteInput(p: *const PreTokenizer, ctx: *Context, piece: Piece) Error!Piece {
+        if (!p.byte_level.add_prefix_space or std.mem.startsWith(u8, piece.text, " ")) return piece;
+        return .{ .text = try std.mem.concat(ctx.a, u8, &.{ " ", piece.text }), .first = piece.first };
+    }
+
+    pub fn bytePieces(p: *const PreTokenizer, ctx: *Context, pieces: *std.ArrayList(Piece), input: Piece) Error!void {
+        if (p.byte_level.regex) |re| try splitPiece(ctx, pieces, input, &.{ .regex = re }, .isolated, false) else try pieces.append(ctx.a, input);
+    }
+
     /// Replaces `pieces` with their pre-tokenized parts; empty parts are dropped as tokenizers drops them.
     pub fn apply(p: *const PreTokenizer, ctx: *Context, pieces: *std.ArrayList(Piece)) Error!void {
         if (p.* == .sequence) {
@@ -278,11 +292,9 @@ pub const PreTokenizer = union(enum) {
         for (input) |piece| switch (p.*) {
             .sequence => unreachable,
             .split => |s| try splitPiece(ctx, pieces, piece, &s.pattern, s.behavior, s.invert),
-            .byte_level => |b| {
-                var text = piece.text;
-                if (b.add_prefix_space and !std.mem.startsWith(u8, text, " ")) text = try std.mem.concat(ctx.a, u8, &.{ " ", text });
+            .byte_level => {
                 const start = pieces.items.len;
-                if (b.regex) |re| try splitPiece(ctx, pieces, .{ .text = text, .first = piece.first }, &.{ .regex = re }, .isolated, false) else try pieces.append(ctx.a, .{ .text = text, .first = piece.first });
+                try p.bytePieces(ctx, pieces, try p.byteInput(ctx, piece));
                 for (pieces.items[start..]) |*part| {
                     var out: std.ArrayList(u8) = .empty;
                     try out.ensureTotalCapacity(ctx.a, part.text.len * 2);

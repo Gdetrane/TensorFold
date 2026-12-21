@@ -166,7 +166,12 @@ fn prepareImage(srv: *Server, cx: *Cx, vision: api.Vision, scratch: *std.heap.Ar
     const cache = &srv.vision_cache;
     const key = if (cache.limit > 0) cache.makeKey(vision, bytes) else null;
     if (key) |k| if (try cache.get(srv.io, cx.a, k)) |hit| return hit;
+    const pic = try prepareMiss(cx, vision, scratch, bytes);
+    if (key) |k| cache.put(srv.io, srv.gpa, k, pic);
+    return pic;
+}
 
+fn prepareMiss(cx: *Cx, vision: api.Vision, scratch: *std.heap.ArenaAllocator, bytes: []const u8) errors.Refused!Picture {
     var problem: []const u8 = "";
     _ = scratch.reset(.retain_capacity);
     const prep = vision.prepare(vision.ctx, scratch.allocator(), bytes, &problem) catch |e| switch (e) {
@@ -177,15 +182,88 @@ fn prepareImage(srv: *Server, cx: *Cx, vision: api.Vision, scratch: *std.heap.Ar
     const payload = try Picture.copy(cx.a, prep.payload);
     var digest: Digest = undefined;
     Sha256.hash(payload, &digest, .{});
-    const pic: Picture = .{ .tokens = prep.tokens, .payload = payload, .digest = digest };
-    if (key) |k| cache.put(srv.io, srv.gpa, k, pic);
-    return pic;
+    return .{ .tokens = prep.tokens, .payload = payload, .digest = digest };
 }
+
+// Only the request thread touches the LRU and publishes results. Each worker has its own
+// reusable decode arena and each slot has its own refusal. The server's request arena
+// (Zig 0.17 ArenaAllocator over the server GPA) supports concurrent allocations.
+const ParallelPrep = struct {
+    const Slot = struct {
+        key: ?VisionCache.Key = null,
+        hit: bool = false,
+        result: errors.Refused!Picture = undefined,
+        message: []const u8 = "",
+    };
+
+    srv: *Server,
+    a: Allocator,
+    vision: api.Vision,
+    images: []const []const u8,
+    slots: []Slot,
+    next: std.atomic.Value(usize) = .init(0),
+
+    fn worker(p: *ParallelPrep) void {
+        var scratch: std.heap.ArenaAllocator = .init(p.srv.gpa);
+        defer scratch.deinit();
+        while (true) {
+            const i = p.next.fetchAdd(1, .monotonic);
+            if (i >= p.slots.len) return;
+            const slot = &p.slots[i];
+            if (slot.hit) continue;
+            var local: Cx = .{ .a = p.a };
+            slot.result = prepareMiss(&local, p.vision, &scratch, p.images[i]);
+            slot.message = local.message;
+        }
+    }
+
+    fn run(srv: *Server, cx: *Cx, vision: api.Vision, images: []const []const u8) errors.Refused![]Slot {
+        const slots = try cx.a.alloc(Slot, images.len);
+        @memset(slots, .{});
+        const cache = &srv.vision_cache;
+        var misses = images.len;
+        var saw_miss = false;
+        if (cache.limit != 0) for (images, slots) |bytes, *slot| {
+            const key = cache.makeKey(vision, bytes);
+            const hit = cache.get(srv.io, cx.a, key) catch |err| {
+                slot.result = err;
+                slot.hit = true;
+                misses -= 1;
+                continue;
+            };
+            if (hit) |pic| {
+                slot.result = pic;
+                slot.hit = true;
+                misses -= 1;
+            } else saw_miss = true;
+            // After a miss, replay even the hits in prompt order. An earlier
+            // insertion can evict a cached picture before we reach its slot.
+            if (saw_miss) slot.key = key;
+        };
+        if (misses == 0) return slots;
+        var p: ParallelPrep = .{ .srv = srv, .a = cx.a, .vision = vision, .images = images, .slots = slots };
+        // The caller participates. Under thread pressure the same queue drains with fewer workers.
+        var threads: [7]std.Thread = undefined;
+        var n: usize = 0;
+        while (n < @min(threads.len, misses - 1)) : (n += 1)
+            threads[n] = std.Thread.spawn(.{}, worker, .{&p}) catch break;
+        p.worker();
+        for (threads[0..n]) |thread| thread.join();
+        return slots;
+    }
+};
 
 /// Each image placeholder of the rendered prompt as its image's span (the vision family's prepare: the span's length and
 /// the payload the engine reads), the images in prompt order.
 fn spans(srv: *Server, cx: *Cx, ids: []const u32, history_len: usize, images: []const []const u8) errors.Refused!Rendered {
+    const parallel = images.len >= 2 and if (std.c.getenv("TF_DS_VISION_PAR_PREP")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+    if (parallel) return renderSpans(srv, cx, ids, history_len, images, true);
+    return renderSpans(srv, cx, ids, history_len, images, false);
+}
+
+fn renderSpans(srv: *Server, cx: *Cx, ids: []const u32, history_len: usize, images: []const []const u8, comptime parallel: bool) errors.Refused!Rendered {
     const vision = srv.info.vision orelse return cx.refuse("this server accepts text only; image, audio and video inputs are unsupported");
+    const slots = if (parallel) try ParallelPrep.run(srv, cx, vision, images[0..@min(images.len, std.mem.countScalar(u32, ids, vision.token))]) else null;
     var out: std.ArrayList(u32) = .empty;
     var key: std.ArrayList(u32) = .empty;
     var placed: std.ArrayList(api.Image) = .empty;
@@ -204,7 +282,15 @@ fn spans(srv: *Server, cx: *Cx, ids: []const u32, history_len: usize, images: []
         }
         const k = placed.items.len;
         if (k >= images.len) return cx.refuse("image input: the prompt holds more image placeholders than images");
-        const prep = try prepareImage(srv, cx, vision, &scratch, images[k]);
+        const prep = if (parallel) blk: {
+            const slot = &slots[k];
+            const pic = slot.result catch |err| {
+                if (err == error.Refused) return cx.refuse(slot.message);
+                return err;
+            };
+            if (slot.key) |ck| srv.vision_cache.put(srv.io, srv.gpa, ck, pic);
+            break :blk pic;
+        } else try prepareImage(srv, cx, vision, &scratch, images[k]);
         try placed.append(cx.a, .{ .at = @intCast(out.items.len), .tokens = prep.tokens, .bytes = prep.payload });
         try out.appendNTimes(cx.a, vision.token, prep.tokens);
         try media.append(cx.a, .{ .start = @intCast(out.items.len - prep.tokens), .len = prep.tokens, .digest = prep.digest });
@@ -260,4 +346,68 @@ pub fn systemPrefixLen(srv: *Server, cx: *Cx, messages: Value, tools: []const Va
     var shared: usize = 0;
     while (shared < @min(prompt_ids.len, other.len) and prompt_ids[shared] == other[shared]) shared += 1;
     return if (shared >= 512) shared else 0;
+}
+
+test "parallel vision prep: 17 images retain payloads, digests, ordering, cache hits and first refusal" {
+    const Fake = struct {
+        calls: std.atomic.Value(usize) = .init(0),
+
+        fn prepareFn(ctx: *anyopaque, a: Allocator, bytes: []const u8, problem: *[]const u8) api.Vision.PrepareError!api.Vision.Prepared {
+            const f: *@This() = @ptrCast(@alignCast(ctx));
+            _ = f.calls.fetchAdd(1, .monotonic);
+            if (bytes[0] == '!') {
+                problem.* = try a.dupe(u8, bytes);
+                return error.BadImage;
+            }
+            const payload = try a.alloc(u8, 1024 + @as(usize, bytes[0]));
+            @memset(payload, bytes[0]);
+            return .{ .tokens = bytes[0] % 7 + 4, .payload = payload };
+        }
+    };
+    const t = std.testing;
+    var fake: Fake = .{};
+    var srv: Server = undefined;
+    srv.gpa = t.allocator;
+    srv.io = t.io;
+    srv.info.vision = .{ .ctx = &fake, .token = '@', .placeholder = "@", .prepare = Fake.prepareFn };
+    srv.vision_cache = .{};
+    defer srv.vision_cache.deinit(srv.gpa);
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    var cx: Cx = .{ .a = arena.allocator() };
+    var ids: [34]u32 = undefined;
+    var images: [17][]const u8 = undefined;
+    for (&images, 0..) |*img, i| {
+        img.* = "abcdefghijklmnopq"[i..][0..1];
+        ids[i * 2] = @intCast(i);
+        ids[i * 2 + 1] = '@';
+    }
+    const serial = try renderSpans(&srv, &cx, &ids, 21, &images, false);
+    try t.expectEqual(17, serial.images.len);
+    try t.expectEqualDeep(serial, try renderSpans(&srv, &cx, &ids, 21, &images, true));
+    srv.vision_cache.limit = 1 << 20;
+    try t.expectEqualDeep(serial, try renderSpans(&srv, &cx, &ids, 21, &images, true));
+    try t.expectEqualDeep(serial, try renderSpans(&srv, &cx, &ids, 21, &images, true));
+    try t.expectEqual(3 * 17, fake.calls.load(.monotonic));
+    try t.expectEqualDeep(serial, try spans(&srv, &cx, &ids, 21, &images));
+    // Two new misses followed by a hit in a two-entry cache. Inserting both
+    // misses evicts the hit, which is still the newest picture after rendering.
+    srv.vision_cache.limit = 2 * (@sizeOf(VisionCache.Entry) + 1200);
+    _ = try renderSpans(&srv, &cx, ids[0..6], 0, &.{ "x", "y", "q" }, true);
+    const newest: *VisionCache.Entry = @fieldParentPtr("node", srv.vision_cache.lru.first.?);
+    try t.expectEqual('q', newest.pic.payload[0]);
+    try t.expectEqual(2, srv.vision_cache.lru.len());
+    images[8] = "!bad 8";
+    inline for ([_]bool{ false, true }) |parallel| {
+        cx.message = "";
+        try t.expectError(error.Refused, renderSpans(&srv, &cx, &ids, 21, &images, parallel));
+        try t.expectEqualStrings("!bad 8", cx.message);
+    }
+    srv.vision_cache.limit = 0;
+    images[2] = "!bad 2";
+    cx.message = "";
+    try t.expectError(error.Refused, renderSpans(&srv, &cx, &ids, 21, &images, true));
+    try t.expectEqualStrings("!bad 2", cx.message);
+    try t.expectError(error.Refused, renderSpans(&srv, &cx, ids[0..4], 0, &images, true));
+    try t.expectEqualStrings("image input: the prompt holds fewer image placeholders than images", cx.message);
 }

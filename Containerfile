@@ -6,13 +6,13 @@
 #   - /opt/tensorfold/bin/tf-dsv41-lanes            (rank 1 TP=2 follower)
 #   - /opt/tensorfold/bin/tf-dsv41-rank-cache       (offline CPU rank-cache builder)
 #   - /opt/tensorfold/bin/tf-dsv41-tfq3-check       (Direct-FP8 / TFQ3 seam verifier)
-#   - /opt/tensorfold/kernels/dsv41_*.fatbin        (all 11 audited sm_121 runtime fatbins)
+#   - /opt/tensorfold/kernels/dsv41_*.fatbin        (all 12 audited sm_121 runtime fatbins)
 #   - /opt/tensorfold/tools/inputs/{make_token_map.py,make_rope.py,make_bias_vl.py}
 #
 # Build (Podman default):
-#   podman build -f Containerfile -t localhost/tensorfold-dsv41:v1214-spark-rc1 .
+#   podman build -f Containerfile -t localhost/tensorfold-dsv41:v1214-spark-rc2.5 .
 # Build (Docker compatible):
-#   docker build -f Containerfile -t localhost/tensorfold-dsv41:v1214-spark-rc1 .
+#   docker build -f Containerfile -t localhost/tensorfold-dsv41:v1214-spark-rc2.5 .
 #
 # No GPU is required during image build (CPU-only nvcc + Zig compilation).
 
@@ -23,7 +23,7 @@ ARG ZIG_SHA256_X86_64=1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d
 ARG ZIG_MIRRORS="https://zig.linus.dev/zig"
 ARG SM=121
 ARG BUILD_JOBS=0
-ARG TF_FORK_TAG=v1214-spark-rc1
+ARG TF_FORK_TAG=v1214-spark-rc2.5
 ARG TF_FORK_COMMIT=unknown
 
 FROM ${BASE_IMAGE} AS builder
@@ -69,7 +69,7 @@ WORKDIR /src/tensorfold
 COPY . /src/tensorfold
 
 # 1. Build native Zig serving engine, follower, rank-cache builder, and 23 embedded CUDA fatbins
-# 2. Build and cuobjdump-audit all 11 external runtime sm_121 CUDA fatbins into /opt/tensorfold/kernels
+# 2. Build and cuobjdump-audit all 12 external runtime sm_121 CUDA fatbins into /opt/tensorfold/kernels
 RUN set -eu; \
     jobs="${BUILD_JOBS}"; \
     if [ "${jobs}" = "0" ] || [ -z "${jobs}" ]; then jobs="$(nproc)"; fi; \
@@ -127,12 +127,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=builder /opt/tensorfold /opt/tensorfold
 
-# Bake default paths for all binaries and all 11 audited sm_121 external runtime fatbins
+# Bake default paths for all binaries and all 12 audited sm_121 external runtime fatbins
 # (eliminates legacy /r24, /r25, /bin-r* host bind mounts; overridable at runtime via -e)
 ENV PATH="/opt/tensorfold/native/bin:/opt/tensorfold/bin:${PATH}" \
     TF_DS_TFQ3_FATBIN="/opt/tensorfold/kernels/dsv41_tfq3.fatbin" \
     TF_DS_TFQ3_JOIN_FATBIN="/opt/tensorfold/kernels/dsv41_tfq3_join.fatbin" \
-    TF_DS_DENSE3_FATBIN="/opt/tensorfold/kernels/dsv41_dense3.fatbin" \
+    TF_DS_DENSE3_FATBIN="/opt/tensorfold/kernels/dsv41_dense3_v4.fatbin" \
     TF_DS_PFDENSE_FATBIN="/opt/tensorfold/kernels/dsv41_pfdense_v4.fatbin" \
     TF_DS_X3PF_FATBIN="/opt/tensorfold/kernels/dsv41_x3pf_v2.fatbin" \
     TF_DS_PREFILL_MOE_FATBIN="/opt/tensorfold/kernels/dsv41_prompt_moe.fatbin" \

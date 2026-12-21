@@ -123,8 +123,93 @@ pub const Window = struct { row: usize, n: usize, seq: []const i32 };
 const Glue = enum(u8) { wslot, wbase, cbase1, ctarget1, gpos1, vis1, cbase2, ctarget2, gpos2, vis2, rslot, gi };
 const glue_n = @as(usize, @backingInt(Glue.gi)) + 2; // gi (the last) takes two
 
+/// Contiguous verify scratch covered by a single CUDA access policy window.
+pub const DecodeWindow = struct {
+    ptr: u64,
+    bytes: usize,
+
+    fn append(win: *DecodeWindow, bytes: usize) u64 {
+        const at = std.mem.alignForward(usize, win.bytes, 256);
+        win.bytes = at + bytes;
+        return win.ptr + at;
+    }
+
+    // The full prompt ey allocation is idle beyond the live decode rows.
+    // Repack only write-before-read buffers there. Never move counters, the
+    // immutable tables, or any of the drafter's weights. Each row count has
+    // its own graph key, so captured pointers remain stable on every replay.
+    fn pack(t: *tfq3.Engine, rows: usize, layer: tfq3.Layer) ?DecodeWindow {
+        const d = layer.dims;
+        const i = layer.inter;
+        const n = layer.experts;
+        const sc = tfq3.Scratch.sizesFor(rows, d, i, n, true);
+        const dw = tfq3.DwScratch.sizesFor(rows, d, i, n, true);
+        var win: DecodeWindow = .{ .ptr = t.sc.ey, .bytes = sc[2] };
+        t.sc.xrot = win.append(sc[0]);
+        t.sc.act = win.append(sc[1]);
+        t.sc.shared = win.append(sc[3]);
+        t.dw.?.raw = win.append(dw[5]);
+        if (t.fp8_sc) |*fp| {
+            const sizes = tfq3.DirectFp8Scratch.sizesFor(rows, d, i, true);
+            inline for (tfq3.DirectFp8Scratch.fields, sizes) |field, bytes|
+                @field(fp, field) = win.append(bytes);
+        }
+        if (win.bytes > tfq3.Scratch.sizes(t.sc.rows, d, i, n)[2]) return null;
+        return win;
+    }
+
+    pub fn plan(e: *const Engine, rd: *const Round, rows: usize, budget: usize, scratch: *tfq3.Engine) DecodeWindow {
+        // Dense shared and prefill paths can borrow the whole ey plane. Only
+        // alias its unused suffix when every TFQ3 site uses fused decode.
+        const compact: ?DecodeWindow = blk: {
+            const t = e.tq orelse break :blk null;
+            if (rows > default_rows or !tfq3.useDw(t, true, rows)) break :blk null;
+            var shape: ?tfq3.Layer = null;
+            for (e.w.layers) |lay| if (lay.tfq3) |tl| {
+                if (!tfq3.canUseDwFusedAdapted(t, tl, true, rows)) break :blk null;
+                if (shape) |prev| if (tl.dims != prev.dims or tl.inter != prev.inter) break :blk null;
+                shape = tl;
+            };
+            scratch.* = t.*;
+            break :blk pack(scratch, rows, shape orelse break :blk null);
+        };
+        var win = compact orelse fallback: {
+            if (e.tq) |t| scratch.* = t.*;
+            // Split attention partials are written and merged every layer.
+            break :fallback DecodeWindow{ .ptr = rd.po_, .bytes = rows * e.heads() * tri_attn.attn_splits * e.c.head_dim * 4 };
+        };
+        win.bytes = @min(win.bytes, budget);
+        return win;
+    }
+};
+
+test "fused decode scratch is disjoint, aligned and fits four MiB at 16 rows" {
+    const layer: tfq3.Layer = .{ .dims = 5120, .inter = 1152, .experts = 384, .metas = 0, .words = 0, .scales = 0 };
+    var t: tfq3.Engine = undefined;
+    t.sc.ey = 0x100000;
+    t.sc.rows = 2048;
+    t.dw = @as(tfq3.DwScratch, undefined);
+    t.fp8_sc = @as(tfq3.DirectFp8Scratch, undefined);
+    for (1..17) |r| {
+        const win = DecodeWindow.pack(&t, r, layer).?;
+        try std.testing.expect(win.bytes <= 4 << 20);
+        const fp = t.fp8_sc.?;
+        const ptrs = [_]u64{ t.sc.ey, t.sc.xrot, t.sc.act, t.sc.shared, t.dw.?.raw, fp.xrot_fp8, fp.xrot_sc, fp.act_fp8, fp.act_sc };
+        const sizes = [_]usize{ 6 * 5120 * 4, 5120 * 2, 7 * 1152 * 2, 5120 * 4, 7 * 1152 * 8, 5120, 40 * 4, 7 * 1152, 7 * 9 * 4 };
+        var end = win.ptr;
+        for (ptrs, sizes) |ptr, stride| {
+            try std.testing.expect(ptr >= end and ptr % 256 == 0);
+            end = ptr + r * stride;
+        }
+        try std.testing.expectEqual(win.ptr + win.bytes, end);
+    }
+    t.sc.rows = 16;
+    try std.testing.expect(DecodeWindow.pack(&t, 16, layer) == null);
+}
+
 /// A round's buffers for up to max_rows rows (Python allocates them a round; their contents never carry over).
 pub const Round = struct {
+    l2_window: ?DecodeWindow = null,
     tree_storage: ?*const tree_gpu.Storage = null,
     tree_read_row: ?usize = null, // Alternate Coda reads this node against its final-state ancestors.
     ref_selection: prompt.Shared = .{},
@@ -282,6 +367,7 @@ pub const Round = struct {
         const nb_max = bucketFor(pool_cap, pool_cap);
         var rd: Round = undefined;
         rd.r = 0;
+        rd.l2_window = null;
         rd.tree_storage = null;
         rd.tree_read_row = null;
         rd.ref_selection = .{};
@@ -1614,6 +1700,11 @@ pub const Graphs = struct {
         };
         var graph = try cuda.graph.endCapture(e.s);
         defer graph.deinit();
+        if (rd.l2_window) |win| {
+            const nodes = try g.gpa.alloc(cuda.graph.Node, try graph.nodeCount());
+            defer g.gpa.free(nodes);
+            e.s.graphL2PersistWindow(try graph.nodes(nodes), win.ptr, win.bytes);
+        }
         var exec = try graph.instantiate();
         errdefer exec.deinit();
         if (g.profile_io) |io| {

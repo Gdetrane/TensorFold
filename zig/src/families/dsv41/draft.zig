@@ -422,6 +422,30 @@ pub const PassGraphs = struct {
     }
 };
 
+/// Only launch sites paired with tree_dependency() in the external image.
+/// Leave the one-time pack, attention and commit kernels on the plain path.
+/// The gather between rank_batch and mvt_step retains its own ordering.
+pub fn enableTreePdl(pdl: *cuda.Stream.Pdl, k: *gpu.Kernels, proposal: *?gpu.ProposalKernels) !void {
+    inline for (.{ "build_init", "tiles_batch", "rank_batch", "build_step" }) |name|
+        try pdl.bind(&@field(k, name));
+    if (k.mvt_init) |*f| try pdl.bind(f);
+    if (k.mvt_step) |*f| try pdl.bind(f);
+    if (k.markov_q8) |*q| {
+        try pdl.bind(&q.bias);
+        try pdl.bind(&q.fused);
+    }
+    if (k.litetree) |*lt| {
+        try pdl.bind(&lt.ctx_gate);
+        try pdl.bind(&lt.score_level);
+    }
+    if (k.target) |*target| {
+        try pdl.bind(&target.peaks);
+        try pdl.bind(&target.collect);
+    }
+    if (proposal.*) |*p| inline for (@typeInfo(gpu.ProposalKernels).@"struct".field_names) |name|
+        try pdl.bind(&@field(p, name));
+}
+
 // The TP2 collective ships packed (score, token) keys. Both ranks then have the
 // same shortlist and complete Markov tables, including across captured replays.
 pub const ProposalPass = struct {
@@ -1156,7 +1180,7 @@ pub const Drafter = struct {
             if (mvt) {
                 if (dr.litetree) |lt| {
                     try gpu.run(lt.k.score_level, e.s, .{ .x = @intCast(w_tot_cur) }, .{ .x = 256 }, .{
-                        st.ranks, st.build_work, mk.emb, lt.weights, lt.ctx_h, lt.ctx_gate,
+                        st.ranks,       st.build_work,  mk.emb,             lt.weights, lt.ctx_h, lt.ctx_gate,
                         gpu.int(level), gpu.int(steps), gpu.int(w_tot_cur),
                     });
                 }

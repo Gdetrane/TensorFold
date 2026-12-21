@@ -5,6 +5,23 @@
 #include <stdint.h>
 #include <math_constants.h>
 
+// The host sets this module-local switch once, before the first launch.
+// Producer inputs must not be const __restrict__: ptxas can then emit
+// LDG.CONSTANT before ACQBULK, even across a PTX memory clobber. Keep
+// read-only loads for immutable weights only. Wait even on early returns.
+// Releasing here lets the next grid start its prologue while this one runs.
+// Its wait still orders memory visibility after all of our stores.
+extern "C" { __device__ __constant__ int tf_tree_pdl = 0; }
+
+__device__ __forceinline__ void tree_dependency() {
+#if __CUDA_ARCH__ >= 900
+    if (tf_tree_pdl) {
+        asm volatile("griddepcontrol.wait;" ::: "memory");
+        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+    }
+#endif
+}
+
 static constexpr int TREE_MAX_STREAMS = 4;
 
 struct TreeRow {
@@ -308,6 +325,42 @@ extern "C" __global__ void tf_tree_window_leaves(
 }
 
 // ---------------------------------------------------------------------------
+// _sparse_attn_part consumes the BF16 window before the compressed tail
+// kernels run. Keep history in place and redirect RBASE to the live slot.
+// Within one launch each stream's queries form a chain. Its last query
+// supplies the ancestor offsets for the entire chain. Only the <=6 new
+// positions are overlaid in ring slack. Restore even those bytes before
+// the next path, snapshot or commit. Scratch reuses the old leaf view.
+extern "C" __global__ void tf_tree_window_path(
+    uint4* __restrict__ history, const uint4* __restrict__ tree,
+    uint4* __restrict__ saved, const TreeRow* __restrict__ rows,
+    long long* __restrict__ pos, long long* __restrict__ wbase,
+    long long* __restrict__ cbase, const long long* __restrict__ bases,
+    int first, int ring_rows, int vectors, int restore) {
+    const int depth = blockIdx.x, i = blockIdx.y, r = first + i;
+    const TreeRow row = rows[r];
+    if (!restore && !depth && !threadIdx.x) {
+        pos[i] = row.pos;
+        wbase[i] = row.slot_base;
+        if (bases) cbase[i] = bases[r];
+    }
+    if (i + 1 < gridDim.y && rows[r + 1].row0 == row.row0) return;
+    if (depth > row.pos - row.q0) return;
+    const int slot = row.slot_base + (row.q0 + depth) % ring_rows;
+    uint4* dst = history + static_cast<size_t>(slot) * vectors;
+    uint4* backup = saved + (i * gridDim.x + depth) * vectors;
+    const int node = row.row0 + ancestor_at(static_cast<unsigned>(row.mask), depth);
+    for (int j = threadIdx.x; j < vectors; j += blockDim.x) {
+        if (restore) {
+            dst[j] = backup[j];
+        } else {
+            backup[j] = dst[j];
+            dst[j] = tree[node * vectors + j];
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 2. Zero-copy multi-stream indexer tail scoring (grid = (R, 1, 1), block = (128, 1, 1)).
 // Each row carries its own stream's q0 and row0, so multi-stream packed rows work natively.
 // ---------------------------------------------------------------------------
@@ -561,8 +614,9 @@ extern "C" __global__ void tf_tree_attn_tail_comp(
 // ---------------------------------------------------------------------------
 // Grid = (S, 1, 1), block = (32, 1, 1).
 extern "C" __global__ void tf_tree_build_init(
-    const long long* __restrict__ dr_out, TreeBuildWork* __restrict__ work,
+    const long long* dr_out, TreeBuildWork* __restrict__ work,
     int ts, int cached_pad_tok, int w_per_next) {
+    tree_dependency();
     int s = static_cast<int>(blockIdx.x);
     int tid = threadIdx.x;
     TreeBuildState* st = &work->states[s];
@@ -602,6 +656,7 @@ __device__ __forceinline__ void mvt_init(
 
 extern "C" __global__ void tf_tree_mvt_init(
     const long long* dr_out, MvtWork* work, int ts, int pad_tok, int /*unused*/) {
+    tree_dependency();
     mvt_init(dr_out, work, ts, pad_tok);
 }
 
@@ -609,6 +664,7 @@ extern "C" __global__ void tf_tree_mvt_init(
 // overwrites dr_out[1] with the primary token, even on graph replay.
 extern "C" __global__ void tf_tree_mvt_depth_init(
     const long long* dr_out, MvtWork* work, int ts, int pad_tok, int /*unused*/) {
+    tree_dependency();
     mvt_init(dr_out, work, ts, pad_tok);
     if (!blockIdx.x && !threadIdx.x) {
         const unsigned long long word = static_cast<unsigned long long>(dr_out[1]);
@@ -626,10 +682,11 @@ __device__ __forceinline__ int batch_owner(const TreeBuildWork* work, int row, i
 
 // Grid = (n_tiles, W_tot, 1), block = (256, 1, 1). W_tot = S * w_per <= 16.
 extern "C" __global__ void tf_tree_markov_tiles_batch(
-    const float* __restrict__ dr_local, const __half* __restrict__ stage,
-    const __half* __restrict__ cache, const int* __restrict__ slots,
-    const TreeBuildWork* __restrict__ work, int level, int block_n, int w_per,
+    const float* dr_local, const __half* stage,
+    const __half* cache, const int* slots,
+    const TreeBuildWork* work, int level, int block_n, int w_per,
     int cols, int prefix, TreeStats* __restrict__ out, int n_tiles) {
+    tree_dependency();
     int gb = static_cast<int>(blockIdx.y);
     int s = batch_owner(work, gb, w_per);
     if (s < 0) return;
@@ -658,6 +715,7 @@ using Key = unsigned long long;
 extern "C" __global__ void tf_tree_draft_select(
     const void* src, Key* dst, int width, int stride, int prefix, int k, int mode,
     const long long* previous, int ts, const int* slots, const __half* cache, const __half* stage) {
+    tree_dependency();
     using Sort = cub::BlockRadixSort<Key, 256, 4>;
     __shared__ typename Sort::TempStorage tmp;
     Key keys[4];
@@ -687,6 +745,7 @@ extern "C" __global__ void tf_tree_draft_select(
 
 // Merge the sorted rank-local shortlists in rank-major collective layout.
 extern "C" __global__ void tf_tree_draft_merge(const Key* ranks, Key* out, int k) {
+    tree_dependency();
     int j = threadIdx.x, row = blockIdx.x, rows = gridDim.x;
     if (j >= k) return;
     for (int r = 0; r < 2; ++r) {
@@ -706,6 +765,7 @@ extern "C" __global__ void tf_tree_draft_merge(const Key* ranks, Key* out, int k
 extern "C" __global__ void tf_tree_draft_bias(
     const Key* candidates, const long long* previous, int ts, int w_per, int block_n,
     int level, int k, const uint16_t* embed, const __half* head, int dim, Key* scores) {
+    tree_dependency();
     int g = blockIdx.y, j = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
     if (j >= k) return;
     Key base = candidates[((g / w_per) * block_n + level) * k + j];
@@ -736,6 +796,7 @@ __device__ __forceinline__ void draft_empty(TreeStats* s, float maxval) {
 extern "C" __global__ void tf_tree_draft_choose(
     const Key* scores, int k, const DraftRow* params, int level, int w_per,
     long long* tokens, int ts, TreeStats* stats) {
+    tree_dependency();
     using Sort = cub::BlockRadixSort<Key, 256, 1>;
     __shared__ typename Sort::TempStorage tmp;
     __shared__ Key sorted[256];
@@ -786,6 +847,7 @@ extern "C" __global__ void tf_tree_draft_scaled_tiles(
     const float* local, const __half* stage, const __half* cache, const int* slots,
     const TreeBuildWork* work, int level, int block_n, int w_per, int cols, int prefix,
     TreeStats* out, int n_tiles, const DraftRow* params) {
+    tree_dependency();
     int g = blockIdx.y, s = g / w_per;
     if (g % w_per >= work->states[s].batch_count) return;
     int slot = slots[work->batch_tokens[g]];
@@ -797,6 +859,7 @@ extern "C" __global__ void tf_tree_draft_scaled_tiles(
 }
 
 extern "C" __global__ void tf_tree_draft_point(TreeStats* ranks, const DraftRow* params, const TreeBuildWork* work, int w_per) {
+    tree_dependency();
     int g = blockIdx.x;
     if (threadIdx.x || params[g / w_per].temperature > 0 || g % w_per >= work->states[g / w_per].batch_count) return;
     TreeStats* a = ranks + g;
@@ -808,8 +871,9 @@ extern "C" __global__ void tf_tree_draft_point(TreeStats* ranks, const DraftRow*
 
 // Grid = (1, W_tot, 1), block = (256, 1, 1).
 extern "C" __global__ void tf_tree_markov_rank_batch(
-    const TreeStats* __restrict__ part, const TreeBuildWork* __restrict__ work,
+    const TreeStats* part, const TreeBuildWork* work,
     int w_per, int n_tiles, TreeStats* __restrict__ out) {
+    tree_dependency();
     int gb = static_cast<int>(blockIdx.y);
     int s = batch_owner(work, gb, w_per);
     if (s < 0) return;
@@ -818,10 +882,11 @@ extern "C" __global__ void tf_tree_markov_rank_batch(
 
 // Grid = (S, 1, 1), block = (32, 1, 1). Each stream builds its own adaptive tree in parallel.
 extern "C" __global__ void tf_tree_build_step(
-    const TreeStats* __restrict__ ranks, TreeBuildWork* __restrict__ work,
+    const TreeStats* ranks, TreeBuildWork* __restrict__ work,
     long long* __restrict__ dr_out, TreePackedOut* __restrict__ outs,
     int level, int ts, int w_per_cur, int w_per_next, int w_tot_cur,
     float tau, int max_draft, int max_branch, int cached_pad_tok, int finalize) {
+    tree_dependency();
     if (threadIdx.x != 0) return;
 
     int s = static_cast<int>(blockIdx.x);
@@ -1054,9 +1119,14 @@ __device__ __forceinline__ void hedge_children(
     const Key s1 = draft_mix(s0 ^ ((p.position + static_cast<Key>(level)) * 0xD1B54A32D192ED03ull));
     const double inv_t = 1.0 / fmax(static_cast<double>(p.temperature), 1e-6);
 
-    double z[4];
+    // Only the first 16 lanes own candidates. Keep the variable-length
+    // nucleus in lane-private shared memory rather than indexed local arrays.
+    // Reuse each logit slot for its exponential after the peak is known.
+    __shared__ double scratch[16][4];
+    double* z = scratch[threadIdx.x];
     double peak = -1e300;
     int inf_idx = -1;
+    #pragma unroll 1
     for (int j = 0; j < n; ++j) {
         const Key bits = draft_mix(s1 ^ static_cast<Key>(row[j].token));
         const double u = static_cast<double>(bits >> 11) * 0x1p-53 + 0x1p-54;
@@ -1070,11 +1140,12 @@ __device__ __forceinline__ void hedge_children(
         }
     }
 
-    double tilted[4];
+    double* tilted = z;
     if (inf_idx >= 0) {
         for (int j = 0; j < n; ++j) tilted[j] = (j == inf_idx) ? 1.0 : 0.0;
     } else {
         double denom = 0.0;
+        #pragma unroll 1
         for (int j = 0; j < n; ++j) {
             tilted[j] = exp(z[j] - peak);
             denom += tilted[j];
@@ -1128,22 +1199,28 @@ __device__ __forceinline__ void mvt_step(
     __shared__ PoolNode candidates[16][4];
     unsigned primary = 0;
     if (s >= 0) {
-        float raw_logits[4] = {0.f, 0.f, 0.f, 0.f};
+        // The LiteTree insertion sort indexes these dynamically. As with
+        // candidates, each active lane has a private row until the warp sync.
+        __shared__ float logits[16][4];
+        float* raw_logits = logits[lane];
         float m = 0.f;
         if constexpr (Mode == 3) {
             const LiteTreeOut& lr = work->lt[lane];
             primary = lr.ids[0];
             const double T = params[s].temperature > 0.f ? static_cast<double>(params[s].temperature) : 0.0;
             const double inv_t = T > 0.0 ? (1.0 / fmax(T, 1e-6)) : 1.0;
-            double sc5[5];
+            __shared__ double scores[16][5];
+            double* sc5 = scores[lane];
             double peak5 = -1e300;
             for (int j = 0; j < 5; ++j) {
                 sc5[j] = static_cast<double>(lr.scores[j]) * inv_t;
                 if (sc5[j] > peak5) peak5 = sc5[j];
             }
             double denom5 = 0.0;
+            #pragma unroll 1
             for (int j = 0; j < 5; ++j) denom5 += exp(sc5[j] - peak5);
             const double inv5 = denom5 > 0.0 ? 1.0 / denom5 : 0.0;
+            #pragma unroll 1
             for (int j = 0; j < 4; ++j) {
                 const float prob = static_cast<float>(fmin(1.0, exp(sc5[j] - peak5) * inv5));
                 candidates[lane][j] = {path * prob, prob, lr.ids[j], pack_meta(parent, level + 1, j) | (s << 24)};
@@ -1178,7 +1255,7 @@ __device__ __forceinline__ void mvt_step(
                 bool second = b.val[ib] > a.val[ia] || (a.val[ia] == b.val[ib] && b.id[ib] < a.id[ia]);
                 unsigned token = second ? b.id[ib] : a.id[ia];
                 float logit = second ? b.val[ib++] : a.val[ia++];
-                raw_logits[j] = logit;
+                if constexpr (Mode == 2) raw_logits[j] = logit;
                 float prob = inv > 0 ? fminf(1.0f, expf(logit - m) * inv) : 0.0f;
                 candidates[lane][j] = {path * prob, prob, token, pack_meta(parent, level + 1, j) | (s << 24)};
                 if (!j) primary = token;
@@ -1304,6 +1381,7 @@ extern "C" __global__ void tf_tree_mvt_step(
     const TreeStats* ranks, MvtWork* work, long long* dr_out, TreePackedOut* outs,
     int level, int ts, int streams, int width, float tau, int cap, int branch,
     int pad_tok, int delta, int finalize) {
+    tree_dependency();
     mvt_step<0>(ranks, work, dr_out, outs, level, ts, streams, width, tau, cap, branch, pad_tok, delta, finalize);
 }
 
@@ -1311,6 +1389,7 @@ extern "C" __global__ void tf_tree_mvt_keyed_step(
     const TreeStats* ranks, MvtWork* work, long long* dr_out, TreePackedOut* outs,
     int level, int ts, int streams, int width, float tau, int cap, int branch,
     int pad_tok, int delta, int finalize) {
+    tree_dependency();
     mvt_step<1>(ranks, work, dr_out, outs, level, ts, streams, width, tau, cap, branch, pad_tok, delta, finalize);
 }
 
@@ -1318,6 +1397,7 @@ extern "C" __global__ void tf_tree_mvt_hedge_step(
     const TreeStats* ranks, MvtWork* work, long long* dr_out, TreePackedOut* outs,
     int level, int ts, int streams, int width, float tau, int cap, int branch,
     int pad_tok, int delta, int finalize) {
+    tree_dependency();
     mvt_step<2>(ranks, work, dr_out, outs, level, ts, streams, width, tau, cap, branch, pad_tok, delta, finalize);
 }
 
@@ -1325,6 +1405,7 @@ extern "C" __global__ void tf_tree_mvt_litetree_step(
     const TreeStats* ranks, MvtWork* work, long long* dr_out, TreePackedOut* outs,
     int level, int ts, int streams, int width, float tau, int cap, int branch,
     int pad_tok, int delta, int finalize) {
+    tree_dependency();
     mvt_step<3>(ranks, work, dr_out, outs, level, ts, streams, width, tau, cap, branch, pad_tok, delta, finalize);
 }
 
@@ -1382,7 +1463,8 @@ __device__ __forceinline__ unsigned target_max(unsigned x) {
 }
 
 extern "C" __global__ void tf_tree_target_peaks(
-    const float* __restrict__ logits, int vocab, Key* __restrict__ peaks) {
+    const float* logits, int vocab, Key* __restrict__ peaks) {
+    tree_dependency();
     int bucket = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
     const float* row = logits + blockIdx.y * vocab;
     Key best = 0;
@@ -1409,8 +1491,9 @@ static_assert(sizeof(TargetRow) == 520);
 // least that good. Only those twenty buckets can contain qualifying keys.
 // Compact in shared memory so no global atomic targets the mapped host page.
 extern "C" __global__ void tf_tree_target_collect(
-    const float* __restrict__ logits, int vocab, const Key* __restrict__ peaks,
+    const float* logits, int vocab, const Key* peaks,
     TargetRow* __restrict__ out) {
+    tree_dependency();
     using Sort = cub::BlockRadixSort<Key, 256, 4>;
     __shared__ typename Sort::TempStorage tmp;
     __shared__ Key top[20];
@@ -1644,10 +1727,11 @@ extern "C" __global__ void tf_markov_pack_q8(
 // Standalone Q8 Markov bias (for linear mode / ProposalPass fallback).
 // Grid = (n_tiles, 1, 1), block = (256, 1, 1).
 extern "C" __global__ void tf_markov_bias_q8(
-    const long long* __restrict__ tok, int t_stride, const int* __restrict__ slots,
+    const long long* tok, int t_stride, const int* slots,
     const uint16_t* __restrict__ emb, const uint2* __restrict__ head_q8,
     const float* __restrict__ head_scales, __half* __restrict__ out,
     int o_row, int n_rows, int n_cols) {
+    tree_dependency();
     __shared__ int8_t smem_x[16][272];
     __shared__ __half smem_bias[16][256];
     __shared__ float smem_sx[16];
@@ -1703,11 +1787,12 @@ extern "C" __global__ void tf_markov_bias_q8(
 // Replaces both tri_markov._bias AND tf_tree_markov_tiles_batch in one launch.
 // Grid = (n_tiles, 1, 1), block = (256, 1, 1).
 extern "C" __global__ void tf_tree_markov_fused_q8(
-    const float* __restrict__ dr_local, const uint16_t* __restrict__ emb,
+    const float* dr_local, const uint16_t* __restrict__ emb,
     const uint2* __restrict__ head_q8, const float* __restrict__ head_scales,
-    const __half* __restrict__ cache, const int* __restrict__ slots,
-    const TreeBuildWork* __restrict__ work, int w_tot_cur, int level, int block_n,
+    const __half* cache, const int* slots,
+    const TreeBuildWork* work, int w_tot_cur, int level, int block_n,
     int w_per, int cols, int prefix, TreeStats* __restrict__ out, int n_tiles) {
+    tree_dependency();
     __shared__ int8_t smem_x[16][272];
     __shared__ __half smem_bias[16][256];
     __shared__ float smem_sx[16];
@@ -1818,8 +1903,9 @@ extern "C" __global__ void tf_tree_markov_fused_q8(
 // Precompute context h[N, steps, 16] and bilinear gate g[N, steps, 256] ONCE per round.
 // Grid = (steps, N, 1), block = (256, 1, 1).
 extern "C" __global__ void tf_litetree_ctx_gate(
-    const uint16_t* __restrict__ dr_xn, const uint16_t* __restrict__ lt_weights,
+    const uint16_t* dr_xn, const uint16_t* __restrict__ lt_weights,
     int block_n, int steps, float* __restrict__ out_ctx, float* __restrict__ out_gate) {
+    tree_dependency();
     __shared__ float smem_h[16];
     __shared__ float smem_red[8];
     const int tid = threadIdx.x;
@@ -1863,10 +1949,11 @@ extern "C" __global__ void tf_litetree_ctx_gate(
 // Batched level-wise LiteTree rescorer: runs once per level right after gatherF32(ranks).
 // Grid = (w_tot_cur, 1, 1), block = (256, 1, 1).
 extern "C" __global__ void tf_litetree_score_level(
-    const TreeStats* __restrict__ ranks, MvtWork* __restrict__ work,
+    const TreeStats* ranks, MvtWork* __restrict__ work,
     const uint16_t* __restrict__ markov_embed, const uint16_t* __restrict__ lt_weights,
-    const float* __restrict__ ctx_h, const float* __restrict__ ctx_gate,
+    const float* ctx_h, const float* ctx_gate,
     int level, int steps, int width) {
+    tree_dependency();
     __shared__ float smem_ep[256];
     __shared__ float smem_ec[4][256];
     __shared__ float smem_lp[5];

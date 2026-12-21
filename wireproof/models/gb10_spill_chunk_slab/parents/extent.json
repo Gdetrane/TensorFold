@@ -1,0 +1,151 @@
+{
+  "id": "extent_model",
+  "name": "Pinned extent accounting",
+  "nodes": [
+    {
+      "instance_id": "extent",
+      "map_id": "extent",
+      "label": "Pinned extent accounting"
+    }
+  ],
+  "maps": {
+    "extent": {
+      "id": "extent",
+      "version": "1.0.0",
+      "name": "Pinned extent accounting",
+      "domain_tag": "gb10_extent_lifetime",
+      "inputs": [
+        {
+          "name": "vacant",
+          "symbol": "vacant",
+          "dimension": {},
+          "unit_label": "1",
+          "domain": {
+            "kind": "interval",
+            "value": {
+              "min": 0,
+              "max": 256,
+              "min_inclusive": true,
+              "max_inclusive": true
+            }
+          },
+          "description": "Clear bits immediately available to the allocator"
+        },
+        {
+          "name": "retired",
+          "symbol": "retired",
+          "dimension": {},
+          "unit_label": "1",
+          "domain": {
+            "kind": "interval",
+            "value": {
+              "min": 0,
+              "max": 256,
+              "min_inclusive": true,
+              "max_inclusive": true
+            }
+          },
+          "description": "Deleted extents awaiting final release"
+        },
+        {
+          "name": "slotBytes",
+          "symbol": "slotBytes",
+          "dimension": {
+            "custom": "byte"
+          },
+          "unit_label": "B",
+          "domain": {
+            "kind": "positive"
+          },
+          "description": "Physical bytes reserved per chunk"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "live",
+          "symbol": "live",
+          "dimension": {},
+          "unit_label": "1",
+          "domain": {
+            "kind": "interval",
+            "value": {
+              "min": 0,
+              "max": 256,
+              "min_inclusive": true,
+              "max_inclusive": true
+            }
+          },
+          "description": "Committed slots retained after recovery"
+        },
+        {
+          "name": "ready",
+          "symbol": "ready",
+          "dimension": {
+            "custom": "byte"
+          },
+          "unit_label": "B",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Immediately reusable capacity"
+        },
+        {
+          "name": "recovered",
+          "symbol": "recovered",
+          "dimension": {
+            "custom": "byte"
+          },
+          "unit_label": "B",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Reusable capacity after readers drain"
+        }
+      ],
+      "assumptions": [
+        {
+          "id": "retired_subset",
+          "expression": "retired + vacant <= 256",
+          "description": "Each retired extent still owns a distinct set bit."
+        }
+      ],
+      "equation": "live = 256 - vacant - retired; ready = vacant * slotBytes; recovered = (vacant + retired) * slotBytes",
+      "lean_expr": "live := 256 - vacant - retired; ready := vacant * slotBytes; recovered := (vacant + retired) * slotBytes",
+      "provenance": {
+        "document": "README.md",
+        "locator": "Capacity and replay cost"
+      }
+    }
+  },
+  "wires": [],
+  "boundary_inputs": [
+    {
+      "node": "extent",
+      "port": "vacant"
+    },
+    {
+      "node": "extent",
+      "port": "retired"
+    },
+    {
+      "node": "extent",
+      "port": "slotBytes"
+    }
+  ],
+  "boundary_outputs": [
+    {
+      "node": "extent",
+      "port": "live"
+    },
+    {
+      "node": "extent",
+      "port": "ready"
+    },
+    {
+      "node": "extent",
+      "port": "recovered"
+    }
+  ],
+  "claims": [],
+  "parent_ids": []
+}

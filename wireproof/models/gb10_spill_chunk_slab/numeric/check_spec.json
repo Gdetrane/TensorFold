@@ -1,0 +1,26 @@
+{
+  "id": "gb10_spill_chunk_slab_traces",
+  "composition_digest": "6228b6019721a22d4b0a2ff28b47d6fe4c88a4bfc75fd64a49d681725b8c4188",
+  "command": ["uv", "run", "--offline", "--no-project", "--no-cache", "python3", "-I", "check.py"],
+  "stage_files": ["check.py"],
+  "timeout_secs": 30,
+  "max_output_bytes": 65536,
+  "expectations": [
+    {"metric": "bit_steps", "min_bound": 40768, "max_bound": 40768},
+    {"metric": "bit_errors", "min_bound": 0, "max_bound": 0},
+    {"metric": "reader_steps", "min_bound": 45000, "max_bound": 250013},
+    {"metric": "blocked_reuse", "min_bound": 1000, "max_bound": 250013},
+    {"metric": "compactions", "min_bound": 1000, "max_bound": 50000},
+    {"metric": "reclaims", "min_bound": 1000, "max_bound": 50013},
+    {"metric": "reader_errors", "min_bound": 0, "max_bound": 0},
+    {"metric": "byte_cuts", "min_bound": 10240, "max_bound": 10240},
+    {"metric": "cut_offsets", "min_bound": 36, "max_bound": 36},
+    {"metric": "corrupt_tails", "min_bound": 10240, "max_bound": 10240},
+    {"metric": "recoveries", "min_bound": 30720, "max_bound": 30720},
+    {"metric": "crc_errors", "min_bound": 0, "max_bound": 0},
+    {"metric": "payload_errors", "min_bound": 0, "max_bound": 0},
+    {"metric": "wal_errors", "min_bound": 0, "max_bound": 0},
+    {"metric": "budget_cases", "min_bound": 33153, "max_bound": 33153},
+    {"metric": "budget_errors", "min_bound": 0, "max_bound": 0}
+  ]
+}

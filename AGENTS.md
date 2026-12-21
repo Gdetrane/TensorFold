@@ -1,6 +1,6 @@
-# TensorFold (2× DGX Spark DeepSeek-V4.1-Flash Fork — `v1214-spark-rc2.5`)
+# TensorFold (2× DGX Spark DeepSeek-V4.1-Flash Fork — `v1214-spark-rc2.6`)
 
-Audited Zig/CUDA TensorFold fork for `DeepSeek-V4.1-Flash-1214` on 2× NVIDIA DGX Spark (GB10, `sm_121`), carrying Direct-FP8 37L MoE kernels, opt-in multi-depth `D = 1, 2, 3` adaptive `@auto` tree verification, KV-slab hardening, `1214` grounding boundaries, opt-in `rc2.4` agentic/AIO hardening, opt-in `rc2.5` Blackwell `sm_121` + algorithmic speedups (radix/fused top-k, `4 MiB` persisting L2 + PDL, prefix/spill tries, fast host paths, `dense3_v4`, sparse MLA `.EF`, 2-GPU Vision DP2), and reproducible Podman/Docker container builds.
+Audited Zig/CUDA TensorFold fork for `DeepSeek-V4.1-Flash-1214` on 2× NVIDIA DGX Spark (GB10, `sm_121`), carrying Direct-FP8 37L MoE kernels, opt-in `D = 1..3` adaptive `@auto` tree verification, KV-slab hardening, `1214` grounding boundaries, opt-in `rc2.4`/`rc2.5` `sm_121` & algorithmic speedups, opt-in `rc2.6` 3FS-inspired chunk-slab NVMe KV spill engine with raw kernel AIO (`TF_DS_SPILL_CHUNK_ENGINE=1`), and reproducible Podman/Docker builds.
 
 ## Build, test, lint
 
@@ -14,7 +14,7 @@ Audited Zig/CUDA TensorFold fork for `DeepSeek-V4.1-Flash-1214` on 2× NVIDIA DG
 - Cross-compile or native-compile serving binaries (`tensorfold-native`, `tf-dsv41-lanes`, `tf-dsv41-rank-cache`, `tf-dsv41-tfq3-check`):
   - `zig build -Dnvcc=/usr/local/cuda/bin/nvcc -Dsm=121 -Doptimize=fast --prefix /opt/tensorfold install native`
 - Build reproducible OCI container image (Podman default, Docker compatible):
-  - `podman build -f Containerfile -t tensorfold-dsv41:v1214-spark-rc2.5 .`
+  - `podman build -f Containerfile -t tensorfold-dsv41:v1214-spark-rc2.6 .`
 
 ## Conventions
 

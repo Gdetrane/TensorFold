@@ -1014,7 +1014,7 @@ const Pair = struct {
     a: fingerprint.Agreement = undefined,
 
     /// How the follower's store scans at the agreement (tests of rank 0's awaitFollowers), and rank 0's hello bound.
-    const Scan = struct { strays: usize = 0, scan_ns: u64 = 0, stall_ns: u64 = 0, hello_ns: ?u64 = null, min_tokens: u32 = bt, sliced_crc: bool = false, arm_crc: bool = false };
+    const Scan = struct { chunk_ranks: u2 = 0, strays: usize = 0, scan_ns: u64 = 0, stall_ns: u64 = 0, hello_ns: ?u64 = null, min_tokens: u32 = bt, sliced_crc: bool = false, arm_crc: bool = false };
 
     fn start(tag: []const u8, staging_bytes: u64, epoch: u64) !*Pair {
         return startWith(tag, staging_bytes, epoch, try testLayout());
@@ -1049,6 +1049,9 @@ const Pair = struct {
         p.r0.settings.arm_crc = scan.arm_crc;
         p.r1.settings.sliced_crc = scan.sliced_crc;
         p.r1.settings.arm_crc = scan.arm_crc;
+        p.r0.settings.chunk_engine = scan.chunk_ranks & 1 != 0;
+        p.r1.settings.chunk_engine = scan.chunk_ranks & 2 != 0;
+        p.r1.settings.chunk_aio = false;
         p.peer.* = .{ .port = port, .rank = p.r1 };
         errdefer p.deinit();
         if (scan.strays > 0) try p.r1.strays(1, scan.strays);
@@ -1155,6 +1158,15 @@ fn checkPairRestore(scan: Pair.Scan) !void {
     try testing.expectEqual(@as(usize, 2), t.vtable.counts(t.ptr, &counts));
     try testing.expectEqual(@as(u64, 1), counts[1].writes_committed);
     try testing.expectEqual(@as(u64, 1), counts[1].reads);
+
+    if (scan.chunk_ranks != 0) {
+        try testing.expectEqual(scan.chunk_ranks & 1 != 0, ld.side.store.chunkStats().chunk_aio_active);
+        try testing.expectEqual(0, t.vtable.flush(t.ptr, 5 * std.time.ns_per_s));
+        ld.destroy();
+        ld_alive = false;
+        try pr.finish();
+        return;
+    }
 
     // 2. damage on rank 1: its validation fails, rank 0 aborts with forget, the point goes on both ranks, both
     // destinations cleared to their sentinels
@@ -2344,4 +2356,41 @@ test "CUDA spill CRC restores all 16 planes and the snapshot from disk" {
         try testing.expectEqualSlices(u8, expected, got);
         try stagingDrains(side.store);
     }
+}
+
+test "chunk engine switches are strict, rank-local and preserve 512 GiB and token thresholds" {
+    const Env = struct {
+        var values: [3]?[]const u8 = @splat(null);
+        fn none(_: []const u8) ?[]const u8 {
+            return null;
+        }
+        fn get(n: [:0]const u8) ?[]const u8 {
+            if (std.mem.eql(u8, n, "TF_DS_SPILL_DIR")) return "/scratch";
+            if (std.mem.eql(u8, n, "TF_DS_SPILL_GIB")) return "512";
+            if (std.mem.eql(u8, n, "TF_DS_SPILL_MIN_TOKENS")) return "4096";
+            inline for (.{ "ENGINE", "AIO", "COMPACT" }, 0..) |name, i| {
+                if (std.mem.eql(u8, n, "TF_DS_SPILL_CHUNK_" ++ name)) return values[i];
+            }
+            return null;
+        }
+    };
+    const off = (try tier.Settings.follower(Env.none, Env.get)).?;
+    try testing.expect(!off.chunk_engine);
+    Env.values = .{ "1", "", null };
+    const on = (try tier.Settings.follower(Env.none, Env.get)).?;
+    try testing.expect(on.chunk_engine and on.chunk_aio and on.chunk_compact);
+    try testing.expectEqual(549755813888, on.capBytes());
+    try testing.expectEqual(4096, on.min_tokens);
+    Env.values = .{ "1", "0", "0" };
+    const sync = (try tier.Settings.follower(Env.none, Env.get)).?;
+    try testing.expect(sync.chunk_engine and !sync.chunk_aio and !sync.chunk_compact);
+    for (0..3) |i| {
+        Env.values = @splat("");
+        Env.values[i] = "yes";
+        try testing.expectError(error.BadSpillSetting, tier.Settings.follower(Env.none, Env.get));
+    }
+}
+
+test "two ranks restore with mixed chunk and legacy storage and independent AIO settings" {
+    for ([_]u2{ 1, 2, 3 }) |mask| try checkPairRestore(.{ .chunk_ranks = mask, .arm_crc = true });
 }

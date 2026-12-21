@@ -1,0 +1,169 @@
+{
+  "child_id": "gb10_spill_chunk_slab",
+  "child_name": "GB10 chunk-slab allocation, pinning and WAL recovery",
+  "description": "Reconcile allocation bits with deferred frees, then charge recovery for the surviving extents.",
+  "ops": [
+    {
+      "op": "rewire",
+      "add": {
+        "from_node": "slab",
+        "from_port": "vacant",
+        "to_node": "extent",
+        "to_port": "vacant"
+      }
+    },
+    {
+      "op": "rewire",
+      "add": {
+        "from_node": "extent",
+        "from_port": "live",
+        "to_node": "wal",
+        "to_port": "live"
+      }
+    },
+    {
+      "op": "add_claim",
+      "id": "capacity_bounds",
+      "name": "Capacity after deferred release",
+      "description": "Releasing only retired slots cannot exceed the physical group. A nonempty deferred set strictly increases usable space.",
+      "statement_lean": "∀ i : Inputs, i.admissible → i.extent_retired ≤ i.slab_occupied →\n0 ≤ i.extent_ready ∧ i.extent_ready ≤ i.extent_recovered ∧\ni.extent_recovered ≤ 256 * i.extent_slotBytes ∧\n(0 < i.extent_retired → i.extent_ready < i.extent_recovered)",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "replay_bounds",
+      "name": "Serial replay envelope",
+      "description": "The frame-only cost is a lower bound. Charging the full occupied set before deferred deletes is an upper bound.",
+      "statement_lean": "∀ i : Inputs, i.admissible → i.extent_retired ≤ i.slab_occupied →\nlet scan := i.wal_setup + i.wal_frames * i.wal_perFrame\nscan ≤ i.wal_seconds ∧ i.wal_seconds ≤ scan + i.slab_occupied * i.wal_perLive",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "group_population",
+      "name": "Used and free populations",
+      "description": "Count the set bits of the mask and of its width-limited complement independently.",
+      "statement_lean": "∀ used : BitVec 256,\nlet pop := fun (x : BitVec 256) => (List.range 256).countP x.getLsbD\npop used + pop (~~~used) = 256",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "one_bit_delta",
+      "name": "Population change of one set bit",
+      "description": "Count the bit exactly once by extending the range through its index.",
+      "statement_lean": "∀ (p q : Nat → Bool) (i n : Nat), i < n → p i = false → q i = true →\n(∀ j, j < n → j ≠ i → q j = p j) →\n(List.range n).countP q = (List.range n).countP p + 1",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "scan_ctz",
+      "name": "Four-word lowest free slot",
+      "description": "Search the four complemented words in order. A nonfull group yields a bounded clear bit with no earlier hole.",
+      "statement_lean": "let scan := (fun (used : BitVec 256) =>\n  let freeWord := fun w => (~~~used).extractLsb' (64*w) 64;\n  ((List.range 4).find? fun w => freeWord w != 0).map (fun w => 64*w + (freeWord w).ctz.toNat))\n∀ used, (scan used = none ↔ used = BitVec.allOnes 256) ∧\n(∀ i, scan used = some i → i < 256 ∧ used.getLsbD i = false ∧\n  ∀ j, j < i → used.getLsbD j = true)",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "alloc_delta",
+      "name": "Reserve a clear slot",
+      "description": "The one-hot OR changes only the chosen bit and transfers exactly one slot from free to used.",
+      "statement_lean": "let pop := fun (x : BitVec 256) => (List.range 256).countP x.getLsbD\n∀ (used : BitVec 256) (i : Nat), i < 256 → used.getLsbD i = false →\nlet next := used ||| BitVec.twoPow 256 i\nnext.getLsbD i = true ∧ (∀ j, j < 256 → j ≠ i → next.getLsbD j = used.getLsbD j) ∧\npop next = pop used + 1 ∧ pop (~~~next) + 1 = pop (~~~used)",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "free_delta",
+      "name": "Release a set slot",
+      "description": "The AND with the complemented one-hot mask returns exactly one slot without disturbing its neighbors.",
+      "statement_lean": "let pop := fun (x : BitVec 256) => (List.range 256).countP x.getLsbD\n∀ (used : BitVec 256) (i : Nat), i < 256 → used.getLsbD i = true →\nlet next := used &&& ~~~(BitVec.twoPow 256 i)\nnext.getLsbD i = false ∧ (∀ j, j < 256 → j ≠ i → next.getLsbD j = used.getLsbD j) ∧\npop next + 1 = pop used ∧ pop (~~~next) = pop (~~~used) + 1",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "allocation_exclusion",
+      "name": "No second allocation before release",
+      "description": "From every nonfull group, reserve the returned slot. After any sequence of ORs and clears of other slots, scanning still cannot return it.",
+      "statement_lean": "let scan := (fun (used : BitVec 256) =>\n  let freeWord := fun w => (~~~used).extractLsb' (64*w) 64;\n  ((List.range 4).find? fun w => freeWord w != 0).map (fun w => 64*w + (freeWord w).ctz.toNat))\nlet write := fun (x : BitVec 256) (a : Bool × Nat) => if a.1 then x ||| BitVec.twoPow 256 a.2 else x &&& ~~~(BitVec.twoPow 256 a.2)\n∀ used, used ≠ BitVec.allOnes 256 →\n∃ i, scan used = some i ∧ i < 256 ∧ used.getLsbD i = false ∧\n∀ actions : List (Bool × Nat), (false, i) ∉ actions →\nlet final := actions.foldl write (write used (true, i))\nfinal.getLsbD i = true ∧ scan final ≠ some i",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "pin_trace",
+      "name": "Pin lifetime over every successful trace",
+      "description": "Every reachable free slot is clean. A positive count blocks allocation, overwrite and reclaim, preserves generation on every step, and drains to a reclaimable tombstone after deletion.",
+      "statement_lean": "let step := (fun (s : Bool × Bool × Nat × Nat) (a : Fin 6) =>\nlet (used, deleted, refs, gen) := s;\nif a = 0 ∨ a = 5 then (if used then none else some (true, false, 0, gen+1))\nelse if a = 1 then (if used ∧ deleted = false then some (true, false, refs+1, gen) else none)\nelse if a = 2 then (if used ∧ 0 < refs then some (true, deleted, refs-1, gen) else none)\nelse if a = 3 then (if used ∧ deleted = false then some (true, true, refs, gen) else none)\nelse if a = 4 ∧ used ∧ deleted ∧ refs = 0 then some (false, false, 0, gen) else none)\nlet valid := fun (s : Bool × Bool × Nat × Nat) => s.1 = false → s.2.1 = false ∧ s.2.2.1 = 0\n∀ initial (xs : List (Fin 6)) final, valid initial → xs.foldlM step initial = some final →\nvalid final ∧\n(0 < final.2.2.1 → final.1 = true ∧ step final 4 = none ∧ step final 5 = none ∧ step final 0 = none ∧\n∀ a next, step final a = some next → next.1 = true ∧ next.2.2.2 = final.2.2.2 ∧ final.2.2.1 ≤ next.2.2.1 + 1) ∧\n(final.2.1 = true → step final 1 = none ∧\n(final.2.2.1 = 0 → step final 4 = some (false, false, 0, final.2.2.2)))",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "pin_balance",
+      "name": "Outstanding readers equal successful pins less releases",
+      "description": "Across any number of incarnations no successful transition can quietly lose or manufacture a reference.",
+      "statement_lean": "let step := (fun (s : Bool × Bool × Nat × Nat) (a : Fin 6) =>\nlet (used, deleted, refs, gen) := s;\nif a = 0 ∨ a = 5 then (if used then none else some (true, false, 0, gen+1))\nelse if a = 1 then (if used ∧ deleted = false then some (true, false, refs+1, gen) else none)\nelse if a = 2 then (if used ∧ 0 < refs then some (true, deleted, refs-1, gen) else none)\nelse if a = 3 then (if used ∧ deleted = false then some (true, true, refs, gen) else none)\nelse if a = 4 ∧ used ∧ deleted ∧ refs = 0 then some (false, false, 0, gen) else none)\nlet valid := fun (s : Bool × Bool × Nat × Nat) => s.1 = false → s.2.1 = false ∧ s.2.2.1 = 0\n∀ initial (xs : List (Fin 6)) final, valid initial → xs.foldlM step initial = some final →\nfinal.2.2.1 + xs.count 2 = initial.2.2.1 + xs.count 1 ∧\nfinal.2.2.2 = initial.2.2.2 + xs.count 0 + xs.count 5",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "deferred_reclaim",
+      "name": "Drain all readers before reuse",
+      "description": "From any live slot, mark it deleted, release exactly the outstanding pins, reclaim it, then reuse it with a new generation.",
+      "statement_lean": "let step := (fun (s : Bool × Bool × Nat × Nat) (a : Fin 6) =>\nlet (used, deleted, refs, gen) := s;\nif a = 0 ∨ a = 5 then (if used then none else some (true, false, 0, gen+1))\nelse if a = 1 then (if used ∧ deleted = false then some (true, false, refs+1, gen) else none)\nelse if a = 2 then (if used ∧ 0 < refs then some (true, deleted, refs-1, gen) else none)\nelse if a = 3 then (if used ∧ deleted = false then some (true, true, refs, gen) else none)\nelse if a = 4 ∧ used ∧ deleted ∧ refs = 0 then some (false, false, 0, gen) else none)\n∀ refs gen : Nat,\n([3] ++ List.replicate refs 2 ++ [4, 5] : List (Fin 6)).foldlM step (true, false, refs, gen) =\nsome (true, false, 0, gen+1) ∧\n(0 :: List.replicate refs 1 : List (Fin 6)).foldlM step (false, false, 0, gen) =\nsome (true, false, refs, gen+1)",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "crash_cut",
+      "name": "Stop at the first invalid frame",
+      "description": "A missing or mismatching frame checksum seals the accepted log even if valid records follow. Replay equals the ordered fold of exactly the durable bodies.",
+      "statement_lean": "let applyRecord := (fun (m : Nat → Option (Nat × BitVec 32)) (r : Option (Nat × Nat × Option (BitVec 32))) (key : Nat) =>\nmatch r with | none => m key | some (c, s, p) => if key = c then p.map (fun v => (s, v)) else m key)\nlet encode := (fun (r : Option (Nat × Nat × Option (BitVec 32))) => match r with\n| none => ([0, 0, 0, 0] : List (BitVec 64))\n| some (c, s, none) => [2, BitVec.ofNat 64 c, BitVec.ofNat 64 s, 0]\n| some (c, s, some p) => [1, BitVec.ofNat 64 c, BitVec.ofNat 64 s, p.setWidth 64])\nlet bitStep := fun (x : BitVec 64) => (x >>> 1) ^^^ (if x.getLsbD 0 then 3988292384 else 0)\nlet crc32x := fun r => ~~~(((encode r).foldl (fun x w => Nat.repeat bitStep 64 (x ^^^ w)) 4294967295).setWidth 32)\nlet validFrame := fun (f : Option (Nat × Nat × Option (BitVec 32)) × Option (BitVec 32)) => f.2 == some (crc32x f.1)\n∀ (initial : Nat → Option (Nat × BitVec 32)) (good tail : List (Option (Nat × Nat × Option (BitVec 32)) × Option (BitVec 32))) torn,\n(∀ f ∈ good, validFrame f = true) → validFrame torn = false →\nlet replay := fun fs => ((List.takeWhile validFrame fs).map Prod.fst).foldl applyRecord initial\nreplay (good ++ [torn] ++ tail) = replay good ∧\nreplay good = (good.map Prod.fst).foldl applyRecord initial",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "last_effect",
+      "name": "Last update determines the exact recovered tuple",
+      "description": "An arbitrarily interleaved suffix without a new update of this key preserves the full commit pair or the deletion.",
+      "statement_lean": "let applyRecord := (fun (m : Nat → Option (Nat × BitVec 32)) (r : Option (Nat × Nat × Option (BitVec 32))) (key : Nat) =>\nmatch r with | none => m key | some (c, s, p) => if key = c then p.map (fun v => (s, v)) else m key)\n∀ (initial : Nat → Option (Nat × BitVec 32)) (before after : List (Option (Nat × Nat × Option (BitVec 32)))) (c s : Nat) (p : Option (BitVec 32)),\n(∀ t q, some (c, t, q) ∉ after) →\n((before ++ some (c, s, p) :: after).foldl applyRecord initial) c = p.map (fun v => (s, v))",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "replay_extents",
+      "name": "Bounds and slot injectivity through replay",
+      "description": "Check each durable record against the map just before it. Deletes name a live pair and no commit may capture another key’s slot.",
+      "statement_lean": "∀ total : Nat,\nlet applyRecord := (fun (m : Nat → Option (Nat × BitVec 32)) (r : Option (Nat × Nat × Option (BitVec 32))) (key : Nat) =>\nmatch r with | none => m key | some (c, s, p) => if key = c then p.map (fun v => (s, v)) else m key)\nlet safe := fun (m : Nat → Option (Nat × BitVec 32)) =>\n(∀ c s p, m c = some (s, p) → s < total) ∧\n(∀ c d s p q, m c = some (s, p) → m d = some (s, q) → c = d)\nlet legal := (fun (m : Nat → Option (Nat × BitVec 32)) (r : Option (Nat × Nat × Option (BitVec 32))) => match r with\n| none => True\n| some (c, s, none) => ∃ v, m c = some (s, v)\n| some (c, s, some _) => s < total ∧ ∀ d q, m d = some (s, q) → d = c)\n∀ (initial : Nat → Option (Nat × BitVec 32)) (log : List (Option (Nat × Nat × Option (BitVec 32)))),\nsafe initial → (∀ left r right, log = left ++ r :: right → legal (left.foldl applyRecord initial) r) →\nsafe (log.foldl applyRecord initial)",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "durable_publication",
+      "name": "Payload first, durable deletion before reuse",
+      "description": "Project durable store and WAL events onto records. Recovery has the same map, distinct slots and matching physical payload checksums even with extra unpublished writes.",
+      "statement_lean": "∀ total : Nat,\nlet applyRecord := (fun (m : Nat → Option (Nat × BitVec 32)) (r : Option (Nat × Nat × Option (BitVec 32))) (key : Nat) =>\nmatch r with | none => m key | some (c, s, p) => if key = c then p.map (fun v => (s, v)) else m key)\nlet safe := fun (m : Nat → Option (Nat × BitVec 32)) =>\n(∀ c s p, m c = some (s, p) → s < total) ∧\n(∀ c d s p q, m c = some (s, p) → m d = some (s, q) → c = d)\nlet legal := (fun (m : Nat → Option (Nat × BitVec 32)) (r : Option (Nat × Nat × Option (BitVec 32))) => match r with\n| none => True\n| some (c, s, none) => ∃ v, m c = some (s, v)\n| some (c, s, some _) => s < total ∧ ∀ d q, m d = some (s, q) → d = c)\nlet advance := (fun (x : (Nat → Option (Nat × BitVec 32)) × (Nat → Option (BitVec 32))) (e : (Nat × BitVec 32) ⊕ Option (Nat × Nat × Option (BitVec 32))) => match e with\n| .inl (s, v) => (x.1, fun t => if t = s then some v else x.2 t)\n| .inr r => (applyRecord x.1 r, x.2))\nlet ordered := (fun (x : (Nat → Option (Nat × BitVec 32)) × (Nat → Option (BitVec 32))) (e : (Nat × BitVec 32) ⊕ Option (Nat × Nat × Option (BitVec 32))) => match e with\n| .inl (s, _) => s < total ∧ ∀ c v, x.1 c ≠ some (s, v)\n| .inr r => legal x.1 r ∧ ∀ c s v, r = some (c, s, some v) →\nx.2 s = some v ∧ (x.1 c = none ∨ x.1 c = some (s, v)))\nlet backed := fun (x : (Nat → Option (Nat × BitVec 32)) × (Nat → Option (BitVec 32))) => ∀ c s v, x.1 c = some (s, v) → x.2 s = some v\n∀ (initial : (Nat → Option (Nat × BitVec 32)) × (Nat → Option (BitVec 32))) (events : List ((Nat × BitVec 32) ⊕ Option (Nat × Nat × Option (BitVec 32)))),\nsafe initial.1 → backed initial →\n(∀ left e right, events = left ++ e :: right → ordered (left.foldl advance initial) e) →\nlet final := events.foldl advance initial\nlet replayed := (events.filterMap Sum.getRight?).foldl applyRecord initial.1\nreplayed = final.1 ∧ safe replayed ∧ backed (replayed, final.2)",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "commit_origin",
+      "name": "No invented mappings",
+      "description": "Every recovered tuple is either from the checkpoint or from a matching commit in the accepted log, including its CRC.",
+      "statement_lean": "let applyRecord := (fun (m : Nat → Option (Nat × BitVec 32)) (r : Option (Nat × Nat × Option (BitVec 32))) (key : Nat) =>\nmatch r with | none => m key | some (c, s, p) => if key = c then p.map (fun v => (s, v)) else m key)\n∀ (initial : Nat → Option (Nat × BitVec 32)) (log : List (Option (Nat × Nat × Option (BitVec 32)))) c s p,\nlog.foldl applyRecord initial c = some (s, p) →\ninitial c = some (s, p) ∨ some (c, s, some p) ∈ log",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "rebuild_bitmap",
+      "name": "Reconstruct space from the extent map",
+      "description": "Every recovered slot is in bounds. Count both masks and show an unreferenced payload cannot reserve even one bit.",
+      "statement_lean": "∀ total : Nat,\nlet applyRecord := (fun (m : Nat → Option (Nat × BitVec 32)) (r : Option (Nat × Nat × Option (BitVec 32))) (key : Nat) =>\nmatch r with | none => m key | some (c, s, p) => if key = c then p.map (fun v => (s, v)) else m key)\nlet safe := fun (m : Nat → Option (Nat × BitVec 32)) =>\n(∀ c s p, m c = some (s, p) → s < total) ∧\n(∀ c d s p q, m c = some (s, p) → m d = some (s, q) → c = d)\nlet legal := (fun (m : Nat → Option (Nat × BitVec 32)) (r : Option (Nat × Nat × Option (BitVec 32))) => match r with\n| none => True\n| some (c, s, none) => ∃ v, m c = some (s, v)\n| some (c, s, some _) => s < total ∧ ∀ d q, m d = some (s, q) → d = c)\n∀ (initial : Nat → Option (Nat × BitVec 32)) (log : List (Option (Nat × Nat × Option (BitVec 32)))),\nsafe initial → (∀ left r right, log = left ++ r :: right → legal (left.foldl applyRecord initial) r) →\nlet recovered := log.foldl applyRecord initial\nlet live := fun s => @decide (∃ c p, recovered c = some (s, p)) (Classical.propDecidable _)\nlet bits := BitVec.ofBoolListLE ((List.range total).map live)\n(∀ s, s < total → (bits.getLsbD s = true ↔ ∃ c p, recovered c = some (s, p))) ∧\n(∀ c s p, recovered c = some (s, p) → s < total ∧ bits.getLsbD s = true) ∧\n(List.range total).countP bits.getLsbD + (List.range total).countP (~~~bits).getLsbD = total ∧\n(∀ s, s < total → (∀ c p, initial c ≠ some (s, p)) →\n(∀ c p, some (c, s, some p) ∉ log) → bits.getLsbD s = false)",
+      "required_assumptions": []
+    },
+    {
+      "op": "add_claim",
+      "id": "crash_linearizable",
+      "name": "Recover a durable execution at its crash cut",
+      "description": "Stamp the published records of any ordered physical trace. A missing or wrong checksum and any suffix cannot change which backed extents survive.",
+      "statement_lean": "∀ total : Nat,\nlet applyRecord := (fun (m : Nat → Option (Nat × BitVec 32)) (r : Option (Nat × Nat × Option (BitVec 32))) (key : Nat) =>\nmatch r with | none => m key | some (c, s, p) => if key = c then p.map (fun v => (s, v)) else m key)\nlet safe := fun (m : Nat → Option (Nat × BitVec 32)) =>\n(∀ c s p, m c = some (s, p) → s < total) ∧\n(∀ c d s p q, m c = some (s, p) → m d = some (s, q) → c = d)\nlet legal := (fun (m : Nat → Option (Nat × BitVec 32)) (r : Option (Nat × Nat × Option (BitVec 32))) => match r with\n| none => True\n| some (c, s, none) => ∃ v, m c = some (s, v)\n| some (c, s, some _) => s < total ∧ ∀ d q, m d = some (s, q) → d = c)\nlet advance := (fun (x : (Nat → Option (Nat × BitVec 32)) × (Nat → Option (BitVec 32))) (e : (Nat × BitVec 32) ⊕ Option (Nat × Nat × Option (BitVec 32))) => match e with\n| .inl (s, v) => (x.1, fun t => if t = s then some v else x.2 t)\n| .inr r => (applyRecord x.1 r, x.2))\nlet ordered := (fun (x : (Nat → Option (Nat × BitVec 32)) × (Nat → Option (BitVec 32))) (e : (Nat × BitVec 32) ⊕ Option (Nat × Nat × Option (BitVec 32))) => match e with\n| .inl (s, _) => s < total ∧ ∀ c v, x.1 c ≠ some (s, v)\n| .inr r => legal x.1 r ∧ ∀ c s v, r = some (c, s, some v) →\nx.2 s = some v ∧ (x.1 c = none ∨ x.1 c = some (s, v)))\nlet backed := fun (x : (Nat → Option (Nat × BitVec 32)) × (Nat → Option (BitVec 32))) => ∀ c s v, x.1 c = some (s, v) → x.2 s = some v\nlet encode := (fun (r : Option (Nat × Nat × Option (BitVec 32))) => match r with\n| none => ([0, 0, 0, 0] : List (BitVec 64))\n| some (c, s, none) => [2, BitVec.ofNat 64 c, BitVec.ofNat 64 s, 0]\n| some (c, s, some p) => [1, BitVec.ofNat 64 c, BitVec.ofNat 64 s, p.setWidth 64])\nlet bitStep := fun (x : BitVec 64) => (x >>> 1) ^^^ (if x.getLsbD 0 then 3988292384 else 0)\nlet crc32x := fun r => ~~~(((encode r).foldl (fun x w => Nat.repeat bitStep 64 (x ^^^ w)) 4294967295).setWidth 32)\nlet validFrame := fun (f : Option (Nat × Nat × Option (BitVec 32)) × Option (BitVec 32)) => f.2 == some (crc32x f.1)\n∀ (initial : (Nat → Option (Nat × BitVec 32)) × (Nat → Option (BitVec 32))) (events : List ((Nat × BitVec 32) ⊕ Option (Nat × Nat × Option (BitVec 32)))) (torn : Option (Nat × Nat × Option (BitVec 32)) × Option (BitVec 32)) tail,\nsafe initial.1 → backed initial →\n(∀ left e right, events = left ++ e :: right → ordered (left.foldl advance initial) e) →\ntorn.2 ≠ some (crc32x torn.1) →\nlet final := events.foldl advance initial\nlet good := (events.filterMap Sum.getRight?).map (fun r => (r, some (crc32x r)))\nlet recovered := (((good ++ [torn] ++ tail).takeWhile validFrame).map Prod.fst).foldl applyRecord initial.1\nrecovered = final.1 ∧ safe recovered ∧ backed (recovered, final.2)",
+      "required_assumptions": []
+    }
+  ]
+}

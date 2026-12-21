@@ -474,6 +474,7 @@ pub fn spillSettings(dir: []const u8, gib: f64, min_free_gib: f64, quota: f64, m
     s.uring_reads = try spill_tier.Settings.uringReads(getenv("TF_DS_SPILL_URING"));
     s.sliced_crc = try spill_tier.Settings.crcFlag(getenv("TF_DS_SPILL_SLICED_CRC"));
     s.arm_crc = try spill_tier.Settings.crcFlag(getenv("TF_DS_SPILL_ARM_CRC"));
+    try s.chunkSettings(getenv);
     s.image_cache = spill_tier.Settings.imageCache(getenv("TF_DS_IMAGE_CACHE")); // (pictures' points: the fingerprint's reading)
     return s;
 }
@@ -723,7 +724,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.SpillFingerprintMismatch => "the ranks' configurations differ (the log names the rank and field): start every rank from the same image, model, kit and TF_DS_* settings, with the spill tier on both (rank 1: TF_DS_SPILL_DIR/TF_DS_SPILL_GIB)",
         error.SpillNotStarted => "rank 0 runs the spill tier (--spill-dir/--spill-gib): start this rank with it too (TF_DS_SPILL_DIR and TF_DS_SPILL_GIB, or tf-dsv41-lanes --spill-dir/--spill-gib)",
         error.BadSpillUring => "TF_DS_SPILL_URING accepts 0 (pread, default) or 1 (try io_uring)",
-        error.BadSpillSetting => "TF_DS_SPILL_STAGING_MIB: the spill staging cap in MiB, at least 16 (default 128)",
+        error.BadSpillSetting => "invalid spill setting. TF_DS_SPILL_STAGING_MIB must be at least 16. TF_DS_SPILL_CHUNK_ENGINE, TF_DS_SPILL_CHUNK_AIO and TF_DS_SPILL_CHUNK_COMPACT accept 0 or 1",
         error.StagingTooSmall => "the spill staging cap (TF_DS_SPILL_STAGING_MIB) holds too few slots for this model's blocks and small state: raise it",
         error.BadKvShardSetting => "TF_DS_KV_SHARD_CARRY and TF_DS_KV_SHARD_TWINS: 1 (on, the default) or 0; TF_DS_KV_SHARD_CHECK: decode rounds between the ranks' planner checks (0: at start only); TF_DS_KV_SHARD_STATS_MS: 0 (the default, rank 0's own kv_shard row only) up to 3600000 ms between asks for the followers' rows (only while /health or /metrics read them)",
         error.ShardLayoutMismatch => "TF_DS_KV_SHARD=1: the ranks cut the pool into different parts or plan with other switches (another TF_DS_POOL, --pool, TF_DS_KV_SHARD_CARRY, TF_DS_KV_SHARD_TWINS or build on rank 1): give every rank the same TF_DS_* environment and build",

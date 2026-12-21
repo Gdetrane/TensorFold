@@ -1,0 +1,67 @@
+{
+  "parent_digests": [
+    "6918535d71becafd36344c5c9a423c4a702e26ce060a519db6bc2392a850aa5c",
+    "12c32de54aa0835fdb65846db8dc76882000f33b7283cf625419f3f5588f20b4",
+    "e59d0fe70f70c32442046c4ad1ceaac53557c6c3df924982c4c0d37b910b2afa"
+  ],
+  "child_digest": "6228b6019721a22d4b0a2ff28b47d6fe4c88a4bfc75fd64a49d681725b8c4188",
+  "preserved_maps": [
+    "extent",
+    "slab",
+    "wal"
+  ],
+  "added_maps": [],
+  "removed_maps": [],
+  "replaced_maps": [],
+  "preserved_assumptions": [
+    "extent::retired_subset",
+    "slab::group_width",
+    "wal::serial_service"
+  ],
+  "new_assumptions": [],
+  "removed_assumptions": [],
+  "domain_changes": [],
+  "wire_changes": [
+    {
+      "change": "added",
+      "wire": {
+        "from_node": "slab",
+        "from_port": "vacant",
+        "to_node": "extent",
+        "to_port": "vacant"
+      }
+    },
+    {
+      "change": "added",
+      "wire": {
+        "from_node": "extent",
+        "from_port": "live",
+        "to_node": "wal",
+        "to_port": "live"
+      }
+    }
+  ],
+  "added_nodes": [],
+  "removed_nodes": [],
+  "added_claims": [
+    "alloc_delta",
+    "allocation_exclusion",
+    "capacity_bounds",
+    "commit_origin",
+    "crash_cut",
+    "crash_linearizable",
+    "deferred_reclaim",
+    "durable_publication",
+    "free_delta",
+    "group_population",
+    "last_effect",
+    "one_bit_delta",
+    "pin_balance",
+    "pin_trace",
+    "rebuild_bitmap",
+    "replay_bounds",
+    "replay_extents",
+    "scan_ctz"
+  ],
+  "removed_claims": []
+}

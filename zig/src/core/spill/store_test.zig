@@ -38,6 +38,7 @@ fn ensure(ok: bool, src: std.builtin.SourceLocation) !void {
 
 const Opts = struct {
     tag: []const u8,
+    chunk: bool = false,
     block_size: usize = block_bytes,
     tokens_per_block: u32 = block_tokens,
     token_limit: u32 = max_tokens,
@@ -79,6 +80,19 @@ const Hk = struct {
     h: *H = undefined,
     block_checked: std.Io.Event = .unset,
     resume_reader: std.Io.Event = .unset,
+    stall: enum { none, write, free } = .none,
+    entered: std.Io.Event = .unset,
+    resume_io: std.Io.Event = .unset,
+
+    fn pause(k: *Hk) void {
+        k.entered.set(io);
+        // Bound the old blocking behavior so a regression fails without hanging.
+        k.resume_io.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } }) catch {};
+    }
+
+    fn awaitStall(k: *Hk) !void {
+        try k.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    }
 
     fn crash(ctx: ?*anyopaque, step: fsio.Step, name: []const u8) bool {
         const k: *Hk = @ptrCast(@alignCast(ctx.?));
@@ -116,6 +130,7 @@ const Hk = struct {
 
     fn pwrite(ctx: ?*anyopaque, fd: c.fd_t, buf: []const u8, off: u64) fsio.Error!usize {
         const k: *Hk = @ptrCast(@alignCast(ctx.?));
+        if (k.stall == .write) k.pause();
         if (k.nospace_writes > 0) {
             k.nospace_writes -= 1;
             return error.NoSpace;
@@ -133,6 +148,7 @@ const Hk = struct {
 
     fn freeBytes(ctx: ?*anyopaque) u64 {
         const k: *Hk = @ptrCast(@alignCast(ctx.?));
+        if (k.stall == .free) k.pause();
         return k.free orelse (1 << 40);
     }
 
@@ -189,6 +205,7 @@ const H = struct {
             .staging = .{ .write = &h.lists[0], .read = &h.lists[1], .small = &h.lists[2], .restore = &h.lists[3] },
             .readers = o.readers,
             .uring_reads = o.uring_reads,
+            .chunk_engine = o.chunk,
             .max_reads = o.max_reads,
             .keep_builds = o.keep_builds,
             .hooks = .{ .ctx = &h.hk, .crash = Hk.crash, .event = Hk.event, .pwrite = Hk.pwrite, .free = Hk.freeBytes, .no_direct = o.no_direct },
@@ -1598,7 +1615,11 @@ fn checkLayout(gpa: Allocator) !void {
 /// invalid), the sizes survive a restart, a lookup and partOf say the part, the same ids under two parts are two
 /// block names (the salt), and a rank that owns another part reads the first rank's manifests as damaged.
 fn checkOwnerParts(gpa: Allocator) !void {
-    const h = try H.init(gpa, .{ .tag = "parts" });
+    try ownerParts(gpa, false);
+}
+
+fn ownerParts(gpa: Allocator, chunk: bool) !void {
+    const h = try H.init(gpa, .{ .tag = "parts", .chunk = chunk });
     defer h.deinit();
     const foreign = block_bytes / 4;
     h.cfg.owner_layout = .owner_sharded;
@@ -1633,6 +1654,7 @@ fn checkOwnerParts(gpa: Allocator) !void {
     try ensure(h.s.partOf(own).?.part == 0 and h.s.partOf(other).?.part == 1 and h.s.partOf(@splat(9)) == null, @src());
     const hit = h.s.lookup(.{ .keyed = other_ids, .max_at = max_tokens }) orelse return CheckFailed;
     try ensure(hit.part == 1 and std.mem.eql(u8, &hit.key, &other), @src());
+    if (chunk) return;
     // a rank owning part 1 with these files: the sizes are not its own, both points damaged
     h.cfg.limits.own_part = 1;
     try h.reopen();
@@ -2297,4 +2319,345 @@ fn benchWriteCrc(blocks: u32, round: usize, on: bool) !void {
     try h.reopen();
     try checkRestored(h, key, want);
     std.debug.print("grace_write blocks={d} round={d} arm={} ns={d}\n", .{ blocks, round, on, ns });
+}
+
+test "chunk store: default off, exclusive cross-engine owner, WAL recovery, shared tail and AIO ablation" {
+    const a = testing.allocator;
+    const h = try H.init(a, .{ .tag = "chunk", .read_slots = 3 });
+    defer h.deinit();
+    try testing.expect(h.s.chunk == null);
+    try testing.expectError(error.Missing, fsio.statAt(h.s.rank_fd, "chunk_engine"));
+    h.cfg.chunk_engine = true;
+    try testing.expectError(error.StoreBusy, Store.open(a, io, h.cfg));
+    try h.reopen();
+    try testing.expect(h.s.blocks_fd < 0 and h.s.points_fd < 0);
+    try testing.expect(h.s.chunk.?.compactor != null);
+    const ids = try idsOf(a, 9 * block_tokens + 3, 73);
+    defer a.free(ids);
+    const key = try write(h, ids, .{ .lineage = lin(9), .source = 91 });
+    h.s.markShared(key);
+    h.s.touch(key);
+    try testing.expect(settle(h).done);
+    const bytes = h.s.counts().stored_bytes;
+    try testing.expectEqual(10 * block_bytes + small_max, bytes);
+    const want = h.src(91)[0 .. ids.len * bpt];
+    try checkRestored(h, key, want);
+    const stats = h.s.chunkStats();
+    try testing.expect(stats.chunk_aio_active and stats.chunk_aio_batches >= 4);
+    try testing.expectEqual(11, stats.chunk_aio_ops);
+    h.cfg.chunk_aio = false;
+    h.cfg.chunk_compact = false;
+    try h.reopen();
+    try testing.expect(h.s.chunk.?.compactor == null);
+    try testing.expectEqual(1, h.s.counts().recovered_points);
+    try testing.expectEqual(bytes, h.s.counts().stored_bytes);
+    const hit = h.s.lookup(.{ .keyed = ids, .max_at = max_tokens }).?;
+    try testing.expect(hit.shared and std.mem.eql(u8, &hit.key, &key));
+    try checkRestored(h, key, want);
+    try testing.expectEqual(11, h.s.chunkStats().chunk_pread_fallback_ops);
+    try testing.expect(!h.s.chunkStats().chunk_aio_active);
+    h.cfg.chunk_engine = false;
+    try testing.expectError(error.StoreBusy, Store.open(a, io, h.cfg));
+    try h.reopen();
+    try testing.expect(!h.s.presence(key));
+    h.cfg.chunk_engine = true;
+    try h.reopen();
+    try testing.expect(h.s.presence(key));
+}
+
+test "chunk store: parent eviction retains reused blocks, empty state bypasses AIO, cancellation releases pins" {
+    const a = testing.allocator;
+    const h = try H.init(a, .{ .tag = "chunk-retain", .chunk = true, .cap = 5 * block_bytes });
+    defer h.deinit();
+    const ids = try idsOf(a, 3 * block_tokens, 82);
+    defer a.free(ids);
+    const k: KO = .{ .lineage = lin(2), .source = 7, .sections = &.{} };
+    const parent = try write(h, ids[0 .. 2 * block_tokens], k);
+    const child = try write(h, ids, k);
+    try testing.expect(!h.s.presence(parent));
+    try testing.expectEqual(3, h.s.counts().staged_blocks);
+    try testing.expectEqual(h.cfg.cap_bytes, h.s.counts().stored_bytes);
+    try checkRestored(h, child, h.src(7)[0 .. ids.len * bpt]);
+    try testing.expectEqual(3, h.s.chunkStats().chunk_aio_ops);
+    for (0..20) |_| {
+        _ = try h.s.endRead(try h.s.beginRead(child), .cancel);
+        for (0..1000) |_| {
+            if (readsDrained(h)) break;
+            try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+        }
+        try testing.expect(readsDrained(h));
+    }
+    h.s.forget(child, &.{}, &.{});
+    try testing.expect(settle(h).done);
+    try testing.expectEqual(0, h.s.chunk.?.ce.storedBytes());
+    try h.reopen();
+    try testing.expectEqual(0, h.s.counts().points);
+}
+
+test "chunk store: staged sharing, failed tickets, cancellation, alias damage and restart" {
+    const a = testing.allocator;
+    const h = try H.init(a, .{ .tag = "chunk-share", .chunk = true, .no_direct = true });
+    defer h.deinit();
+    const ids = try idsOf(a, 4 * block_tokens, 190);
+    defer a.free(ids);
+    const k: KO = .{ .lineage = lin(2), .source = 28 };
+    try testing.expect(keepIds(h, ids[0..32], k) == .queued);
+    try testing.expect(keepIds(h, ids, k) == .queued);
+    try testing.expect(settle(h).done);
+    try testing.expectEqual(2, h.s.counts().points);
+    try testing.expectEqual(4, h.s.counts().written_blocks);
+    const cancel = keepIds(h, ids[0..48], .{ .lineage = lin(2), .source = 28, .capture = false }).queued;
+    try testing.expect(h.s.cancel(cancel.job));
+    h.s.captured(cancel.job, false);
+    try testing.expect(settle(h).done);
+    h.hk.nospace_writes = 1;
+    try testing.expect(keepIds(h, ids[0..48], k) == .queued);
+    try testing.expect(settle(h).done);
+    try testing.expectEqual(1, h.s.counts().write_failed);
+    const other = try idsOf(a, 32, 99);
+    defer a.free(other);
+    _ = try write(h, other, .{ .lineage = lin(9), .source = 28 });
+    try testing.expectEqual(2, h.s.counts().dedup_blocks);
+    const ce = h.s.chunk.?.ce;
+    try testing.expectEqual(0, ce.tickets.count());
+    const key = format.pointKey(ids, block_tokens, &.{});
+    const ext = ce.pinBlock(h.s.points.get(key).?.blocks[0].name).?;
+    ce.unpin(ext.pos);
+    // Another keep has retained a ticket but is still waiting for capture
+    // when the reader discovers damage to the shared physical extent.
+    const waiting = keepIds(h, ids[0..48], .{ .lineage = lin(2), .source = 28, .capture = false }).queued;
+    try testing.expectEqual(1, c.pwrite(ce.blocks.normal_fd, &.{h.src(28)[0] ^ 1}, 1, @intCast(ext.offset)));
+    try testing.expect(try restoreFails(h, key));
+    h.s.captured(waiting.job, true);
+    try testing.expect(settle(h).done);
+    try testing.expectEqual(0, h.s.counts().points);
+    try testing.expectEqual(0, ce.tickets.count());
+    try testing.expectEqual(2, h.s.counts().write_failed);
+    try testing.expectEqual(1, h.s.counts().crc_errors);
+    const fresh = try write(h, ids, k);
+    const bytes = (try restore(h, fresh)).?;
+    defer a.free(bytes);
+    try testing.expectEqualSlices(u8, h.src(28)[0..bytes.len], bytes);
+    h.s.forget(fresh, &.{}, &.{});
+    try testing.expect(settle(h).done);
+    try h.reopen();
+    try testing.expectEqual(0, h.s.counts().points);
+}
+
+test "chunk store: owner sharded foreign lengths, part salt and recovery" {
+    try ownerParts(testing.allocator, true);
+}
+
+test "chunk store: foreground prefix keep stays below 5 ms while the backend writer is in pwrite" {
+    const a = testing.allocator;
+    const h = try H.init(a, .{ .tag = "chunk-stall", .chunk = true, .no_direct = true });
+    defer h.deinit();
+    const ids = try idsOf(a, 4 * block_tokens, 401);
+    defer a.free(ids);
+    const k: KO = .{ .lineage = lin(1), .source = 51 };
+    const parent = try write(h, ids[0..32], k);
+    const unrelated = try idsOf(a, block_tokens, 402);
+    defer a.free(unrelated);
+    h.hk.stall = .write;
+    defer h.hk.resume_io.set(io);
+    try testing.expect(keepIds(h, unrelated, .{ .lineage = lin(2), .source = 52 }) == .queued);
+    pump(h);
+    try h.hk.awaitStall();
+
+    const start = std.Io.Clock.awake.now(io);
+    const child = keepIds(h, ids, k);
+    const elapsed = start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds();
+    h.hk.resume_io.set(io);
+    try testing.expect(elapsed < 5 * std.time.ns_per_ms);
+    try testing.expect(child == .queued);
+    try testing.expect(settle(h).done);
+    try testing.expectEqual(3, h.s.counts().committed);
+    try testing.expectEqual(5, h.s.counts().staged_blocks);
+    try checkRestored(h, parent, h.src(51)[0 .. 32 * bpt]);
+    try checkRestored(h, format.pointKey(unrelated, block_tokens, &.{}), h.src(52)[0..block_bytes]);
+    try checkRestored(h, format.pointKey(ids, block_tokens, &.{}), h.src(51)[0 .. ids.len * bpt]);
+}
+
+test "chunk store: forget damage immediately followed by keep stages and restores fresh prefix bytes" {
+    const a = testing.allocator;
+    const h = try H.init(a, .{ .tag = "chunk-rewrite", .chunk = true, .no_direct = true });
+    defer h.deinit();
+    const ids = try idsOf(a, 2 * block_tokens, 403);
+    defer a.free(ids);
+    const k: KO = .{ .lineage = lin(3), .source = 53 };
+    const parent = try write(h, ids[0..block_tokens], k);
+    const name = h.s.points.get(parent).?.blocks[0].name;
+    const ce = h.s.chunk.?.ce;
+    const pin = ce.pinBlock(name).?;
+    ce.unpin(pin.pos);
+    try testing.expectEqual(1, c.pwrite(ce.blocks.normal_fd, &.{h.src(53)[0] ^ 1}, 1, @intCast(pin.offset)));
+
+    // Stop the writer at its disk-free refresh after putBlock, outside the
+    // backend reservation. The tombstone cannot execute before this keep.
+    const unrelated = try idsOf(a, block_tokens, 404);
+    defer a.free(unrelated);
+    h.hk.stall = .free;
+    defer h.hk.resume_io.set(io);
+    try testing.expect(keepIds(h, unrelated, .{ .lineage = lin(4), .source = 54 }) == .queued);
+    pump(h);
+    try h.hk.awaitStall();
+    h.s.forget(parent, &.{name}, &.{});
+    try testing.expect(keepIds(h, ids, k) == .queued);
+    pump(h);
+    try testing.expectEqual(4, h.s.counts().staged_blocks);
+    h.hk.resume_io.set(io);
+    try testing.expect(settle(h).done);
+    try testing.expectEqual(0, h.s.counts().write_failed);
+    try testing.expectEqual(0, ce.tickets.count());
+    try testing.expect(!h.s.presence(parent));
+    const key = format.pointKey(ids, block_tokens, &.{});
+    try checkRestored(h, key, h.src(53)[0 .. ids.len * bpt]);
+    try h.reopen();
+    try checkRestored(h, key, h.src(53)[0 .. ids.len * bpt]);
+}
+
+test "chunk store: error drain assigns the only read slot to a waiting restore before endRead" {
+    const aio = @import("chunk_aio.zig");
+    const a = testing.allocator;
+    const h = try H.init(a, .{ .tag = "chunk-read-drain", .chunk = true, .read_slots = 1, .no_direct = true });
+    defer h.deinit();
+    const ids = try idsOf(a, 2 * block_tokens, 405);
+    defer a.free(ids);
+    const bad = try write(h, ids[0..block_tokens], .{ .lineage = lin(5), .source = 55, .sections = &.{} });
+    const good = try write(h, ids[block_tokens..], .{ .lineage = lin(6), .source = 56, .sections = &.{} });
+    const ch = h.s.chunk.?;
+    try testing.expect(ch.reader.stats.aio_active);
+    const pin = ch.ce.pinBlock(h.s.points.get(bad).?.blocks[0].name).?;
+    ch.ce.unpin(pin.pos);
+    try testing.expectEqual(1, c.pwrite(ch.ce.blocks.normal_fd, &.{h.src(55)[0] ^ 1}, 1, @intCast(pin.offset)));
+    ch.reader.sys.ctx = &h.hk;
+    ch.reader.sys.getevents = struct {
+        fn stalled(ctx: ?*anyopaque, id: usize, events: []aio.IoEvent) isize {
+            const hk: *Hk = @ptrCast(@alignCast(ctx.?));
+            hk.pause();
+            return (aio.Syscalls{}).getevents(null, id, events);
+        }
+    }.stalled;
+    defer h.hk.resume_io.set(io);
+    const first = try h.s.beginRead(bad);
+    try h.hk.awaitStall();
+    const second = try h.s.beginRead(good);
+    h.hk.resume_io.set(io);
+    try testing.expect(h.s.readAwait(second, 0, std.time.ns_per_s, .{}));
+    try testing.expect(h.s.readFailure(first).err == .damaged);
+    var ready: [1]store.ReadyBlock = undefined;
+    try testing.expectEqual(1, h.s.readReady(second, null, &ready).n);
+    try testing.expectEqualSlices(u8, h.src(56)[0..block_bytes], ready[0].data);
+    h.s.readRelease(ready[0].slot);
+    _ = try h.s.endRead(first, .abort);
+    _ = try h.s.endRead(second, .cancel);
+    try testing.expect(readsDrained(h));
+}
+
+test "chunk store: a new shared snapshot borrows interior slab space and returns it on reuse" {
+    const a = testing.allocator;
+    const h = try H.init(a, .{ .tag = "chunk-interior", .chunk = true, .small_size = block_bytes, .cap = 8 * block_bytes });
+    defer h.deinit();
+    const old = try idsOf(a, 2 * block_tokens, 408);
+    defer a.free(old);
+    const ids = try idsOf(a, 4 * block_tokens, 409);
+    defer a.free(ids);
+    const k: KO = .{ .lineage = lin(9), .source = 91 };
+    const first = try write(h, old, .{ .lineage = lin(8), .source = 81 });
+    const tail = try write(h, ids, k);
+    try testing.expectEqual(h.cfg.cap_bytes, h.s.counts().stored_bytes);
+
+    // Both slab ends remain live. Two free slots at the start of blocks.slab
+    // must fund a third snapshot without growing the total physical budget.
+    h.s.forget(first, &.{}, &.{});
+    const short = try write(h, ids[0..32], k);
+    const middle = try write(h, ids[0..48], k);
+    try testing.expect(h.s.chunk.?.ce.reserved <= h.cfg.cap_bytes);
+    h.s.forget(short, &.{}, &.{});
+    const fresh = try write(h, old[0..16], .{ .lineage = lin(8), .source = 81 });
+    try testing.expectEqual(h.cfg.cap_bytes, h.s.counts().stored_bytes);
+    try testing.expectEqual(h.cfg.cap_bytes, h.s.chunk.?.ce.reserved);
+    try h.reopen();
+    try checkRestored(h, tail, h.src(91)[0 .. ids.len * bpt]);
+    try checkRestored(h, middle, h.src(91)[0 .. 48 * bpt]);
+    try checkRestored(h, fresh, h.src(81)[0..block_bytes]);
+}
+
+test "chunk store: cancelled retain and partial ticket failure preserve an overlapping keep after recovery" {
+    const a = testing.allocator;
+    const h = try H.init(a, .{ .tag = "chunk-cancel-retain", .chunk = true, .no_direct = true });
+    defer h.deinit();
+    const ids = try idsOf(a, 4 * block_tokens, 410);
+    defer a.free(ids);
+    const k: KO = .{ .lineage = lin(10), .source = 61 };
+    const parent = try write(h, ids, k);
+    try h.reopen();
+    const unrelated = try idsOf(a, block_tokens, 411);
+    defer a.free(unrelated);
+    h.hk.stall = .write;
+    defer h.hk.resume_io.set(io);
+    try testing.expect(keepIds(h, unrelated, .{ .lineage = lin(11), .source = 62 }) == .queued);
+    pump(h);
+    try h.hk.awaitStall();
+
+    const cancel = keepIds(h, ids[0..32], .{ .lineage = lin(10), .source = 61, .capture = false }).queued;
+    try testing.expect(keepIds(h, ids[0..48], k) == .queued);
+    try testing.expect(h.s.cancel(cancel.job));
+    h.s.captured(cancel.job, false);
+    h.s.forget(parent, &.{}, &.{});
+    h.hk.resume_io.set(io);
+    try testing.expect(settle(h).done);
+    const child = format.pointKey(ids[0..48], block_tokens, &.{});
+    const ch = h.s.chunk.?;
+    try testing.expectEqual(1, h.s.counts().staged_blocks);
+    try testing.expectEqual(1, h.s.counts().cancelled);
+    try testing.expectEqual(4, ch.committed.count());
+    try testing.expectEqual(0, ch.ce.tickets.count());
+    try checkRestored(h, child, h.src(61)[0 .. 48 * bpt]);
+    try testing.expect(settle(h).done);
+
+    // Exhaust the ticket sequence on the second retain. The first ticket
+    // and both provisional charges must be released without losing the child.
+    const before = h.s.counts().stored_bytes;
+    ch.ce.next_ticket = std.math.maxInt(u64) - 1;
+    try testing.expect(keepIds(h, ids[0..32], k) == .queued);
+    try testing.expect(settle(h).done);
+    try testing.expectEqual(std.math.maxInt(u64), ch.ce.next_ticket);
+    try testing.expectEqual(0, ch.ce.tickets.count());
+    try testing.expectEqual(1, h.s.counts().write_failed);
+    try testing.expectEqual(before, h.s.counts().stored_bytes);
+    try checkRestored(h, child, h.src(61)[0 .. 48 * bpt]);
+    h.s.forget(child, &.{}, &.{});
+    try testing.expect(settle(h).done);
+    try testing.expectEqual(1, ch.committed.count());
+    try testing.expectEqual(1, h.s.counts().blocks);
+    try testing.expectEqual(h.s.counts().stored_bytes, ch.ce.storedBytes());
+}
+
+test "chunk store: a retained ticket on an older capture cannot make a fresh rewrite deduplicate against damage" {
+    const a = testing.allocator;
+    const h = try H.init(a, .{ .tag = "chunk-damaged-ticket", .chunk = true, .no_direct = true });
+    defer h.deinit();
+    const ids = try idsOf(a, 3 * block_tokens, 412);
+    defer a.free(ids);
+    const k: KO = .{ .lineage = lin(12), .source = 63 };
+    const parent = try write(h, ids[0..32], k);
+    const name = h.s.points.get(parent).?.blocks[0].name;
+    const ce = h.s.chunk.?.ce;
+    const old = keepIds(h, ids[0..16], .{ .lineage = lin(12), .source = 63, .capture = false }).queued;
+    try testing.expectEqual(1, h.s.drain(5 * std.time.ns_per_s).unpublished);
+    try testing.expectEqual(1, ce.tickets.count());
+    const pin = ce.pinBlock(name).?;
+    ce.unpin(pin.pos);
+    try testing.expectEqual(1, c.pwrite(ce.blocks.normal_fd, &.{h.src(63)[0] ^ 1}, 1, @intCast(pin.offset)));
+    h.s.forget(parent, &.{name}, &.{});
+    try testing.expect(keepIds(h, ids, k) == .queued);
+    pump(h);
+    try testing.expectEqual(1, h.s.drain(5 * std.time.ns_per_s).unpublished);
+    h.s.captured(old.job, true);
+    try testing.expect(settle(h).done);
+    try testing.expectEqual(0, ce.tickets.count());
+    try testing.expectEqual(1, h.s.counts().write_failed);
+    try testing.expect(!h.s.presence(format.pointKey(ids[0..16], block_tokens, &.{})));
+    try checkRestored(h, format.pointKey(ids, block_tokens, &.{}), h.src(63)[0 .. ids.len * bpt]);
 }

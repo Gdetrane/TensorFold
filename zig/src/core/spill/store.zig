@@ -36,6 +36,9 @@ const direct_io = @import("../direct_io.zig");
 const spill_uring = direct_io.spill_uring;
 const mutants = @import("mutants.zig");
 const mut = mutants.on;
+const backend = @import("chunk_backend.zig");
+const aio = @import("chunk_aio.zig");
+const Compactor = @import("chunk_compact.zig").Compactor;
 const Allocator = std.mem.Allocator;
 
 pub const Digest = format.Digest;
@@ -84,6 +87,9 @@ pub const Config = struct {
     staging: Staging,
     readers: u32 = 4,
     uring_reads: bool = false,
+    chunk_engine: bool = false,
+    chunk_aio: bool = true,
+    chunk_compact: bool = true,
     /// Accelerate payload verification on restore only. The stored CRC is unchanged.
     sliced_crc: bool = false,
     /// Accelerate reads and writes using ARM CRC32/PMULL or slicing on other CPUs.
@@ -314,7 +320,7 @@ const WriteJob = struct {
     next: usize = 0,
     tail: ?u32 = null,
     tail_slot: ?Slot = null,
-    outstanding: u32 = 0, // staged blocks not yet written (or given back)
+    outstanding: u32 = 0, // staging slots and the writer's pending retain task
     engine: u32 = 0, // of those, slots the engine holds (its copy not yet reported by `staged`)
     small_slot: Slot,
     capture: enum { pending, ok, failed } = .pending,
@@ -323,6 +329,10 @@ const WriteJob = struct {
     cancel: CancelReason = .explicit,
     size: u64,
     ids: []u8,
+    // One ticket per logical block. Zero while another job is staging it.
+    pending: []backend.PendingBlock = &.{},
+    // Committed names charged at admission, before the writer gets tickets.
+    reuse: []bool = &.{},
     listed: bool = true, // in the staging FIFO
     parked: bool = false,
     shared_at_write: bool = false,
@@ -333,6 +343,7 @@ const ReadJob = struct {
     point: *Point,
     total: u32,
     state: []BState,
+    extents: []backend.PinnedExtent = &.{},
     slot: []Slot,
     next_assign: u32 = 0,
     next_hand: u32 = 0,
@@ -357,6 +368,9 @@ const Task = union(enum) {
     unlink_block: struct { name: Digest, bytes: u64 },
     unlink_point: struct { key: Digest, bytes: u64 },
     sync: u64,
+    retain_job: *WriteJob,
+    abort_damaged: Digest,
+    abort_blocks: []backend.PendingBlock,
 };
 
 const RTask = struct { job: *ReadJob, index: ?u32, slot: Slot };
@@ -480,7 +494,56 @@ const ChainIndex = struct {
     }
 };
 
+pub const ChunkStats = struct {
+    chunk_aio_active: bool = false,
+    chunk_aio_batches: u64 = 0,
+    chunk_aio_ops: u64 = 0,
+    chunk_pread_fallback_ops: u64 = 0,
+    chunk_compact_groups: u64 = 0,
+    chunk_compact_moved: u64 = 0,
+    chunk_compact_reclaimed_bytes: u64 = 0,
+    chunk_compact_errors: u64 = 0,
+};
+
+const ChunkStore = struct {
+    const Block = struct { sha: Digest, crc: u32, bytes: u64, refs: u32 };
+
+    ce: *backend.Backend,
+    // Exactly the names in Store.points, under Store.mutex. The backend may
+    // still have old names awaiting deletion or uncommitted staging tickets.
+    committed: std.AutoHashMapUnmanaged(Digest, Block) = .empty,
+    reader: aio.AioReader,
+    compactor: ?*Compactor = null,
+    stats: ChunkStats = .{},
+    // A ticket can keep a damaged physical extent alive after forget has
+    // removed every visible point. Only a fresh write can clear its SHA.
+    damaged: std.AutoHashMapUnmanaged(Digest, void) = .empty,
+
+    fn publish(ch: *ChunkStore, p: *const Point) void {
+        for (p.blocks) |b| {
+            const entry = ch.committed.getOrPutAssumeCapacity(b.name);
+            if (!entry.found_existing) entry.value_ptr.* = .{ .sha = b.sha, .crc = b.crc, .bytes = b.bytes, .refs = 0 };
+            const info = entry.value_ptr;
+            std.debug.assert(info.bytes == b.bytes and info.crc == b.crc and std.mem.eql(u8, &info.sha, &b.sha));
+            info.refs += 1;
+        }
+    }
+
+    fn remove(ch: *ChunkStore, name: Digest) void {
+        const info = ch.committed.getPtr(name).?;
+        info.refs -= 1;
+        if (info.refs == 0) _ = ch.committed.remove(name);
+    }
+
+    fn damagedBlock(ch: *ChunkStore, p: *const Point) bool {
+        if (ch.damaged.count() == 0) return false;
+        for (p.blocks) |b| if (ch.damaged.contains(b.sha)) return true;
+        return false;
+    }
+};
+
 pub const Store = struct {
+    chunk: ?*ChunkStore = null,
     index: ?ChainIndex = null,
     gpa: Allocator,
     io: std.Io,
@@ -577,16 +640,26 @@ pub const Store = struct {
         try fsio.ensureDirAt(s.top_fd, rank);
         s.rank_fd = try fsio.openDirAt(s.top_fd, rank);
         s.lock = fsio.Lock.take(s.rank_fd) catch |e| if (mut(.owner_lock_ignored) and e == error.Busy) fsio.Lock{ .fd = -1 } else return if (e == error.Busy) error.StoreBusy else e;
-        try fsio.ensureDirAt(s.rank_fd, "blocks");
-        try fsio.ensureDirAt(s.rank_fd, "points");
-        s.blocks_fd = try fsio.openDirAt(s.rank_fd, "blocks");
-        s.points_fd = try fsio.openDirAt(s.rank_fd, "points");
-        s.pruneBuilds(top, rank);
-        try s.scan();
-        s.disk_free = fsio.diskFree(&s.hooks, s.blocks_fd);
-        try s.reader_threads.ensureTotalCapacity(gpa, @max(cfg.readers, 1));
+        var readers = @max(cfg.readers, 1);
+        if (cfg.chunk_engine) {
+            try s.openChunk();
+            if (s.chunk.?.stats.chunk_aio_active) readers = 1;
+            s.pruneBuilds(top, rank);
+        } else {
+            try fsio.ensureDirAt(s.rank_fd, "blocks");
+            try fsio.ensureDirAt(s.rank_fd, "points");
+            s.blocks_fd = try fsio.openDirAt(s.rank_fd, "blocks");
+            s.points_fd = try fsio.openDirAt(s.rank_fd, "points");
+            s.pruneBuilds(top, rank);
+            try s.scan();
+        }
+        s.disk_free = fsio.diskFree(&s.hooks, s.diskFd());
+        try s.reader_threads.ensureTotalCapacity(gpa, readers);
+        if (s.chunk) |ch| {
+            if (cfg.chunk_compact) ch.compactor = try Compactor.start(ch.ce, s, idle);
+        }
         s.writer_thread = try std.Thread.spawn(.{}, writerLoop, .{s});
-        for (0..@max(cfg.readers, 1)) |_| {
+        for (0..readers) |_| {
             const t = std.Thread.spawn(.{}, readerLoop, .{s}) catch |e| {
                 s.stopThreads();
                 return e;
@@ -594,6 +667,91 @@ pub const Store = struct {
             s.reader_threads.appendAssumeCapacity(t);
         }
         return s;
+    }
+
+    fn diskFd(s: *Store) c.fd_t {
+        return if (s.chunk != null) s.rank_fd else s.blocks_fd;
+    }
+
+    fn idle(ctx: *anyopaque) bool {
+        const s: *Store = @ptrCast(@alignCast(ctx));
+        s.lockS();
+        defer s.unlockS();
+        return !s.stopping and !s.crashed and s.busy == 0 and s.jobs_by_id.count() == 0 and
+            s.task_head == s.tasks.items.len and s.reads.items.len == 0;
+    }
+
+    fn openChunk(s: *Store) !void {
+        const cfg = s.cfg;
+        const gpa = s.gpa;
+        {
+            const ch = try gpa.create(ChunkStore);
+            errdefer gpa.destroy(ch);
+            const ce = try backend.Backend.open(gpa, s.io, s.rank_fd, .{
+                .compat = cfg.compat,
+                .limits = cfg.limits,
+                .cap_bytes = cfg.cap_bytes,
+                .floor_bytes = cfg.floor_bytes,
+                .owner_layout = cfg.owner_layout,
+                .block_slot = s.block_slot,
+                .small_slot = s.small_slot,
+                .direct = cfg.direct,
+                .crc = s.write_crc,
+                .hooks = backend.Hooks.fromFsio(fsio, &s.hooks),
+            });
+            errdefer ce.closeWithoutCheckpoint();
+            ch.* = .{ .ce = ce, .reader = try aio.AioReader.init(gpa, .{
+                .depth = std.math.clamp(s.slots.count(.read), 32, aio.max_depth),
+                .backend = s.read_crc,
+                .use_aio = cfg.chunk_aio,
+            }) };
+            ch.stats.chunk_aio_active = ch.reader.stats.aio_active;
+            s.chunk = ch;
+        }
+        const ce = s.chunk.?.ce;
+        const records = try ce.exportRecoveredPoints(gpa);
+        var taken: usize = 0;
+        defer {
+            for (records[taken..]) |*rec| rec.deinit(gpa);
+            gpa.free(records);
+        }
+        try s.points.ensureTotalCapacity(gpa, @intCast(records.len));
+        for (records) |rec| {
+            // Transfer the exported copies directly. No .ids, reparsing or rehashing.
+            const m = rec.manifest;
+            const p = try gpa.create(Point);
+            p.* = .{
+                .prefix_tag = m.prefix_tag,
+                .key = m.key,
+                .at = m.at,
+                .shared = m.flags.shared,
+                .group = m.group,
+                .used = rec.used,
+                .created_ns = m.created_ns,
+                .has_raw = m.flags.has_raw,
+                .mutable_tail = m.flags.mutable_tail,
+                .lineage = m.lineage,
+                .origin = m.origin,
+                .chain = @constCast(rec.chain),
+                .tail = @constCast(rec.tail),
+                .media = @constCast(m.media),
+                .blocks = @constCast(m.blocks),
+                .sections = @constCast(m.sections),
+                .ids_bytes = m.ids_bytes,
+                .ids_crc = m.ids_crc,
+                .small_bytes = m.small_bytes,
+                .small_crc = m.small_crc,
+                .files = ce.small.stride,
+            };
+            s.points.putAssumeCapacityNoClobber(p.key, p);
+            taken += 1;
+            try s.chunk.?.committed.ensureUnusedCapacity(gpa, @intCast(p.blocks.len));
+            s.chunk.?.publish(p);
+            for (p.blocks) |b| try s.chargeChunk(b.sha);
+        }
+        s.stored_bytes = ce.storedBytes();
+        s.counters.recovered_points = taken;
+        try s.recoverParents();
     }
 
     fn stopThreads(s: *Store) void {
@@ -618,12 +776,17 @@ pub const Store = struct {
     fn destroy(s: *Store) void {
         const gpa = s.gpa;
         var jit = s.jobs_by_id.valueIterator();
-        while (jit.next()) |j| freeJob(gpa, j.*, true);
+        if (s.chunk) |ch| {
+            if (ch.compactor) |w| w.stop();
+        }
+        while (jit.next()) |j| {
+            freeJob(gpa, j.*, true);
+        }
         s.jobs_by_id.deinit(gpa);
         for (s.reads.items) |r| {
             r.point.pins -= 1;
             if (r.point.pins == 0 and r.point.removed) r.point.deinit(gpa);
-            freeRead(gpa, r);
+            s.freeRead(r);
         }
         s.reads.deinit(gpa);
         var pit = s.points.valueIterator();
@@ -647,6 +810,13 @@ pub const Store = struct {
         s.completions.deinit(gpa);
         s.reader_threads.deinit(gpa);
         s.slots.deinit(gpa);
+        if (s.chunk) |ch| {
+            ch.committed.deinit(gpa);
+            ch.damaged.deinit(gpa);
+            ch.reader.deinit();
+            if (s.crashed) ch.ce.closeWithoutCheckpoint() else ch.ce.close();
+            gpa.destroy(ch);
+        }
         if (s.lock.fd >= 0) s.lock.release();
         for ([_]c.fd_t{ s.points_fd, s.blocks_fd, s.rank_fd, s.top_fd, s.root_fd }) |fd| if (fd >= 0) {
             _ = c.close(fd);
@@ -657,11 +827,16 @@ pub const Store = struct {
     fn freeJob(gpa: Allocator, j: *WriteJob, with_point: bool) void {
         j.new.deinit(gpa);
         gpa.free(j.ids);
+        gpa.free(j.pending);
+        gpa.free(j.reuse);
         if (with_point) j.point.deinit(gpa);
         gpa.destroy(j);
     }
 
-    fn freeRead(gpa: Allocator, r: *ReadJob) void {
+    fn freeRead(s: *Store, r: *ReadJob) void {
+        const gpa = s.gpa;
+        for (r.extents) |ext| s.chunk.?.ce.unpin(ext.pos);
+        gpa.free(r.extents);
         gpa.free(r.state);
         gpa.free(r.slot);
         r.bad.deinit(gpa);
@@ -674,11 +849,20 @@ pub const Store = struct {
         return std.fmt.bufPrintSentinel(buf, "native-spill-{s}", .{h[0..16]}, 0) catch unreachable;
     }
 
+    // Only the standalone benchmark defines these probes. Production builds
+    // have no clock reads, observer state or callback on the lock path.
+    fn benchEvent(comptime event: []const u8) void {
+        const root = @import("root");
+        if (@hasDecl(root, "spillBenchEvent")) root.spillBenchEvent(event);
+    }
+
     fn lockS(s: *Store) void {
         s.mutex.lockUncancelable(s.io);
+        benchEvent("lock");
     }
 
     fn unlockS(s: *Store) void {
+        benchEvent("unlock");
         s.mutex.unlock(s.io);
     }
 
@@ -829,6 +1013,12 @@ pub const Store = struct {
                 s.counters.orphans_removed += 1;
             }
         }
+        try s.recoverParents();
+    }
+
+    fn recoverParents(s: *Store) !void {
+        const gpa = s.gpa;
+        var pit = s.points.valueIterator();
         if (s.index) |*t| {
             s.clock = 0;
             pit = s.points.valueIterator();
@@ -992,6 +1182,26 @@ pub const Store = struct {
     }
 
     // -- block and reference bookkeeping (lock held) -------------------------------------------------------------
+    // Account physical strides by SHA separately from committed names.
+    // Waiting writes protect reused strides before evicting their parents.
+    fn chargeChunk(s: *Store, sha: Digest) !void {
+        const ref_count = try s.refs.getOrPut(s.gpa, sha);
+        if (!ref_count.found_existing) {
+            ref_count.value_ptr.* = 0;
+            s.stored_bytes += s.chunk.?.ce.blocks.stride;
+        }
+        ref_count.value_ptr.* += 1;
+    }
+
+    fn unchargeChunk(s: *Store, sha: Digest) void {
+        const n = s.refs.getPtr(sha).?;
+        n.* -= 1;
+        if (n.* == 0) {
+            _ = s.refs.remove(sha);
+            s.stored_bytes -= s.chunk.?.ce.blocks.stride;
+        }
+    }
+
     fn addBlock(s: *Store, name: Digest, crc: u32, sha: Digest, ino: u64, bytes: u64) !void {
         const gpa = s.gpa;
         try s.have.put(gpa, name, .{ .crc = crc, .sha = sha, .ino = ino, .bytes = bytes });
@@ -1045,10 +1255,20 @@ pub const Store = struct {
     }
 
     fn queue(s: *Store, t: Task) void {
-        s.tasks.append(s.gpa, t) catch {
-            std.log.err("spill: rank {d}: writer queue allocation failed", .{s.cfg.rank});
-            return;
-        };
+        // Leave one cancellation slot for every accepted chunk job. endJob
+        // removes its job before consuming that slot, even under allocator
+        // failure. Never acquire the backend writer reservation here.
+        if (t != .abort_blocks) {
+            const reserved = if (s.chunk != null) s.jobs_by_id.count() else 0;
+            s.tasks.ensureUnusedCapacity(s.gpa, reserved + 1) catch {
+                // Refuse subsequent keeps if a tombstone or ticket revocation
+                // could not be ordered before them.
+                if (s.chunk != null and (t == .unlink_point or t == .abort_damaged)) s.crashed = true;
+                std.log.err("spill: rank {d}: writer queue allocation failed", .{s.cfg.rank});
+                return;
+            };
+        }
+        s.tasks.appendAssumeCapacity(t);
         s.work.signal(s.io);
     }
 
@@ -1060,13 +1280,18 @@ pub const Store = struct {
     fn remove(s: *Store, key: Digest, comptime why: []const u8) void {
         const kv = s.points.fetchRemove(key) orelse return;
         const p = kv.value;
-        s.ref(p.blocks, -1);
+        if (s.chunk) |ch| {
+            for (p.blocks) |b| {
+                ch.remove(b.name);
+                s.unchargeChunk(b.sha);
+            }
+        } else s.ref(p.blocks, -1);
         s.detach(p);
         s.stored_bytes -= p.files;
         s.pending_free += p.files;
         s.queue(.{ .unlink_point = .{ .key = key, .bytes = p.files } });
         @field(s.counters, why) += 1;
-        s.gc(p.blocks);
+        if (s.chunk == null) s.gc(p.blocks);
         if (p.pins > 0) p.removed = true else p.deinit(s.gpa);
     }
 
@@ -1463,7 +1688,7 @@ pub const Store = struct {
         var it = s.points.iterator();
         while (it.next()) |e| {
             if (mine.contains(e.key_ptr.*)) continue;
-            for (e.value_ptr.*.blocks) |b| others.put(gpa, b.name, {}) catch return 0;
+            for (e.value_ptr.*.blocks) |b| others.put(gpa, if (s.chunk != null) b.sha else b.name, {}) catch return 0;
         }
         var inos: std.AutoHashMapUnmanaged(u64, void) = .empty;
         defer inos.deinit(gpa);
@@ -1472,6 +1697,10 @@ pub const Store = struct {
             const p = s.points.get(k).?;
             n += p.files;
             for (p.blocks) |b| {
+                if (s.chunk) |ch| {
+                    if (!(others.getOrPut(gpa, b.sha) catch return n).found_existing) n += ch.ce.blocks.stride;
+                    continue;
+                }
                 if (others.contains(b.name)) continue;
                 const info = s.have.get(b.name) orelse continue;
                 const ino = s.inodes.get(info.ino) orelse continue;
@@ -1572,12 +1801,22 @@ pub const Store = struct {
         const has_tail = at % l.block_tokens != 0;
         const full = l.fullBlockBytes(k.lineage.part).?; // (validKeep: a part where the store needs one)
         for (p.blocks, 0..) |*b, i| b.bytes = if (has_tail and i + 1 == p.blocks.len) k.tail_bytes else full;
-        const ids = format.encodeIds(gpa, k.keyed, k.raw) catch return s.refuse(.no_staging);
+        const pending: []backend.PendingBlock = if (s.chunk != null) gpa.alloc(backend.PendingBlock, p.blocks.len) catch return s.refuse(.no_staging) else &.{};
+        defer if (!ok) gpa.free(pending);
+        const reuse = gpa.alloc(bool, pending.len) catch return s.refuse(.no_staging);
+        defer if (!ok) gpa.free(reuse);
+        @memset(pending, .{ .ticket = 0, .name = format.zero_digest });
+        @memset(reuse, false);
+        const ids: []u8 = if (s.chunk == null) format.encodeIds(gpa, k.keyed, k.raw) catch return s.refuse(.no_staging) else &.{};
         var ids_owned = true;
         defer if (ids_owned) gpa.free(ids);
         s.lockS();
         defer s.unlockS();
         s.counters.keeps += 1;
+        if (s.chunk != null and s.crashed) {
+            s.counters.no_space += 1;
+            return .no_space;
+        }
         if (s.points.contains(key) or s.waiting.contains(key)) { // (only the engine thread keeps: never, in practice)
             s.counters.stored_skips += 1;
             return .stored;
@@ -1587,12 +1826,32 @@ pub const Store = struct {
         var new: std.ArrayList(u32) = .empty;
         defer if (!ok) new.deinit(gpa);
         var tail: ?u32 = null;
-        for (p.blocks, 0..) |b, i| {
+        var retain = false;
+        defer if (!ok and retain) {
+            for (reuse, p.blocks) |used, b| if (used) s.unchargeChunk(b.sha);
+        };
+        for (p.blocks, 0..) |*b, i| {
+            if (s.chunk) |cs| {
+                if (cs.committed.get(b.name)) |info| {
+                    if (info.bytes != b.bytes) {
+                        s.counters.invalid += 1;
+                        return .invalid;
+                    }
+                    if (!cs.damaged.contains(info.sha)) {
+                        b.sha = info.sha;
+                        b.crc = info.crc;
+                        s.refs.getPtr(info.sha).?.* += 1;
+                        reuse[i] = true;
+                        retain = true;
+                        continue;
+                    }
+                }
+            }
             if (s.have.contains(b.name) or s.inflight.contains(b.name)) continue;
-            size += b.bytes;
+            size += if (s.chunk) |ch_store| ch_store.ce.blocks.stride else b.bytes;
             if (has_tail and i + 1 == p.blocks.len and !mut(.tail_staged_later)) tail = @intCast(i) else new.append(gpa, @intCast(i)) catch return s.refuseOom();
         }
-        const need = size + p.small_bytes + p.ids_bytes + format.header_bytes + 80 * p.blocks.len;
+        const need = if (s.chunk) |cs| size + cs.ce.small.stride else size + p.small_bytes + p.ids_bytes + format.header_bytes + 80 * p.blocks.len;
         // GLM 0110's pin: the point holds its references before room is made, so making room never takes a block it
         // is about to reuse (a resumed least recently used conversation would evict its own parent's blocks, and its
         // write fail on them). Every refusal below gives them back.
@@ -1601,9 +1860,20 @@ pub const Store = struct {
             s.ref(p.blocks, -1);
             s.gc(p.blocks);
         };
-        if (!mut(.keep_unpinned)) {
+        if (s.chunk == null and !mut(.keep_unpinned)) {
             s.ref(p.blocks, 1);
             pinned = true;
+        }
+        // No other task can be appended while we hold the mutex. Reserve
+        // the worst-case victim list, the retain and the new job's abort
+        // before trimOwn/makeRoom can remove any committed name.
+        const task_mark = s.tasks.items.len;
+        if (s.chunk != null) {
+            const victims_max = if (s.cfg.quota > 0 or s.floorShort(need) > 0 or s.stored_bytes + s.queued_bytes + need > s.cfg.cap_bytes)
+                s.points.count()
+            else
+                0;
+            s.tasks.ensureUnusedCapacity(gpa, s.jobs_by_id.count() + victims_max + 2) catch return s.refuseOom();
         }
         s.trimOwn(p, need);
         const room = s.floorShort(need);
@@ -1641,8 +1911,8 @@ pub const Store = struct {
             if (tail_slot) |t| s.slots.give(t);
             return s.refuseOom();
         };
-        j.* = .{ .id = id, .point = p, .source = k.source, .new = new, .tail = tail, .tail_slot = tail_slot, .small_slot = small_slot, .size = need, .ids = ids };
-        if (!pinned) { // (the keep_unpinned mutant: references taken only now)
+        j.* = .{ .id = id, .point = p, .source = k.source, .new = new, .tail = tail, .tail_slot = tail_slot, .small_slot = small_slot, .size = need, .ids = ids, .pending = pending, .reuse = reuse };
+        if (s.chunk == null and !pinned) { // (the keep_unpinned mutant: references taken only now)
             s.ref(p.blocks, 1);
             pinned = true;
         }
@@ -1652,6 +1922,12 @@ pub const Store = struct {
             if (tail_slot) |t| s.slots.give(t);
             return s.refuseOom();
         };
+        if (retain) {
+            // Behind all prior deletions, ahead of this keep's own victims.
+            j.outstanding += 1;
+            s.tasks.insertAssumeCapacity(task_mark, .{ .retain_job = j });
+            s.work.signal(s.io);
+        }
         ok = true;
         ids_owned = false;
         s.next_id += 1;
@@ -1849,6 +2125,7 @@ pub const Store = struct {
 
     /// Whether another point or waiting write names block `index` of `j` (its bytes are worth writing anyway).
     fn stillNamed(s: *Store, j: *WriteJob, index: u32) bool {
+        if (s.chunk != null) return s.waiter(j, j.point.blocks[index].name) != null;
         return (s.refs.get(j.point.blocks[index].name) orelse 0) > 1;
     }
 
@@ -1963,6 +2240,7 @@ pub const Store = struct {
             if (k == from or k.state != .open) continue;
             for (k.point.blocks, 0..) |b, idx| {
                 if (!std.mem.eql(u8, &b.name, &name) or b.tokens != s.cfg.limits.block_tokens) continue;
+                if (s.chunk != null and (k.reuse[idx] or k.pending[idx].ticket != 0)) continue;
                 s.fifo.ensureUnusedCapacity(s.gpa, 1) catch return false;
                 k.new.append(s.gpa, @intCast(idx)) catch return false;
                 s.inflight.put(s.gpa, name, k.id) catch {
@@ -1975,8 +2253,9 @@ pub const Store = struct {
                 }
                 // its bytes are now `k`'s to write: reserved with `k` (the giver's reservation ends with it)
                 if (!mut(.handover_unreserved)) {
-                    k.size += b.bytes;
-                    s.queued_bytes += b.bytes;
+                    const bytes = if (s.chunk) |ch| ch.ce.blocks.stride else b.bytes;
+                    k.size += bytes;
+                    s.queued_bytes += bytes;
                 }
                 return true;
             }
@@ -2020,8 +2299,20 @@ pub const Store = struct {
         _ = s.waiting.remove(j.point.key);
         _ = s.jobs_by_id.remove(j.id);
         s.queued_bytes -= j.size;
-        s.ref(j.point.blocks, -1);
-        s.gc(j.point.blocks);
+        if (s.chunk != null) {
+            // On success commitPoint consumed the tickets and their accounting
+            // now belongs to the point. Failed jobs relinquish both.
+            if (!published) {
+                for (j.pending, j.reuse, j.point.blocks) |tk, used, b| {
+                    if (used or tk.ticket != 0) s.unchargeChunk(b.sha);
+                }
+                s.queue(.{ .abort_blocks = j.pending });
+                j.pending = &.{};
+            }
+        } else {
+            s.ref(j.point.blocks, -1);
+            s.gc(j.point.blocks);
+        }
         const key = j.point.key;
         if (published) {
             s.complete(.{ .published = .{ .job = j.id, .key = key, .at = j.point.at } });
@@ -2051,7 +2342,10 @@ pub const Store = struct {
 
     /// Every block `j` names is on disk or no longer being written by anyone.
     fn blocksSettled(s: *Store, j: *WriteJob) bool {
-        for (j.point.blocks) |b| if (!s.have.contains(b.name) and s.inflight.contains(b.name)) return false;
+        for (j.point.blocks, 0..) |b, i| {
+            const waiting = if (s.chunk != null) j.pending[i].ticket == 0 else !s.have.contains(b.name);
+            if (waiting and s.inflight.contains(b.name)) return false;
+        }
         return true;
     }
 
@@ -2163,7 +2457,7 @@ pub const Store = struct {
             }
             if (s.stopping) {
                 switch (t) {
-                    .block, .point => {
+                    .block, .point, .retain_job => {
                         s.dropTask(t);
                         continue;
                     },
@@ -2178,6 +2472,14 @@ pub const Store = struct {
             s.runTask(t);
             s.busy -= 1;
             s.done.broadcast(s.io);
+        }
+        // Shutdown has stopped admission and drained the FIFO. Jobs still
+        // waiting for an engine capture may already own backend tickets.
+        if (s.chunk) |ch| {
+            s.unlockS();
+            defer s.lockS();
+            var it = s.jobs_by_id.valueIterator();
+            while (it.next()) |j| ch.ce.abortBlocks(j.*.pending);
         }
     }
 
@@ -2200,6 +2502,15 @@ pub const Store = struct {
                 s.endJob(j, false);
             },
             .sync => |g| s.sync_done = @max(s.sync_done, g),
+            .retain_job => |j| {
+                j.outstanding -= 1;
+                if (j.state == .open) {
+                    j.state = .failed;
+                    j.fail = .crashed;
+                }
+                if (!s.crashed) s.settle(j);
+            },
+            .abort_blocks => |tickets| s.gpa.free(tickets),
             else => {},
         }
         s.done.broadcast(s.io);
@@ -2208,6 +2519,21 @@ pub const Store = struct {
     /// Lock held on entry and exit; released around the disk work.
     fn runTask(s: *Store, t: Task) void {
         switch (t) {
+            .abort_blocks => |tickets| {
+                s.unlockS();
+                s.chunk.?.ce.abortBlocks(tickets);
+                s.gpa.free(tickets);
+                s.lockS();
+            },
+            .abort_damaged => |sha| {
+                s.unlockS();
+                const result = s.chunk.?.ce.abortDamaged(sha);
+                s.lockS();
+                result catch {
+                    s.crashed = true;
+                };
+            },
+            .retain_job => |j| s.retainJob(j),
             .block => |b| s.writeBlock(b.job, b.index, b.slot),
             .point => |j| s.writePoint(j),
             .shared => |k| s.rewriteShared(k),
@@ -2215,7 +2541,9 @@ pub const Store = struct {
                 var nb: [80]u8 = undefined;
                 const name = pointName(&nb, &x.key, ".man");
                 s.unlockS();
-                fsio.touchAt(s.points_fd, name, x.ns);
+                if (s.chunk) |ch| {
+                    ch.ce.touch(x.key, x.ns) catch {};
+                } else fsio.touchAt(s.points_fd, name, x.ns);
                 s.lockS();
             },
             .unlink_block => |x| {
@@ -2230,8 +2558,18 @@ pub const Store = struct {
             },
             .unlink_point => |x| {
                 s.unlockS();
-                s.unlinkPointFiles(x.key);
-                const free = fsio.diskFree(&s.hooks, s.blocks_fd);
+                benchEvent("evict");
+                if (s.chunk) |ch| {
+                    ch.ce.deletePoint(x.key, &.{}) catch {
+                        // Do not admit further writes against an uncommitted eviction.
+                        s.lockS();
+                        s.crashed = true;
+                        return;
+                    };
+                    if (ch.compactor) |w| w.nudge();
+                } else s.unlinkPointFiles(x.key);
+                benchEvent("evicted");
+                const free = fsio.diskFree(&s.hooks, s.diskFd());
                 s.lockS();
                 s.disk_free = free;
                 s.pending_free -|= x.bytes;
@@ -2255,6 +2593,90 @@ pub const Store = struct {
         return true;
     }
 
+    // A retain task counts as outstanding even if the engine cancels. Its
+    // reuse entries are writer-owned until the task settles. A later abort
+    // goes to the FIFO tail, behind any overlapping keep already admitted.
+    fn retainJob(s: *Store, j: *WriteJob) void {
+        const ce = s.chunk.?.ce;
+        var failure: ?WriteFailure = null;
+        s.unlockS();
+        for (j.reuse, j.point.blocks, j.pending) |used, b, *ticket| {
+            if (!used) continue;
+            const got = ce.retainBlock(b.name) catch {
+                failure = .io;
+                break;
+            } orelse {
+                failure = .missing_block;
+                break;
+            };
+            ticket.* = got.pending;
+        }
+        if (failure != null) {
+            // A preceding producer may also have supplied a shared ticket.
+            // Leave those entries and their accounting for endJob.
+            for (j.reuse, j.pending) |used, *ticket| {
+                if (!used or ticket.ticket == 0) continue;
+                ce.abortBlocks(&.{ticket.*});
+                ticket.ticket = 0;
+            }
+        }
+        s.lockS();
+        j.outstanding -= 1;
+        if (failure) |why| {
+            if (j.state == .open) {
+                j.state = .failed;
+                j.fail = why;
+                s.release(j);
+            }
+        }
+        s.settle(j);
+    }
+
+    const Waiter = struct { id: JobId, index: usize };
+
+    fn waiter(s: *Store, owner: *WriteJob, name: Digest) ?Waiter {
+        if (s.jobs_by_id.count() < 2) return null;
+        var it = s.jobs_by_id.valueIterator();
+        while (it.next()) |entry| {
+            const j = entry.*;
+            if (j == owner or (j.state != .open and j.state != .publishing)) continue;
+            for (j.point.blocks, 0..) |b, i| {
+                if (!j.reuse[i] and j.pending[i].ticket == 0 and std.mem.eql(u8, &b.name, &name)) return .{ .id = j.id, .index = i };
+            }
+        }
+        return null;
+    }
+
+    fn setTicket(s: *Store, j: *WriteJob, index: usize, tk: backend.PendingBlock, sha: Digest, crc: u32) !void {
+        try s.chargeChunk(sha);
+        j.pending[index] = tk;
+        const b = &j.point.blocks[index];
+        b.crc = crc;
+        b.sha = sha;
+    }
+
+    // One staged copy may serve several queued points. Each needs its own
+    // durable-commit ticket, even if the original producer gets cancelled.
+    fn shareTicket(s: *Store, j: *WriteJob, name: Digest, sha: Digest, crc: u32) void {
+        const ce = s.chunk.?.ce;
+        while (s.waiter(j, name)) |other| {
+            s.unlockS();
+            const retained = ce.retainBlock(name) catch null;
+            s.lockS();
+            const got = retained orelse break;
+            const target = s.jobs_by_id.get(other.id);
+            if (target) |to| {
+                if (s.setTicket(to, other.index, got.pending, sha, crc)) |_| continue else |_| {}
+            }
+            s.unlockS();
+            ce.abortBlocks(&.{got.pending});
+            s.lockS();
+            // A cancelled waiter may vanish while retainBlock is unlocked.
+            // Still serve the others, but don't spin on allocation failure.
+            if (target != null) break;
+        }
+    }
+
     /// The writer: one block (CRC-32 and SHA-256 of its bytes), or a hard link to a block on disk with the same
     /// bytes. Lock held on entry and exit.
     fn writeBlock(s: *Store, j: *WriteJob, index: u32, slot: Slot) void {
@@ -2271,6 +2693,43 @@ pub const Store = struct {
         s.unlockS();
         const crc = s.write_crc.checksum(data[0..len]);
         const sha = format.sha256(data[0..len]);
+        if (s.chunk) |ch| {
+            const result = ch.ce.putBlock(b.name, sha, crc, data, len);
+            const free = fsio.diskFree(&s.hooks, s.rank_fd);
+            s.lockS();
+            s.disk_free = free;
+            s.slots.give(slot);
+            if (result) |got| {
+                if (!got.dedup) _ = ch.damaged.remove(sha);
+                if (s.setTicket(j, index, got.pending, sha, crc)) |_| {
+                    j.size -= ch.ce.blocks.stride;
+                    s.queued_bytes -= ch.ce.blocks.stride;
+                    if (got.dedup) {
+                        s.counters.dedup_blocks += 1;
+                        s.counters.dedup_bytes += b.bytes;
+                    } else {
+                        s.counters.written_blocks += 1;
+                        s.counters.written_bytes += b.bytes;
+                    }
+                    s.shareTicket(j, b.name, sha, crc);
+                } else |_| {
+                    s.unlockS();
+                    ch.ce.abortBlocks(&.{got.pending});
+                    s.lockS();
+                }
+            } else |err| {
+                if (err == error.Crashed or err == error.NeedsRecovery) s.crashed = true;
+                if (err == error.NoSpace) j.fail = .no_space;
+            }
+            j.outstanding -= 1;
+            if (j.pending[index].ticket == 0 and j.state == .open) {
+                j.state = .failed;
+                s.release(j);
+            }
+            s.dropInflight(j, index);
+            s.settle(j);
+            return;
+        }
         s.lockS();
         var same: ?Digest = null;
         if (s.content.get(sha)) |other| {
@@ -2359,12 +2818,23 @@ pub const Store = struct {
             s.parked.append(gpa, j) catch {};
             return;
         }
-        for (p.blocks) |*b| {
+        for (p.blocks, 0..) |*b, i| {
+            if (s.chunk != null) {
+                if (j.pending[i].ticket == 0) return s.failPoint(j, .missing_block);
+                continue;
+            }
             const info = s.have.get(b.name) orelse return s.failPoint(j, .missing_block);
             b.crc = info.crc;
             b.sha = info.sha;
         }
         const shared = p.shared;
+        if (s.chunk) |ch| {
+            if (ch.damagedBlock(p)) return s.failPoint(j, .missing_block);
+            // Only this writer publishes. Removals while unlocked cannot
+            // consume the capacity reserved here.
+            ch.committed.ensureUnusedCapacity(gpa, @intCast(p.blocks.len)) catch return s.failPoint(j, .io);
+            p.used = s.now();
+        }
         const small = s.slots.bytes(j.small_slot);
         s.unlockS();
         var why: ?WriteFailure = null;
@@ -2382,6 +2852,19 @@ pub const Store = struct {
                 s.write_crc.checksum(small[@intCast(sec.offset)..][0..@intCast(sec.len)]);
         }
         publish: {
+            if (s.chunk) |ch| {
+                const record: backend.PointRecord = .{
+                    .manifest = manifestOf(p, shared, s.cfg.limits.block_tokens, s.cfg.owner_layout),
+                    .chain = p.chain,
+                    .tail = p.tail,
+                    .used = p.used,
+                };
+                ch.ce.commitPoint(record, small, @intCast(p.small_bytes), j.pending) catch |err| {
+                    if (err == error.Crashed or err == error.NeedsRecovery) crashed = true;
+                    why = if (err == error.NoSpace) .no_space else .io;
+                };
+                break :publish;
+            }
             fsio.syncDir(&s.hooks, s.blocks_fd, "blocks") catch {
                 why = .io;
                 break :publish;
@@ -2428,7 +2911,7 @@ pub const Store = struct {
                 break :publish;
             }
         }
-        const free = fsio.diskFree(&s.hooks, s.blocks_fd);
+        const free = fsio.diskFree(&s.hooks, s.diskFd());
         s.lockS();
         s.disk_free = free;
         if (crashed) {
@@ -2436,17 +2919,25 @@ pub const Store = struct {
             return;
         }
         if (why) |w| {
+            if (s.chunk != null) return s.failPoint(j, w);
             s.unlockS();
             s.unlinkPointFiles(p.key);
             s.lockS();
             return s.failPoint(j, w);
         }
-        for (p.blocks) |b| if (!s.have.contains(b.name)) {
+        if (s.chunk) |ch| {
+            // Damage can also be reported while commitPoint holds the
+            // backend writer reservation and the Store mutex is released.
+            if (ch.damagedBlock(p)) {
+                s.queue(.{ .unlink_point = .{ .key = p.key, .bytes = 0 } });
+                return s.failPoint(j, .missing_block);
+            }
+        } else for (p.blocks) |b| if (!s.have.contains(b.name)) {
             s.queue(.{ .unlink_point = .{ .key = p.key, .bytes = 0 } }); // a block it names was dropped while it was written
             return s.failPoint(j, .missing_block);
         };
-        p.files = man_bytes + p.ids_bytes + p.small_bytes;
-        p.used = s.now();
+        p.files = if (s.chunk) |ch| ch.ce.small.stride else man_bytes + p.ids_bytes + p.small_bytes;
+        if (s.chunk == null) p.used = s.now();
         s.points.put(gpa, p.key, p) catch {
             s.queue(.{ .unlink_point = .{ .key = p.key, .bytes = 0 } });
             return s.failPoint(j, .io);
@@ -2456,7 +2947,7 @@ pub const Store = struct {
             s.queue(.{ .unlink_point = .{ .key = p.key, .bytes = 0 } });
             return s.failPoint(j, .io);
         };
-        s.ref(p.blocks, 1); // its own reference; the waiting one goes in endJob
+        if (s.chunk) |ch| ch.publish(p) else s.ref(p.blocks, 1);
         s.stored_bytes += p.files;
         s.counters.committed += 1;
         s.counters.written_small_bytes += p.small_bytes;
@@ -2499,6 +2990,18 @@ pub const Store = struct {
     fn rewriteShared(s: *Store, key: Digest) void {
         const gpa = s.gpa;
         const p = s.points.get(key) orelse return;
+        if (s.chunk) |ch| {
+            s.unlockS();
+            const result = ch.ce.markShared(key);
+            s.lockS();
+            if (result) |_| {
+                s.counters.shared_rewrites += 1;
+            } else |err| {
+                if (err == error.Crashed or err == error.NeedsRecovery) s.crashed = true;
+                if (s.points.get(key) == p) p.shared = false;
+            }
+            return;
+        }
         var m = manifestOf(p, p.shared, s.cfg.limits.block_tokens, s.cfg.owner_layout);
         const raw = m.encodeWithCrc(gpa, s.cfg.compat, s.write_crc) catch return;
         defer gpa.free(raw);
@@ -2652,6 +3155,7 @@ pub const Store = struct {
     }
 
     fn complete_(s: *Store, p: *const Point) bool {
+        if (s.chunk != null) return !p.removed;
         for (p.blocks) |b| if (!s.have.contains(b.name)) return false;
         return true;
     }
@@ -2729,6 +3233,26 @@ pub const Store = struct {
         r.slot = try gpa.alloc(Slot, n);
         errdefer gpa.free(r.slot);
         @memset(r.state, .idle);
+        if (s.chunk) |ch| {
+            const held_extents = try gpa.alloc(backend.PinnedExtent, p.blocks.len + 1);
+            errdefer gpa.free(held_extents);
+            var held: usize = 0;
+            errdefer for (held_extents[0..held]) |pin| ch.ce.unpin(pin.pos);
+            for (p.blocks, 0..) |b, i| {
+                held_extents[i] = ch.ce.pinBlock(b.name) orelse return error.Missing;
+                held += 1;
+                if (held_extents[i].logical_len != b.bytes or held_extents[i].crc != b.crc or held_extents[i].aligned_len > s.block_slot) return error.Missing;
+            }
+            const small = ch.ce.pinSmall(key) orelse return error.Missing;
+            held_extents[n] = small;
+            held += 1;
+            if (small.logical_len != p.small_bytes or small.crc != p.small_crc or small.aligned_len > s.small_slot) return error.Missing;
+            r.extents = held_extents;
+        }
+        errdefer {
+            for (r.extents) |ext| s.chunk.?.ce.unpin(ext.pos);
+            gpa.free(r.extents);
+        }
         try s.reads.append(gpa, r);
         errdefer _ = s.reads.pop();
         const gop = try s.reading.getOrPut(gpa, key);
@@ -2737,12 +3261,22 @@ pub const Store = struct {
         s.next_id += 1;
         p.used = s.now();
         s.queue(.{ .touch = .{ .key = key, .ns = p.used } });
-        r.disk += 1;
-        s.rtasks.append(gpa, .{ .job = r, .index = null, .slot = small_slot }) catch {
-            r.disk -= 1;
-            r.small = .failed;
-            r.err = .io;
-        };
+        if (s.chunk != null and p.small_bytes == 0) {
+            if (p.small_crc == s.read_crc.checksum(&.{}) and s.validSections(p, &.{})) {
+                r.small = .ready;
+            } else {
+                r.small = .failed;
+                r.err = .small;
+                s.counters.crc_errors += 1;
+            }
+        } else {
+            r.disk += 1;
+            s.rtasks.append(gpa, .{ .job = r, .index = null, .slot = small_slot }) catch {
+                r.disk -= 1;
+                r.small = .failed;
+                r.err = .io;
+            };
+        }
         s.assign();
         s.rwork.broadcast(s.io);
         return id;
@@ -2828,7 +3362,127 @@ pub const Store = struct {
         return true;
     }
 
+    fn validSections(s: *Store, p: *const Point, bytes: []const u8) bool {
+        for (p.sections) |sec| {
+            const crc = if (sec.offset == 0 and sec.len == bytes.len) p.small_crc else s.read_crc.checksum(bytes[sec.offset..][0..sec.len]);
+            if (crc != sec.crc) return false;
+        }
+        return true;
+    }
+
+    const Delivery = struct {
+        s: *Store,
+        tasks: [aio.max_depth]RTask = undefined,
+        ready: [aio.max_depth]bool = @splat(false),
+        reader: *aio.AioReader,
+        prior: aio.Stats,
+
+        fn account(d: *Delivery) void {
+            const stats = &d.s.chunk.?.stats;
+            const now_stats = d.reader.stats;
+            stats.chunk_aio_batches += now_stats.aio_batches - d.prior.aio_batches;
+            stats.chunk_aio_ops += now_stats.aio_ops - d.prior.aio_ops;
+            stats.chunk_pread_fallback_ops += now_stats.pread_fallback_ops - d.prior.pread_fallback_ops;
+            d.prior = now_stats;
+        }
+
+        fn verified(ctx: ?*anyopaque, i: usize) anyerror!void {
+            const d: *Delivery = @ptrCast(@alignCast(ctx.?));
+            const t = d.tasks[i];
+            const s = d.s;
+            // disk owns this job and slot until finish, even after endRead.
+            const valid = t.index != null or s.validSections(t.job.point, s.slots.bytes(t.slot)[0..t.job.point.small_bytes]);
+            s.lockS();
+            defer s.unlockS();
+            d.account();
+            d.ready[i] = true;
+            s.finishChunk(t, if (valid) {} else error.Damaged);
+        }
+    };
+
+    fn finishChunk(s: *Store, t: RTask, result: BlockReadError!void) void {
+        const r = t.job;
+        if (t.index != null) {
+            s.finishBlock(t, result);
+        } else {
+            r.disk -= 1;
+            if (r.ended) {
+                s.slots.give(t.slot);
+                s.maybeFreeRead(r);
+                s.assign();
+            } else if (result) |_| {
+                r.small = .ready;
+            } else |err| {
+                r.small = .failed;
+                if (r.err == null) r.err = if (err == error.Damaged) .small else .io;
+                if (err == error.Damaged) s.counters.crc_errors += 1;
+            }
+        }
+        s.done.broadcast(s.io);
+    }
+
+    fn chunkReaderLoop(s: *Store, ch: *ChunkStore) void {
+        // Exactly one worker owns an active context. In fallback mode each
+        // worker has private counters and no context or scratch to share.
+        var fallback: aio.AioReader = undefined;
+        const reader = if (ch.stats.chunk_aio_active) &ch.reader else blk: {
+            fallback = ch.reader;
+            break :blk &fallback;
+        };
+        s.lockS();
+        defer s.unlockS();
+        while (true) {
+            while (s.rtask_head >= s.rtasks.items.len and !s.stopping) s.rwork.waitUncancelable(s.io, &s.mutex);
+            if (s.stopping) return;
+            var delivery: Delivery = .{ .s = s, .reader = reader, .prior = reader.stats };
+            var ops: [aio.max_depth]aio.ReadOp = undefined;
+            var n: usize = 0;
+            const limit: usize = if (reader.stats.aio_active) ops.len else 1;
+            while (n < limit and s.rtask_head < s.rtasks.items.len) {
+                // A failed batch must not fail another restore.
+                if (n != 0 and s.rtasks.items[s.rtask_head].job != delivery.tasks[0].job) break;
+                const t = s.popRead();
+                if (s.skipRead(t)) continue;
+                const ext = t.job.extents[t.index orelse t.job.total];
+                delivery.tasks[n] = t;
+                ops[n] = .{
+                    .fd = ext.fd,
+                    .direct = ext.direct,
+                    .offset = ext.offset,
+                    .buf = s.slots.bytes(t.slot),
+                    .logical_len = ext.logical_len,
+                    .aligned_len = ext.aligned_len,
+                    .expected_crc = ext.crc,
+                };
+                n += 1;
+            }
+            if (n == 0) continue;
+            var failed: ?usize = null;
+            s.unlockS();
+            const result = reader.readBatch(ops[0..n], .{
+                .ctx = &delivery,
+                .on_complete = Delivery.verified,
+                .failed_index = &failed,
+            });
+            s.lockS();
+            delivery.account();
+            if (result) |_| {} else |err| {
+                // All unreported buffers are ours again after the error drain.
+                // Attribute corruption only to the actual failing descriptor.
+                if (failed) |i| {
+                    delivery.ready[i] = true;
+                    s.finishChunk(delivery.tasks[i], if (err == error.CrcMismatch or err == error.EndOfFile) error.Damaged else error.Io);
+                }
+                for (delivery.tasks[0..n], 0..) |t, i| {
+                    if (!delivery.ready[i]) s.finishChunk(t, error.Io);
+                }
+                if (s.slots.available(.read) > 0) s.assign();
+            }
+        }
+    }
+
     fn readerLoop(s: *Store) void {
+        if (s.chunk) |ch| return s.chunkReaderLoop(ch);
         // Slot descriptors are immutable until stopThreads joins every reader. Only this worker touches its ring.
         var reader = spill_uring.Reader.init(s.gpa, s.slots.mem[@backingInt(slots_mod.Pool.read)], s.cfg.uring_reads);
         defer reader.deinit();
@@ -3194,7 +3848,7 @@ pub const Store = struct {
         const p = r.point;
         p.pins -= 1;
         if (p.pins == 0 and p.removed) p.deinit(s.gpa);
-        freeRead(s.gpa, r);
+        s.freeRead(r);
     }
 
     /// Every rank, when a restore of `key` failed on some rank (each rank passes its own `readFailure` lists: the
@@ -3205,6 +3859,18 @@ pub const Store = struct {
         const gpa = s.gpa;
         s.lockS();
         defer s.unlockS();
+        if (s.chunk) |ch| {
+            for (bad) |name| {
+                const b = ch.committed.get(name) orelse continue;
+                const mark = ch.damaged.getOrPut(gpa, b.sha) catch {
+                    s.crashed = true;
+                    continue;
+                };
+                // Revoke prior captures before the tombstones. A fresh keep
+                // behind them must not deduplicate against a staged alias.
+                if (!mark.found_existing) s.queue(.{ .abort_damaged = b.sha });
+            }
+        }
         var gone: std.AutoHashMapUnmanaged(Digest, void) = .empty;
         defer gone.deinit(gpa);
         for (bad) |b| {
@@ -3221,6 +3887,12 @@ pub const Store = struct {
         var it = s.points.iterator();
         while (it.next()) |e| {
             if (std.mem.eql(u8, e.key_ptr, &key)) continue;
+            if (s.chunk) |ch| {
+                if (ch.damagedBlock(e.value_ptr.*)) {
+                    drop.append(gpa, e.key_ptr.*) catch {};
+                    continue;
+                }
+            }
             for (e.value_ptr.*.blocks) |b| if (gone.contains(b.name)) {
                 drop.append(gpa, e.key_ptr.*) catch {};
                 break;
@@ -3233,6 +3905,7 @@ pub const Store = struct {
             if (mut(.forget_skips_reading) and s.reading.contains(k) and !std.mem.eql(u8, &k, &key)) continue;
             s.remove(k, "dropped");
         }
+        if (s.chunk != null) return;
         var git = gone.keyIterator();
         while (git.next()) |b| s.dropBlock(b.*);
     }
@@ -3261,12 +3934,27 @@ pub const Store = struct {
     }
 
     // -- status ----------------------------------------------------------------------------------------------------
+    pub fn chunkStats(s: *Store) ChunkStats {
+        s.lockS();
+        defer s.unlockS();
+        const ch = s.chunk orelse return .{};
+        var stats = ch.stats;
+        if (ch.compactor) |w| {
+            const compact = w.stats();
+            stats.chunk_compact_groups = compact.groups;
+            stats.chunk_compact_moved = compact.moved;
+            stats.chunk_compact_reclaimed_bytes = compact.reclaimed_bytes;
+            stats.chunk_compact_errors = compact.errors;
+        }
+        return stats;
+    }
+
     pub fn counts(s: *Store) Counters {
         s.lockS();
         defer s.unlockS();
         var x = s.counters;
         x.points = s.points.count();
-        x.blocks = s.have.count();
+        x.blocks = if (s.chunk != null) s.refs.count() else s.have.count();
         x.stored_bytes = s.stored_bytes;
         x.queued_bytes = s.queued_bytes;
         x.pending_jobs = s.jobs_by_id.count();
@@ -3279,7 +3967,7 @@ pub const Store = struct {
 
     /// Reads the file system's free bytes now (the writer refreshes them after every write and deletion).
     pub fn refreshDiskFree(s: *Store) void {
-        const free = fsio.diskFree(&s.hooks, s.blocks_fd);
+        const free = fsio.diskFree(&s.hooks, s.diskFd());
         s.lockS();
         defer s.unlockS();
         s.disk_free = free;

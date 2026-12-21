@@ -103,6 +103,9 @@ pub const Settings = struct {
     uring_reads: bool = false,
     sliced_crc: bool = false,
     arm_crc: bool = false,
+    chunk_engine: bool = false,
+    chunk_aio: bool = true,
+    chunk_compact: bool = true,
     /// Pictures' points kept and found (TF_DS_IMAGE_CACHE, on unless "0"; the fingerprint's features carry it, so
     /// every rank agrees). Off: a prompt with pictures keeps nothing on disk and finds nothing there.
     image_cache: bool = true,
@@ -141,11 +144,28 @@ pub const Settings = struct {
         s.uring_reads = try uringReads(env("TF_DS_SPILL_URING"));
         s.sliced_crc = try crcFlag(env("TF_DS_SPILL_SLICED_CRC"));
         s.arm_crc = try crcFlag(env("TF_DS_SPILL_ARM_CRC"));
+        try s.chunkSettings(env);
         s.image_cache = imageCache(env("TF_DS_IMAGE_CACHE"));
         s.flush_ms = try num(u32, env("TF_SPILL_FLUSH_MS"), s.flush_ms);
         if (!std.math.isFinite(s.gib) or !std.math.isFinite(s.quota) or s.quota < 0 or s.quota > 1) return error.BadSpillSetting;
         if (s.staging_mib < min_staging_mib) return error.BadSpillSetting;
         return s;
+    }
+
+    /// Rank-local choices. Neither the engine nor either ablation participates
+    /// in the compatibility digest or the two-rank startup agreement.
+    pub fn chunkSettings(s: *Settings, env: *const fn ([:0]const u8) ?[]const u8) !void {
+        s.chunk_engine = try chunkFlag(env("TF_DS_SPILL_CHUNK_ENGINE"), false);
+        s.chunk_aio = try chunkFlag(env("TF_DS_SPILL_CHUNK_AIO"), true);
+        s.chunk_compact = try chunkFlag(env("TF_DS_SPILL_CHUNK_COMPACT"), true);
+    }
+
+    fn chunkFlag(value: ?[]const u8, default: bool) !bool {
+        const v = value orelse return default;
+        if (v.len == 0) return default;
+        if (std.mem.eql(u8, v, "0")) return false;
+        if (std.mem.eql(u8, v, "1")) return true;
+        return error.BadSpillSetting;
     }
 
     /// Local disk transport on either rank. It changes neither persisted bytes nor rank identity.
@@ -465,6 +485,9 @@ pub fn Side(comptime Dev: type) type {
                 .uring_reads = s.uring_reads,
                 .sliced_crc = s.sliced_crc,
                 .arm_crc = s.arm_crc,
+                .chunk_engine = s.chunk_engine,
+                .chunk_aio = s.chunk_aio,
+                .chunk_compact = s.chunk_compact,
                 .hooks = hooks,
             });
             self.refresh();

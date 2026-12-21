@@ -1,0 +1,13 @@
+name = "gb10_spill_chunk_slab"
+
+[composition]
+parents = ["parents/slab.json", "parents/extent.json", "parents/wal.json"]
+mutation = "mutation.json"
+
+[lean]
+source = "proofs.lean"
+command = ["lean"]
+timeout_secs = 120
+
+[numeric]
+spec = "numeric/check_spec.json"

@@ -242,7 +242,10 @@ pub fn main(init: std.process.Init) !u8 {
             return error.BadArgument;
         }
     }
-    const spill = try dsv41.spill_tier.Settings.follower(spillFlag, spillEnv);
+    const spill = dsv41.spill_tier.Settings.follower(spillFlag, spillEnv) catch |err| {
+        if (dsv41.native.explain(null, err)) |message| std.log.err("{s}", .{message});
+        return err;
+    };
     // Benchmark only. Hold this constant across both checksum implementations.
     const time_spill = std.mem.eql(u8, spillEnv("TF_DS_SPILL_TIMING") orelse "0", "1");
     // the spill tier's refusals from the arguments and environment alone, before the weights load

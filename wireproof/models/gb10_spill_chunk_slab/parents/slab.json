@@ -1,0 +1,83 @@
+{
+  "id": "slab_model",
+  "name": "Four-word allocation group",
+  "nodes": [
+    {
+      "instance_id": "slab",
+      "map_id": "slab",
+      "label": "Four-word allocation group"
+    }
+  ],
+  "maps": {
+    "slab": {
+      "id": "slab",
+      "version": "1.0.0",
+      "name": "Four-word allocation group",
+      "domain_tag": "gb10_chunk_allocator",
+      "inputs": [
+        {
+          "name": "occupied",
+          "symbol": "occupied",
+          "dimension": {},
+          "unit_label": "1",
+          "domain": {
+            "kind": "interval",
+            "value": {
+              "min": 0,
+              "max": 256,
+              "min_inclusive": true,
+              "max_inclusive": true
+            }
+          },
+          "description": "Set bits including deferred deletions"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "vacant",
+          "symbol": "vacant",
+          "dimension": {},
+          "unit_label": "1",
+          "domain": {
+            "kind": "interval",
+            "value": {
+              "min": 0,
+              "max": 256,
+              "min_inclusive": true,
+              "max_inclusive": true
+            }
+          },
+          "description": "Clear bits immediately available to the allocator"
+        }
+      ],
+      "assumptions": [
+        {
+          "id": "group_width",
+          "expression": "occupied <= 256",
+          "description": "Four 64-bit words bound the allocated population."
+        }
+      ],
+      "equation": "256 - occupied",
+      "lean_expr": "256 - occupied",
+      "provenance": {
+        "document": "README.md",
+        "locator": "Capacity and replay cost"
+      }
+    }
+  },
+  "wires": [],
+  "boundary_inputs": [
+    {
+      "node": "slab",
+      "port": "occupied"
+    }
+  ],
+  "boundary_outputs": [
+    {
+      "node": "slab",
+      "port": "vacant"
+    }
+  ],
+  "claims": [],
+  "parent_ids": []
+}

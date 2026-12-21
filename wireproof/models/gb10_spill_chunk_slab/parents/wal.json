@@ -1,0 +1,141 @@
+{
+  "id": "wal_model",
+  "name": "Serial recovery budget",
+  "nodes": [
+    {
+      "instance_id": "wal",
+      "map_id": "wal",
+      "label": "Serial recovery budget"
+    }
+  ],
+  "maps": {
+    "wal": {
+      "id": "wal",
+      "version": "1.0.0",
+      "name": "Serial recovery budget",
+      "domain_tag": "gb10_wal_replay",
+      "inputs": [
+        {
+          "name": "live",
+          "symbol": "live",
+          "dimension": {},
+          "unit_label": "1",
+          "domain": {
+            "kind": "interval",
+            "value": {
+              "min": 0,
+              "max": 256,
+              "min_inclusive": true,
+              "max_inclusive": true
+            }
+          },
+          "description": "Committed slots retained after recovery"
+        },
+        {
+          "name": "frames",
+          "symbol": "frames",
+          "dimension": {},
+          "unit_label": "1",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Frame inspections including any rejected tail"
+        },
+        {
+          "name": "perFrame",
+          "symbol": "perFrame",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "positive"
+          },
+          "description": "Seconds per frame check and map update"
+        },
+        {
+          "name": "perLive",
+          "symbol": "perLive",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "positive"
+          },
+          "description": "Seconds per live payload verification"
+        },
+        {
+          "name": "setup",
+          "symbol": "setup",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Fixed checkpoint and bitmap initialization time"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "seconds",
+          "symbol": "seconds",
+          "dimension": {
+            "time": 1
+          },
+          "unit_label": "s",
+          "domain": {
+            "kind": "non_negative"
+          },
+          "description": "Serial replay and live verification time"
+        }
+      ],
+      "assumptions": [
+        {
+          "id": "serial_service",
+          "expression": "perFrame > 0",
+          "description": "Frame scans precede a serial pass over the final live map."
+        }
+      ],
+      "equation": "setup + frames * perFrame + live * perLive",
+      "lean_expr": "setup + frames * perFrame + live * perLive",
+      "provenance": {
+        "document": "README.md",
+        "locator": "Capacity and replay cost"
+      }
+    }
+  },
+  "wires": [],
+  "boundary_inputs": [
+    {
+      "node": "wal",
+      "port": "live"
+    },
+    {
+      "node": "wal",
+      "port": "frames"
+    },
+    {
+      "node": "wal",
+      "port": "perFrame"
+    },
+    {
+      "node": "wal",
+      "port": "perLive"
+    },
+    {
+      "node": "wal",
+      "port": "setup"
+    }
+  ],
+  "boundary_outputs": [
+    {
+      "node": "wal",
+      "port": "seconds"
+    }
+  ],
+  "claims": [],
+  "parent_ids": []
+}

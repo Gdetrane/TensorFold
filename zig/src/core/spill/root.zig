@@ -7,6 +7,14 @@ pub const fsio = @import("fsio.zig");
 pub const slots = @import("slots.zig");
 pub const store = @import("store.zig");
 pub const mutants = @import("mutants.zig");
+pub const chunk_backend = @import("chunk_backend.zig");
+pub const chunk_bitset = @import("chunk_bitset.zig");
+pub const chunk_refcount = @import("chunk_refcount.zig");
+pub const chunk_slab = @import("chunk_slab.zig");
+pub const chunk_wal = @import("chunk_wal.zig");
+pub const chunk_aio = @import("chunk_aio.zig");
+pub const chunk_compact = @import("chunk_compact.zig");
+pub const crc32 = @import("crc32.zig");
 
 pub const Store = store.Store;
 pub const Config = store.Config;
@@ -41,4 +49,9 @@ test {
 
 test {
     _ = @import("store_test.zig");
+    if (@import("builtin").os.tag == .linux) {
+        _ = @import("chunk_engine_test.zig");
+        _ = @import("chunk_aio_test.zig");
+        _ = chunk_compact;
+    }
 }

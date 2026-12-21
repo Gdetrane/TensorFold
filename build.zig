@@ -141,6 +141,18 @@ pub fn build(b: *std.Build) void {
     r8_compile.addFileInput(b.path("zig/kernels/cuda/qmm_frag.cuh"));
     b.step("dsv41-index-r8-fatbin", "Build the optional 8-row packed index scorer").dependOn(&b.addInstallFile(r8_image, "fatbin/dsv41_index_score_r8.fatbin").step);
 
+    if (target.result.os.tag == .linux) {
+        const bench_core = b.createModule(.{ .root_source_file = b.path("zig/src/core/root.zig"), .target = target, .optimize = optimize, .link_libc = true });
+        const bench = b.addExecutable(.{ .name = "chunk-spill-bench", .root_module = b.createModule(.{
+            .root_source_file = b.path("zig/src/tools/chunk_spill_bench.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "core", .module = bench_core }},
+        }) });
+        b.step("chunk-spill-bench", "Isolated Linux spill benchmark (CPU only)").dependOn(&b.addInstallArtifact(bench, .{}).step);
+    }
+
     const test_step = b.step("test", "Host-side unit tests (no GPU work)");
     switch (target.result.os.tag) {
         .macos => metalTargets(b, target, optimize, draft_ids, build_options, test_step),

@@ -1,5 +1,6 @@
 //! One stream (Python LaneStream) and the round loop's state for it (Python's dicts keyed by stream id).
 const lp = @import("logits_processor.zig");
+const rep_guard_mod = @import("rep_guard.zig");
 const std = @import("std");
 const shape = @import("shape.zig");
 const call_gate = @import("call_gate.zig");
@@ -278,6 +279,7 @@ pub const Spec = struct {
     think_open: ?bool = null, // null: a budget or a guard with a close marker opens the block
     loop_guard: bool = false,
     think_collapse_guard: bool = false,
+    rep_guard: ?rep_guard_mod.Config = null,
     chunks: []const u32 = &.{}, // where prefill chunks start after 0 (Python's PrefillPlan); empty: the backend's step
     reuse: Reuse = .{},
     images: []const Image = &.{}, // in prompt order; the caller's until the stream is released
@@ -339,6 +341,8 @@ pub const Stream = struct {
     loop_guard: bool,
     think_collapse_guard: bool = false,
     loop_period: ?u32 = null,
+    rep_guard: ?rep_guard_mod.Config = null,
+    rep_guard_hit: ?rep_guard_mod.Hit = null,
     chunks: []const u32,
     reuse: Reuse = .{},
     images: []const Image = &.{},
@@ -446,6 +450,7 @@ pub const Stream = struct {
             .think_open = spec.think_open orelse (spec.think_budget > 0 or stall != null or hesitation != null or ((spec.loop_guard or collapse_guard) and spec.think_end >= 0)),
             .loop_guard = spec.loop_guard,
             .think_collapse_guard = collapse_guard,
+            .rep_guard = spec.rep_guard,
             .chunks = spec.chunks,
             .reuse = spec.reuse,
             .images = spec.images,
@@ -703,10 +708,7 @@ pub const Stream = struct {
             if (@as(i64, t) == s.think_end) s.think_open = false;
             const fire = if (guardActive(s)) guardAt(s, s.hesitation, s.emitted(), &.{}, s.emitted().len) else null;
             if (s.isEos(t) or s.stopped()) {
-                // A stop earlier in this verify can discard a preselected budget marker.
-                if (s.governor_fire == .budget and s.emitted().len < s.think_budget) s.governor_fire = .none;
-                s.finished = true;
-                s.reason = .stop;
+                s.finishEarly(.stop);
             } else if (fire) |hit| {
                 switch (hit) {
                     .loop => |period| s.loop_period = period,
@@ -729,12 +731,26 @@ pub const Stream = struct {
             } else if (s.emitted().len >= s.max_new) {
                 s.finished = true;
                 s.reason = .length;
+            } else if (s.rep_guard != null and !s.isConstrained()) {
+                // A constrained prefix may still need tokens to become accepting.
+                if (rep_guard_mod.check(s.emitted(), s.rep_guard.?)) |hit| {
+                    s.rep_guard_hit = hit;
+                    s.finishEarly(.length);
+                    break;
+                }
             }
         }
         if (s.finished) if (s.logit_control) |control| {
             if (!control.accepting()) s.failLogits();
         };
         return landed;
+    }
+
+    fn finishEarly(s: *Stream, reason: Reason) void {
+        // A later row in this verify may already have a budget marker queued.
+        if (s.governor_fire == .budget and s.emitted().len < s.think_budget) s.governor_fire = .none;
+        s.finished = true;
+        s.reason = reason;
     }
 
     fn stopped(s: *const Stream) bool {
@@ -787,6 +803,105 @@ test "commit stops at eos and length" {
     try std.testing.expectEqual(@as(usize, 2), try s.commit(gpa, &.{ 5, 9, 7 }));
     try std.testing.expectEqualSlices(u32, &.{ 5, 9 }, s.emitted());
     try std.testing.expect(s.finished and s.reason == .stop);
+}
+
+test "rep guard defaults off and never includes the prompt" {
+    const gpa = std.testing.allocator;
+    const repeated: [1000]u32 = @splat(7);
+    var off = try Stream.init(gpa, .{ .id = "off", .prompt = &.{1}, .max_new = repeated.len });
+    defer off.deinit(gpa);
+    try off.context.ensureUnusedCapacity(gpa, repeated.len);
+    try std.testing.expectEqual(repeated.len, try off.commit(std.testing.failing_allocator, &repeated));
+    try std.testing.expectEqualSlices(u32, &repeated, off.emitted());
+    try std.testing.expect(off.reason == .length and off.rep_guard == null and off.rep_guard_hit == null);
+
+    var on = try Stream.init(gpa, .{ .id = "echo", .prompt = &repeated, .max_new = 200, .rep_guard = .{} });
+    defer on.deinit(gpa);
+    try on.context.ensureUnusedCapacity(gpa, 200);
+    try std.testing.expectEqual(4, try on.commit(std.testing.failing_allocator, &.{ 7, 8, 9, 10 }));
+    try std.testing.expect(!on.finished and on.rep_guard_hit == null);
+    try std.testing.expectEqual(64, try on.commit(std.testing.failing_allocator, &repeated));
+    try std.testing.expectEqual(68, on.rep_guard_hit.?.total_tokens);
+}
+
+test "rep guard cuts a verified batch at the trigger and keeps exactly its accepted logprobs" {
+    const gpa = std.testing.allocator;
+    var s = try Stream.init(gpa, .{ .id = "tree", .prompt = &.{1}, .max_new = 256, .rep_guard = .{}, .logprobs_cfg = .{ .enabled = true } });
+    defer s.deinit(gpa);
+    try std.testing.expect(s.drafts);
+    const prefix: [62]u32 = @splat(7);
+    const path: [62]u32 = @splat(0);
+    const rows = [_]lp.TokenLogprob{
+        .{ .token = 7, .logprob = -1 }, .{ .token = 8, .logprob = -2 },
+        .{ .token = 7, .logprob = -3 }, .{ .token = 9, .logprob = -4 },
+        .{ .token = 5, .logprob = -5 },
+    };
+    try std.testing.expectEqual(62, try s.commitVerified(gpa, &prefix, &path, &rows));
+    try std.testing.expectEqual(2, try s.commitVerified(gpa, &.{ 7, 7, 9, 5 }, &.{ 0, 2, 3, 4 }, &rows));
+    try std.testing.expect(s.finished and s.reason == .length and !s.logit_failed);
+    try std.testing.expectEqual(64, s.rep_guard_hit.?.total_tokens);
+    try std.testing.expectEqual(64, s.emitted().len);
+    try std.testing.expectEqual(s.emitted().len, s.emitted_logprobs.items.len);
+    try std.testing.expectEqual(-3, s.emitted_logprobs.items[63].logprob);
+}
+
+test "rep guard yields to EOS, the thinking governor and the normal length cap" {
+    const gpa = std.testing.allocator;
+    const ids: [64]u32 = @splat(7);
+    for (0..3) |case| {
+        var s = try Stream.init(gpa, .{
+            .id = "priority",
+            .prompt = &.{1},
+            .max_new = if (case == 2) 64 else 128,
+            .rep_guard = .{},
+            .stall = if (case == 1) .{ .min_think_tokens = 64, .window = 16 } else null,
+            .think_close = &.{91},
+            .think_end = 91,
+        });
+        defer s.deinit(gpa);
+        try std.testing.expectEqual(63, try s.commit(gpa, ids[0..63]));
+        // Arm EOS only for the last token to exercise an exact tie.
+        if (case == 0) s.eos = &.{7};
+        try std.testing.expectEqual(1, try s.commit(gpa, ids[63..]));
+        try std.testing.expect(s.rep_guard_hit == null);
+        switch (case) {
+            0 => try std.testing.expect(s.finished and s.reason == .stop),
+            1 => try std.testing.expect(!s.finished and s.governor_fire == .stall and s.popForce() == 91),
+            else => try std.testing.expect(s.finished and s.reason == .length),
+        }
+    }
+}
+
+test "rep guard bypasses json_schema, json_object, guided_regex, guided_choice and allowed_token_ids" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const vocab = try lp.VocabIndex.build(a, &.{ "", "0,", "{\"x\":[", "0]}", "x", "!" });
+    const xs: [256]u8 = @splat('x');
+    const specs = [_]?lp.Structure{
+        .{ .kind = .json_schema, .text =
+        \\{"type":"object","properties":{"x":{"type":"array","items":{"type":"integer"}}},"required":["x"]}
+        },
+        .{ .kind = .json },
+        .{ .kind = .regex, .text = "x+!" },
+        .{ .kind = .choice, .text = "[\"" ++ xs ++ "!\"]" },
+        null,
+    };
+    for (specs, 0..) |spec, i| {
+        const ctl: lp.LogitControl = if (spec == null) .{ .allowed_token_ids = &.{ 0, 4, 5 } } else .{};
+        const compiled = try lp.CompiledControl.init(a, &vocab, &.{0}, spec, ctl);
+        var s = try Stream.init(gpa, .{ .id = "constrained", .prompt = &.{1}, .max_new = 300, .eos = &.{0}, .rep_guard = .{}, .logit_control = compiled });
+        defer s.deinit(gpa);
+        try std.testing.expect(s.isConstrained());
+        const json = i < 2;
+        if (json) try std.testing.expectEqual(1, try s.commit(gpa, &.{2}));
+        const run: [256]u32 = @splat(if (json) 1 else 4);
+        try std.testing.expectEqual(run.len, try s.commit(gpa, &run));
+        try std.testing.expect(!s.finished and s.rep_guard_hit == null);
+        try std.testing.expectEqual(2, try s.commit(gpa, &.{ if (json) 3 else 5, 0 }));
+        try std.testing.expect(s.reason == .stop and !s.logit_failed and s.logit_control.?.accepting());
+    }
 }
 
 test "loop guard stops at the cap even when no cycle fires" {

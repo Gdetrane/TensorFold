@@ -15,6 +15,7 @@ pub const gpu_rule = @import("gpu_rule.zig");
 pub const gpu_full = @import("gpu_full.zig");
 pub const depth = @import("depth.zig");
 pub const config = @import("config.zig");
+pub const rep_guard = @import("rep_guard.zig");
 pub const stream = @import("stream.zig");
 pub const backend = @import("backend.zig");
 pub const events = @import("events.zig");

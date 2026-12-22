@@ -117,6 +117,7 @@ pub const governor_env = [_][]const u8{
     "TF_DS_THINK_BUDGET_GUARD", "TF_DS_THINK_RESERVE_MIN",          "TF_DS_THINK_RESERVE_FRAC_BPS",  "TF_DS_THINK_MIN_MAX_TOKENS",
     "TF_DS_STALL_EXCISION",     "TF_DS_STALL_MIN_THINK_TOKENS",     "TF_DS_STALL_WINDOW",            "TF_DS_STALL_THRESH_PCT",
     "TF_DS_STALL_HESITATION",   "TF_DS_STALL_HESITATION_MIN_THINK", "TF_DS_STALL_HESITATION_WINDOW", "TF_DS_STALL_HESITATION_COUNT",
+    "TF_DS_REP_GUARD",          "TF_DS_REP_GUARD_MIN_TOKENS",       "TF_DS_REP_GUARD_MIN_REPS",
 } ++ grammar_env;
 
 const GrammarSpec = struct {
@@ -188,6 +189,12 @@ const GovernorEnv = struct {
             h.window = @intCast(try e.number("TF_DS_STALL_HESITATION_WINDOW", h.window, 1, std.math.maxInt(u16)));
             h.count = @intCast(try e.number("TF_DS_STALL_HESITATION_COUNT", h.count, 1, @min(h.window, Hesitation.max_count)));
             cfg.hesitation = h;
+        }
+        if (try e.enabled("TF_DS_REP_GUARD")) {
+            var guard: api.RepGuardConfig = .{};
+            guard.min_tokens = try e.number("TF_DS_REP_GUARD_MIN_TOKENS", guard.min_tokens, 2, std.math.maxInt(u32));
+            guard.min_reps = try e.number("TF_DS_REP_GUARD_MIN_REPS", guard.min_reps, 2, std.math.maxInt(u32));
+            cfg.rep_guard = guard;
         }
         return cfg;
     }
@@ -475,6 +482,51 @@ test "thinking governor parses strict opt-in controls at startup" {
     const cfg = try e.parse();
     try std.testing.expectEqual(1750, cfg.reserve.?.deadline(2001).?);
     try std.testing.expectEqualDeep(api.governor.Stall{ .min_think_tokens = 300, .window = 128, .thresh_pct = 83 }, cfg.stall.?);
+}
+
+test "rep guard defaults off and only reads overrides when enabled" {
+    var map: std.process.Environ.Map = .init(std.testing.allocator);
+    defer map.deinit();
+    var e = GovernorEnv{ .map = &map };
+    try std.testing.expectEqual(null, (try e.parse()).rep_guard);
+    try map.put("TF_DS_REP_GUARD_MIN_TOKENS", "invalid");
+    try map.put("TF_DS_REP_GUARD_MIN_REPS", "1");
+    try std.testing.expectEqual(null, (try e.parse()).rep_guard);
+    try map.put("TF_DS_REP_GUARD", "0");
+    try std.testing.expectEqual(null, (try e.parse()).rep_guard);
+    map.clearRetainingCapacity();
+    try map.put("TF_DS_REP_GUARD", "1");
+    try std.testing.expectEqual(api.RepGuardConfig{ .min_tokens = 192, .min_reps = 8, .max_period = 64, .p1_min = 64 }, (try e.parse()).rep_guard.?);
+    try map.put("TF_DS_REP_GUARD_MIN_TOKENS", "320");
+    try map.put("TF_DS_REP_GUARD_MIN_REPS", "12");
+    try std.testing.expectEqual(api.RepGuardConfig{ .min_tokens = 320, .min_reps = 12 }, (try e.parse()).rep_guard.?);
+}
+
+test "rep guard rejects invalid switches and thresholds with the offending key" {
+    var map: std.process.Environ.Map = .init(std.testing.allocator);
+    defer map.deinit();
+    var e = GovernorEnv{ .map = &map };
+    try map.put("TF_DS_REP_GUARD", "true");
+    try std.testing.expectError(error.ExpectedZeroOrOne, e.parse());
+    try std.testing.expectEqualStrings("TF_DS_REP_GUARD", e.key);
+    try map.put("TF_DS_REP_GUARD", "1");
+    for ([_][]const u8{ "TF_DS_REP_GUARD_MIN_TOKENS", "TF_DS_REP_GUARD_MIN_REPS" }) |key| {
+        for ([_][]const u8{ "0", "1" }) |raw| {
+            try map.put(key, raw);
+            try std.testing.expectError(error.OutOfRange, e.parse());
+            try std.testing.expectEqualStrings(key, e.key);
+        }
+        for ([_][]const u8{ "", "-1", "two", "2.5" }) |raw| {
+            try map.put(key, raw);
+            try std.testing.expectError(error.ExpectedDecimalInteger, e.parse());
+            try std.testing.expectEqualStrings(key, e.key);
+        }
+        try map.put(key, "4294967296");
+        try std.testing.expectError(error.Overflow, e.parse());
+        try std.testing.expectEqualStrings(key, e.key);
+        try map.put(key, "2");
+    }
+    try std.testing.expectEqual(api.RepGuardConfig{ .min_tokens = 2, .min_reps = 2 }, (try e.parse()).rep_guard.?);
 }
 
 test "hesitation count default must fit the configured window" {

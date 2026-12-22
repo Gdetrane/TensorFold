@@ -519,7 +519,7 @@ test "spill flags and variables: off by default, checked, passed whole" {
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"TF_SPILL_LOAD_MS\"") != null);
 }
 
-test "capabilities advertise every native thinking governor setting" {
+test "capabilities advertise every native governor setting" {
     const a = std.testing.allocator;
     var out: std.Io.Writer.Allocating = .init(a);
     defer out.deinit();
@@ -531,6 +531,7 @@ test "capabilities advertise every native thinking governor setting" {
         "TF_DS_THINK_BUDGET_GUARD", "TF_DS_THINK_RESERVE_MIN",          "TF_DS_THINK_RESERVE_FRAC_BPS",  "TF_DS_THINK_MIN_MAX_TOKENS",
         "TF_DS_STALL_EXCISION",     "TF_DS_STALL_MIN_THINK_TOKENS",     "TF_DS_STALL_WINDOW",            "TF_DS_STALL_THRESH_PCT",
         "TF_DS_STALL_HESITATION",   "TF_DS_STALL_HESITATION_MIN_THINK", "TF_DS_STALL_HESITATION_WINDOW", "TF_DS_STALL_HESITATION_COUNT",
+        "TF_DS_REP_GUARD",          "TF_DS_REP_GUARD_MIN_TOKENS",       "TF_DS_REP_GUARD_MIN_REPS",
     }) |key| {
         var count: usize = 0;
         for (names) |name| count += @intFromBool(std.mem.eql(u8, key, name.string));

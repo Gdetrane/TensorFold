@@ -148,6 +148,79 @@ test "shared rounds commit what each stream commits alone" {
     try std.testing.expectEqualSlices(u32, two[0], together[1]);
 }
 
+test "rep guard ignores repeated rejected MTP drafts" {
+    const Reject = struct {
+        fn verify(_: *anyopaque, _: usize, _: @import("backend.zig").Window, o: @import("backend.zig").Verified) void {
+            // Return the same impossible proposal on every row. The target's
+            // first draw is still the serial draw for the committed history.
+            @memset(o.drafts, fake.vocab);
+        }
+    };
+    var cfg = try model();
+    defer cfg.deinit(gpa);
+    var target: fake.Fake = .{ .gpa = gpa };
+    defer target.deinit();
+    target.verify_hook = .{ .ptr = &target, .call = Reject.verify };
+    var clock: fake.FixedClock = .{};
+    var engine = Engine.init(gpa, &cfg, target.backend(), clock.clock());
+    defer engine.deinit();
+    var s = try sm.Stream.init(gpa, .{ .id = "reject", .prompt = &p1, .max_new = 256, .sampling = .{ .seed = 42, .temperature = 1 }, .rep_guard = .{} });
+    defer s.deinit(gpa);
+    try engine.addStream(&s);
+    while (engine.activeCount() > 0) try engine.step();
+    try std.testing.expect(s.drafted >= 100 and s.accepted == 0);
+    try std.testing.expect(s.rep_guard_hit == null and s.emitted().len == s.max_new);
+    for (s.emitted(), s.prompt_len..) |id, pos| {
+        try std.testing.expectEqual(fake.next(s.context.items[0..pos], s.sampling, pos), id);
+    }
+}
+
+test "rep guard stops only the looping stream in a four-stream batch" {
+    const Probe = struct {
+        four: bool = false,
+        fn verify(ctx: *anyopaque, batch: usize, w: @import("backend.zig").Window, o: @import("backend.zig").Verified) void {
+            const probe: *@This() = @ptrCast(@alignCast(ctx));
+            if (batch == 4) probe.four = true;
+            if (std.mem.eql(u8, w.stream.id, "loop")) @memset(o.sampled, 7);
+        }
+    };
+    var probe: Probe = .{};
+    var cfg = try model();
+    defer cfg.deinit(gpa);
+    var target: fake.Fake = .{ .gpa = gpa, .verify_hook = .{ .ptr = &probe, .call = Probe.verify } };
+    defer target.deinit();
+    var clock: fake.FixedClock = .{};
+    var engine = Engine.init(gpa, &cfg, target.backend(), clock.clock());
+    defer engine.deinit();
+    var streams: [4]sm.Stream = undefined;
+    var started: usize = 0;
+    defer for (streams[0..started]) |*s| s.deinit(gpa);
+    for (&streams, 0..) |*s, i| {
+        s.* = try sm.Stream.init(gpa, .{
+            .id = if (i == 0) "loop" else "peer",
+            .prompt = if (i == 0) &.{56} else &p2, // fake.next(&.{56}, null, 1) == 7
+            .sampling = if (i == 0) null else .{ .seed = @intCast(i), .temperature = 1 },
+            .max_new = 256,
+            .rep_guard = .{},
+        });
+        started += 1;
+        try engine.addStream(s);
+    }
+    while (engine.activeCount() > 0) try engine.step();
+    try std.testing.expect(probe.four);
+    const loop = &streams[0];
+    try std.testing.expect(loop.finished and loop.reason == .length);
+    try std.testing.expectEqual(64, loop.rep_guard_hit.?.total_tokens);
+    try std.testing.expectEqual(64, loop.emitted().len);
+    for (streams[1..]) |*s| {
+        try std.testing.expect(s.finished and s.reason == .length and s.rep_guard_hit == null);
+        try std.testing.expectEqual(s.max_new, s.emitted().len);
+        for (s.emitted(), s.prompt_len..) |id, pos| {
+            try std.testing.expectEqual(fake.next(s.context.items[0..pos], s.sampling, pos), id);
+        }
+    }
+}
+
 test "the thinking budget's forced close is the same drafted, plain and shared" {
     const drafted = try run(&.{.{ .prompt = &p2, .think_budget = 9 }});
     defer free(drafted);
@@ -529,6 +602,27 @@ test "a stop before the speculative budget marker cannot report an intervention"
     const marker = try s.startClose(gpa);
     try std.testing.expectEqual(2, try s.commit(gpa, &.{ 7, 96, marker }));
     try std.testing.expect(s.reason == .stop and s.governor_fire == .none);
+}
+
+test "rep guard discards a speculative budget marker beyond the trigger" {
+    var s = try sm.Stream.init(gpa, .{
+        .id = "budget",
+        .prompt = &p1,
+        .max_new = 128,
+        .think_budget = 65,
+        .budget_guard = true,
+        .think_close = &.{91},
+        .think_end = 91,
+        .rep_guard = .{},
+    });
+    defer s.deinit(gpa);
+    const prefix: [62]u32 = @splat(7);
+    _ = try s.commit(gpa, &prefix);
+    try std.testing.expectEqual(2, s.thinkCut(&[_]u32{ 7, 7, 7 }).?);
+    const marker = try s.startClose(gpa);
+    try std.testing.expectEqual(2, try s.commit(gpa, &.{ 7, 7, marker }));
+    try std.testing.expect(s.reason == .length and s.rep_guard_hit.?.total_tokens == 64);
+    try std.testing.expectEqual(sm.governor.Fire.none, s.governor_fire);
 }
 
 const cue_pattern = [_]u32{ 3, 5, 6, 8, 10, 11, 12, 22, 11, 12, 45, 46, 11, 12, 77, 78 };

@@ -262,6 +262,8 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
         .tools_json = if (input.tools.len > 0) try json.stringify(a, .{ .array = @constCast(input.tools) }, .{ .ascii = false }) else "",
     };
     try srv.checkFeatures(cx, f, input.tools.len > 0, thinking, rendered.ids, input.tools, &request);
+    // Token allowlists have a logit control even without a grammar.
+    request.rep_guard = if (request.structure == null and request.logit_control == null) srv.config.governor.rep_guard else null;
     if (thinking and srv.think_close.len > 0) {
         // Preserve the legacy server fallback for zero. Explicit values, even
         // integers outside i64, must never opt a caller into automatic policies.
@@ -1003,7 +1005,9 @@ const Generation = struct {
             .runtime = .{ .object = runtime },
             .speculative = .{ .object = spec },
         };
-        if (std.mem.eql(u8, reason, "length") and thinking and reply_text.pyStrip(content).len == 0)
+        if (s.rep_guard_hit) |hit| {
+            log.line("rep_guard triggered id={s} period={d} reps={d} repeated_tokens={d} total_tokens={d}", .{ g.reply_id, hit.period, hit.reps, hit.repeated_tokens, hit.total_tokens });
+        } else if (std.mem.eql(u8, reason, "length") and thinking and reply_text.pyStrip(content).len == 0)
             log.line("warning: a reply reached max_tokens while still thinking, so its content is empty and its text is all in reasoning_content; raise max_tokens, or send chat_template_kwargs {{\"enable_thinking\": false}} (server: --no-thinking)", .{});
         var cycle_text: [32]u8 = undefined;
         const cycle = if (s.loop_period) |period| std.fmt.bufPrint(&cycle_text, " loop=period:{d}", .{period}) catch "" else "";

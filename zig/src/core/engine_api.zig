@@ -9,6 +9,8 @@ pub const Id = u64;
 /// One request's sampling (Python's exact_sampling.Sampling); a request without one decodes greedily.
 pub const Sampling = lanes.Sampling;
 pub const governor = lanes.stream.governor;
+pub const RepGuardConfig = lanes.rep_guard.Config;
+pub const RepGuardHit = lanes.rep_guard.Hit;
 pub const LoopRunParams = lanes.stream.LoopRunParams;
 pub const LoopMode = lanes.stream.LoopMode;
 pub const parseRoundMs = lanes.config.parseRoundMs;
@@ -111,6 +113,8 @@ pub const Request = struct {
     loop_guard: bool = false,
     /// Escape an exact cycle or a vocabulary collapse during recurrent reasoning.
     think_collapse_guard: bool = false,
+    /// End unconstrained output on an exact token cycle, including outside thinking.
+    rep_guard: ?RepGuardConfig = null,
 
     /// What the prompt cache matches and keeps under: `cache_key`, or the prompt when it has none.
     pub fn cacheKey(r: *const Request) []const u32 {
@@ -133,6 +137,7 @@ pub const Stats = struct {
     /// Detected think-loop period, or zero for a vocabulary collapse without an exact period.
     loop_period: ?u32 = null,
     governor_fire: governor.Fire = .none,
+    rep_guard_hit: ?RepGuardHit = null,
     /// Prompt prefill duration measured by the engine host, in seconds.
     prefill_seconds: ?f64 = null,
     /// The drafter's own counters as a JSON object, or empty.

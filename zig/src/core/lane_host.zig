@@ -493,7 +493,17 @@ pub const LaneHost = struct {
         h.gpa.free(job.marks);
         h.gpa.free(job.lineage);
         const s = &job.stream;
-        const stats: Stats = if (job.started) .{ .mask_stats = if (s.logit_control) |c| c.stats() else .{}, .rounds = s.rounds, .drafted = s.drafted, .accepted = s.accepted, .min_rows = s.min_rows, .loop_period = s.loop_period, .governor_fire = s.governor_fire, .prefill_seconds = if (job.prefilled) |done| @as(f64, @floatFromInt(@as(i64, @intCast(@max(0, done - job.began))))) / 1e9 else null } else .{};
+        const stats: Stats = if (job.started) .{
+            .mask_stats = if (s.logit_control) |c| c.stats() else .{},
+            .rounds = s.rounds,
+            .drafted = s.drafted,
+            .accepted = s.accepted,
+            .min_rows = s.min_rows,
+            .loop_period = s.loop_period,
+            .governor_fire = s.governor_fire,
+            .rep_guard_hit = s.rep_guard_hit,
+            .prefill_seconds = if (job.prefilled) |done| @as(f64, @floatFromInt(@as(i64, @intCast(@max(0, done - job.began))))) / 1e9 else null,
+        } else .{};
         // The request arena can disappear as soon as the sink sees finished.
         if (job.started) {
             s.deinit(h.gpa);
@@ -678,6 +688,7 @@ pub const LaneHost = struct {
             .think_end = if (r.think_end) |t| t else -1,
             .loop_guard = r.loop_guard,
             .think_collapse_guard = r.think_collapse_guard,
+            .rep_guard = r.rep_guard,
             .call = if (r.call) |c| .{
                 .opener = c.opener,
                 .think_open = if (c.think_open) |t| t else -1,
@@ -1841,6 +1852,53 @@ test "a lane host serves the core's own tokens, in order, and cancels between ro
     try std.testing.expectEqual(Reason.stop, hesitant.wait());
     try std.testing.expectEqual(api.governor.Fire.hesitation, hesitant.fire);
     try std.testing.expectEqualSlices(u32, &.{ 90, 91, 92, 40, 41, 42, 96 }, hesitant.tokens.items[11..]);
+}
+
+test "rep guard request settings reach the stream and only early cuts report a hit" {
+    const Probe = struct {
+        count: usize = 0,
+        reason: ?Reason = null,
+        hit: ?api.RepGuardHit = null,
+
+        fn event(ctx: *anyopaque, _: Id, e: *const Event) void {
+            const p: *@This() = @ptrCast(@alignCast(ctx));
+            switch (e.*) {
+                .tokens => |tokens| p.count += tokens.len,
+                .finished => |f| {
+                    p.reason = f.reason;
+                    p.hit = f.stats.rep_guard_hit;
+                },
+                .prefilled => {},
+            }
+        }
+    };
+    const gpa = std.testing.allocator;
+    var cfg = try lanes.Config.init(gpa, .{}, 1, 0);
+    defer cfg.deinit(gpa);
+    var target: lanes.fake.Fake = .{ .gpa = gpa, .probe_prompt = 1, .cycle_after = 0 };
+    defer target.deinit();
+    var clock: lanes.fake.FixedClock = .{};
+    var core = lanes.Engine.init(gpa, &cfg, target.backend(), clock.clock());
+    defer core.deinit();
+    var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 1 });
+    defer host.stop();
+    const guards = [_]?api.RepGuardConfig{ null, .{}, .{ .min_tokens = 36 }, .{ .min_tokens = 256 } };
+    for (guards, [_]u32{ 256, 192, 36, 256 }, 1..) |guard, expected, id| {
+        var probe: Probe = .{};
+        const request: Request = .{ .prompt = &.{1}, .max_tokens = 256, .rep_guard = guard };
+        defer host.closeAll();
+        try host.engine().submit(id, &request, .{ .ctx = &probe, .event = Probe.event });
+        try std.testing.expect(host.admitOne());
+        while (core.activeCount() > 0) try host.stepRound();
+        try std.testing.expect(host.deliver(host.admitted.orderedRemove(0)));
+        try std.testing.expectEqual(Reason.length, probe.reason.?);
+        try std.testing.expectEqual(expected, probe.count);
+        if (expected == request.max_tokens) {
+            try std.testing.expectEqual(null, probe.hit);
+        } else {
+            try std.testing.expectEqual(api.RepGuardHit{ .period = 3, .reps = expected / 3, .repeated_tokens = expected, .total_tokens = expected }, probe.hit.?);
+        }
+    }
 }
 
 test "decode checkpoints silently skip a mixed stream and keep every pure depth on the grid" {

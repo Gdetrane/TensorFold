@@ -134,6 +134,7 @@ pub const Governor = struct {
     reserve: ?api.governor.Reserve = null,
     stall: ?api.governor.Stall = null,
     hesitation: ?api.governor.Hesitation = null,
+    rep_guard: ?api.RepGuardConfig = null,
 };
 
 pub const Config = struct {

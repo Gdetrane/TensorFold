@@ -14,6 +14,8 @@ const Target = struct {
     submitted: usize = 0,
     last_drafts: bool = false,
     last_grammar: [2]bool = @splat(false),
+    last_rep_guard: ?api.RepGuardConfig = null,
+    rep_guard_hit: ?api.RepGuardHit = null,
     fn start(t: *Target) !*server.Server {
         t.vt = t.text.text().vtable.*;
         t.vt.token_id = tokenId;
@@ -47,6 +49,7 @@ const Target = struct {
         t.submitted += 1;
         t.last_drafts = r.drafts;
         t.last_grammar = .{ r.grammar_spec, r.grammar_spec_prune };
+        t.last_rep_guard = r.rep_guard;
         sink.event(sink.ctx, id, &.{ .prefilled = 0 });
         const session = if (r.logit_control) |c| lp.Session.init(testing.allocator, c, r.max_tokens) catch return error.Busy else null;
         defer if (session) |c| c.deinit();
@@ -71,6 +74,12 @@ const Target = struct {
                 const prob = lp.extractLogprob(&row, token, r.logprobs.top_k) catch return error.Busy;
                 sink.tokens_with_logprobs.?(sink.ctx, id, &.{token}, &.{prob});
             } else sink.event(sink.ctx, id, &.{ .tokens = &.{token} });
+            if (t.rep_guard_hit) |hit| {
+                if (r.rep_guard != null and i + 1 == hit.total_tokens) {
+                    sink.event(sink.ctx, id, &.{ .finished = .{ .reason = .length, .stats = .{ .rep_guard_hit = hit } } });
+                    return;
+                }
+            }
             if (i + 1 >= r.max_tokens and session != null and !session.?.accepting()) {
                 sink.event(sink.ctx, id, &.{ .finished = .{ .reason = .failed, .message = "logit constraint left no legal tokens" } });
                 return;
@@ -115,6 +124,56 @@ fn expectBody(s: *server.Server, path: []const u8, body: []const u8, status: u16
         try testing.expect(std.mem.indexOf(u8, compact.items, part) != null);
     }
 }
+test "rep guard reaches thinking and non-thinking requests and bypasses every logit constraint" {
+    var t: Target = .{};
+    const s = try t.start();
+    defer s.deinit();
+    try expectBody(s, chat, prefix ++ "\"max_tokens\":128}", 200, &.{"\"content\":\"hi\""});
+    try testing.expectEqual(null, t.last_rep_guard);
+
+    s.config.governor.rep_guard = .{ .min_tokens = 80, .min_reps = 5 };
+    try expectBody(s, chat, prefix ++ "\"chat_template_kwargs\":{\"enable_thinking\":false},\"logprobs\":true}", 200, &.{ "\"enable_thinking\":false", "\"content\":\"hi\"" });
+    try testing.expectEqual(s.config.governor.rep_guard, t.last_rep_guard);
+    t.output = "think\x01hi";
+    try expectBody(s, chat, prefix ++ "\"chat_template_kwargs\":{\"enable_thinking\":true},\"thinking_budget\":128}", 200, &.{ "\"enable_thinking\":true", "\"reasoning_content\":\"think\"" });
+    try testing.expectEqual(s.config.governor.rep_guard, t.last_rep_guard);
+
+    t.output = "{}";
+    for ([_][]const u8{
+        "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"schema\":{\"type\":\"object\"}}}",
+        "\"response_format\":{\"type\":\"json_object\"}",
+        "\"guided_regex\":\"\\\\{\\\\}\"",
+        "\"guided_choice\":[\"{}\"]",
+        "\"allowed_token_ids\":[0,123,125]",
+    }) |constraint| {
+        const body = try std.mem.concat(testing.allocator, u8, &.{ prefix, constraint, "}" });
+        defer testing.allocator.free(body);
+        try expectBody(s, chat, body, 200, &.{ "\"content\":\"{}\"", "\"logit_mask_ms\"" });
+        try testing.expectEqual(null, t.last_rep_guard);
+    }
+}
+
+test "rep guard length reaches JSON, SSE, Responses and Messages and leaves the next reply intact" {
+    var t: Target = .{
+        .output = "ababababmore",
+        .rep_guard_hit = .{ .period = 2, .reps = 4, .repeated_tokens = 8, .total_tokens = 8 },
+    };
+    const s = try t.start();
+    defer s.deinit();
+    s.config.governor.rep_guard = .{ .min_tokens = 8, .min_reps = 4 };
+    const length = "\"finish_reason\":\"length\"";
+    try expectBody(s, chat, prefix ++ "\"max_tokens\":128}", 200, &.{ length, "\"content\":\"abababab\"", "\"completion_tokens\":8" });
+    try expectBody(s, chat, prefix ++ "\"stream\":true}", 200, &.{ length, "[DONE]" });
+    try expectBody(s, legacy, prompt ++ "\"max_tokens\":128}", 200, &.{ length, "\"text\":\"abababab\"" });
+    try expectBody(s, legacy, prompt ++ "\"stream\":true}", 200, &.{ length, "[DONE]" });
+    try expectBody(s, "/v1/responses", "{\"model\":\"m\",\"input\":\"hi\",\"store\":false}", 200, &.{ "\"status\":\"incomplete\"", "\"reason\":\"max_output_tokens\"" });
+    try expectBody(s, "/v1/messages", prefix ++ "\"max_tokens\":128}", 200, &.{"\"stop_reason\":\"max_tokens\""});
+    t.output = "ok";
+    t.rep_guard_hit = null;
+    try expectBody(s, chat, prefix ++ "\"max_tokens\":128}", 200, &.{ "\"finish_reason\":\"stop\"", "\"content\":\"ok\"" });
+    try testing.expectEqual(s.config.governor.rep_guard, t.last_rep_guard);
+}
+
 test "grammar speculation propagates request flags, opt-outs, logprob safety and truncation" {
     var t: Target = .{ .output = "{}" };
     const s = try t.start();

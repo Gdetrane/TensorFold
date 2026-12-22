@@ -232,3 +232,52 @@ test "A2 structured_outputs aliases and guided_json reach the active processor" 
         "\"structured_outputs\":{\"regex\":\"\\\\{\\\\}\"}",
     }) |constraint| try expectBody(s, chat, prefix ++ constraint ++ "}", 200, &.{ "\"content\":\"{}\"", "\"logit_mask_ms\"" });
 }
+
+test "SSE keepalive leaves pending logprobs and the assistant role untouched" {
+    const Clock = struct {
+        threadlocal var now: i96 = 0;
+
+        fn tick() i96 {
+            defer now += 15 * std.time.ns_per_s;
+            return now;
+        }
+    };
+    const generation = @import("chat.zig");
+    generation.test_stream_clock = Clock.tick;
+    defer generation.test_stream_clock = null;
+    var t: Target = .{ .output = "abc" };
+    const s = try t.start();
+    defer s.deinit();
+    s.config.sse_data_keepalive_s = 15;
+    const reply = try fixtures.exchange(s, chat, prefix ++ "\"logprobs\":true,\"top_logprobs\":2,\"stream\":true}");
+    defer testing.allocator.free(reply.body);
+    try testing.expect(std.mem.endsWith(u8, reply.body, "data: [DONE]\n\n"));
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pings: usize = 0;
+    var roles: usize = 0;
+    var tokens: std.ArrayList(u8) = .empty;
+    var frames = std.mem.splitSequence(u8, reply.body, "\n\n");
+    while (frames.next()) |frame| {
+        if (!std.mem.startsWith(u8, frame, "data: {")) continue;
+        const event = (try server.json.parse(a, frame[6..])).ok;
+        const choice = event.get("choices").?.array[0];
+        const d = choice.get("delta").?;
+        if (d.get("role") != null) roles += 1;
+        if (d.object.count() == 0 and choice.get("finish_reason").? == .null) {
+            try testing.expect(!choice.has("logprobs"));
+            pings += 1;
+        }
+        if (d.strField("content")) |content| {
+            const rows = choice.get("logprobs").?.get("content").?.array;
+            try testing.expectEqual(1, rows.len);
+            try testing.expectEqual(2, rows[0].get("top_logprobs").?.array.len);
+            try testing.expectEqualStrings(content, rows[0].strField("token").?);
+            try tokens.appendSlice(a, content);
+        }
+    }
+    try testing.expectEqual(1, roles);
+    try testing.expectEqual(3, pings);
+    try testing.expectEqualStrings("abc", tokens.items);
+}

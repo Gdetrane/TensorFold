@@ -174,6 +174,9 @@ pub const Config = struct {
     prepare_floor_gib: f64 = prepare_gate.default_floor_gib,
     /// TENSORFOLD_TOOL_STREAM: how a stream with tools sends its calls.
     tool_stream: tool_streaming.Mode = .live,
+    /// Zero keeps unlimited DSML buffering and the legacy comment heartbeat.
+    dsml_hold_max_bytes: u32 = 0,
+    sse_data_keepalive_s: u32 = 0,
 };
 
 pub const Server = struct {

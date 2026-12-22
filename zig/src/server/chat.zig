@@ -53,6 +53,7 @@ pub const Sink = struct {
     ctx: *anyopaque,
     probabilities: ?*const fn (*anyopaque, []const api.TokenLogprob) void = null,
     call: *const fn (ctx: *anyopaque, delta: Value) error{Closed}!bool,
+    literal: ?*const fn (ctx: *anyopaque, delta: Value) error{Closed}!bool = null,
     ping: ?*const fn (ctx: *anyopaque) error{Closed}!void = null,
     calls_live: bool = true, // the route sends DSML call deltas as they come (the one-call policy drops them)
 };
@@ -61,7 +62,16 @@ pub const Sink = struct {
 /// waiting past a closer inside it). A test lowers it.
 pub var ping_after_ns: i96 = 25 * std.time.ns_per_s;
 
+/// Test only. The reply's timing and throughput measurements always use the real clock.
+pub threadlocal var test_stream_clock: ?*const fn () i96 = null;
+
+fn streamTime(now: i96) i96 {
+    if (builtin.is_test) if (test_stream_clock) |read| return read();
+    return now;
+}
+
 pub const Reply = struct {
+    literals: []const reply_text.Literal = &.{},
     structured: bool = false,
     logprobs: []const api.TokenLogprob = &.{},
     content: []const u8,
@@ -337,7 +347,7 @@ pub fn generate(srv: *Server, cx: *Cx, prepared: Prepared, sink: ?Sink, gone: an
     };
     release(srv, preparing); // a background request waits only while a foreground one prepares
     preparing = false;
-    var gen: Generation = .{ .last_out_ns = submitted, .structure = request.structure, .want_probs = request.logprobs.enabled, .srv = srv, .a = a, .box = &box, .id = id, .reply_id = input.id, .sink = sink, .thinking = thinking or reply_text.isChannel(srv.markers), .stops = .{ .strings = stops_opt.strings }, .ignore_eos = stops_opt.ignore_eos, .max_tokens = request.max_tokens, .tools = if (request.structure != null) &.{} else input.tools, .token_ids = input.token_ids };
+    var gen: Generation = .{ .last_out_ns = streamTime(submitted), .structure = request.structure, .want_probs = request.logprobs.enabled, .srv = srv, .a = a, .box = &box, .id = id, .reply_id = input.id, .sink = sink, .thinking = thinking or reply_text.isChannel(srv.markers), .stops = .{ .strings = stops_opt.strings }, .ignore_eos = stops_opt.ignore_eos, .max_tokens = request.max_tokens, .tools = if (request.structure != null) &.{} else input.tools, .token_ids = input.token_ids };
     defer srv.noteRequest(prepared.prompt_len, box.cached orelse 0, gen.collected.items.len, box.stats, received, gen.first_ns, gen.last_ns);
     errdefer if (!gen.engine_done) gen.cancel(); // the engine writes to the mailbox until it says finished
     const result: Failure!Reply = blk: {
@@ -437,6 +447,9 @@ const Generation = struct {
     visible: reply_text.Incremental = .{},
     hidden: std.ArrayList(u8) = .empty, // reused for the answer without its call blocks
     hide: reply_text.Hide = .{}, // what the stream filter read of the answer in the rounds before
+    literals: std.ArrayList(reply_text.Literal) = .empty,
+    reasoning_released: bool = false,
+    held_at: usize = 0,
     answer_at: ?[*]const u8 = null, // the answer's buffer last round: the searches below go on only in the same one
     answer_len: usize = 0,
     channel_from: usize = 0, // where the search for a Harmony marker in the answer goes on
@@ -461,6 +474,7 @@ const Generation = struct {
     fn closeCall(g: *const Generation, text: []const u8) Allocator.Error![]const u8 {
         const t = g.collected.items;
         if (g.tools.len == 0 or t.len == 0 or !g.eos(t[t.len - 1])) return "";
+        if (g.reasoning_released or g.literals.items.len != 0) return "";
         return tool_parse.closeCall(g.a, text, g.tools);
     }
 
@@ -477,7 +491,15 @@ const Generation = struct {
     // A structured answer begins at the actual closing token. Literal tags
     // inside either channel are ordinary data and must never move that boundary.
     fn splitChannels(g: *Generation, text: []const u8, finished: bool) Allocator.Error!reply_text.Split {
-        const structure = g.structure orelse return reply_text.splitThinking(g.a, text, finished, g.srv.markers);
+        const structure = g.structure orelse {
+            const cap = if (g.sink != null) g.srv.config.dsml_hold_max_bytes else 0;
+            const split = try reply_text.splitThinkingCapped(g.a, text, finished, g.srv.markers, cap);
+            if (split.released != 0 and !g.reasoning_released) {
+                g.reasoning_released = true;
+                g.logCap(split.released);
+            }
+            return split;
+        };
         const end = structure.after orelse return .{ .reasoning = "", .answer = text };
         if (g.answer_offset == null) {
             const pieces = g.collected.items;
@@ -535,10 +557,93 @@ const Generation = struct {
             }
             answer = split.answer;
         }
+        if (g.calls != null and g.srv.config.dsml_hold_max_bytes != 0) return g.streamCapped(sink, answer);
         if (g.calls != null and (g.held or (g.srv.config.tool_stream == .hold and reply_text.firstCall(answer) != null))) {
             g.held = true;
             return;
         }
+        const shown = if (g.calls != null) try reply_text.hideIntoResume(g.a, &g.hidden, answer, &g.hide) else answer;
+        try g.streamPrefix(sink, answer, shown);
+    }
+
+    fn logCap(g: *Generation, bytes: usize) void {
+        log.line("dsml_hold_cap triggered id={s} held_bytes={d} cap={d}", .{ g.reply_id, bytes, g.srv.config.dsml_hold_max_bytes });
+    }
+
+    fn failOpen(g: *Generation, tag: reply_text.BlockTag, end: ?usize, visible_at: usize, anchor: usize, len: usize) Failure!void {
+        try g.literals.append(g.a, .{
+            .start = tag.at,
+            .from = tag.at + tag.open.len,
+            .close = tag.close,
+            .end = end,
+            .visible_at = visible_at,
+            .held_through = anchor + g.srv.config.dsml_hold_max_bytes,
+        });
+        g.calls.?.dsml.abandon(tag.at);
+        g.held = false;
+        g.logCap(len - anchor);
+    }
+
+    /// Only search for a new hold after the last literal. Its quoted markup
+    /// cannot re-arm hold mode, including when finish revisits the full text.
+    fn holdStart(g: *Generation, answer: []const u8) ?usize {
+        const from = if (g.literals.getLastOrNull()) |last| last.end orelse return null else 0;
+        if (from >= answer.len) return null;
+        return from + (reply_text.firstCall(answer[from..]) orelse return null);
+    }
+
+    fn streamCapped(g: *Generation, sink: Sink, answer: []const u8) Failure!void {
+        const cap = g.srv.config.dsml_hold_max_bytes;
+        const d = &g.calls.?.dsml;
+        const live = g.srv.config.tool_stream == .live and sink.calls_live;
+        while (true) {
+            if (g.held and d.deferred) {
+                if (answer.len -| g.held_at <= cap) return;
+                try g.failOpen(d.tag, d.block_end.? + d.tag.close.len, g.streamed.text.items.len, g.held_at, answer.len);
+            }
+            if (g.literals.items.len != 0) {
+                const last = &g.literals.items[g.literals.items.len - 1];
+                if (last.end == null) last.advance(answer);
+                if (d.pos < (last.end orelse answer.len)) d.skipLiteral(last.end orelse answer.len);
+            }
+            var limit: reply_text.HoldLimit = .{ .max_bytes = cap, .read = if (live) g.answer_len else null };
+            if (live and d.midCall()) {
+                limit.block = d.tag.at;
+                limit.anchor = d.hold_anchor;
+            }
+            const shown = try reply_text.hideCapped(g.a, &g.hidden, answer, &g.hide, g.literals.items, &limit);
+            if (limit.through) |end| {
+                try g.streamPrefix(sink, answer[0..end], shown);
+                continue;
+            }
+            if (limit.over) |tag| {
+                // A single commit may include the whole block and following
+                // prose. Give live strings a chance to advance up to N first.
+                var safe = limit.anchor + cap;
+                while (safe > tag.at and answer[safe] & 0xc0 == 0x80) safe -= 1;
+                if (live and safe > g.answer_len) {
+                    try g.streamPrefix(sink, answer[0..safe], shown);
+                    if (g.held and d.deferred) continue;
+                    if (d.midCall() and d.tag.at == tag.at and d.hold_anchor > limit.anchor) continue;
+                }
+                try g.failOpen(tag, null, limit.visible_at, limit.anchor, answer.len);
+                continue;
+            }
+            if (g.srv.config.tool_stream == .hold) {
+                // A short, closed block stays a call even with a long prose
+                // tail. Stop withholding that tail once the budget is spent.
+                if (g.holdStart(answer)) |at| {
+                    g.held_at = at;
+                    g.held = true;
+                    if (g.literals.items.len == 0 and answer.len - at <= cap) return;
+                }
+            }
+            try g.streamPrefix(sink, answer, shown);
+            if (!g.held or !d.deferred or answer.len -| g.held_at <= cap) return;
+        }
+    }
+
+    fn streamPrefix(g: *Generation, sink: Sink, answer: []const u8, shown: []const u8) Failure!void {
         if (answer.ptr != g.answer_at or answer.len < g.answer_len) {
             g.channel_from = 0;
             g.dsml_from = 0;
@@ -546,8 +651,7 @@ const Generation = struct {
         }
         g.answer_at = answer.ptr;
         g.answer_len = answer.len;
-        const shown = if (g.calls != null) try reply_text.hideIntoResume(g.a, &g.hidden, answer, &g.hide) else answer;
-        const visible_content = if (g.structure != null) shown else reply_text.streamingVisible(shown);
+        const visible_content = if (g.structure != null or g.literals.items.len != 0) shown else reply_text.streamingVisible(shown);
         // Hold leading whitespace while a tool-only reply is still possible; later prose sends it intact.
         const vis = if (g.calls != null and g.streamed.text.items.len == 0 and
             reply_text.pyStrip(visible_content).len == 0) "" else visible_content;
@@ -571,9 +675,10 @@ const Generation = struct {
         const delta = g.streamed.after(vis, !copied);
         if (delta.len > 0) {
             try g.streamed.set(g.a, vis, delta);
-            try g.emit(sink, .{ .string = delta });
+            try g.emitProse(sink, vis, vis.len - delta.len);
         }
         if (g.calls) |*c| {
+            if (g.srv.config.tool_stream == .hold and g.srv.config.dsml_hold_max_bytes != 0) return;
             var out: std.ArrayList(Value) = .empty;
             try c.feed(g.beforeDsml(answer), &out); // never the reasoning, nor a DSML block's arguments: a call they quote is not made
             try c.feedDsml(answer, &out); // DeepSeek-V4.1's DSML calls as they decode, never the reasoning
@@ -582,12 +687,30 @@ const Generation = struct {
         }
     }
 
+    /// The one-call policy has a second XML filter. Bypass it only over the
+    /// literal bytes, even when one commit also includes ordinary prose.
+    fn emitProse(g: *Generation, sink: Sink, vis: []const u8, start: usize) Failure!void {
+        var pos = start;
+        if (sink.literal) |literal| for (g.literals.items) |span| {
+            if (pos >= vis.len or span.visible_at >= vis.len) break;
+            const end = if (span.end) |e| @min(vis.len, span.visible_at + (e - span.start)) else vis.len;
+            if (end <= pos) continue;
+            if (pos < span.visible_at) try g.emit(sink, .{ .string = vis[pos..span.visible_at] });
+            var raw = sink;
+            raw.call = literal;
+            try g.emit(raw, .{ .string = vis[@max(pos, span.visible_at)..end] });
+            pos = end;
+        };
+        if (pos < vis.len) try g.emit(sink, .{ .string = vis[pos..] });
+    }
+
     /// The streamer withheld a block's completion (``Dsml.deferred``): the rest of the answer waits for the reply's end, so
     /// no prose goes out between a call's pieces and what completes it. The one-call policy sends no call deltas.
     fn deferCalls(g: *Generation, sink: Sink) bool {
         const c = &(g.calls orelse return false);
         if (!c.dsml.deferred or !sink.calls_live) return false;
         g.held = true;
+        g.held_at = c.dsml.block_end.? + c.dsml.tag.close.len;
         return true;
     }
 
@@ -631,15 +754,26 @@ const Generation = struct {
         };
         // what the client heard last: a delta its route filtered away, and rounds that send nothing (a value waiting past
         // a closer inside it), count as silence
-        if (sent) g.last_out_ns = nowNs(g.srv.io);
+        if (sent) g.last_out_ns = streamTime(nowNs(g.srv.io));
     }
 
-    /// A ping when the client heard nothing for ``ping_after_ns``.
+    /// Only actual output resets the deadline, including during prefill and held decode rounds.
     fn keepAlive(g: *Generation) Failure!void {
         const sink = g.sink orelse return;
         const ping = sink.ping orelse return;
-        const now = nowNs(g.srv.io);
-        if (now - g.last_out_ns <= ping_after_ns) return;
+        const now = streamTime(nowNs(g.srv.io));
+        const interval = @as(i96, g.srv.config.sse_data_keepalive_s) * std.time.ns_per_s;
+        if (interval == 0) {
+            if (now - g.last_out_ns <= ping_after_ns) return;
+        } else {
+            if (g.reason != null or g.engine_done or now - g.last_out_ns < interval) return;
+            // The engine can finish during the timed wait or the last commit.
+            const m = g.box;
+            m.mutex.lockUncancelable(m.io);
+            const ended = m.finished and g.chunk_index == m.chunks.items.len;
+            m.mutex.unlock(m.io);
+            if (ended) return;
+        }
         ping(sink.ctx) catch {
             g.cancel();
             return error.Cancelled;
@@ -743,7 +877,7 @@ const Generation = struct {
             const r = reply_text.pyStrip(split.reasoning);
             reasoning = if (r.len > 0) r else null;
             content = split.answer;
-        } else if (g.structure == null) {
+        } else if (g.structure == null and g.literals.items.len == 0) {
             const h = reply_text.parseHarmony(text);
             content = h.content;
             reasoning = h.reasoning;
@@ -754,12 +888,14 @@ const Generation = struct {
                 try g.emit(sink, try deltaOf(a, "reasoning_content", r[thought.len..]));
             // a call's opener the live rounds did not show (a stop string's start held it back): held as well. Thinking
             // off, the streamers below read the text before the Harmony split, so that text says
-            if (g.calls != null and g.srv.config.tool_stream == .hold and reply_text.firstCall(if (g.thinking) content else text) != null) g.held = true;
+            if (g.calls != null and g.srv.config.dsml_hold_max_bytes != 0 and content.len > g.answer_len and
+                std.mem.startsWith(u8, content, g.calls.?.dsml.seen.items)) try g.streamCapped(sink, content);
+            if (g.calls != null and g.srv.config.tool_stream == .hold and g.holdStart(if (g.thinking) content else text) != null) g.held = true;
             if (g.held) break :emit; // the rest of the answer and its calls: the route, from the parse (Reply.answer_deferred)
-            var shown = if (g.calls != null) try reply_text.hideToolCalls(a, content, true) else content;
+            var shown = if (g.calls != null) try reply_text.hideExcept(a, content, g.literals.items, true) else content;
             // Drop held whitespace only after a real call parsed; whitespace-only answers are still sent.
             if (g.calls != null and g.streamed.text.items.len == 0 and reply_text.pyStrip(shown).len == 0) {
-                const parsed = try tool_parse.parse(a, content, g.tools, null);
+                const parsed = try tool_parse.parseExcept(a, content, g.tools, null, g.literals.items);
                 if (parsed.calls != null) shown = "";
             }
             const sent = g.streamed.text.items;
@@ -848,6 +984,7 @@ const Generation = struct {
         if (m.telemetry.len > 0) if ((try json.parse(a, m.telemetry)) == .ok) try spec.put(a, "proposer", (try json.parse(a, m.telemetry)).ok);
         const think_end: ?u32 = if (thinking) g.srv.text.tokenId(g.srv.markers.close) else null;
         const reply: Reply = .{
+            .literals = g.literals.items,
             .structured = g.structure != null,
             .logprobs = g.contentProbs(),
             .content = content,
@@ -916,4 +1053,59 @@ pub fn tokenSha(tokens: []const u32) [12]u8 {
     const hex = std.fmt.bytesToHex(d[0..6].*, .lower);
     @memcpy(&out, &hex);
     return out;
+}
+
+test "SSE keepalive covers the prefill wait and stops with generation" {
+    const Wait = struct {
+        box: *Mailbox,
+        pings: usize = 0,
+        threadlocal var time: i96 = 0;
+
+        fn read() i96 {
+            return time;
+        }
+
+        fn check(w: *@This()) bool {
+            time += 15 * std.time.ns_per_s;
+            if (time == 45 * std.time.ns_per_s)
+                Mailbox.onEvent(w.box, 0, &.{ .finished = .{ .reason = .stop } });
+            return false;
+        }
+
+        fn ping(ctx: *anyopaque) error{Closed}!void {
+            const w: *@This() = @ptrCast(@alignCast(ctx));
+            w.pings += 1;
+        }
+
+        fn call(_: *anyopaque, _: Value) error{Closed}!bool {
+            unreachable;
+        }
+    };
+    var srv: Server = undefined;
+    srv.io = std.testing.io;
+    srv.config = .{ .served_name = "test", .model_ids = &.{}, .sse_data_keepalive_s = 15 };
+    var box: Mailbox = .{ .io = srv.io, .gpa = std.testing.allocator };
+    defer box.deinit();
+    var wait: Wait = .{ .box = &box };
+    var g: Generation = .{
+        .a = std.testing.allocator,
+        .srv = &srv,
+        .box = &box,
+        .id = 0,
+        .reply_id = "test",
+        .sink = .{ .ctx = &wait, .call = Wait.call, .ping = Wait.ping },
+        .thinking = false,
+        .stops = .{ .strings = &.{} },
+        .ignore_eos = false,
+        .max_tokens = 1,
+        .tools = &.{},
+    };
+    Wait.time = 0;
+    test_stream_clock = Wait.read;
+    defer test_stream_clock = null;
+    try g.loop(&wait);
+    try std.testing.expect(g.engine_done and box.prefilled_ns == null);
+    Wait.time += 60 * std.time.ns_per_s;
+    try g.keepAlive();
+    try std.testing.expectEqual(2, wait.pings);
 }

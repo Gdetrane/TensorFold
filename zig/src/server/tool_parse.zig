@@ -168,6 +168,29 @@ fn tagged(a: Allocator, text: []const u8, base: usize, out: *std.ArrayList(Envel
 
 /// ``parse_tool_calls_from_content``: the reply's content and its calls (null when it makes none).
 pub fn parse(a: Allocator, text: []const u8, tools: []const Value, max_calls: ?usize) Allocator.Error!Parsed {
+    return parseExcept(a, text, tools, max_calls, &.{});
+}
+
+/// Never scan a failed-open block, even for another call spelling. Offsets
+/// still address the original text so parseEnvelopes copies literal gaps intact.
+fn outsideLiterals(a: Allocator, text: []const u8, extend: bool, literals: []const reply_text.Literal) Allocator.Error![]Envelope {
+    if (literals.len == 0) return envelopes(a, text, extend);
+    var found: std.ArrayList(Envelope) = .empty;
+    var pos: usize = 0;
+    for (0..literals.len + 1) |i| {
+        const end = if (i < literals.len) @min(literals[i].start, text.len) else text.len;
+        if (pos < end) for (try envelopes(a, text[pos..end], extend)) |env| {
+            var shifted = env;
+            shifted.start += pos;
+            shifted.end += pos;
+            try found.append(a, shifted);
+        };
+        if (i < literals.len) pos = literals[i].end orelse text.len;
+    }
+    return found.items;
+}
+
+pub fn parseExcept(a: Allocator, text: []const u8, tools: []const Value, max_calls: ?usize, literals: []const reply_text.Literal) Allocator.Error!Parsed {
     if (tools.len == 0) return .{ .content = text, .calls = null };
     var known: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
     for (tools) |tool| {
@@ -177,9 +200,10 @@ pub fn parse(a: Allocator, text: []const u8, tools: []const Value, max_calls: ?u
     const schemas = try tool_params.schemas(a, tools);
     // DSML values are not escaped, so a value can hold its block's closer: the blocks read past such closers are taken
     // only when they give strictly more calls than the blocks cut at the first closer, so the reading taken never has fewer calls
-    const first = try envelopes(a, text, false);
+    const first = try outsideLiterals(a, text, false, literals);
+    if (literals.len != 0 and first.len == 0) return .{ .content = text, .calls = null };
     const cut = try parseEnvelopes(a, text, first, &known, &schemas, max_calls);
-    const longer = try envelopes(a, text, true);
+    const longer = try outsideLiterals(a, text, true, literals);
     if (sameEnvelopes(first, longer)) return cut;
     const read = try parseEnvelopes(a, text, longer, &known, &schemas, max_calls);
     const n_read = if (read.calls) |c| c.len else 0;

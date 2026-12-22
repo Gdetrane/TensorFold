@@ -793,6 +793,8 @@ const ByteServer = struct {
         args: []const []const u8 = &.{}, // each call's arguments, its pieces joined
         after_call: bool = false, // prose came after a call's header
         content_events: usize = 0,
+        first_content_len: usize = 0,
+        reasoning_events: usize = 0,
     };
 
     /// `answer` through the chat route with the tools above: whole, or streamed in rounds of `pattern` bytes; `single` is
@@ -803,7 +805,8 @@ const ByteServer = struct {
         for (answer, ids) |c, *id| id.* = c;
         b.backend.ids = ids;
         b.backend.pattern = pattern;
-        const body = try std.mem.concat(a, u8, &.{ "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"stream\":", if (stream) "true" else "false", if (single) ",\"parallel_tool_calls\":false" else "", ",\"max_tokens\":4096,\"tools\":" ++ tools_json ++ "}" });
+        const max = try std.fmt.allocPrint(a, "{d}", .{@max(4096, answer.len + 1)});
+        const body = try std.mem.concat(a, u8, &.{ "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"stream\":", if (stream) "true" else "false", if (single) ",\"parallel_tool_calls\":false" else "", ",\"max_tokens\":", max, ",\"tools\":" ++ tools_json ++ "}" });
         var conn: Conn = .{ .fd = -1, .peer = "", .buf = &.{}, .gpa = a };
         var seen: Seen = .{ .a = a };
         openai.run(b.srv, a, seen.out(), .{ .conn = &conn }, true, (try json.parse(a, body)).ok);
@@ -832,7 +835,10 @@ const ByteServer = struct {
             if (cs.array.len == 0) continue;
             const d = cs.array[0].get("delta") orelse continue;
             const said = d.strField("content") orelse "";
+            try std.testing.expect(std.unicode.utf8ValidateSlice(said));
+            if (d.strField("reasoning_content") != null) got.reasoning_events += 1;
             if (said.len > 0) {
+                if (got.content_events == 0) got.first_content_len = said.len;
                 got.content_events += 1;
                 if (names.items.len > 0) got.after_call = true;
             }
@@ -1573,5 +1579,332 @@ test "hold mode streams what 0065 as first built streams, event for event, on ev
             }
         }
         return error.TestExpectedEqual;
+    }
+}
+
+const reply_text = @import("reply_text.zig");
+const guard_pad: [300]u8 = @splat('x');
+const guard_open = "<｜DSML｜ calls>";
+const guard_clean = guard_open ++ bInvoke("Read", "") ++ b_close;
+const guard_value = guard_open ++ "<｜DSML｜ invoke name=\"Write\"><｜DSML｜ parameter name=\"content\" string=\"true\">";
+const guard_end = "</｜DSML｜ parameter></｜DSML｜ invoke>" ++ b_close;
+
+test "DSML cap holds through N, opens at N+1, and keeps UTF-8 whole" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var bs: ByteServer = .{};
+    try bs.init(false);
+    defer bs.deinit();
+    reply_text.test_nested = true;
+    defer reply_text.test_nested = null;
+    const prefix = "<｜DSML｜function_calls>" ++ guard_pad[0..70];
+    const block = prefix ++ "123";
+    const unlimited = try bs.chat(a, block, true, false, &.{1});
+    try std.testing.expectEqual(1, unlimited.content_events);
+    try std.testing.expectEqual(block.len, unlimited.first_content_len);
+    for ([_]@import("tool_streaming.zig").Mode{ .live, .hold }) |mode| {
+        bs.srv.config.tool_stream = mode;
+        bs.srv.config.dsml_hold_max_bytes = prefix.len;
+        const got = try bs.chat(a, block, true, false, &.{1});
+        try std.testing.expectEqual(prefix.len + 1, got.first_content_len);
+        try std.testing.expectEqual(3, got.content_events);
+        try std.testing.expectEqualStrings(block, got.content);
+        try std.testing.expect(got.done and got.calls == 0);
+        for ([_][]const u8{ "🚀", "你" }) |char| {
+            const answer = try std.mem.concat(a, u8, &.{ prefix, char, "你好世界🚀" });
+            for (1..char.len) |split| {
+                bs.srv.config.dsml_hold_max_bytes = @intCast(prefix.len + split);
+                const utf = try bs.chat(a, answer, true, false, &.{1});
+                try std.testing.expectEqual(prefix.len + char.len, utf.first_content_len);
+                try std.testing.expectEqualStrings(answer, utf.content);
+            }
+        }
+        const valid = "<｜DSML｜function_calls><｜DSML｜invoke name=\"Read\"></｜DSML｜invoke></｜DSML｜function_calls>";
+        for ([_]u32{ valid.len + 1, valid.len, valid.len - 1 }) |cap| {
+            bs.srv.config.dsml_hold_max_bytes = cap;
+            const r = try bs.chat(a, valid, true, false, &.{1});
+            try std.testing.expectEqualStrings(if (cap < valid.len) valid else "", r.content);
+            try std.testing.expectEqual(@as(usize, @intFromBool(cap >= valid.len)), r.calls);
+        }
+    }
+}
+
+test "DSML cap accepts a nested 128 KiB block and longer live string deltas" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var bs: ByteServer = .{};
+    try bs.init(false);
+    defer bs.deinit();
+    reply_text.test_nested = true;
+    defer reply_text.test_nested = null;
+    const head = "<｜DSML｜function_calls><｜DSML｜invoke name=\"Write\"><｜DSML｜parameter name=\"content\" string=\"true\">";
+    const tail = "</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>";
+    const quote = "🚀</invoke></parameter></｜DSML｜>" ++ guard_clean ++ "<｜DSML｜parameter name=\"x\">你好</｜DSML｜parameter>";
+    const pad = try a.alloc(u8, 131072 - head.len - quote.len - tail.len);
+    @memset(pad, 'a');
+    const value = try std.mem.concat(a, u8, &.{ quote, pad });
+    const answer = try std.mem.concat(a, u8, &.{ head, value, tail });
+    const over = try std.mem.concat(a, u8, &.{ head, value, "!", tail });
+    bs.srv.config.dsml_hold_max_bytes = 131072;
+    for ([_]@import("tool_streaming.zig").Mode{ .hold, .live }) |mode| {
+        bs.srv.config.tool_stream = mode;
+        const r = try bs.chat(a, answer, true, false, &.{1021});
+        try std.testing.expectEqualStrings("", r.content);
+        try std.testing.expectEqual(1, r.calls);
+        try std.testing.expectEqualStrings(value, (try json.parse(a, r.args[0])).ok.strField("content").?);
+        const failed = try bs.chat(a, over, true, false, &.{ 131072, 1 });
+        try std.testing.expectEqualStrings(over, failed.content);
+        try std.testing.expectEqual(0, failed.calls);
+    }
+    bs.srv.config.dsml_hold_max_bytes = 128;
+    const rockets: [640]u8 = @bitCast(@as([160][4]u8, @splat("🚀".*)));
+    const long = guard_value ++ rockets ++ guard_end;
+    for ([_][]const usize{ &.{7}, &.{long.len} }) |step| {
+        const r = try bs.chat(a, long ++ "after" ++ guard_clean, true, false, step);
+        try std.testing.expectEqualStrings("after", r.content);
+        try std.testing.expectEqual(2, r.calls);
+        try std.testing.expectEqualStrings(&rockets, (try json.parse(a, r.args[0])).ok.strField("content").?);
+    }
+}
+
+test "DSML cap keeps failed blocks literal through EOF and resumes at each outer close" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var bs: ByteServer = .{};
+    try bs.init(false);
+    defer bs.deinit();
+    reply_text.test_nested = true;
+    defer reply_text.test_nested = null;
+    bs.srv.config.dsml_hold_max_bytes = 128;
+    const literal = "\n\n" ++ guard_open ++ guard_pad[0..140] ++ guard_clean ++ "<tool_call>{\"name\":\"Read\",\"arguments\":{}}</tool_call>still inside";
+    const sealed = literal ++ b_close;
+    const answer = "before" ++ sealed ++ "after" ++ guard_clean ++ sealed ++ guard_clean ++ "end";
+    for ([_]@import("tool_streaming.zig").Mode{ .live, .hold }) |mode| {
+        bs.srv.config.tool_stream = mode;
+        for ([_][]const usize{ &.{1}, &.{ 13, 61 }, &.{answer.len} }) |step| {
+            const unclosed = try bs.chat(a, literal, true, false, step);
+            try std.testing.expectEqualStrings(literal, unclosed.content);
+            try std.testing.expectEqual(0, unclosed.calls);
+            const single = try bs.chat(a, sealed ++ "after" ++ guard_clean, true, true, step);
+            try std.testing.expectEqualStrings(sealed ++ "after", single.content);
+            try std.testing.expectEqual(1, single.calls);
+            const r = try bs.chat(a, answer, true, false, step);
+            try std.testing.expectEqualStrings("before" ++ sealed ++ "after" ++ sealed ++ "end", r.content);
+            try std.testing.expectEqual(2, r.calls);
+            try std.testing.expectEqualStrings("tool_calls", r.finish);
+            for (r.names) |name| try std.testing.expectEqualStrings("Read", name);
+        }
+        const next = try bs.chat(a, guard_clean, true, false, &.{1});
+        try std.testing.expectEqual(1, next.calls);
+        try std.testing.expectEqualStrings("", next.content);
+    }
+}
+
+test "DSML cap abandons stalled JSON, queued, nested and ambiguous calls without closing headers" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var bs: ByteServer = .{};
+    try bs.init(false);
+    defer bs.deinit();
+    bs.srv.config.tool_stream = .live;
+    bs.srv.config.dsml_hold_max_bytes = 160;
+    reply_text.test_nested = true;
+    defer reply_text.test_nested = null;
+    const json_head = guard_open ++ "<｜DSML｜ invoke name=\"Write\"><｜DSML｜ parameter name=\"n\" string=\"false\">";
+    const queued = comptime guard_open ++ bInvoke("Write", "") ++ "<｜DSML｜ invoke name=\"Bash\">";
+    for ([_][]const u8{ json_head, queued, guard_value ++ "ok</｜DSML｜ invoke>", guard_value ++ "ok" ++ b_close }) |head| {
+        const literal = try std.mem.concat(a, u8, &.{ head, guard_pad[0..180], guard_clean, b_close });
+        const answer = try std.mem.concat(a, u8, &.{ literal, "tail", guard_clean });
+        const r = try bs.chat(a, answer, true, false, &.{1});
+        try std.testing.expectEqualStrings(literal, r.content[0..@min(r.content.len, literal.len)]);
+        try std.testing.expectEqualStrings("tail", r.content[literal.len..]);
+        try std.testing.expectEqual(2, r.calls);
+        try std.testing.expectEqualStrings("Write", r.names[0]);
+        try std.testing.expect((try json.parse(a, r.args[0])) == .err);
+        try std.testing.expectEqualStrings("Read", r.names[1]);
+        try std.testing.expectEqualStrings("{}", r.args[1]);
+    }
+}
+
+test "DSML cap releases deferred prose after a closer inside a value" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var bs: ByteServer = .{};
+    try bs.init(false);
+    defer bs.deinit();
+    bs.srv.config.tool_stream = .live;
+    bs.srv.config.dsml_hold_max_bytes = 256;
+    const block = guard_value ++ "file " ++ b_close ++ " more" ++ guard_end;
+    const held = try bs.chat(a, block ++ guard_pad[0..256], true, false, &.{1});
+    try std.testing.expectEqualStrings(guard_pad[0..256], held.content);
+    try std.testing.expectEqual(1, held.calls);
+    try std.testing.expect((try json.parse(a, held.args[0])) == .ok);
+    const answer = block ++ guard_pad[0..260] ++ guard_clean;
+    for ([_][]const usize{ &.{1}, &.{answer.len} }) |step| {
+        const r = try bs.chat(a, answer, true, false, step);
+        if (step[0] == 1) try std.testing.expectEqual(block.len + 257, r.first_content_len);
+        try std.testing.expectEqualStrings(block ++ guard_pad[0..260], r.content);
+        try std.testing.expectEqual(2, r.calls);
+        try std.testing.expect((try json.parse(a, r.args[0])) == .err);
+        try std.testing.expectEqualStrings("Read", r.names[1]);
+    }
+}
+
+test "DSML cap releases an unclosed think as reasoning and never promotes it at EOF" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var bs: ByteServer = .{};
+    try bs.init(true);
+    defer bs.deinit();
+    bs.srv.config.dsml_hold_max_bytes = 96;
+    const thought = comptime "plan" ++ guard_open ++ guard_pad[0..120] ++ bInvoke("Write", "") ++ b_close;
+    for ([_]bool{ false, true }) |closed| {
+        const r = try bs.chat(a, if (closed) "<think>" ++ thought ++ "</think>" ++ guard_clean else "<think>" ++ thought, true, false, &.{1});
+        try std.testing.expectEqualStrings(thought, r.reasoning);
+        try std.testing.expect(r.reasoning_events > 10);
+        try std.testing.expectEqualStrings("", r.content);
+        try std.testing.expectEqual(@as(usize, @intFromBool(closed)), r.calls);
+    }
+}
+
+const StreamClock = struct {
+    threadlocal var now: i96 = 0;
+    threadlocal var step: i96 = std.time.ns_per_s;
+
+    fn read() i96 {
+        defer now += step;
+        return now;
+    }
+};
+
+fn script(bs: *ByteServer, a: Allocator, answer: []const u8) !void {
+    const ids = try a.alloc(u32, answer.len);
+    for (answer, ids) |b, *id| id.* = b;
+    bs.backend.ids = ids;
+    bs.backend.pattern = &.{1};
+}
+
+test "SSE keepalive uses 25s comments by default and 15s empty chat deltas during held decode" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const chat = @import("chat.zig");
+    chat.test_stream_clock = StreamClock.read;
+    defer chat.test_stream_clock = null;
+    StreamClock.step = std.time.ns_per_s;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var bs: ByteServer = .{};
+    try bs.init(false);
+    defer bs.deinit();
+    const path = "/v1/chat/completions";
+    const body = "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"stream\":true,\"max_tokens\":4096,\"tools\":" ++ tools_json ++ "}";
+    // Every byte generates one internal round. The first 60 rounds produce
+    // no visible output. The legacy timer uses a strict greater-than test.
+    const answer = guard_open ++ guard_pad[0 .. 61 - guard_open.len];
+    try script(&bs, a, answer[0..25]);
+    const early = try wirePost(a, bs.srv, path, body);
+    try std.testing.expectEqual(0, std.mem.count(u8, early, ": ping\n\n"));
+    try script(&bs, a, answer);
+    const legacy = try wirePost(a, bs.srv, path, body);
+    try std.testing.expectEqual(2, std.mem.count(u8, legacy, ": ping\n\n"));
+    bs.srv.config.sse_data_keepalive_s = 15;
+    bs.srv.config.dsml_hold_max_bytes = 131072;
+    for ([_]@import("tool_streaming.zig").Mode{ .hold, .live }) |mode| {
+        bs.srv.config.tool_stream = mode;
+        const wire = try wirePost(a, bs.srv, path, body);
+        try std.testing.expect(std.mem.endsWith(u8, wire, "data: [DONE]\n\n"));
+        try std.testing.expectEqual(0, std.mem.count(u8, wire, ": ping\n\n"));
+        var heartbeats: usize = 0;
+        var id: ?[]const u8 = null;
+        var created: ?i64 = null;
+        var frames = std.mem.splitSequence(u8, wire, "\n\n");
+        while (frames.next()) |frame| {
+            const at = std.mem.indexOf(u8, frame, "data: ") orelse continue;
+            const data = frame[at + 6 ..];
+            if (std.mem.eql(u8, data, "[DONE]")) break;
+            const event = (try json.parse(a, data)).ok;
+            const choice = event.get("choices").?.array[0];
+            const delta = choice.get("delta").?;
+            if (id == null) id = event.strField("id").?;
+            if (created == null) created = event.get("created").?.int64().?;
+            try std.testing.expect(std.mem.startsWith(u8, id.?, "chatcmpl-"));
+            try std.testing.expectEqualStrings(id.?, event.strField("id").?);
+            try std.testing.expectEqual(created.?, event.get("created").?.int64().?);
+            if (delta.object.count() != 0 or choice.get("finish_reason").? != .null) continue;
+            try std.testing.expectEqualStrings("chat.completion.chunk", event.strField("object").?);
+            try std.testing.expectEqualStrings("test-model", event.strField("model").?);
+            try std.testing.expectEqual(5, event.object.count());
+            try std.testing.expectEqual(1, event.get("choices").?.array.len);
+            try std.testing.expectEqual(3, choice.object.count());
+            try std.testing.expectEqual(0, choice.get("index").?.int64().?);
+            heartbeats += 1;
+        }
+        try std.testing.expectEqual(4, heartbeats);
+        const got = try wireReply(a, wire, path, true);
+        try std.testing.expectEqualStrings(answer, got.text);
+        try std.testing.expectEqual(0, got.names.len);
+    }
+}
+
+test "SSE keepalive preserves chat deltas and isolates completions, Responses and Messages" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const chat = @import("chat.zig");
+    chat.test_stream_clock = StreamClock.read;
+    defer chat.test_stream_clock = null;
+    StreamClock.step = 15 * std.time.ns_per_s;
+    defer StreamClock.step = std.time.ns_per_s;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var bs: ByteServer = .{};
+    try bs.init(true);
+    defer bs.deinit();
+    const answer = "plan</think>text" ++ guard_clean;
+    try script(&bs, a, answer);
+    bs.srv.config.sse_data_keepalive_s = 15;
+    bs.backend.pattern = &.{5};
+    const messages = "\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"stream\":true";
+    const body = "{\"model\":\"test-model\"," ++ messages ++ ",\"tools\":" ++ tools_json ++ "}";
+    const wire = try wirePost(a, bs.srv, "/v1/chat/completions", body);
+    const got = try wireReply(a, wire, "/v1/chat/completions", true);
+    try std.testing.expectEqual(1, got.names.len);
+    try std.testing.expectEqualStrings("Read", got.names[0]);
+    try std.testing.expectEqualStrings("{}", got.args[0]);
+    try std.testing.expectEqualStrings("text", got.text);
+    var thought: std.ArrayList(u8) = .empty;
+    var roles: usize = 0;
+    var pings: usize = 0;
+    var frames = std.mem.splitSequence(u8, wire, "\n\n");
+    while (frames.next()) |frame| {
+        const at = std.mem.indexOf(u8, frame, "data: ") orelse continue;
+        const data = frame[at + 6 ..];
+        if (std.mem.eql(u8, data, "[DONE]")) break;
+        const event = (try json.parse(a, data)).ok;
+        const choice = event.get("choices").?.array[0];
+        const d = choice.get("delta").?;
+        if (d.get("role") != null) roles += 1;
+        if (d.object.count() == 0 and choice.get("finish_reason").? == .null) pings += 1;
+        try thought.appendSlice(a, d.strField("reasoning_content") orelse "");
+    }
+    try std.testing.expectEqualStrings("plan", thought.items);
+    try std.testing.expect(pings >= 2);
+    chat.test_stream_clock = null;
+    const baseline = try wirePost(a, bs.srv, "/v1/chat/completions", body);
+    try std.testing.expectEqual(std.mem.count(u8, baseline, "\"role\""), roles);
+    chat.test_stream_clock = StreamClock.read;
+    for ([_][3][]const u8{
+        .{ "/v1/completions", "{\"model\":\"test-model\",\"prompt\":\"x\",\"stream\":true}", ": ping\n\n" },
+        .{ "/v1/responses", "{\"model\":\"test-model\",\"input\":\"x\",\"stream\":true,\"store\":false}", ": ping\n\n" },
+        .{ "/v1/messages", "{\"model\":\"test-model\",\"max_tokens\":4096," ++ messages ++ "}", "event: ping\ndata: {\"type\": \"ping\"}\n\n" },
+    }) |route| {
+        const translated = try wirePost(a, bs.srv, route[0], route[1]);
+        try std.testing.expect(std.mem.count(u8, translated, route[2]) >= 2);
+        try std.testing.expectEqual(0, std.mem.count(u8, translated, "chat.completion.chunk"));
     }
 }

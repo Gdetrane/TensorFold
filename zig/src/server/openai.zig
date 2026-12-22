@@ -37,6 +37,8 @@ pub const Out = struct {
         reply: *const fn (ctx: *anyopaque, status: u16, payload: Value) void,
         /// A keep-alive the stream sends while nothing else is; optional.
         ping: ?*const fn (ctx: *anyopaque) error{Closed}!void = null,
+        /// Only a direct chat client understands an empty chat delta as a ping.
+        data_keepalive: bool = false,
     };
 };
 
@@ -57,7 +59,7 @@ const ClientOut = struct {
     a: Allocator,
 
     fn out(c: *ClientOut) Out {
-        return .{ .ctx = c, .vt = &.{ .open = open, .event = event, .reply = reply, .ping = ping } };
+        return .{ .ctx = c, .vt = &.{ .open = open, .event = event, .reply = reply, .ping = ping, .data_keepalive = true } };
     }
 
     fn open(ctx: *anyopaque) error{Closed}!void {
@@ -350,6 +352,10 @@ const Run = struct {
     }
 
     fn chunk(r: *Run, delta: ?Value, finish: ?[]const u8) Allocator.Error!Value {
+        return r.buildChunk(delta, finish, r.plan.input.logprobs.enabled);
+    }
+
+    fn buildChunk(r: *Run, delta: ?Value, finish: ?[]const u8, with_probs: bool) Allocator.Error!Value {
         const a = r.a;
         const o = try json.newObject(a);
         try o.put(a, "id", .{ .string = r.id });
@@ -367,7 +373,7 @@ const Run = struct {
             try choice.put(a, "finish_reason", if (finish) |f| .{ .string = f } else .null);
             try choice.put(a, "logprobs", .null);
         }
-        if (r.plan.input.logprobs.enabled) {
+        if (with_probs) {
             const text = if (delta) |d| d.str() orelse d.strField("content") orelse "" else "";
             const rows = try r.visibleRows(r.pending_probs[r.sent_probs..], text);
             try choice.put(a, "logprobs", if (text.len == 0) .null else try r.probabilities(rows));
@@ -410,7 +416,7 @@ const Run = struct {
     fn attachCalls(r: *Run, reply: *chat.Reply) Allocator.Error!?[]Value {
         const tools = r.plan.input.tools;
         if (tools.len == 0 or reply.structured) return null;
-        const parsed = try tool_parse.parse(r.a, reply.content, tools, r.plan.policy.maxCalls());
+        const parsed = try tool_parse.parseExcept(r.a, reply.content, tools, r.plan.policy.maxCalls(), reply.literals);
         const calls = parsed.calls orelse {
             if (r.plan.policy.single) reply.content = try r.plan.policy.parsedContent(r.a, parsed.content);
             return null;
@@ -503,6 +509,10 @@ const Run = struct {
         }
         fn ping(ctx: *anyopaque) error{Closed}!void {
             const s: *StreamSink = @ptrCast(@alignCast(ctx));
+            const r = s.run;
+            // Bypass prose, the tool policy and probability accounting, even before the role.
+            if (r.is_chat and r.srv.config.sse_data_keepalive_s > 0 and r.out.vt.data_keepalive)
+                return r.emit(r.buildChunk(null, null, false) catch return error.Closed);
             if (s.run.out.vt.ping) |p| return p(s.run.out.ctx);
         }
 
@@ -516,6 +526,18 @@ const Run = struct {
             }
             const filtered = r.policyDelta(delta) catch return error.Closed;
             const d = filtered orelse return false;
+            return s.send(d);
+        }
+
+        fn literal(ctx: *anyopaque, delta: Value) error{Closed}!bool {
+            const s: *StreamSink = @ptrCast(@alignCast(ctx));
+            const pending = s.run.plan.policy.flush();
+            if (pending.len > 0) _ = try s.send(.{ .string = pending });
+            return s.send(delta);
+        }
+
+        fn send(s: *StreamSink, d: Value) error{Closed}!bool {
+            const r = s.run;
             try r.prose();
             r.prose_sent.appendSlice(r.a, if (d == .string) d.string else d.strField("content") orelse "") catch return error.Closed;
             try r.emit(r.chunk(d, null) catch return error.Closed);
@@ -562,10 +584,10 @@ const Run = struct {
         for (sent) |c| if (c.closed and !c.held) {
             if (try json.parseText(a, c.arguments.items) == .ok) stands = true;
         };
-        var k: usize = 0;
-        while (k < sent.len and k < parsed.len and sent[k].same(parsed[k])) k += 1;
+        const matched = tool_stream.matchedPrefix(sent, parsed);
+        const k = matched.sent;
         if (k == sent.len) {
-            for (try tool_parse.deltas(a, parsed[k..])) |d| {
+            for (try tool_parse.deltas(a, parsed[matched.parsed..])) |d| {
                 const one = d.get("tool_calls").?.array[0];
                 try one.object.put(a, "index", try json.intValue(a, k + @as(usize, @intCast(one.get("index").?.int64().?))));
                 r.emit(try r.chunk(d, null)) catch return .{ .stands = true, .matched = true };
@@ -626,7 +648,14 @@ const Run = struct {
         if (!tools and r.is_chat) r.emit(r.chunk(roleDelta(a) catch return, null) catch return) catch return;
         var sink_state: StreamSink = .{ .run = r, .tools = tools };
         handed = true;
-        var reply = chat.generate(r.srv, &cx, prepared, .{ .ctx = &sink_state, .call = StreamSink.call, .probabilities = if (r.plan.input.logprobs.enabled) StreamSink.noteProbs else null, .ping = StreamSink.ping, .calls_live = !r.plan.policy.single }, gone) catch |e| {
+        var reply = chat.generate(r.srv, &cx, prepared, .{
+            .ctx = &sink_state,
+            .call = StreamSink.call,
+            .literal = if (r.plan.policy.single) StreamSink.literal else null,
+            .probabilities = if (r.plan.input.logprobs.enabled) StreamSink.noteProbs else null,
+            .ping = StreamSink.ping,
+            .calls_live = !r.plan.policy.single,
+        }, gone) catch |e| {
             switch (e) {
                 error.Cancelled => return,
                 error.Refused => if (cx.kind != .other and cx.kind != .server) {
@@ -656,7 +685,7 @@ const Run = struct {
             const calls = r.attachCalls(&reply) catch return;
             const takes = tool_stream.parseTakes(reply.streamed_calls, calls orelse &.{});
             if (takes) for (reply.withheld) |d| r.emit(r.chunk(d, null) catch return) catch return;
-            const view = reply_text.hideToolCalls(a, raw, true) catch return;
+            const view = reply_text.hideExcept(a, raw, reply.literals, true) catch return;
             const shown = r.prose_sent.items;
             // whitespace alone, before any prose and with calls made, stays held, as the live finish holds it
             const blank = shown.len == 0 and reply_text.pyStrip(view).len == 0;
@@ -689,7 +718,7 @@ const Run = struct {
             // otherwise prose the content does not start with went out (markup the stream filter does not hide, or thinking
             // off, a Harmony split of the text): the rest as the filter shows the answer, as such a stream went on before
             const tail = rest orelse blk: {
-                const view = r.plan.policy.content(a, reply_text.hideToolCallsAtFirstCloser(a, raw, true) catch return) catch return;
+                const view = r.plan.policy.content(a, reply_text.hideExcept(a, raw, reply.literals, false) catch return) catch return;
                 log.line("warning: {s}: the streamed prose is not the start of the reply's content; the rest goes out as the stream filter shows it", .{r.id});
                 break :blk if (std.mem.startsWith(u8, view, sent)) view[sent.len..] else "";
             };

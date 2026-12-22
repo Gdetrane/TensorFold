@@ -267,6 +267,7 @@ pub const Streamer = struct {
                     d.block_end = null;
                     d.cap = null;
                     d.block_start = d.pos;
+                    d.hold_anchor = d.tag.at;
                     d.block_from = d.pos;
                     d.first_close = null;
                     d.walk = .{};
@@ -345,6 +346,7 @@ pub const Streamer = struct {
                         d.current = d.sent.items.len - 1;
                         s.streamed = true;
                         d.p = q + 2;
+                        d.progress(d.p);
                         d.state = .body;
                     },
                 },
@@ -405,6 +407,7 @@ pub const Streamer = struct {
                             d.nq = nq;
                             d.v = v + 1;
                             d.at = v + 1;
+                            d.progress(d.at);
                             if (json_value) {
                                 d.state = .json_value;
                             } else {
@@ -418,6 +421,7 @@ pub const Streamer = struct {
                             try d.value(a, t[d.at..pe], out);
                             try d.piece(a, "\"", out);
                             d.p = pe + tool_parse.param41_close.len;
+                            d.progress(d.p);
                             d.state = .body;
                         },
                         .none => {
@@ -430,6 +434,7 @@ pub const Streamer = struct {
                             const keep = @max(reply_text.partialTag(rest, tool_parse.param41_close), openSequence(rest));
                             try d.value(a, rest[0 .. rest.len - keep], out);
                             d.at = t.len - keep;
+                            d.progress(d.at);
                             return;
                         },
                     },
@@ -443,6 +448,7 @@ pub const Streamer = struct {
                             const written = try json.stringify(a, parsed, .{ .ascii = false, .compact = true });
                             try d.key(a, t[d.ns..d.nq], try std.mem.concat(a, u8, &.{ ":", written }), out);
                             d.p = pe + tool_parse.param41_close.len;
+                            d.progress(d.p);
                             d.state = .body;
                         },
                         .none => d.state = .body, // nothing of it went out
@@ -460,9 +466,18 @@ pub const Streamer = struct {
 
 /// The parse takes every call ``sent`` holds, as its first calls: what a stream withheld for them may go out.
 pub fn parseTakes(sent: []const SentCall, parsed: []const Value) bool {
-    if (sent.len > parsed.len) return false;
-    for (sent, parsed[0..sent.len]) |*c, p| if (!c.same(p)) return false;
-    return true;
+    return matchedPrefix(sent, parsed).sent == sent.len;
+}
+
+/// Abandoned headers still occupy a wire index but have no parsed counterpart.
+pub fn matchedPrefix(sent: []const SentCall, parsed: []const Value) struct { sent: usize, parsed: usize } {
+    var n: usize = 0;
+    for (sent, 0..) |*c, i| {
+        if (c.abandoned) continue;
+        if (n == parsed.len or !c.same(parsed[n])) return .{ .sent = i, .parsed = n };
+        n += 1;
+    }
+    return .{ .sent = sent.len, .parsed = n };
 }
 
 /// A DSML call a stream sent: its name, the arguments text that went out, and whether it closed.
@@ -472,6 +487,7 @@ pub const SentCall = struct {
     opened: bool = false, // its "{" went out with the first parameter
     closed: bool = false, // its closing brace went out: its invoke and its block closed
     held: bool = false, // its pieces stopped: the parse drops a value or the whole invoke that already went out
+    abandoned: bool = false, // failed open as literal prose, never complete this index
 
     /// The parse's call ``call`` is this one: same name, the same arguments byte for byte, and closed.
     pub fn same(c: *const SentCall, call: Value) bool {
@@ -529,6 +545,7 @@ pub const Dsml = struct {
     gap: usize = 0, // the end of the last block: the text from here to the next one holds no other call form
     block_end: ?usize = null, // the block's closer, once the text says which closer that is
     block_start: usize = 0, // just past the block's opener
+    hold_anchor: usize = 0, // last progress on the wire, independent of JSON/closer search offsets
     block_from: usize = 0, // where the search for the block's first closer starts again
     first_close: ?usize = null, // the block's first closer, once in the text
     walk: reply_text.WalkResume = .{},
@@ -560,6 +577,46 @@ pub const Dsml = struct {
     withheld: std.ArrayList(Value) = .empty,
     wire_released: usize = 0, // the calls whose header went out when the block closed
     undo: std.ArrayList(Undo) = .empty, // each of the block's calls as it went out, before what is withheld
+
+    fn progress(d: *Dsml, at: usize) void {
+        if (!d.holding and d.current != null and !d.sent.items[d.current.?].held) d.hold_anchor = at;
+    }
+
+    /// Drop everything the client has not heard, retaining wire indexes for
+    /// partial headers. A deferred block already has provisional closing braces.
+    pub fn abandon(d: *Dsml, start: usize) void {
+        if ((!d.midCall() and !d.deferred) or d.tag.at != start) return;
+        if (d.deferred) {
+            d.released = d.wire_released;
+            for (d.undo.items) |u| if (u.i < d.released) {
+                d.sent.items[u.i].arguments.shrinkRetainingCapacity(u.len);
+            };
+            d.deferred = false;
+            d.off = false;
+            d.undo.clearRetainingCapacity();
+            d.withheld.clearRetainingCapacity();
+        }
+        d.sent.shrinkRetainingCapacity(d.released);
+        for (d.sent.items[d.block_first..]) |*c| {
+            c.abandoned = true;
+            c.closed = false;
+            c.held = true;
+        }
+        d.queue.clearRetainingCapacity();
+        d.holding = false;
+        d.current = null;
+        d.closing = null;
+        d.late = null;
+        d.cap = null;
+        d.end_pending = false;
+        d.state = .outside;
+    }
+
+    pub fn skipLiteral(d: *Dsml, end: usize) void {
+        d.pos = end;
+        d.gap = end;
+        d.from = end;
+    }
 
     /// Only the first invoke can have reached the wire. Replace queued calls
     /// and send just the missing suffix of that invoke, then later calls in order.

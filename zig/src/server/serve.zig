@@ -124,9 +124,18 @@ const GrammarSpec = struct {
     prune: bool = false,
 };
 
+const StreamLimits = struct { hold_bytes: u32, keepalive_s: u32 };
+
 const GovernorEnv = struct {
     map: ?*const std.process.Environ.Map,
     key: []const u8 = "",
+
+    fn streamLimits(e: *GovernorEnv) !StreamLimits {
+        return .{
+            .hold_bytes = try e.number("TF_SERVER_DSML_HOLD_MAX_BYTES", 0, 0, std.math.maxInt(u32)),
+            .keepalive_s = try e.number("TF_SERVER_SSE_DATA_KEEPALIVE_S", 0, 0, std.math.maxInt(u32)),
+        };
+    }
 
     fn enabled(e: *GovernorEnv, key: []const u8) !bool {
         const value = env(e.map, key) orelse return false;
@@ -218,6 +227,10 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
     };
     if (prediction) log.line("OpenAI predicted outputs enabled (65536 tokens maximum)", .{});
     var settings: GovernorEnv = .{ .map = s.environ };
+    const limits = settings.streamLimits() catch |err| {
+        std.debug.print("tensorfold: invalid {s} ({s})\n", .{ settings.key, @errorName(err) });
+        return 2;
+    };
     const grammar = settings.grammarSpec() catch {
         std.debug.print("tensorfold: {s} expects 0 or 1\n", .{settings.key});
         return 2;
@@ -255,6 +268,8 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
             return 1;
         },
         .tool_stream = toolStream(s.environ) orelse return 1,
+        .dsml_hold_max_bytes = limits.hold_bytes,
+        .sse_data_keepalive_s = limits.keepalive_s,
     };
     const srv = server_mod.Server.init(gpa, io, s.engine, s.text, config, if (store.enabled()) &store else null) catch {
         std.debug.print("tensorfold: the server could not start\n", .{});
@@ -366,6 +381,29 @@ test "TENSORFOLD_TOOL_STREAM: unset is live, hold is hold, another value stops t
     try std.testing.expectEqual(tool_streaming.Mode.hold, toolStream(&m).?);
     try m.put("TENSORFOLD_TOOL_STREAM", "fast");
     try std.testing.expect(toolStream(&m) == null);
+}
+
+test "stream limits default to zero and accept only unsigned decimal settings" {
+    var settings: GovernorEnv = .{ .map = null };
+    const off: StreamLimits = .{ .hold_bytes = 0, .keepalive_s = 0 };
+    try std.testing.expectEqual(off, try settings.streamLimits());
+    var m = std.process.Environ.Map.init(std.testing.allocator);
+    defer m.deinit();
+    settings.map = &m;
+    for ([_][]const u8{ "TF_SERVER_DSML_HOLD_MAX_BYTES", "TF_SERVER_SSE_DATA_KEEPALIVE_S" }) |key| {
+        for ([_][]const u8{ "", "-1", "1.5", "15s" }) |bad| {
+            try m.put(key, bad);
+            try std.testing.expectError(error.ExpectedDecimalInteger, settings.streamLimits());
+        }
+        try m.put(key, "4294967296");
+        try std.testing.expectError(error.Overflow, settings.streamLimits());
+        try m.put(key, "0");
+    }
+    try std.testing.expectEqual(off, try settings.streamLimits());
+    try m.put("TF_SERVER_DSML_HOLD_MAX_BYTES", "131072");
+    try std.testing.expectEqual(0, (try settings.streamLimits()).keepalive_s);
+    try m.put("TF_SERVER_SSE_DATA_KEEPALIVE_S", "15");
+    try std.testing.expectEqual(StreamLimits{ .hold_bytes = 131072, .keepalive_s = 15 }, try settings.streamLimits());
 }
 
 test "grammar speculation strictly validates all switches and gates both policies" {

@@ -420,17 +420,21 @@ fn trimNewlines(s: []const u8) []const u8 {
     return std.mem.trimStart(u8, s, "\n");
 }
 
-pub const Split = struct { reasoning: []const u8, answer: []const u8 };
+pub const Split = struct { reasoning: []const u8, answer: []const u8, released: usize = 0 };
 
 /// (reasoning, answer) of a thinking reply; while it streams, a tail that could begin a marker is held back.
 pub fn splitThinking(a: Allocator, full: []const u8, finished: bool, m: Markers) Allocator.Error!Split {
+    return splitThinkingCapped(a, full, finished, m, 0);
+}
+
+pub fn splitThinkingCapped(a: Allocator, full: []const u8, finished: bool, m: Markers, max_bytes: usize) Allocator.Error!Split {
     var text = full;
     if (m.open.len > 0 and !std.mem.startsWith(u8, text, m.open)) {
         if (find(text, m.open)) |start| if (start > 0) {
             var prefix = text[0..start];
             prefix = prefix[0 .. prefix.len - partialTag(prefix, m.open)]; // a stray partial opener
-            const inner = try splitThinking(a, text[start..], finished, m);
-            return .{ .reasoning = inner.reasoning, .answer = try std.mem.concat(a, u8, &.{ prefix, inner.answer }) };
+            const inner = try splitThinkingCapped(a, text[start..], finished, m, max_bytes);
+            return .{ .reasoning = inner.reasoning, .answer = try std.mem.concat(a, u8, &.{ prefix, inner.answer }), .released = inner.released };
         };
         if (!finished) {
             var held = @max(partialTag(text, m.open), partialTag(text, m.close));
@@ -452,6 +456,11 @@ pub fn splitThinking(a: Allocator, full: []const u8, finished: bool, m: Markers)
         if (call == null or at < call.?) call = at;
     };
     if (call) |at| {
+        // Once visible as reasoning, this text cannot become an answer at EOF.
+        if (max_bytes != 0 and text.len - at > max_bytes) {
+            const tail = if (finished) 0 else partialTag(text, m.close);
+            return .{ .reasoning = text[0 .. text.len - tail], .answer = "", .released = text.len - at };
+        }
         // a call written before the block closes: held while the block may still close, the answer if the reply ends
         if (!finished) return .{ .reasoning = text[0..at], .answer = "" };
         for (callTags()) |c| if (std.mem.startsWith(u8, text[at..], c[0]) and
@@ -485,12 +494,68 @@ pub fn hideToolCalls(a: Allocator, text: []const u8, finished: bool) Allocator.E
 /// ``hideToolCalls`` with each block ended at its first closer, as the held stream's filter reads a reply.
 pub fn hideToolCallsAtFirstCloser(a: Allocator, text: []const u8, finished: bool) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
-    return hideWith(a, &out, text, finished, false, null);
+    return hideWith(a, &out, text, finished, false, null, &.{}, null);
 }
 
 /// ``hideToolCalls`` into ``out`` (cleared first); text without a call block comes back as a slice of ``text``.
 pub fn hideInto(a: Allocator, out: *std.ArrayList(u8), text: []const u8, finished: bool) Allocator.Error![]const u8 {
-    return hideWith(a, out, text, finished, true, null);
+    return hideWith(a, out, text, finished, true, null, &.{}, null);
+}
+
+/// Offsets in the unfiltered answer. A failed block stays literal, even if a
+/// later close would let the final parser read it as a valid tool invocation.
+pub const Literal = struct {
+    start: usize,
+    close: []const u8,
+    end: ?usize = null,
+    from: usize,
+    visible_at: usize, // offset of the opener after hiding successful calls
+    // Earlier closers were already rejected by the block scanner (e.g. a
+    // literal closer inside a string). Never promote them on the retry.
+    held_through: usize,
+    depth: usize = 0,
+
+    /// Only match the outer envelope. A broken parameter or invoke must not
+    /// swallow the next independent block. Ignore balanced quoted blocks.
+    pub fn advance(l: *Literal, text: []const u8) void {
+        if (l.end != null) return;
+        const open = l.close[2..];
+        while (std.mem.indexOfScalarPos(u8, text, l.from, '<')) |i| {
+            const rest = text[i..];
+            if (std.mem.startsWith(u8, rest, l.close)) {
+                if (l.depth == 0 and i + l.close.len > l.held_through) {
+                    l.end = i + l.close.len;
+                    return;
+                }
+                l.depth -|= 1;
+            } else if (std.mem.startsWith(u8, rest[1..], open)) {
+                l.depth += 1;
+            } else if (begins(rest, l.close) or begins(rest[1..], open)) {
+                l.from = i;
+                return;
+            }
+            l.from = i + 1;
+        }
+        l.from = text.len;
+    }
+};
+
+/// The first block whose buffered bytes would exceed the cap this round.
+/// The caller can first feed the safe prefix, since a string delta may move
+/// the anchor. Parsing never sees the bytes past that boundary speculatively.
+pub const HoldLimit = struct {
+    max_bytes: usize,
+    block: ?usize = null,
+    anchor: usize = 0,
+    over: ?BlockTag = null,
+    visible_at: usize = 0,
+    read: ?usize = null, // through this byte the live streamer already decided closed blocks
+    through: ?usize = null,
+};
+
+pub fn hideExcept(a: Allocator, text: []const u8, literals: []const Literal, read_values: bool) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    return hideWith(a, &out, text, true, read_values, null, literals, null);
 }
 
 /// What ``hideInto`` read of a streaming reply, for the next round to go on from: where each opener was found, or how far
@@ -544,15 +609,20 @@ pub const Hide = struct {
 /// ``hideInto`` while a reply streams, its text grown in place since the last round (a shorter one, or one in another
 /// buffer, starts over), going on from what ``h`` holds of the rounds before.
 pub fn hideIntoResume(a: Allocator, out: *std.ArrayList(u8), text: []const u8, h: *Hide) Allocator.Error![]const u8 {
-    if (text.len < h.len or h.text != text.ptr) h.* = .{ .text = text.ptr };
-    h.len = text.len;
-    return hideWith(a, out, text, false, true, h);
+    return hideCapped(a, out, text, h, &.{}, null);
 }
 
-fn hideWith(a: Allocator, out: *std.ArrayList(u8), text: []const u8, finished: bool, read_values: bool, h: ?*Hide) Allocator.Error![]const u8 {
+pub fn hideCapped(a: Allocator, out: *std.ArrayList(u8), text: []const u8, h: *Hide, literals: []const Literal, limit: ?*HoldLimit) Allocator.Error![]const u8 {
+    if (text.len < h.len or h.text != text.ptr) h.* = .{ .text = text.ptr };
+    h.len = text.len;
+    return hideWith(a, out, text, false, true, h, literals, limit);
+}
+
+fn hideWith(a: Allocator, out: *std.ArrayList(u8), text: []const u8, finished: bool, read_values: bool, h: ?*Hide, literals: []const Literal, limit: ?*HoldLimit) Allocator.Error![]const u8 {
     out.clearRetainingCapacity();
     const tags = callTags();
     var pos: usize = 0;
+    var literal: usize = 0;
     while (true) {
         var start: ?usize = null;
         var which: usize = 0;
@@ -576,8 +646,41 @@ fn hideWith(a: Allocator, out: *std.ArrayList(u8), text: []const u8, finished: b
         const opener = tags[which][0];
         const closer = tags[which][1];
         const from = start.? + opener.len;
-        const end = (if (!read_values and !nestedEnabled()) findTag(text, from, closer) else if (h) |r| try r.end(a, text, start.?, which) else blockEnd(text, from, opener, closer, finished)) orelse return out.items;
-        pos = end + closer.len;
+        // The two optional template newlines are hidden with a successful
+        // call, but are prose on failure and do not count against the cap.
+        const at = if (opener[0] == '\n') start.? + 2 else start.?;
+        if (literal < literals.len and literals[literal].start == at) {
+            const stop = @min(text.len, literals[literal].end orelse text.len);
+            if (pos == 0 and stop == text.len) return text;
+            try out.appendSlice(a, text[start.?..stop]);
+            pos = stop;
+            literal += 1;
+            continue;
+        }
+        const end = if (!read_values and !nestedEnabled()) findTag(text, from, closer) else if (h) |r| try r.end(a, text, start.?, which) else blockEnd(text, from, opener, closer, finished);
+        if (limit) |cap| if (which >= 2) {
+            const anchor = if (cap.block == at) cap.anchor else at;
+            const until = if (end) |e| e + closer.len else text.len;
+            // A long string can have streamed in many short pieces. The
+            // completed block no longer has a hold anchor to check.
+            if (end != null and until <= (cap.read orelse 0)) {
+                pos = until;
+                continue;
+            }
+            if (until -| anchor > cap.max_bytes) {
+                cap.over = .{ .at = at, .open = text[at..from], .close = closer };
+                cap.anchor = anchor;
+                cap.visible_at = out.items.len + (at - start.?);
+                return out.items;
+            }
+            // Settle a newly completed block before exposing prose that came
+            // with its closer. The call streamer may defer that very block.
+            if (cap.read != null and until < text.len and findTag(text, from, closer) != end) {
+                cap.through = until;
+                return out.items;
+            }
+        };
+        pos = (end orelse return out.items) + closer.len;
     }
 }
 

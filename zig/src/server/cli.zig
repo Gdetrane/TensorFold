@@ -115,6 +115,7 @@ pub const flags = [_]Flag{
 /// The variables this binary honours as the Python engine does, then the CUDA build's.
 pub const env = [_][]const u8{ "TENSORFOLD_API_KEY", "TENSORFOLD_NO_LIVE", "TENSORFOLD_SEED_SALT", "TENSORFOLD_REQUEST_LOG", "TENSORFOLD_NO_UPDATE_CHECK", "HF_HOME", "HF_HUB_CACHE", "HF_HUB_OFFLINE" } ++
     spill_env ++ @import("serve.zig").governor_env ++
+    [_][]const u8{ "TF_SERVER_DSML_HOLD_MAX_BYTES", "TF_SERVER_SSE_DATA_KEEPALIVE_S" } ++
     (if (cuda_build) [_][]const u8{
         "TF_DS_LOOP_DIR",          "TF_DS_LOOP_MODE",               "TF_DS_LOOP_DEPTH",                "TF_DS_LOOP_THINK_ESCAPE",
         "TF_DS_LOOP_THINK_ONLY",   "TF_DS_LOOP_MIN_THINK_TOKENS",   "TF_DS_LOOP_AUTO_ONLY",            "TF_DS_LOOP_CD_OMEGA",

@@ -110,11 +110,18 @@ pub fn configuredLoop(args: cli.Args, environ: ?*const std.process.Environ.Map, 
     return cfg;
 }
 
+const grammar_env = [_][]const u8{ "TF_DS_GRAMMAR_SPEC", "TF_DS_GRAMMAR_SPEC_PRUNE" };
+
 /// Also published by the native launcher so an explicit switch can reach this parser.
 pub const governor_env = [_][]const u8{
     "TF_DS_THINK_BUDGET_GUARD", "TF_DS_THINK_RESERVE_MIN",          "TF_DS_THINK_RESERVE_FRAC_BPS",  "TF_DS_THINK_MIN_MAX_TOKENS",
     "TF_DS_STALL_EXCISION",     "TF_DS_STALL_MIN_THINK_TOKENS",     "TF_DS_STALL_WINDOW",            "TF_DS_STALL_THRESH_PCT",
     "TF_DS_STALL_HESITATION",   "TF_DS_STALL_HESITATION_MIN_THINK", "TF_DS_STALL_HESITATION_WINDOW", "TF_DS_STALL_HESITATION_COUNT",
+} ++ grammar_env;
+
+const GrammarSpec = struct {
+    enabled: bool = false,
+    prune: bool = false,
 };
 
 const GovernorEnv = struct {
@@ -127,6 +134,13 @@ const GovernorEnv = struct {
         if (std.mem.eql(u8, value, "1")) return true;
         if (std.mem.eql(u8, value, "0")) return false;
         return error.ExpectedZeroOrOne;
+    }
+
+    fn grammarSpec(e: *GovernorEnv) !GrammarSpec {
+        const master = try e.enabled("TF_DS_GRAMMAR_SPEC");
+        // Validate both switches even when the master switch is off.
+        const prune = env(e.map, "TF_DS_GRAMMAR_SPEC_PRUNE") == null or try e.enabled("TF_DS_GRAMMAR_SPEC_PRUNE");
+        return .{ .enabled = master, .prune = master and prune };
     }
 
     fn number(e: *GovernorEnv, key: []const u8, default: u32, min: u32, max: u32) !u32 {
@@ -204,6 +218,11 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
     };
     if (prediction) log.line("OpenAI predicted outputs enabled (65536 tokens maximum)", .{});
     var settings: GovernorEnv = .{ .map = s.environ };
+    const grammar = settings.grammarSpec() catch {
+        std.debug.print("tensorfold: {s} expects 0 or 1\n", .{settings.key});
+        return 2;
+    };
+    if (grammar.enabled) log.line("Grammar speculation enabled (prune={})", .{grammar.prune});
     const governor = settings.parse() catch |err| {
         std.debug.print("tensorfold: invalid {s} ({s})\n", .{ settings.key, @errorName(err) });
         return 2;
@@ -211,6 +230,8 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
     const config: server_mod.Config = .{
         .governor = governor,
         .copy_prediction = prediction,
+        .grammar_spec = grammar.enabled,
+        .grammar_spec_prune = grammar.prune,
         .served_name = s.served,
         .model_ids = ids.items,
         .default_max_tokens = args.max_tokens,
@@ -345,6 +366,31 @@ test "TENSORFOLD_TOOL_STREAM: unset is live, hold is hold, another value stops t
     try std.testing.expectEqual(tool_streaming.Mode.hold, toolStream(&m).?);
     try m.put("TENSORFOLD_TOOL_STREAM", "fast");
     try std.testing.expect(toolStream(&m) == null);
+}
+
+test "grammar speculation strictly validates all switches and gates both policies" {
+    var map: std.process.Environ.Map = .init(std.testing.allocator);
+    defer map.deinit();
+    var e = GovernorEnv{ .map = &map };
+    try std.testing.expectEqualDeep(GrammarSpec{}, try e.grammarSpec());
+    try map.put("TF_DS_GRAMMAR_SPEC", "1");
+    try std.testing.expectEqualDeep(GrammarSpec{ .enabled = true, .prune = true }, try e.grammarSpec());
+    try map.put("TF_DS_GRAMMAR_SPEC_PRUNE", "0");
+    try std.testing.expectEqualDeep(GrammarSpec{ .enabled = true, .prune = false }, try e.grammarSpec());
+    try map.put("TF_DS_GRAMMAR_SPEC_PRUNE", "1");
+    try map.put("TF_DS_GRAMMAR_SPEC", "0");
+    try std.testing.expectEqualDeep(GrammarSpec{}, try e.grammarSpec());
+    for (grammar_env) |key| {
+        for (cli.env) |name| {
+            if (std.mem.eql(u8, key, name)) break;
+        } else return error.MissingGrammarSwitch;
+        for ([_][]const u8{ "", "true", " 1", "2", "00" }) |invalid| {
+            try map.put(key, invalid);
+            try std.testing.expectError(error.ExpectedZeroOrOne, e.grammarSpec());
+            try std.testing.expectEqualStrings(key, e.key);
+        }
+        try map.put(key, "0");
+    }
 }
 
 test "thinking governor parses strict opt-in controls at startup" {

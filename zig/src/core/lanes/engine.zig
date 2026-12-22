@@ -378,7 +378,7 @@ pub const Engine = struct {
                     s.deferred_head = plan.position;
                 } else try e.draftLate(s, plan.position, o.follow, o.path, null);
             }
-            if (plan.kind == .head or (plan.kind == .none and e.cfg.plain_guard)) {
+            if (!s.isConstrained() and (plan.kind == .head or (plan.kind == .none and e.cfg.plain_guard))) {
                 const ms = e.clock.elapsedMs(.cost);
                 const first = s.rounds == 1; // a stream's first round carries the prefill-to-decode switch
                 try trail.event(e, &.{ f("ev", str("cost")), f("stream", str(s.id)), f("drafts", int(rows - 1)), f("init", .{ .bool = first }), f("ms", ev.bits(ms)) });
@@ -395,7 +395,7 @@ pub const Engine = struct {
             // the pick that shaped this round, priced from its own measured rounds next time
             if (priced) |p| s.measured[p.choice].add(e.clock.elapsedMs(.cost) - p.ms);
         }
-        if (plan.kind == .head) {
+        if (plan.kind == .head and !s.isConstrained()) {
             const ms = e.clock.elapsedMs(.overhead);
             try trail.event(e, &.{ f("ev", str("overhead")), f("streams", int(1)), f("rows", int(rows)), f("ms", ev.bits(ms)) });
             try e.rule.observeOverhead(1, rows, ms);
@@ -454,7 +454,10 @@ pub const Engine = struct {
         try e.backend.keep(windows, paths);
         const ms = e.clock.elapsedMs(.overhead);
         try trail.event(e, &.{ f("ev", str("overhead")), f("streams", int(plans.len)), f("rows", int(total)), f("ms", ev.bits(ms)) });
-        try e.rule.observeOverhead(@intCast(plans.len), total, ms);
+        // A shared round includes the CPU time for every grammar mask.
+        for (plans) |p| {
+            if (p.stream.isConstrained()) break;
+        } else try e.rule.observeOverhead(@intCast(plans.len), total, ms);
     }
 
     /// Commit the target-sampled path (after the thinking budget's cut); the kept rows and their following tokens.
@@ -588,7 +591,7 @@ pub const Engine = struct {
         errdefer if (lone) |l| l.deinit(e.gpa);
         var asked = requests;
         var one: [1]be.DraftRequest = undefined;
-        if (e.cfg.head_trees and e.cfg.head_lanes > 0 and e.alone and requests.len == 1 and requests[0].depth > 0) {
+        if (e.cfg.head_trees and e.cfg.head_lanes > 0 and e.alone and requests.len == 1 and requests[0].depth > 0 and !requests[0].stream.isConstrained()) {
             const s = requests[0].stream;
             if (s.odds == null) s.odds = shape.Odds.init(shape.start_odds, shape.start_weight);
             const cap: usize = @intCast(@max(1, @min(@min(shape.max_depth, e.cfg.head_depth), s.draftRoom() - 1)));
@@ -973,4 +976,184 @@ test "one-row controls, accepted path probabilities and empty support are stream
     while (e.activeCount() > 0) try e.step();
     try std.testing.expect(cycle.drafted > 0 and cycle.loop_period != null);
     try Readout.check(&cycle, 323, &.{ 91, 92 });
+}
+
+test "grammar speculation mixes four streams, preserves keyed history and isolates prefix reuse" {
+    const fake = @import("fake.zig");
+    const t = std.testing;
+    const gpa = t.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cfg = try Config.init(gpa, .{
+        .exact_width = 6,
+        .mtp = true,
+        .speculate = true,
+        .speculate_early = false,
+        .drafts = 4,
+        .hidden_rows = true,
+        .batch_rows = 16,
+        .draft_streams = true,
+        .draft_probabilities = true,
+    }, 16, 5);
+    defer cfg.deinit(gpa);
+    const Probe = struct {
+        four: bool = false,
+        rejected: bool = false,
+        fn verify(ctx: *anyopaque, batch: usize, w: be.Window, o: be.Verified) void {
+            const p: *@This() = @ptrCast(@alignCast(ctx));
+            if (batch == 4) p.four = true;
+            const s = w.stream;
+            const c = s.logit_control orelse return;
+            std.debug.assert(w.parents == null and w.tokens.len == 0 and !w.indexed_copy);
+            var cursor = lp.Cursor.fromSession(c);
+            for (o.sampled, 0..) |token, r| {
+                // A fixed keyed target with a single finite entry. No support
+                // exists on the poisoned suffix after a rejected proposal.
+                var row: [fake.vocab]f32 = @splat(-std.math.inf(f32));
+                row[token] = 0;
+                c.applyCursor(&cursor, &row) catch {
+                    if (r == 0) s.failLogits() else o.drafts[r - 1] = fake.vocab;
+                    break;
+                };
+                if (r == o.drafts.len) break;
+                if (token != o.drafts[r]) {
+                    if (r + 1 < o.drafts.len) p.rejected = true;
+                    @memset(o.sampled[r + 1 ..], 0);
+                    break;
+                }
+                if (cursor.step_index + 1 == s.max_new) {
+                    o.drafts[r] = fake.vocab;
+                    break;
+                }
+                if (!c.advanceCursor(&cursor, token)) unreachable;
+            }
+        }
+    };
+    for ([_]?@import("sampling.zig").Sampling{ null, .{ .seed = 42, .temperature = 1 } }) |sampling| {
+        var probe: Probe = .{};
+        var target: fake.Fake = .{ .gpa = gpa, .verify_hook = .{ .ptr = &probe, .call = Probe.verify } };
+        defer target.deinit();
+        var clock: fake.FixedClock = .{};
+        var e = Engine.init(gpa, &cfg, target.backend(), clock.clock());
+        defer e.deinit();
+        var ids: [9]u32 = undefined;
+        ids[0] = 2;
+        for (1..ids.len) |i| ids[i] = fake.next(ids[0..i], sampling, i);
+        var pieces: [fake.vocab][]const u8 = @splat("x");
+        pieces[ids[1]] = "{\"key\":\"";
+        pieces[ids[8]] = "\"}";
+        const v = try lp.VocabIndex.build(a, &pieces);
+        const schema = try lp.CompiledControl.init(a, &v, &.{}, .{ .kind = .json_schema, .text =
+            \\{"type":"object","properties":{"key":{"type":"string"}},"required":["key"],"additionalProperties":false}
+        }, .{});
+        const letters: [fake.vocab][]const u8 = @splat("x");
+        const choices = try lp.VocabIndex.build(a, &letters);
+        const weighted = try lp.CompiledControl.init(a, &choices, &.{}, .{ .kind = .choice, .text = "[\"xxxxxxxx\",\"xxxxxxxy\"]" }, .{
+            .choice_weights = &.{ 0.3, 0.7 },
+            .alpha = 2,
+            .beta = 1.5,
+            .step_allowed_token_ids = &.{ ids[1..2], ids[2..3], ids[3..4] },
+        });
+        var masked = try Stream.init(gpa, .{ .id = "masked", .prompt = &.{2}, .max_new = 8, .sampling = sampling, .grammar_spec = true, .logit_control = schema });
+        defer masked.deinit(gpa);
+        var choice = try Stream.init(gpa, .{ .id = "choice", .prompt = &.{2}, .max_new = 8, .sampling = sampling, .grammar_spec = true, .logit_control = weighted });
+        defer choice.deinit(gpa);
+        var peer = try Stream.init(gpa, .{ .id = "peer", .prompt = &.{2}, .max_new = 8, .sampling = sampling, .grammar_spec = true });
+        defer peer.deinit(gpa);
+        var plain = try Stream.init(gpa, .{ .id = "plain", .prompt = &.{2}, .max_new = 8, .sampling = sampling });
+        defer plain.deinit(gpa);
+        const streams = [_]*Stream{ &masked, &choice, &peer, &plain };
+        for (streams) |s| try e.addStream(s);
+        // A second opening token is illegal inside the schema's string.
+        // The target rejects it after the first matching draft.
+        target.lanes.getPtr(&masked).?.held.items[1] = ids[1];
+        const saved = try target.save(&masked, 1);
+        defer target.drop(saved);
+        while (e.activeCount() > 0) try e.step();
+        try t.expect(probe.four and probe.rejected);
+        var serial = try Stream.init(gpa, .{ .id = "serial", .prompt = &.{2}, .max_new = 8, .sampling = sampling, .grammar_spec = true, .drafts = false, .logit_control = schema });
+        defer serial.deinit(gpa);
+        try e.addStream(&serial);
+        while (e.activeCount() > 0) try e.step();
+        try t.expect(!serial.logit_failed and serial.drafted == 0);
+        try t.expectEqualSlices(u32, ids[1..], serial.emitted());
+        for (streams) |s| {
+            try t.expect(!s.logit_failed and s.drafted >= s.accepted and s.accepted > 0);
+            try t.expectEqual(s.emitted().len, 1 + s.rounds + s.accepted);
+            try t.expectEqualSlices(u32, serial.emitted(), s.emitted());
+        }
+        var reused = try Stream.init(gpa, .{ .id = "reused", .prompt = &.{2}, .max_new = 8, .sampling = sampling, .reuse = .{ .saved = saved, .at = 1 } });
+        defer reused.deinit(gpa);
+        try e.addStream(&reused);
+        while (e.activeCount() > 0) try e.step();
+        try t.expectEqual(1, reused.cached);
+        try t.expectEqualSlices(u32, serial.emitted(), reused.emitted());
+
+        // Adopt a pending prompt token to exercise a reachable empty row at
+        // emitted index 1. Row zero must still land before failure on retry.
+        const empty = try lp.CompiledControl.init(a, &v, &.{}, null, .{ .step_allowed_token_ids = &.{ ids[1..2], &.{} } });
+        for ([_]bool{ false, true }) |drafts| {
+            var s = try Stream.init(gpa, .{ .id = "empty", .prompt = &.{}, .max_new = 4, .sampling = sampling, .drafts = drafts, .grammar_spec = true, .logit_control = empty });
+            defer s.deinit(gpa);
+            try e.backend.prefill(&s);
+            s.pending = 2;
+            try e.adopt(&s);
+            if (drafts) try e.askDrafts(&.{.{ .stream = &s, .first = .{ .value = 2 }, .follow = &.{}, .rows = null, .start = 0, .position = 1, .depth = 2 }});
+            try e.step();
+            try t.expect(!s.logit_failed and s.emitted().len == 1);
+            try t.expectEqual(drafts, s.drafted != 0);
+            try e.step();
+            try t.expect(s.logit_failed);
+            try t.expectEqualSlices(u32, ids[1..2], s.emitted());
+        }
+    }
+}
+
+test "grammar speculation fails closed on truncated JSON and falls back for opaque hooks" {
+    const fake = @import("fake.zig");
+    const t = std.testing;
+    const gpa = t.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cfg = try Config.init(gpa, .{ .exact_width = 6, .mtp = true, .speculate = true, .speculate_early = false, .drafts = 4 }, 6, 5);
+    defer cfg.deinit(gpa);
+    var target: fake.Fake = .{ .gpa = gpa, .cycle_after = 0, .probe_prompt = 1, .pattern = &.{17} };
+    defer target.deinit();
+    var clock: fake.FixedClock = .{};
+    var e = Engine.init(gpa, &cfg, target.backend(), clock.clock());
+    defer e.deinit();
+    const bytes: [fake.vocab][]const u8 = @splat("{\"a\":");
+    const v = try lp.VocabIndex.build(a, &bytes);
+    const ctrl = try lp.CompiledControl.init(a, &v, &.{}, .{ .kind = .json }, .{});
+    for ([_]u32{ 1, 2, 3, 5, 17, 64 }) |limit| {
+        var s = try Stream.init(gpa, .{ .id = "short", .prompt = &.{2}, .max_new = limit, .grammar_spec = true, .logit_control = ctrl });
+        defer s.deinit(gpa);
+        try e.addStream(&s);
+        while (e.activeCount() > 0) try e.step();
+        try t.expect(s.logit_failed and s.finished);
+        try t.expectEqual(limit, s.emitted().len);
+    }
+    const Hook = struct {
+        fn open(ctx: *const anyopaque, _: Allocator) Allocator.Error!lp.Hook {
+            return .{ .ctx = @constCast(ctx), .apply = apply, .commit = commit, .deinit = close };
+        }
+        fn apply(_: *anyopaque, _: usize, _: []const u32, _: []f32) !void {}
+        fn commit(_: *anyopaque, _: u32) !void {
+            return error.RejectedByHook;
+        }
+        fn close(_: *anyopaque) void {}
+    };
+    const hooked = try lp.CompiledControl.init(a, &v, &.{}, .{ .kind = .json }, .{ .hook = .{ .ctx = &target, .open = Hook.open } });
+    var serial = try Stream.init(gpa, .{ .id = "hook", .prompt = &.{2}, .max_new = 8, .grammar_spec = true, .grammar_spec_prune = true, .logit_control = hooked });
+    defer serial.deinit(gpa);
+    try t.expect(!serial.drafts and !serial.grammar_spec and !serial.grammar_spec_prune);
+    const control = serial.logit_control.?;
+    var cursor = lp.Cursor.fromSession(control);
+    var row: [fake.vocab]f32 = @splat(1);
+    try t.expectError(error.UnsupportedHookSpec, control.applyCursor(&cursor, &row));
+    try t.expect(!control.advanceCursor(&cursor, 17));
+    try t.expectError(error.RejectedByHook, control.commit(17));
+    try t.expectEqual(0, control.step_index);
 }

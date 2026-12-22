@@ -1255,16 +1255,25 @@ const State = struct {
 const StateMaskCache = struct {
     keys: [64]?u64 = @splat(null),
     masks: []u64,
-    fn get(cache: *StateMaskCache, s: *Session) []const u64 {
-        const key = s.state.hash();
+    // Only the active automaton is cached. Step and request masks are
+    // intersected afterwards, and waiting cursors never consult the cache.
+    fn getFor(cache: *StateMaskCache, s: *Session, st: State) []const u64 {
+        const key = st.hash();
         const slot = key % cache.keys.len;
         const n = cache.masks.len / cache.keys.len;
         const mask = cache.masks[slot * n ..][0..n];
         if (cache.keys[slot] != key) {
-            s.buildMask(mask);
+            s.buildMaskFor(st, mask);
             cache.keys[slot] = key;
         }
         return mask;
+    }
+    fn peek(cache: *const StateMaskCache, st: State) ?[]const u64 {
+        const key = st.hash();
+        const slot = key % cache.keys.len;
+        if (cache.keys[slot] != key) return null;
+        const n = cache.masks.len / cache.keys.len;
+        return cache.masks[slot * n ..][0..n];
     }
 };
 
@@ -1311,6 +1320,34 @@ pub const CompiledControl = struct {
             }
         }
         return c;
+    }
+};
+
+/// A movable snapshot. Only asState borrows the inline PDA, for one call.
+pub const Cursor = struct {
+    waiting_for_after: ?u32 = null,
+    has_json: bool = false,
+    pda: JsonPda = undefined,
+    utf: Utf8 = .{},
+    regex: u16 = 0,
+    choice: u32 = 0,
+    step_index: usize = 0,
+
+    pub fn fromSession(s: *const Session) Cursor {
+        var c: Cursor = .{
+            .waiting_for_after = s.waiting_for_after,
+            .has_json = s.state.json != null,
+            .utf = s.state.utf,
+            .regex = s.state.regex,
+            .choice = s.state.choice,
+            .step_index = s.step_index,
+        };
+        if (s.state.json) |p| c.pda.copy(p);
+        return c;
+    }
+
+    fn asState(c: *Cursor) State {
+        return .{ .json = if (c.has_json) &c.pda else null, .utf = c.utf, .regex = c.regex, .choice = c.choice };
     }
 };
 
@@ -1363,10 +1400,13 @@ pub const Session = struct {
         return std.mem.indexOfScalar(u32, s.compiled.eos, id) != null;
     }
     pub fn accepting(s: *const Session) bool {
-        if (s.waiting_for_after != null) return false;
-        if (s.state.json) |p| return p.accepting();
-        if (s.compiled.choice) |t| return t.nodes.items[s.state.choice].phi_accept != null;
-        if (s.compiled.regex) |d| return s.state.utf.left == 0 and d.states[s.state.regex].accept;
+        return s.acceptingState(s.waiting_for_after, s.state);
+    }
+    fn acceptingState(s: *const Session, waiting_for_after: ?u32, st: State) bool {
+        if (waiting_for_after != null) return false;
+        if (st.json) |p| return p.accepting();
+        if (s.compiled.choice) |t| return t.nodes.items[st.choice].phi_accept != null;
+        if (s.compiled.regex) |d| return st.utf.left == 0 and d.states[st.regex].accept;
         return true;
     }
     fn advance(s: *const Session, st: *State, bytes: []const u8) bool {
@@ -1379,12 +1419,12 @@ pub const Session = struct {
         }
         return true;
     }
-    fn buildMask(s: *Session, m: []u64) void {
+    fn buildMaskFor(s: *Session, st: State, m: []u64) void {
         const v = s.compiled.vocab;
-        const free = s.state.json != null and s.state.json.?.freeString();
+        const free = st.json != null and st.json.?.freeString();
         const tree = if (free) v.exceptions else v.trie;
         if (free) @memcpy(m, v.json_str_safe) else @memset(m, 0);
-        s.scratch[0].copy(s.state);
+        s.scratch[0].copy(st);
         var i: usize = 0;
         while (i < tree.nodes.len) {
             const node = tree.nodes[i];
@@ -1400,18 +1440,18 @@ pub const Session = struct {
             for (tree.ids[node.start..][0..node.count]) |id| set(m, id);
             i += 1;
         }
-        const accept = s.accepting();
+        const accept = s.acceptingState(null, st);
         for (s.compiled.eos) |id| if (id < v.tokens.len) {
             if (accept) set(m, id) else clear(m, id);
         };
     }
 
-    fn potential(s: *const Session, id: u32) f64 {
+    fn potentialFor(s: *const Session, st: State, id: u32) f64 {
         const t = s.compiled.choice.?;
-        const u = s.state.choice;
+        const u = st.choice;
         const phi = t.nodes.items[u].phi_sub;
         if (s.isEos(id)) return t.nodes.items[u].phi_accept.? - phi;
-        var dest = s.state;
+        var dest = st;
         if (!s.advance(&dest, s.compiled.vocab.tokens[id])) return -std.math.inf(f64);
         return t.nodes.items[dest.choice].phi_sub - phi;
     }
@@ -1422,10 +1462,26 @@ pub const Session = struct {
     }
 
     pub fn apply(s: *Session, emitted: []const u32, row: []f32) !void {
-        const step = emitted.len;
-        s.step_index = step;
-        const waiting = s.waiting_for_after != null;
-        const mask = if (!waiting and s.cache != null) s.cache.?.get(s) else null;
+        s.step_index = emitted.len;
+        return s.applyState(s.state, s.waiting_for_after, emitted.len, emitted, row);
+    }
+
+    pub fn applyCursor(s: *Session, c: *Cursor, row: []f32) !void {
+        if (s.hook != null) return error.UnsupportedHookSpec;
+        return s.applyState(c.asState(), c.waiting_for_after, c.step_index, &.{}, row);
+    }
+
+    fn legalWord(s: *const Session, mask: ?[]const u64, step_mask: ?[]const u64, i: usize, len: usize) u64 {
+        var legal: u64 = if (mask) |m| m[i] else std.math.maxInt(u64);
+        if (s.compiled.allowed) |m| legal &= m[i];
+        if (step_mask) |m| legal &= m[i];
+        if (len < 64) legal &= (@as(u64, 1) << @intCast(len)) - 1;
+        return legal;
+    }
+
+    fn applyState(s: *Session, st: State, waiting_for_after: ?u32, step: usize, emitted: []const u32, row: []f32) !void {
+        const waiting = waiting_for_after != null;
+        const mask = if (!waiting and s.cache != null) s.cache.?.getFor(s, st) else null;
         const step_mask = if (step < s.compiled.steps.len) s.compiled.steps[step] else null;
         const weighted = !waiting and s.compiled.cfg.choice_weights != null;
         if (waiting) for (s.compiled.eos) |id| if (id < row.len) {
@@ -1437,10 +1493,7 @@ pub const Session = struct {
         for (0..words(n)) |i| {
             const first = i * 64;
             const block = row[first..@min(first + 64, n)];
-            var legal: u64 = if (mask) |m| m[i] else std.math.maxInt(u64);
-            if (s.compiled.allowed) |m| legal &= m[i];
-            if (step_mask) |m| legal &= m[i];
-            if (block.len < 64) legal &= (@as(u64, 1) << @intCast(block.len)) - 1;
+            var legal = s.legalWord(mask, step_mask, i, block.len);
             if (legal == 0) {
                 @memset(block, -inf);
                 continue;
@@ -1458,7 +1511,7 @@ pub const Session = struct {
                 const j = @ctz(legal);
                 if (!std.math.isFinite(block[j])) continue;
                 if (s.compiled.cfg.alpha != 1 or weighted) {
-                    const delta = if (weighted) s.potential(@intCast(first + j)) else 0;
+                    const delta = if (weighted) s.potentialFor(st, @intCast(first + j)) else 0;
                     const z = s.compiled.cfg.alpha * @as(f64, block[j]) + delta;
                     if (!std.math.isFinite(z) or @abs(z) > std.math.floatMax(f32)) return error.EmptyLogitSupport;
                     block[j] = @floatCast(z);
@@ -1476,21 +1529,48 @@ pub const Session = struct {
             return error.EmptyLogitSupport;
         }
     }
-    pub fn commit(s: *Session, id: u32) !void {
+    /// Validate on a trial state. Copy only live PDA frames and checks, so
+    /// neither a partial byte transition nor a failed hook publishes a prefix.
+    fn transition(s: *const Session, st: *State, waiting: *?u32, step: usize, id: u32, hook: ?Hook) !void {
         // A budget or guard can replace the sampled id. Never let a forced
         // substitution bypass the request's hard support.
         if (id >= s.compiled.vocab.tokens.len or (s.compiled.allowed != null and !has(s.compiled.allowed.?, id)) or
-            (s.step_index < s.compiled.steps.len and !has(s.compiled.steps[s.step_index], id))) return error.EmptyLogitSupport;
-        if (s.waiting_for_after) |after| {
+            (step < s.compiled.steps.len and !has(s.compiled.steps[step], id))) return error.EmptyLogitSupport;
+        var pda: JsonPda = undefined;
+        var trial: State = .{ .json = &pda };
+        var advanced = false;
+        if (waiting.* != null) {
             if (s.isEos(id)) return error.EmptyLogitSupport;
-            if (id == after) s.waiting_for_after = null;
         } else if (s.cache != null) {
             if (s.isEos(id)) {
-                if (!s.accepting()) return error.EmptyLogitSupport;
-            } else if (has(s.compiled.vocab.is_special, id) or !s.advance(&s.state, s.compiled.vocab.tokens[id])) return error.EmptyLogitSupport;
+                if (!s.acceptingState(null, st.*)) return error.EmptyLogitSupport;
+            } else {
+                trial.copy(st.*);
+                if (has(s.compiled.vocab.is_special, id) or !s.advance(&trial, s.compiled.vocab.tokens[id])) return error.EmptyLogitSupport;
+                advanced = true;
+            }
         }
-        if (s.hook) |hook| try hook.commit(hook.ctx, id);
+        if (hook) |h| try h.commit(h.ctx, id);
+        if (advanced) st.copy(trial);
+        if (waiting.* == id) waiting.* = null;
     }
+
+    pub fn commit(s: *Session, id: u32) !void {
+        try s.transition(&s.state, &s.waiting_for_after, s.step_index, id, s.hook);
+        s.step_index += 1;
+    }
+
+    pub fn advanceCursor(s: *const Session, c: *Cursor, id: u32) bool {
+        if (s.hook != null) return false;
+        var st = c.asState();
+        s.transition(&st, &c.waiting_for_after, c.step_index, id, null) catch return false;
+        c.choice = st.choice;
+        c.regex = st.regex;
+        c.utf = st.utf;
+        c.step_index += 1;
+        return true;
+    }
+
     pub fn deinit(s: *Session) void {
         if (s.hook) |hook| hook.deinit(hook.ctx);
         const gpa = s.arena.child_allocator;
@@ -1546,7 +1626,7 @@ test "overlapping choices telescope through EOS for every BPE split" {
             for (path, 0..) |id, step| {
                 var row: [vocab.len]f32 = @splat(0);
                 try s.apply(path[0..step], &row);
-                exact += s.potential(id);
+                exact += s.potentialFor(s.state, id);
                 applied += row[id];
                 try s.commit(id);
             }
@@ -1842,4 +1922,99 @@ test "schema escaped strings, typed additional properties, references and malfor
         "{\"pattern\":\"[\"}",                                                 "{\"oneOf\":[]}",      "{\"$ref\":\"#/$defs/missing\"}",
         "{\"$defs\":{\"x\":{\"$ref\":\"#/$defs/x\"}},\"$ref\":\"#/$defs/x\"}",
     }) |bad| try std.testing.expectError(error.InvalidSchema, SchemaPda.parse(a, bad));
+}
+
+test "speculative JSON cursor rolls back invalid tokens and activates immediately after thinking" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tokens = [_][]const u8{
+        "", "", "think", "{", "\"key\": \"", "\"kex", "x\\q", "\xf0\x9fX", "\xf0\x9f", "\x98\x80", "\\\"\\n\"}", "}",
+    };
+    const v = try VocabIndex.build(a, &tokens);
+    const schema =
+        \\{"type":"object","properties":{"key":{"type":"string"}},"required":["key"],"additionalProperties":false}
+    ;
+    const ctrl = try CompiledControl.init(a, &v, &.{0}, .{ .kind = .json_schema, .text = schema, .after = 1 }, .{});
+    const s = try Session.init(t.allocator, ctrl, 16);
+    defer s.deinit();
+    const initial = s.state.hash();
+    var c = Cursor.fromSession(s);
+    var row: [tokens.len]f32 = @splat(1);
+    try s.applyCursor(&c, &row);
+    try t.expect(row[0] == -inf and row[2] == 1);
+    try t.expect(!s.advanceCursor(&c, 0));
+    try t.expect(s.advanceCursor(&c, 2) and s.advanceCursor(&c, 1));
+    @memset(&row, 1);
+    try s.applyCursor(&c, &row);
+    try t.expect(row[2] == -inf and row[3] == 1 and row[0] == -inf);
+    try t.expect(s.advanceCursor(&c, 3));
+    const key_state = c.asState().hash();
+    try t.expect(!s.advanceCursor(&c, 5) and !s.advanceCursor(&c, 11));
+    try t.expectEqual(key_state, c.asState().hash());
+    try t.expectEqual(3, c.step_index);
+    var moved = c;
+    try t.expect(s.advanceCursor(&moved, 4));
+    try t.expectEqual(key_state, c.asState().hash());
+    const string_state = moved.asState().hash();
+    for ([_]u32{ 6, 7, 9, 0, tokens.len }) |bad| {
+        try t.expect(!s.advanceCursor(&moved, bad));
+        try t.expectEqual(4, moved.step_index);
+        try t.expectEqual(string_state, moved.asState().hash());
+    }
+    for ([_]u32{ 8, 9, 10, 0 }) |id| {
+        @memset(&row, 1);
+        try s.applyCursor(&moved, &row);
+        try t.expectEqual(1, row[id]);
+        try t.expect(s.advanceCursor(&moved, id));
+    }
+    try t.expectEqual(initial, s.state.hash());
+    try t.expectEqual(1, s.waiting_for_after.?);
+    try t.expectEqual(0, s.step_index);
+    for ([_]u32{ 2, 1, 3, 4 }) |id| try s.commit(id);
+    try t.expectError(error.EmptyLogitSupport, s.commit(7));
+    try t.expectEqual(string_state, s.state.hash());
+    try t.expectEqual(4, s.step_index);
+    try s.commit(10);
+    try t.expect(s.accepting());
+}
+
+test "speculative weighted choices telescope and commit checks successive steps without apply" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const v = try VocabIndex.build(a, &.{ "", "a", "b", "c", "ab", "d" });
+    const ctrl = try CompiledControl.init(a, &v, &.{0}, .{ .kind = .choice, .text = "[\"ab\",\"ac\",\"d\"]" }, .{
+        .choice_weights = &.{ 0.125, 0.5, 1 },
+        .alpha = 2,
+        .beta = 1.75,
+        .step_allowed_token_ids = &.{ &.{ 1, 4 }, &.{2}, &.{0} },
+        .step_logit_biases = &.{ &.{.{ .id = 1, .value = 1 }}, &.{.{ .id = 2, .value = 3 }} },
+    });
+    const s = try Session.init(t.allocator, ctrl, 4);
+    defer s.deinit();
+    var c = Cursor.fromSession(s);
+    var row: [6]f32 = @splat(1);
+    try s.applyCursor(&c, &row);
+    const full = row[4] - 2;
+    const prefix = row[1] - 3;
+    try t.expectApproxEqAbs(1.75 * @log(@as(f32, 0.125)), full, 1e-6);
+    try t.expect(s.advanceCursor(&c, 1));
+    try t.expect(!s.advanceCursor(&c, 3));
+    @memset(&row, 1);
+    try s.applyCursor(&c, &row);
+    try t.expectApproxEqAbs(full, prefix + (row[2] - 5), 1e-6);
+    try t.expectEqual(-inf, row[3]);
+    try t.expect(s.advanceCursor(&c, 2) and s.advanceCursor(&c, 0));
+    try t.expectEqual(0, s.state.choice);
+    try t.expectEqual(0, s.step_index);
+    try s.commit(1);
+    try t.expectError(error.EmptyLogitSupport, s.commit(3));
+    try t.expectEqual(1, s.step_index);
+    try s.commit(2);
+    try s.commit(0);
+    try t.expectEqual(3, s.step_index);
+    try t.expect(s.accepting());
 }

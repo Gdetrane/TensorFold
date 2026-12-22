@@ -292,7 +292,10 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
         request.think_end = end;
         request.think_close = try a.dupe(u32, &.{end});
     };
-    if (request.logit_control != null or (request.logprobs.enabled and (request.think_budget != 0 or request.call != null))) request.drafts = false;
+    const can_spec_grammar = srv.config.grammar_spec and (request.logit_control == null or request.logit_control.?.cfg.hook == null);
+    request.grammar_spec = can_spec_grammar;
+    request.grammar_spec_prune = can_spec_grammar and srv.config.grammar_spec_prune;
+    if ((!can_spec_grammar and request.logit_control != null) or (request.logprobs.enabled and (request.think_budget != 0 or request.call != null))) request.drafts = false;
     // Adaptive depth observes a natural close even when no guard can force one.
     if (request.loop_auto and request.think_end == null) request.think_end = srv.think_close_end;
     return .{ .input = input, .request = request, .prompt_len = rendered.ids.len, .received = received, .thinking = thinking, .effort = effort, .sampled = sampling != null, .drafts = request.drafts, .stops = stops_opt, .preparing = preparing };

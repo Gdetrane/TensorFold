@@ -665,6 +665,8 @@ pub const LaneHost = struct {
             .drafts = r.drafts,
             .logprobs_cfg = r.logprobs,
             .logit_control = r.logit_control,
+            .grammar_spec = r.grammar_spec,
+            .grammar_spec_prune = r.grammar_spec_prune,
             .proposer = job.proposer.proposer(),
             .stop_check = if (r.stop) |s| .{ .ptr = s.ctx, .check = s.check } else null,
             .cancel_check = .{ .ptr = job, .check = cancelled },

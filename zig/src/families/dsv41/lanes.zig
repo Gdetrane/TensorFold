@@ -2072,6 +2072,20 @@ pub const Lanes = struct {
             defer control.record(self.m.now() - start);
             control.apply(s.emitted(), row) catch return error.EmptyLogitSupport;
         }
+        return self.drawProcessed(s, row, position, result);
+    }
+
+    fn processRowCursor(self: *Lanes, s: *lanes.Stream, cursor: *lp.Cursor, row: []f32, position: u64, result: ?*lp.TokenLogprob) !u32 {
+        const control = s.logit_control.?;
+        {
+            const start = self.m.now();
+            defer control.record(self.m.now() - start);
+            control.applyCursor(cursor, row) catch return error.EmptyLogitSupport;
+        }
+        return self.drawProcessed(s, row, position, result);
+    }
+
+    fn drawProcessed(self: *Lanes, s: *lanes.Stream, row: []f32, position: u64, result: ?*lp.TokenLogprob) !u32 {
         if (result) |out| {
             try s.saveOverride(self.gpa, row);
             const distribution = try lp.Distribution.measure(row, s.logprobs_cfg.top_k);
@@ -2080,6 +2094,72 @@ pub const Lanes = struct {
             return token;
         }
         return draw(row, position, s.sampling);
+    }
+
+    fn speculativeStop(s: *const lanes.Stream, tail: []const u32) bool {
+        const sc = s.stop_check orelse return false;
+        const head = s.emitted();
+        var joined: [256]u32 = undefined;
+        const n = head.len + tail.len;
+        // A longer prefix ends this window conservatively. commitVerified
+        // still checks the exact full slice before deciding to end the stream.
+        if (n > joined.len) return true;
+        @memcpy(joined[0..head.len], head);
+        @memcpy(joined[head.len..n], tail);
+        return sc.check(sc.ptr, joined[0..n]);
+    }
+
+    fn hitsThinkCut(s: *const lanes.Stream, open: bool, n: usize, token: u32) bool {
+        return open and s.think_budget > 0 and s.think_close.len > 0 and n >= s.think_budget and
+            !(s.budget_guard and @as(i64, token) == s.think_end);
+    }
+
+    // Break the equality edge in acceptPath, leaving this row's target draw
+    // as the bonus token. Only the local result changes, never the input IDs.
+    fn endAt(o: *be.Verified, r: usize, vocab: usize) void {
+        o.drafts[r] = if (vocab >= 2) (o.sampled[r] +% 1) % @as(u32, @intCast(vocab)) else 1;
+    }
+
+    fn verifyConstrainedWindow(self: *Lanes, w: be.Window, o: *be.Verified, row0: usize, V: usize) !void {
+        const s = w.stream;
+        const control = s.logit_control.?;
+        var cursor = lp.Cursor.fromSession(control);
+        const base_len = s.emitted().len;
+        std.debug.assert(cursor.step_index == base_len);
+        var think_open = s.think_open;
+        var trial_hes: ?lanes.stream.governor.Hesitation.Detector = if (s.hesitation) |d| d.* else null;
+        var accepted_buf: [window_rows]u32 = undefined;
+        std.debug.assert(w.rows() <= accepted_buf.len and w.parents == null);
+        @memset(o.sampled, 0);
+        for (0..w.rows()) |r| {
+            const row = self.m.logits[(row0 + r) * V ..][0..V];
+            if (decode_logits_sha) logDecodeRow(w, r, row);
+            const tok = self.processRowCursor(s, &cursor, row, w.positions[r], if (o.logprobs) |probs| &probs[r] else null) catch |err| {
+                if (err != error.EmptyLogitSupport) return err;
+                // Preserve preceding draws. The next verify retries the
+                // empty row on a committed prefix, exactly as serial decode.
+                if (r == 0) s.failLogits() else endAt(o, r - 1, V);
+                break;
+            };
+            o.sampled[r] = tok;
+            if (r + 1 == w.rows() or tok != o.drafts[r]) break;
+            accepted_buf[r] = tok;
+            const tail = accepted_buf[0 .. r + 1];
+            const n = base_len + tail.len;
+            const closes = @as(i64, tok) == s.think_end;
+            const guard = think_open and !closes and s.speculativeGuardFires(if (trial_hes) |*d| d else null, tail, n);
+            // needsLoop is evaluated once per forward. A serial next draw
+            // may use a different depth across either adaptive boundary.
+            const depth_change = s.loop_params.active() and self.isAdaptiveEligible(s) and
+                ((self.loop_think_only and closes) or n == self.loop_min_think_tokens);
+            if (s.isEos(tok) or n >= s.max_new or hitsThinkCut(s, think_open, n, tok) or guard or depth_change or
+                speculativeStop(s, tail) or !control.advanceCursor(&cursor, tok))
+            {
+                endAt(o, r, V);
+                break;
+            }
+            if (closes) think_open = false;
+        }
     }
 
     fn firstFn(ptr: *anyopaque, s: *lanes.Stream, position: u64) anyerror!u64 {
@@ -2505,7 +2585,12 @@ pub const Lanes = struct {
         const V = m.vocab;
         for (windows, out, 0..) |w, *o, k| {
             const row0 = self.built.wins[k].row;
-            if (w.stream.needsFullLogits()) {
+            const l = self.streams.getPtr(w.stream).?;
+            @memcpy(o.drafts[0..w.held], l.held[0..w.held]);
+            @memcpy(o.drafts[w.held..][0..w.tokens.len], w.tokens);
+            if (w.stream.isConstrained() and w.stream.grammar_spec) {
+                try self.verifyConstrainedWindow(w, o, row0, V);
+            } else if (w.stream.needsFullLogits()) {
                 for (0..w.rows()) |r| {
                     const row = m.logits[(row0 + r) * V ..][0..V];
                     if (decode_logits_sha and w.stream.isConstrained()) logDecodeRow(w, r, row);
@@ -2519,9 +2604,6 @@ pub const Lanes = struct {
             } else {
                 for (0..w.rows()) |r| o.sampled[r] = if (greedy) tokens[row0 + r] else try draw(logits[(row0 + r) * V ..][0..V], w.positions[r], w.stream.sampling);
             }
-            const l = self.streams.getPtr(w.stream).?;
-            @memcpy(o.drafts[0..w.held], l.held[0..w.held]);
-            @memcpy(o.drafts[w.held..][0..w.tokens.len], w.tokens);
             if (w.stream.logit_failed) continue;
             if (self.split_cal) |*cal| {
                 if (!w.stream.isConstrained() and !w.indexed_copy and w.parents == null) {
@@ -2901,6 +2983,23 @@ pub const Lanes = struct {
         }
     }
 
+    // Called during allocation, before roundWins copies the held prefix to
+    // the local verify and the follower frame. No draft can bypass a draw.
+    fn applyGrammarDraftPolicy(s: *lanes.Stream, held: []const u32, out: []f64) void {
+        const control = s.logit_control.?;
+        var cursor = lp.Cursor.fromSession(control);
+        const base_len = s.emitted().len;
+        var think_open = s.think_open;
+        for (held, 0..) |cand, j| {
+            const n = base_len + j + 1;
+            if (n >= s.max_new or s.isEos(cand) or hitsThinkCut(s, think_open, n, cand) or !control.advanceCursor(&cursor, cand)) {
+                @memset(out[j..], 0);
+                break;
+            }
+            if (@as(i64, cand) == s.think_end) think_open = false;
+        }
+    }
+
     /// The chance that each held draft lands with every earlier one, as the round loop's allocation reads it: the
     /// running product of the confidences' sigmoids (multi.py's conf rule: a sigmoid is the draft's survival once
     /// the earlier drafts survived, and the prefix survivals' sum is the expected kept drafts; draft.chooseK).
@@ -2935,6 +3034,9 @@ pub const Lanes = struct {
         } else {
             survivals(l.confs[0..head], out[0..head]);
         }
+        if (s.isConstrained() and s.grammar_spec and s.grammar_spec_prune) {
+            applyGrammarDraftPolicy(s, l.held[0..head], out[0..head]);
+        }
         // The planner's copy prior for each historical successor, conditional
         // on the whole preceding chain landing. Preserve the actual head odds.
         var survival: f64 = if (head == 0) 1 else out[head - 1];
@@ -2950,6 +3052,7 @@ pub const Lanes = struct {
     fn suffixFn(ptr: *anyopaque, s: *lanes.Stream, gpa: std.mem.Allocator) anyerror!?lanes.stream.Held {
         const self = of(ptr);
         if (s.finished or s.force.items.len != 0 or s.pending == null) return null;
+        if (s.isConstrained()) return null;
         const l = self.streams.getPtr(s) orelse return error.UnknownStream;
         if (l.adaptive_arm == .linear) return .{ .count = 1 };
         const trunk = l.held[0..l.nheld];
@@ -7405,4 +7508,433 @@ test "target rows apply masks and priors before the greedy draw and logprob read
     @memset(&row, -std.math.inf(f32));
     try std.testing.expectError(error.EmptyLogitSupport, ln.processRow(&stream, &row, 2, null));
     try std.testing.expectError(error.EmptyLogitSupport, draw(&row, 2, null));
+}
+
+// CPU target rows, with a preceding peer row to exercise the group offset.
+const GrammarTestWindow = struct {
+    const V = 8;
+    const Row = [V]f32;
+    const empty: Row = @splat(-std.math.inf(f32));
+    logits: [window_rows + 1]Row = @splat(empty),
+    positions: [window_rows]u64 = undefined,
+    sampled: [window_rows]u32 = undefined,
+    drafts: [window_rows - 1]u32 = undefined,
+    probs: [window_rows]lp.TokenLogprob = undefined,
+
+    fn verify(f: *@This(), ln: *Lanes, s: *lanes.Stream, proposals: []const u32) !be.Verified {
+        const rows = proposals.len + 1;
+        @memcpy(f.drafts[0..proposals.len], proposals);
+        for (f.positions[0..rows], 0..) |*p, r| p.* = s.cache_len + 1 + r;
+        ln.m.logits = @as([*]f32, @ptrCast(&f.logits))[0 .. (window_rows + 1) * V];
+        const w: be.Window = .{
+            .stream = s,
+            .pending = s.pending orelse 0,
+            .held = @intCast(proposals.len),
+            .tokens = &.{},
+            .parents = null,
+            .positions = f.positions[0..rows],
+        };
+        var o: be.Verified = .{
+            .sampled = f.sampled[0..rows],
+            .drafts = f.drafts[0..proposals.len],
+            .logprobs = if (s.wantsLogprobs()) f.probs[0..rows] else null,
+        };
+        try ln.verifyConstrainedWindow(w, &o, 1, V);
+        return o;
+    }
+
+    fn winners(f: *@This(), tokens: []const u32) void {
+        f.* = .{};
+        for (tokens, 1..) |id, r| {
+            f.logits[r] = @splat(0);
+            f.logits[r][id] = 9;
+        }
+    }
+
+    fn pathLen(o: be.Verified) !usize {
+        const a = std.testing.allocator;
+        var ids: [window_rows]u32 = undefined;
+        ids[0] = 0;
+        @memcpy(ids[1..o.sampled.len], o.drafts);
+        const parents = try lanes.accept.rowParents(a, o.sampled.len, null);
+        defer a.free(parents);
+        const path = try lanes.accept.acceptPath(a, ids[0..o.sampled.len], parents, o.sampled);
+        defer a.free(path);
+        return path.len;
+    }
+};
+
+test "grammar speculation keyed draws and FP64 logprobs match serial weighted choices at every reached row" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const vocab = try lp.VocabIndex.build(a, &.{ "", "a", "b", "x", "y", ".", "!", "z" });
+    const ctrl = try lp.CompiledControl.init(a, &vocab, &.{0}, .{ .kind = .choice, .text = "[\"ax.\",\"ay.\",\"bx.\",\"by.\",\"az!\"]" }, .{
+        .choice_weights = &.{ 0.25, 0.5, 0.75, 1, 0.7 },
+        .alpha = 1.25,
+        .beta = 1.5,
+        .step_allowed_token_ids = &.{ &.{ 1, 2 }, &.{ 3, 4 }, &.{ 5, 6 }, &.{0} },
+        .step_logit_biases = &.{ &.{.{ .id = 1, .value = 0.5 }}, &.{.{ .id = 3, .value = 0.625 }} },
+        .logit_bias = &.{.{ .id = 4, .value = 0.25 }},
+    });
+    var m: Model = undefined;
+    m.io = t.io;
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    const gpa = scratch.allocator();
+    var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null };
+    for ([_]f64{ 0, 0.7, 1 }) |temperature| {
+        for ([_]u32{ 0, 4 }) |top_k| {
+            const runs: usize = if (temperature == 0) 2 else 1000;
+            var seen: [2]bool = @splat(false);
+            for (0..runs) |seed| {
+                defer _ = scratch.reset(.retain_capacity);
+                var spec: lanes.stream.Spec = .{
+                    .id = "serial",
+                    .prompt = &.{7},
+                    .max_new = 5,
+                    .eos = &.{0},
+                    .drafts = false,
+                    .logit_control = ctrl,
+                    .sampling = .{ .seed = seed, .temperature = temperature, .top_k = top_k, .top_p = 0.95, .min_p = 0.05 },
+                    .logprobs_cfg = .{ .enabled = true, .top_k = 4 },
+                };
+                var serial = try lanes.Stream.init(gpa, spec);
+                defer serial.deinit(gpa);
+                spec.drafts = true;
+                spec.grammar_spec = true;
+                var s = try lanes.Stream.init(gpa, spec);
+                defer s.deinit(gpa);
+                try t.expect(s.drafts);
+                s.cache_len = 37;
+                var f: GrammarTestWindow = .{};
+                for (0..4) |r| {
+                    f.logits[r + 1] = .{ 90, 0.1, 0.2, 0.3, 0.4, 0.5, 20, 99 };
+                    var row = f.logits[r + 1];
+                    var p: lp.TokenLogprob = undefined;
+                    const tok = try ln.processRow(&serial, &row, 38 + r, &p);
+                    try t.expectEqual(1, try serial.commitVerified(gpa, &.{tok}, &.{0}, &.{p}));
+                }
+                const expected = serial.emitted();
+                seen[expected[0] - 1] = true;
+                var proposals = expected[0..3].*;
+                const reject = seed % 2 == 1;
+                if (reject) {
+                    proposals[1] = 7; // illegal after either first token
+                    f.logits[3] = GrammarTestWindow.empty;
+                }
+                const o = try f.verify(&ln, &s, &proposals);
+                const n: usize = if (reject) 2 else 4;
+                try t.expectEqual(n, try GrammarTestWindow.pathLen(o));
+                try t.expect(!s.logit_failed and s.logit_control.?.step_index == 0);
+                try t.expectEqual(n, s.logit_control.?.count);
+                try t.expectEqualSlices(u32, expected[0..n], o.sampled[0..n]);
+                try t.expectEqual(n, try s.commitVerified(gpa, o.sampled[0..n], &.{ 0, 1, 2, 3 }, o.logprobs));
+                try t.expectEqualSlices(u32, expected[0..n], s.emitted());
+                for (s.emitted_logprobs.items, serial.emitted_logprobs.items[0..n]) |p, ref| {
+                    try t.expectEqual(ref.token, p.token);
+                    try t.expectEqual(@as(u64, @bitCast(ref.logprob)), @as(u64, @bitCast(p.logprob)));
+                    try t.expectEqual(ref.top_len, p.top_len);
+                    try t.expectEqualSlices(u32, ref.top_tokens[0..ref.top_len], p.top_tokens[0..p.top_len]);
+                    try t.expectEqualSlices(u8, std.mem.sliceAsBytes(ref.top_logprobs[0..ref.top_len]), std.mem.sliceAsBytes(p.top_logprobs[0..p.top_len]));
+                }
+            }
+            if (temperature > 0) try t.expect(seen[0] and seen[1]);
+        }
+    }
+}
+
+test "grammar speculation stops at the thinking boundary, EOS, length and the first reachable empty row" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: Model = undefined;
+    m.io = t.io;
+    var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null };
+    const vocab = try lp.VocabIndex.build(a, &.{ "", "", "think", "{", "}", "x", " ", "more" });
+    const ctrl = try lp.CompiledControl.init(a, &vocab, &.{0}, .{ .kind = .json, .after = 1 }, .{});
+    var s = try lanes.Stream.init(gpa, .{
+        .id = "think",
+        .prompt = &.{7},
+        .max_new = 16,
+        .eos = &.{0},
+        .logit_control = ctrl,
+        .grammar_spec = true,
+        .think_budget = 8,
+        .think_close = &.{ 1, 6 },
+        .think_end = 1,
+    });
+    defer s.deinit(gpa);
+    var f: GrammarTestWindow = .{};
+    f.winners(&.{ 2, 7 });
+    const rejected = try f.verify(&ln, &s, &.{ 2, 1, 3 });
+    try t.expectEqual(2, try GrammarTestWindow.pathLen(rejected));
+    try t.expectEqualSlices(u32, &.{ 2, 7, 0, 0 }, rejected.sampled);
+    try t.expect(s.logit_control.?.waiting_for_after == 1 and !s.logit_failed);
+    try t.expectEqual(2, try s.commit(gpa, rejected.sampled[0..2]));
+    try t.expect(s.logit_control.?.waiting_for_after == 1);
+
+    // Never consume a bonus row computed at the old adaptive loop depth.
+    s.loop_params.depth = 2;
+    s.loop_auto = true;
+    ln.loop_think_only = true;
+    f.winners(&.{ 2, 1, 3 });
+    const downshift = try f.verify(&ln, &s, &.{ 2, 1 });
+    try t.expectEqual(2, try GrammarTestWindow.pathLen(downshift));
+    ln.loop_think_only = false;
+    ln.loop_min_think_tokens = 3;
+    f.winners(&.{ 2, 1, 3 });
+    const upshift = try f.verify(&ln, &s, &.{ 2, 1 });
+    try t.expectEqual(1, try GrammarTestWindow.pathLen(upshift));
+    ln.loop_min_think_tokens = 0;
+
+    // The highest raw logit after the close is illegal. Only '{' survives.
+    f.winners(&.{ 2, 1, 3, 4, 0 });
+    f.logits[3][5] = 100;
+    f.logits[4][0] = 100;
+    const accepted = try f.verify(&ln, &s, &.{ 2, 1, 3, 4, 0 });
+    try t.expectEqual(5, try GrammarTestWindow.pathLen(accepted));
+    try t.expectEqualSlices(u32, &.{ 2, 1, 3, 4, 0 }, accepted.sampled[0..5]);
+    try t.expect(s.logit_control.?.waiting_for_after == 1 and !s.logit_failed);
+    try t.expectEqual(5, try s.commit(gpa, accepted.sampled[0..5]));
+    try t.expect(s.finished and s.reason == .stop and s.logit_control.?.accepting());
+
+    for ([_]bool{ false, true }) |guard| {
+        var budget = try lanes.Stream.init(gpa, .{
+            .id = "budget",
+            .prompt = &.{7},
+            .max_new = 8,
+            .eos = &.{0},
+            .logit_control = ctrl,
+            .grammar_spec = true,
+            .think_budget = 2,
+            .think_close = &.{ 1, 6 },
+            .think_end = 1,
+            .budget_guard = guard,
+        });
+        defer budget.deinit(gpa);
+        f.winners(&.{ 2, 1, 3 });
+        const natural = try f.verify(&ln, &budget, &.{ 2, 1 });
+        try t.expectEqual(@as(usize, if (guard) 3 else 2), try GrammarTestWindow.pathLen(natural));
+        try t.expectEqual(!guard, budget.thinkCut(natural.sampled[0..2]) != null);
+        f.winners(&.{ 2, 7 });
+        const cut = try f.verify(&ln, &budget, &.{ 2, 7 });
+        try t.expectEqual(2, try GrammarTestWindow.pathLen(cut));
+        try t.expectEqual(1, budget.thinkCut(cut.sampled[0..2]).?);
+        try t.expect(!budget.logit_failed);
+        budget.max_new = 1;
+        f.winners(&.{2});
+        const capped = try f.verify(&ln, &budget, &.{2});
+        try t.expectEqual(1, try GrammarTestWindow.pathLen(capped));
+        try t.expectEqual(1, try budget.commit(gpa, capped.sampled[0..1]));
+        try t.expect(budget.logit_failed and budget.emitted().len == 1);
+    }
+    const empty = try lp.CompiledControl.init(a, &vocab, &.{0}, null, .{ .step_allowed_token_ids = &.{ &.{2}, &.{} } });
+    var dead = try lanes.Stream.init(gpa, .{ .id = "empty", .prompt = &.{7}, .max_new = 4, .grammar_spec = true, .logit_control = empty });
+    defer dead.deinit(gpa);
+    f.winners(&.{ 2, 3 });
+    const prefix = try f.verify(&ln, &dead, &.{2});
+    try t.expectEqual(1, try GrammarTestWindow.pathLen(prefix));
+    try t.expect(!dead.logit_failed);
+    try t.expectEqual(1, try dead.commit(gpa, prefix.sampled[0..1]));
+    f.winners(&.{3});
+    _ = try f.verify(&ln, &dead, &.{});
+    try t.expect(dead.logit_failed);
+    try t.expectEqualSlices(u32, &.{2}, dead.emitted());
+}
+
+test "grammar speculation draft pruning respects grammar, EOS, length and guarded thinking" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const vocab = try lp.VocabIndex.build(a, &.{ "", "a", "b", "c", "d", "", "x", "y" });
+    const ctrl = try lp.CompiledControl.init(a, &vocab, &.{0}, .{ .kind = .regex, .text = "ab[cd]" }, .{});
+    var s = try lanes.Stream.init(gpa, .{
+        .id = "prune",
+        .prompt = &.{7},
+        .max_new = 8,
+        .eos = &.{0},
+        .logit_control = ctrl,
+        .grammar_spec = true,
+        .grammar_spec_prune = true,
+    });
+    defer s.deinit(gpa);
+    const confs = [_]f32{ 0, 0, 0, 0 };
+    var out: [4]f64 = undefined;
+    var held = [_]u32{ 1, 6, 3, 0 };
+    survivals(&confs, &out);
+    Lanes.applyGrammarDraftPolicy(&s, &held, &out);
+    try t.expectEqualSlices(f64, &.{ 0.5, 0, 0, 0 }, &out);
+    try t.expectEqual(6, held[1]);
+    for (s.logit_control.?.cache.?.keys) |key| try t.expectEqual(null, key);
+    held = .{ 1, 2, 4, 0 };
+    survivals(&confs, &out);
+    Lanes.applyGrammarDraftPolicy(&s, &held, &out);
+    try t.expectEqualSlices(f64, &.{ 0.5, 0.25, 0.125, 0 }, &out);
+    try t.expectEqual(1, try s.commit(gpa, &.{1}));
+    s.max_new = 3;
+    held = .{ 2, 3, 0, 0 };
+    survivals(&confs, &out);
+    Lanes.applyGrammarDraftPolicy(&s, &held, &out);
+    try t.expectEqualSlices(f64, &.{ 0.5, 0, 0, 0 }, &out);
+    try t.expectEqual(1, s.logit_control.?.step_index);
+
+    const waiting = try lp.CompiledControl.init(a, &vocab, &.{0}, .{ .kind = .regex, .text = "ab", .after = 5 }, .{});
+    var thinking = try lanes.Stream.init(gpa, .{
+        .id = "thinking",
+        .prompt = &.{7},
+        .max_new = 8,
+        .eos = &.{0},
+        .logit_control = waiting,
+        .think_budget = 2,
+        .think_end = 5,
+        .think_close = &.{5},
+        .grammar_spec = true,
+        .grammar_spec_prune = true,
+    });
+    defer thinking.deinit(gpa);
+    for ([_]bool{ false, true }) |guard| {
+        thinking.budget_guard = guard;
+        held = .{ 6, 5, 1, 2 };
+        survivals(&confs, &out);
+        Lanes.applyGrammarDraftPolicy(&thinking, &held, &out);
+        try t.expectEqual(@as(f64, if (guard) 0.25 else 0), out[1]);
+        try t.expectEqual(guard, out[3] > 0);
+        try t.expectEqual(5, thinking.logit_control.?.waiting_for_after.?);
+        held = .{ 6, 7, 1, 2 };
+        survivals(&confs, &out);
+        Lanes.applyGrammarDraftPolicy(&thinking, &held, &out);
+        try t.expectEqualSlices(f64, &.{ 0.5, 0, 0, 0 }, &out);
+    }
+}
+
+test "grammar speculation pruned suffixes never allocate stale zero-chance rows" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const v = try lp.VocabIndex.build(a, &.{ "", "a", "b", "c", "d", "x", "y", "z" });
+    const ctrl = try lp.CompiledControl.init(a, &v, &.{0}, .{ .kind = .regex, .text = "ab[cd]" }, .{});
+    var s = try lanes.Stream.init(gpa, .{
+        .id = "pruned",
+        .prompt = &.{7},
+        .max_new = 8,
+        .eos = &.{0},
+        .logit_control = ctrl,
+        .grammar_spec = true,
+        .grammar_spec_prune = true,
+    });
+    defer s.deinit(gpa);
+    s.pending = 7;
+    s.cache_len = 1;
+    var m: Model = undefined;
+    m.dr = null;
+    m.tree_config = null;
+    var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null };
+    defer ln.deinit();
+    try ln.streams.put(gpa, &s, .{ .slot = 0, .base = 0, .end = 64, .nheld = 4, .held = .{ 1, 2, 5, 3, 0, 0, 0, 0 }, .confs = @splat(0) });
+    var out: [4]f64 = undefined;
+    try t.expect(try Lanes.probabilitiesFn(&ln, &s, &out));
+    try t.expectEqualSlices(f64, &.{ 0.5, 0.25, 0, 0 }, &out);
+    try t.expectEqual(0, s.logit_control.?.step_index);
+    try t.expectEqual(null, try Lanes.suffixFn(&ln, &s, gpa));
+    // A faster, wider graph bucket must not buy stale zero-chance rows.
+    var cfg = try lanes.Config.init(gpa, .{
+        .exact_width = 6,
+        .mtp = true,
+        .speculate = true,
+        .drafts = 4,
+        .draft_probabilities = true,
+        .shared_costs = &.{ .{ .width = 3, .ms = 10 }, .{ .width = 4, .ms = 1 } },
+    }, 6, 5);
+    defer cfg.deinit(gpa);
+    var clock: lanes.fake.FixedClock = .{};
+    var engine = lanes.Engine.init(gpa, &cfg, ln.backend(), clock.clock());
+    defer engine.deinit();
+    s.next = .{ .count = 4 };
+    var plans = [_]lanes.windows.Plan{try lanes.windows.plan(&engine, &s, null)};
+    try lanes.windows.allocate(&engine, &plans);
+    try t.expectEqual(2, plans[0].held);
+    var ids: [max_streams][max_rows]i32 = undefined;
+    var wins: [max_streams]Win = undefined;
+    try ln.roundWins(&.{try lanes.windows.build(&engine, plans[0], false)}, &ids, &wins);
+    try t.expectEqualSlices(i32, &.{ 7, 1, 2 }, wins[0].ids);
+    var w: Wire = .{};
+    defer w.deinit(gpa);
+    try writeWin(&w, gpa, wins[0], false);
+    var r: Reader = .{ .b = w.buf.items };
+    var follower_ids: std.ArrayList(i32) = .empty;
+    defer follower_ids.deinit(gpa);
+    const follower = try readWin(&r, gpa, &follower_ids, false);
+    try t.expectEqualSlices(i32, wins[0].ids, follower.ids);
+}
+
+test "grammar speculation checks stop strings and hesitation without consuming live guard state" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const vocab = try lp.VocabIndex.build(a, &.{ "", "a", "b", "c", "d", "x", "y", "z" });
+    const ctrl = try lp.CompiledControl.init(a, &vocab, &.{0}, null, .{});
+    var m: Model = undefined;
+    m.io = t.io;
+    var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null };
+    var s = try lanes.Stream.init(gpa, .{
+        .id = "guard",
+        .prompt = &.{7},
+        .max_new = 300,
+        .logit_control = ctrl,
+        .grammar_spec = true,
+        .think_end = 7,
+        .think_close = &.{7},
+        .hesitation = .{ .min_think = 0, .count = 2, .window = 8, .cues = &.{&.{1}} },
+    });
+    defer s.deinit(gpa);
+    var f: GrammarTestWindow = .{};
+    f.winners(&.{ 1, 1 });
+    const guard = try f.verify(&ln, &s, &.{ 1, 1 });
+    try t.expectEqual(2, try GrammarTestWindow.pathLen(guard));
+    try t.expectEqual(0, s.hesitation.?.ends[0]);
+    try t.expect(!s.logit_failed);
+    try t.expectEqual(2, try s.commit(gpa, guard.sampled[0..2]));
+    try t.expectEqualSlices(u32, &.{7}, s.force.items);
+    const Stop = struct {
+        fn check(ctx: *anyopaque, ids: []const u32) bool {
+            const n: *usize = @ptrCast(@alignCast(ctx));
+            n.* = ids.len;
+            return std.mem.endsWith(u32, ids, &.{ 1, 2 });
+        }
+    };
+    var length: usize = 0;
+    var stopped = try lanes.Stream.init(gpa, .{
+        .id = "stop",
+        .prompt = &.{7},
+        .max_new = 300,
+        .logit_control = ctrl,
+        .grammar_spec = true,
+        .stop_check = .{ .ptr = &length, .check = Stop.check },
+    });
+    defer stopped.deinit(gpa);
+    try t.expectEqual(1, try stopped.commit(gpa, &.{1}));
+    f.winners(&.{2});
+    const stop = try f.verify(&ln, &stopped, &.{2});
+    try t.expectEqual(1, try GrammarTestWindow.pathLen(stop));
+    try t.expectEqual(2, length);
+    try t.expect(!stopped.logit_failed);
+    const repeated: [255]u32 = @splat(3);
+    try t.expectEqual(255, try stopped.commit(gpa, &repeated));
+    f.winners(&.{3});
+    const long = try f.verify(&ln, &stopped, &.{3});
+    try t.expectEqual(1, try GrammarTestWindow.pathLen(long));
+    try t.expectEqual(256, length);
+    try t.expectEqual(1, try stopped.commit(gpa, long.sampled[0..1]));
+    try t.expectEqual(257, length);
+    try t.expect(!stopped.finished);
 }

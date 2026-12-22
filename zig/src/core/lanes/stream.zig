@@ -262,6 +262,8 @@ pub const Spec = struct {
     eos: []const u32 = &.{},
     sampling: ?Sampling = null,
     drafts: bool = true,
+    grammar_spec: bool = false,
+    grammar_spec_prune: bool = false,
     logprobs_cfg: lp.LogprobsConfig = .{},
     logit_control: ?*const lp.CompiledControl = null,
     proposer: ?Proposer = null,
@@ -314,6 +316,8 @@ pub const Stream = struct {
     eos: []const u32,
     sampling: ?Sampling,
     drafts: bool,
+    grammar_spec: bool = false,
+    grammar_spec_prune: bool = false,
     logprobs_cfg: lp.LogprobsConfig = .{},
     logit_control: ?*lp.Session = null,
     emitted_logprobs: std.ArrayList(lp.TokenLogprob) = .empty,
@@ -411,8 +415,9 @@ pub const Stream = struct {
         @memcpy(s.override_row.items, row);
     }
     pub fn init(gpa: Allocator, spec: Spec) !Stream {
+        const grammar_spec = spec.grammar_spec and (spec.logit_control == null or spec.logit_control.?.cfg.hook == null);
         const can_override = spec.call != null or spec.think_budget > 0 or spec.stall != null or spec.hesitation != null or spec.think_collapse_guard;
-        const drafts = spec.drafts and spec.logit_control == null and !(spec.logprobs_cfg.enabled and can_override);
+        const drafts = spec.drafts and (spec.logit_control == null or grammar_spec) and !(spec.logprobs_cfg.enabled and can_override);
         const collapse_guard = spec.think_collapse_guard and spec.loop_params.active();
         const can_close = spec.think_close.len > 0 and spec.think_end >= 0;
         const stall = if (can_close) spec.stall else null;
@@ -427,6 +432,8 @@ pub const Stream = struct {
             .eos = spec.eos,
             .sampling = spec.sampling,
             .drafts = drafts,
+            .grammar_spec = grammar_spec,
+            .grammar_spec_prune = grammar_spec and spec.grammar_spec_prune,
             .logprobs_cfg = spec.logprobs_cfg,
             .proposer = if (drafts) spec.proposer else null,
             .stop_check = spec.stop_check,
@@ -559,6 +566,10 @@ pub const Stream = struct {
 
     pub fn isEos(s: *const Stream, token: u32) bool {
         return std.mem.indexOfScalar(u32, s.eos, token) != null;
+    }
+
+    pub fn speculativeGuardFires(s: *const Stream, detector: ?*governor.Hesitation.Detector, tail: []const u32, n: usize) bool {
+        return guardActive(s) and guardAt(s, detector, s.emitted(), tail, n) != null;
     }
 
     /// The survival scale the allocation uses: a cold or noisy stream cannot collapse its depth to nothing.

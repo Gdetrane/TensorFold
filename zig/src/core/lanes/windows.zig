@@ -37,10 +37,10 @@ pub const Plan = struct {
 pub fn plan(e: *Engine, s: *Stream, copied: ?[]const u32) !Plan {
     const a = e.arena.allocator();
     var p: Plan = .{ .stream = s, .position = s.cache_len, .kind = .none };
-    if (s.isConstrained()) return p;
+    if (s.isConstrained() and (!s.grammar_spec or s.force.items.len > 0)) return p;
     if (s.wantsLogprobs() and s.force.items.len != 0) s.drafts = false;
     var copy: []const u32 = &.{};
-    if (e.cfg.solo_copy.rows != 0) {
+    if (e.cfg.solo_copy.rows != 0 and !s.isConstrained()) {
         if (e.alone and s.drafts and s.images.len == 0 and s.force.items.len == 0) {
             var room: usize = @intCast(@max(0, s.draftRoom()));
             if (e.backend.vtable.copy_room) |bound| room = @min(room, bound(e.backend.ptr, s));
@@ -67,7 +67,7 @@ pub fn plan(e: *Engine, s: *Stream, copied: ?[]const u32) !Plan {
         p.forced = forced;
         p.tokens = forced;
     } else {
-        if (copy.len == 0) {
+        if (copy.len == 0 and !s.isConstrained()) {
             if (copied) |c| copy = c else if (s.drafts) copy = try copyProposal(e, s);
         }
         if (copy.len > 0) {
@@ -93,7 +93,7 @@ pub fn plan(e: *Engine, s: *Stream, copied: ?[]const u32) !Plan {
             if (p.count() > 0) p.kind = .head;
         }
     }
-    if (e.cfg.fill_lanes > 0 and s.drafts and p.kind != .forced and p.kind != .indexed_copy and (p.parents == null or p.lanes != null)) try fillLanes(e, s, &p);
+    if (e.cfg.fill_lanes > 0 and !s.isConstrained() and s.drafts and p.kind != .forced and p.kind != .indexed_copy and (p.parents == null or p.lanes != null)) try fillLanes(e, s, &p);
     try trail.event(e, &.{ f("ev", trail.str("plan")), f("stream", trail.str(s.id)), f("kind", trail.str(@tagName(p.kind))), f("n", trail.int(p.count())), f("tree", .{ .bool = p.parents != null }) });
     return p;
 }
@@ -148,6 +148,7 @@ fn headTrunk(e: *Engine, s: *Stream, p: Plan, levels: usize) !?fill.Trunk {
 
 /// Copied spans backed by `enter_match` matching tokens (Python `_copy_proposal`); the proposer owns them.
 pub fn copyProposal(e: *Engine, s: *Stream) ![]const u32 {
+    if (s.isConstrained()) return &.{};
     const p = s.proposer orelse return &.{};
     if (!copyAllowed(e.cfg.copy_proposals, e.cfg.max_copy, s.force.items.len)) return &.{};
     const width: u32 = if (e.alone) (s.copy_width orelse e.cfg.first_copy) else e.cfg.first_copy;
@@ -189,15 +190,21 @@ pub fn allocate(e: *Engine, plans: []Plan) !void {
         } else {
             fx.* = 1;
             rw.* = try nodeChances(e, p.stream, n);
+            // A wider graph bucket can be faster even with no extra expected
+            // tokens. Exclude the pruned suffix before allocating rows.
+            const s = p.stream;
+            if (s.isConstrained() and s.grammar_spec and s.grammar_spec_prune) {
+                if (std.mem.indexOfScalar(f64, rw.*, 0)) |end| rw.* = rw.*[0..end];
+            }
             pr.* = if (e.cfg.draft_cal > 0.0) try calibrated(a, rw.*, p.stream.calScale()) else rw.*;
         }
     }
     const overhead = soloHeadOverhead(e.cfg.solo_head_overhead_ms, e.rule.overheadMs(plans.len), e.alone, plans.len, if (plans.len > 0) plans[0].kind else .none);
     const counts = try alloc.allocate(a, fixed, probs, &e.cfg.shared_costs, overhead, @max(plans.len, e.cfg.batch_rows));
-    for (plans, probs, counts, raw) |*p, chances, c, rw| {
+    for (plans, counts, raw) |*p, c, rw| {
         if (p.kind == .head) p.stream.granted = c;
         if (e.cfg.draft_cal > 0.0) p.stream.predict(if (p.kind == .head) rw[0..c] else &.{});
-        if (chances.len == 0 or c == chances.len) continue;
+        if (p.kind == .forced or c == p.count()) continue;
         if (c == 0) {
             p.kind = .none;
             p.held = 0;

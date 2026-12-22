@@ -105,6 +105,8 @@ pub const Request = struct {
     structure: ?Structure = null,
     logprobs: LogprobsConfig = .{},
     logit_control: ?*const CompiledControl = null,
+    grammar_spec: bool = false,
+    grammar_spec_prune: bool = false,
     /// Stop a short exact cycle while the think block is open.
     loop_guard: bool = false,
     /// Escape an exact cycle or a vocabulary collapse during recurrent reasoning.

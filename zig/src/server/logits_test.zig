@@ -12,6 +12,8 @@ const Target = struct {
     output: []const u8 = "hi",
     enabled: bool = true,
     submitted: usize = 0,
+    last_drafts: bool = false,
+    last_grammar: [2]bool = @splat(false),
     fn start(t: *Target) !*server.Server {
         t.vt = t.text.text().vtable.*;
         t.vt.token_id = tokenId;
@@ -43,6 +45,8 @@ const Target = struct {
     fn submit(ctx: *anyopaque, id: api.Id, r: *const api.Request, sink: api.Sink) api.SubmitError!void {
         const t: *Target = @ptrCast(@alignCast(ctx));
         t.submitted += 1;
+        t.last_drafts = r.drafts;
+        t.last_grammar = .{ r.grammar_spec, r.grammar_spec_prune };
         sink.event(sink.ctx, id, &.{ .prefilled = 0 });
         const session = if (r.logit_control) |c| lp.Session.init(testing.allocator, c, r.max_tokens) catch return error.Busy else null;
         defer if (session) |c| c.deinit();
@@ -52,7 +56,7 @@ const Target = struct {
             var row: [256]f32 = @splat(-5);
             row[desired] = 5;
             if (session) |c| {
-                std.debug.assert(!r.drafts);
+                if (!r.grammar_spec) std.debug.assert(!r.drafts);
                 if (c.waiting_for_after != null) {
                     std.debug.assert(r.think_budget > 0 and r.think_end == 1 and r.budget_guard);
                     row[0] = 100;
@@ -111,6 +115,43 @@ fn expectBody(s: *server.Server, path: []const u8, body: []const u8, status: u16
         try testing.expect(std.mem.indexOf(u8, compact.items, part) != null);
     }
 }
+test "grammar speculation propagates request flags, opt-outs, logprob safety and truncation" {
+    var t: Target = .{ .output = "{}" };
+    const s = try t.start();
+    defer s.deinit();
+    s.config.grammar_spec = true;
+    s.config.grammar_spec_prune = true;
+    const object = "\"response_format\":{\"type\":\"json_object\"}}";
+    try expectBody(s, chat, prefix ++ "\"logprobs\":true," ++ object, 200, &.{ "\"drafts\":true", "\"content\":\"{}\"" });
+    try testing.expect(t.last_drafts);
+    try testing.expectEqual([2]bool{ true, true }, t.last_grammar);
+    s.config.grammar_spec_prune = false;
+    try expectBody(s, chat, prefix ++ "\"draft\":false," ++ object, 200, &.{"\"drafts\":false"});
+    try testing.expect(!t.last_drafts);
+    try testing.expectEqual([2]bool{ true, false }, t.last_grammar);
+    s.config.grammar_spec_prune = true;
+    t.output = "think\x01{}";
+    const thinking = "\"chat_template_kwargs\":{\"enable_thinking\":true},";
+    try expectBody(s, chat, prefix ++ thinking ++ "\"logprobs\":true," ++ object, 200, &.{"\"drafts\":false"});
+    try testing.expect(!t.last_drafts);
+    try expectBody(s, chat, prefix ++ thinking ++ object, 200, &.{"\"drafts\":true"});
+    t.output = "{";
+    try expectBody(s, chat, prefix ++ "\"max_tokens\":1," ++ object, 500, &.{"logit constraint left no legal tokens"});
+    try testing.expect(t.last_drafts);
+    t.output = "a";
+    inline for (.{
+        "\"guided_regex\":\"a\"",
+        "\"guided_choice\":[\"a\",\"b\"],\"soareverix\":{\"choice_weights\":[1,1]}",
+        "\"allowed_token_ids\":[0,97]",
+        "\"logit_bias\":{\"97\":1}",
+        "\"guided_json\":{\"type\":\"object\"}",
+    }, 0..) |control, i| {
+        if (i == 4) t.output = "{}";
+        try expectBody(s, chat, prefix ++ control ++ "}", 200, &.{"\"drafts\":true"});
+        try testing.expect(t.last_drafts);
+    }
+}
+
 test "A2 chat and legacy logprobs JSON and SSE" {
     var t: Target = .{};
     const s = try t.start();

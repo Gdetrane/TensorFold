@@ -25,6 +25,7 @@ pub const Text = struct {
         encode: *const fn (ctx: *anyopaque, a: Allocator, text: []const u8, add_special: bool) Error![]u32,
         /// UTF-8 of ``ids`` with special tokens; bytes that end mid-character decode as U+FFFD, as Python's replace does.
         decode: *const fn (ctx: *anyopaque, a: Allocator, ids: []const u32) Allocator.Error![]u8,
+        raw_token_bytes: ?*const fn (*anyopaque, Allocator, u32) Allocator.Error!?[]u8 = null,
         /// The id of a token the vocabulary holds whole (``convert_tokens_to_ids``), else null.
         token_id: *const fn (ctx: *anyopaque, piece: []const u8) ?u32,
         /// A token's vocabulary string (``convert_ids_to_tokens``).
@@ -50,6 +51,12 @@ pub const Text = struct {
 
     pub fn decode(t: Text, a: Allocator, ids: []const u32) Allocator.Error![]u8 {
         return t.vtable.decode(t.ctx, a, ids);
+    }
+
+    pub fn rawTokenBytes(t: Text, a: Allocator, id: u32) Allocator.Error!?[]u8 {
+        if (t.isSpecial(id)) return null;
+        if (t.vtable.raw_token_bytes) |raw| return raw(t.ctx, a, id);
+        return try t.decode(a, &.{id});
     }
 
     pub fn tokenId(t: Text, piece: []const u8) ?u32 {
@@ -99,5 +106,4 @@ pub const Text = struct {
         const f = t.vtable.special orelse return false;
         return f(t.ctx, id);
     }
-
 };

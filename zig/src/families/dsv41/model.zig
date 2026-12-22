@@ -48,6 +48,7 @@ const shard_ops = @import("shard_ops.zig");
 const prompt_rows = @import("prompt_rows.zig");
 const tfq3 = @import("tfq3.zig");
 const tfq3_format = @import("tfq3_format.zig");
+const wsp = @import("wsp.zig");
 
 /// Maximum compute width and stride of intermediate loop checkpoints.
 pub const chunk_rows = 2048;
@@ -361,6 +362,7 @@ pub const Model = struct {
     tq_eng: tfq3.Engine = undefined,
     tq_trace: tfq3.Trace = .{},
     tq_digest: u64 = 0,
+    wsp_digest: u64 = 0,
     loop_adapter: ?loop.Adapter,
     loop_digest: u64,
     loop_state: prompt.Recurrent,
@@ -434,6 +436,7 @@ pub const Model = struct {
         m.tq_side = null;
         m.tq_side_blas = null;
         m.tq_digest = 0;
+        var fp8_sha256: ?[32]u8 = null;
         m.loop_adapter = null;
         m.loop_digest = 0;
         m.extra_rings = &.{};
@@ -536,6 +539,7 @@ pub const Model = struct {
                 try tfq3.validateDirectFp8Tables(fp8_tbl);
                 var fsha: [32]u8 = undefined;
                 std.crypto.hash.sha2.Sha256.hash(fp8_tbl, &fsha, .{});
+                fp8_sha256 = fsha;
                 m.tq_fp8_tables = try cuda.DeviceBuffer.fromHost(d, fp8_tbl);
                 m.tq_digest = std.hash.Wyhash.hash(m.tq_digest, &fsha);
                 m.tq_digest = std.hash.Wyhash.hash(m.tq_digest, std.mem.asBytes(&tq_got.fp8_layers));
@@ -659,7 +663,27 @@ pub const Model = struct {
         m.tree_storage = null;
         m.proposals = @splat(null);
         m.retained_bases = @splat(null);
-        const ag = agree(m, o, want_mode, want_pool, want_window, loop_error, copy_bits, wide, replay_config, combined, local_gate, tree_config, proposal, hybrid_word | markov_q8_word) catch |err| {
+        // Never return a rank-local WSP error until the startup gathers complete.
+        const wsp_shape: wsp.Shape = .{
+            .layers = c.layers,
+            .hidden = c.hidden,
+            .experts = c.experts,
+            .hc = c.hc,
+            .rank = o.rank,
+            .world = o.world,
+            .fp8_sha256 = fp8_sha256,
+            .fp8_layers = tq_got.fp8_layers,
+        };
+        const want_patch = wsp.Patch.loadFromEnv(gpa, io, wsp_shape);
+        var wsp_patch = want_patch catch null;
+        defer if (wsp_patch) |*p| p.deinit();
+        const want_dump = wsp.DumpConfig.fromEnv(c.layers, o.rank);
+        const dump = want_dump catch null;
+        const trace_mode: u64 = if (dump) |cfg| (if (cfg.mode.allows(false)) 2 else 1) else 0;
+        m.wsp_digest = wsp.startupDigest(want_patch, want_dump);
+        const ag = agree(m, o, want_mode, want_pool, want_window, loop_error, copy_bits, wide, replay_config, combined, local_gate, tree_config, proposal, hybrid_word | markov_q8_word, trace_mode) catch |err| {
+            _ = try want_patch;
+            _ = try want_dump;
             _ = try local_gate;
             _ = try idx;
             return err;
@@ -937,7 +961,7 @@ pub const Model = struct {
             m.tree_storage = try tree_gpu.Storage.init(&m.eng, &m.arena, tree_kernels.?, &m.caches, m.rings, m.rd.taps, cfg.max_draft, cfg.max_streams, cfg.t3 != null);
         }
         m.amax = try m.arena.take(round.max_rows * 4);
-        if (o.graphs) m.graphs = round.Graphs.init(gpa, o.graph_cap);
+        if (o.graphs and !ag.trace_decode) m.graphs = round.Graphs.init(gpa, o.graph_cap);
         if (o.side) try m.rd.useSide(&m.eng);
         if (o.prefetch) try m.rd.usePrefetch(&m.eng);
         if (o.drafts) {
@@ -1015,6 +1039,21 @@ pub const Model = struct {
             m.loadVisionBias(path) catch |err| if (o.vision_bias != null or err != error.FileNotFound) return err;
         }
 
+        // A rank-specific replacement can fail even with identical patch bytes.
+        // Reuse idle round scratch to report apply/open errors before inference.
+        errdefer if (m.eng.wsp_dump) |wd| wd.close();
+        if (wsp_patch != null or ag.trace_enabled) {
+            const ready = m.setupWsp(wsp_patch, wsp_shape, dump);
+            const ok: u64 = if (ready) |_| 1 else |_| 0;
+            try prompt.upload(&m.eng, m.rd.pm, &ok, 8);
+            try m.comm.allGather(m.rd.pm, m.rd.gm, 1, .u64, m.stream);
+            try m.stream.synchronize();
+            try ready;
+            var results: [4]u64 = undefined;
+            try d.check(d.api.cuMemcpyDtoH_v2(&results, m.rd.gm, o.world * 8), "cuMemcpyDtoH(wsp_status)");
+            for (results[0..o.world]) |r| if (r != 1) return error.WspPeerSetupFailed;
+        }
+
         m.host_pos = try a.alloc(i64, chunk_rows);
         m.ids64 = try a.alloc(i64, chunk_rows);
         m.vocab = sp.world * (if (m.two) |t| t.hw[0] + t.hw[1] else m.w.head.n); // 2D: both pairs' vocabulary parts
@@ -1027,6 +1066,24 @@ pub const Model = struct {
         }
         if (mode != .off or window != pool) m.notePlan(mode, pl);
         return m;
+    }
+
+    fn setupWsp(m: *Model, patch: ?wsp.Patch, shape: wsp.Shape, dump: ?wsp.DumpConfig) !void {
+        const a = m.host.allocator();
+        if (patch) |p| {
+            m.eng.wsp_gains = try p.loopGains(a, if (m.loop_adapter) |*ad| ad else null);
+            const st = try p.apply(m.gpa, &m.w, shape, wsp.CudaMem{ .d = m.ctx.d });
+            try m.ctx.d.check(m.ctx.d.api.cuCtxSynchronize(), "cuCtxSynchronize(wsp)");
+            // Rank identity, spill reuse and draft captures must follow the patched weights.
+            m.tq_digest = std.hash.Wyhash.hash(m.tq_digest, std.mem.asBytes(&p.digest));
+            std.log.info("wsp: rank {d}, applied={d}, noop={d}, other_rank={d}, wrote={d} B, digest={x:0>16}", .{ m.rank, st.ops_applied, st.ops_skipped_noop, st.ops_skipped_other_rank, st.bytes_written, p.digest });
+        }
+        if (dump) |cfg| {
+            const wd = try a.create(wsp.Dumper);
+            wd.* = try wsp.Dumper.open(m.gpa, m.io, cfg, shape.hidden, shape.experts, m.cfg.top_k, shape.layers);
+            m.eng.wsp_dump = wd;
+            if (cfg.include_expert_out) m.eng.wsp_out = wd;
+        }
     }
 
     fn openCapture(m: *Model) !?*draft.Capture {
@@ -1094,6 +1151,8 @@ pub const Model = struct {
         pf_tbo: bool,
         pf_gather_fmt: prompt.GatherFormat,
         idx_split_balanced: bool,
+        trace_enabled: bool,
+        trace_decode: bool,
     };
 
     /// Every rank's (mode, pool, window, round rows, prompt window rows, prompt GEMM rows) gathered and compared before any buffer depends on them. A rank
@@ -1103,8 +1162,9 @@ pub const Model = struct {
     /// (KvShardMismatch, on both at once), a window given on both must match, and a rank without one takes rank 0's
     /// (the follower lane has no --context). Ranks on different prompt rows refuse too (PromptRowsMismatch): they would
     /// launch different kernels for one chunk and sum wrong partials.
-    fn agree(m: *Model, o: Options, want_mode: anyerror!shard.Mode, want_pool: anyerror!usize, want_window: anyerror!?usize, loop_error: ?anyerror, copy_bits: u64, draft_window: anyerror!usize, replay_config: anyerror!LoopReplay, prompt_word: anyerror!u64, local_gate: anyerror!?engram.LocalGate, tree_config: anyerror!?tree.Config, proposal: anyerror!draft.Proposal, hybrid_word: u64) !Agreed {
-        const n: usize = 11;
+    fn agree(m: *Model, o: Options, want_mode: anyerror!shard.Mode, want_pool: anyerror!usize, want_window: anyerror!?usize, loop_error: ?anyerror, copy_bits: u64, draft_window: anyerror!usize, replay_config: anyerror!LoopReplay, prompt_word: anyerror!u64, local_gate: anyerror!?engram.LocalGate, tree_config: anyerror!?tree.Config, proposal: anyerror!draft.Proposal, hybrid_word: u64, trace_mode: u64) !Agreed {
+        // The native leader and follower must run the same 12-word ABI.
+        const n: usize = 12;
         const bad_setting: u64 = 0xff;
         const identity: LoopIdentity = .{
             .state = if (loop_error != null) .failed else if (m.loop_adapter != null) .loaded else .absent,
@@ -1134,11 +1194,14 @@ pub const Model = struct {
             // PrefillCommFlags uses bits 33..37. Include WO_A batching before the optional image hash.
             engram.LocalGate.agreement(base4 | (@as(u64, @intFromBool(exl3_prefill.woa4Requested())) << 38), local_gate),
             prompt_word catch std.math.maxInt(u64),
-            @backingInt(identity.state),
+            // Rank 0 advertises tracing above the two loop-state bits. Decode
+            // capture and eager NCCL collectives must not mix across TP ranks.
+            @backingInt(identity.state) | (trace_mode << 2),
             identity.digest,
             foldDenseAgreement(m.tq_digest, if (m.dense) |dk| dk.agreement else 0), // arm T + optional dense3 V4/cluster agreement (0 when off)
             (if (replay_config) |r| @as(u64, @intFromBool(r.cut)) else |_| @as(u64, 2)) | tree.Config.agreement(tree_config) | hybrid_word,
             m.loop_replay.window,
+            m.wsp_digest, // 0 off, maxInt on local load failure
         };
         var dev = try cuda.DeviceBuffer.alloc(m.ctx.d, (1 + o.world) * n * 8);
         defer dev.free();
@@ -1227,7 +1290,8 @@ pub const Model = struct {
             try engram.PrefillCommFlags.checkAgreement(mine[4], r[4]);
             try engram.PrefillHalf.checkAgreement(mine[4], r[4]);
             if (r[4] != all[0][4] or r[5] != all[0][5]) return error.PromptRowsMismatch;
-            try identity.agree(.{ .state = @fromBackingInt(r[6]), .digest = r[7] });
+            try wsp.checkDigest(m.wsp_digest, r[11]);
+            try identity.agree(.{ .state = @fromBackingInt(r[6] & 3), .digest = r[7] });
             if (r[8] != all[0][8]) return error.Tfq3Mismatch;
             if (r[2] != 0 and all[0][2] != 0 and r[2] != all[0][2]) return error.KvShardMismatch;
         }
@@ -1243,6 +1307,8 @@ pub const Model = struct {
             .pf_tbo = pf_tbo,
             .pf_gather_fmt = if (pf_gather_fp16) .f16_s16 else if (pf_gather_bf16) .bf16 else .f32,
             .idx_split_balanced = idx_split_balanced,
+            .trace_enabled = (all[0][6] >> 2) != 0,
+            .trace_decode = (all[0][6] >> 2) == 2,
         };
     }
 
@@ -1369,6 +1435,7 @@ pub const Model = struct {
     }
 
     pub fn close(m: *Model) void {
+        if (m.eng.wsp_dump) |wd| wd.close();
         if (m.capture) |c| c.file.close(m.io);
         m.joinAhead();
         m.stream.synchronize() catch {};
@@ -2114,6 +2181,8 @@ pub const Model = struct {
     fn fillChunkImpl(m: *Model, comptime recurrent: bool, seq: []const i32, start: usize, n: usize, decoder_floor: usize, absorb_floor: usize, params: LoopRunParams) !bool {
         if (n == 0 or n > chunk_rows or seq.len != start + n) return error.BadChunk;
         const e = &m.eng;
+        if (e.wsp_dump) |wd| wd.beginPrefillPass(seq[start..], start) catch |err| wd.fail(err);
+        defer if (e.wsp_dump) |wd| wd.endPass() catch |err| wd.fail(err);
         if (e.tq) |t| if (t.trace) |tr| tr.begin(.prompt); // tfq3.Trace: a new pass
         const c = e.c;
         const ch = &m.ch;
@@ -2215,7 +2284,7 @@ pub const Model = struct {
                 (if (m.eh) |*eh| (if (!eh.pf_opt) .{ .eh = eh, .next_li = li + 1, .seq = seq, .ahead = &ahead } else null) else null)
             else
                 null;
-            try m.fillLayerRows(false, ch, li, m.ring_view[li], &shared, taps, floor, kv_done != null and kv_done.? == li, ep);
+            try m.fillLayerRows(false, ch, li, m.ring_view[li], &shared, taps, floor, kv_done != null and kv_done.? == li, ep, 0);
         }
         var ref_selection: prompt.Shared = .{};
         if (recurrent) {
@@ -2234,9 +2303,9 @@ pub const Model = struct {
                 for (r.rings.first..r.rings.end) |li| {
                     const ring = r.rings.base(m.rings[li], p, li) + m.fill_slot * e.ringBytes();
                     if (!r.adapter.is_zero and (p > 0 or r.adapter.control)) {
-                        try m.fillLayer(true, li, ring, &shared, final_taps, floor, false);
+                        try m.fillLayer(true, li, ring, &shared, final_taps, floor, p);
                     } else {
-                        try m.fillLayer(false, li, ring, &shared, final_taps, floor, false);
+                        try m.fillLayer(false, li, ring, &shared, final_taps, floor, p);
                     }
                 }
                 try prompt.materialize(e, ch);
@@ -2255,11 +2324,14 @@ pub const Model = struct {
                 } else try r.finishPass(e, params, p, ch.n, &ch.h, &ch.h_alt);
             }
             for (r.rings.end..c.layers) |li| {
-                if (r.adapter.is_zero) try m.fillLayer(false, li, m.ring_view[li], &shared, taps, floor, false) else try m.fillLayer(true, li, m.ring_view[li], &shared, taps, floor, false);
+                if (r.adapter.is_zero) try m.fillLayer(false, li, m.ring_view[li], &shared, taps, floor, 0) else try m.fillLayer(true, li, m.ring_view[li], &shared, taps, floor, 0);
             }
         }
         try prompt.head(e, ch);
-        if (recurrent and params.logitCd()) m.promptLogitCd(params, ref_selection, floor) catch |err| return m.readoutError(err);
+        if (recurrent and params.logitCd()) {
+            if (e.wsp_dump) |wd| wd.endPass() catch |err| wd.fail(err); // exclude the auxiliary readout
+            m.promptLogitCd(params, ref_selection, floor) catch |err| return m.readoutError(err);
+        }
         if (pt) |t| try t.mark(m.stream, .head);
         if (m.dr) |*dr| {
             if (draftTapTail(ch.start, ch.n, absorb_floor, @max(e.draft_window, c.window))) |tail| {
@@ -2321,7 +2393,7 @@ pub const Model = struct {
         var scratch: [@import("config.zig").max_layers]u64 = undefined;
         try round.copyCodaRings(e, m.ring_view, 0, &scratch);
         for (r.rings.end..e.c.layers) |li|
-            try m.fillLayerRows(true, &row, li, scratch[li], &shared, false, floor, false, null);
+            try m.fillLayerRows(true, &row, li, scratch[li], &shared, false, floor, false, null, 0);
         try prompt.head(e, &row);
         try m.blendLogits(ch.head_g, row.head_g, omega[0]);
     }
@@ -2379,11 +2451,11 @@ pub const Model = struct {
         ahead: *?std.Thread,
     };
 
-    fn fillLayer(m: *Model, comptime adapted: bool, li: usize, ring: u64, shared: *prompt.Shared, taps: bool, floor: usize, kv_done: bool) !void {
-        return m.fillLayerRows(adapted, &m.ch, li, ring, shared, taps, floor, kv_done, null);
+    fn fillLayer(m: *Model, comptime adapted: bool, li: usize, ring: u64, shared: *prompt.Shared, taps: bool, floor: usize, pass_idx: usize) !void {
+        return m.fillLayerRows(adapted, &m.ch, li, ring, shared, taps, floor, false, null, pass_idx);
     }
 
-    fn fillLayerRows(m: *Model, comptime adapted: bool, ch: *prompt.Chunk, li: usize, ring: u64, shared: *prompt.Shared, taps: bool, floor: usize, kv_done: bool, engram_prefetch: ?EngramPrefetch) !void {
+    fn fillLayerRows(m: *Model, comptime adapted: bool, ch: *prompt.Chunk, li: usize, ring: u64, shared: *prompt.Shared, taps: bool, floor: usize, kv_done: bool, engram_prefetch: ?EngramPrefetch, pass_idx: usize) !void {
         const e = &m.eng;
         const c = e.c;
         const pt = m.ptimer;
@@ -2432,7 +2504,9 @@ pub const Model = struct {
         errdefer if (engram_prefetch != null) prompt.engramAbortStaged(e, ch);
         try prompt.ffnMixes(e, ch, li);
         if (pt) |t| try t.mark(m.stream, .mix_ffn);
+        if (e.wsp_dump) |wd| wd.loop_pass = pass_idx;
         const pm_fmt = try prompt.moeImpl(adapted, e, ch, li);
+        if (e.wsp_gains) |g| try g.run(e.s, pass_idx, li, ch.pm, ch.n * c.hidden, pm_fmt);
         if (pt) |t| try t.mark(m.stream, .moe);
         if (engram_prefetch) |ep| try prompt.engramWaitComm(e, ch, ep.eh);
         switch (want_fmt) {
@@ -2456,6 +2530,7 @@ pub const Model = struct {
         }
         ch.pending_fmt = want_fmt;
         if (pt) |t| try t.mark(m.stream, .gather_m);
+        if (e.wsp_out) |wd| wd.captureOutput(e.s, li, ch.gm, ch.n, want_fmt) catch |err| wd.fail(err);
         prompt.endLayer(ch);
     }
 
@@ -2490,6 +2565,8 @@ pub const Model = struct {
         if (m.loop_adapter != null) try m.prepareExtraRings(rows.slots, p);
         const graph = if (rows.copy_exact and !m.copy_config.captureWidth(rows.ids.len)) null else if (m.graphs) |*g| g else null;
         {
+            if (e.wsp_dump) |wd| wd.beginDecodePass(rows.pos, rows.ids) catch |err| wd.fail(err);
+            defer if (e.wsp_dump) |wd| wd.endPass() catch |err| wd.fail(err);
             // Set before any stretch begins capture and clear after endCapture,
             // including error exits. Prefill, absorb and passTrees never inherit it.
             const original = e.tq;

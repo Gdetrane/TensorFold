@@ -5,6 +5,7 @@ const Config = @import("config.zig").Config;
 const depth = @import("depth.zig");
 const accept = @import("accept.zig");
 const be = @import("backend.zig");
+const lp = @import("logits_processor.zig");
 const sm = @import("stream.zig");
 const ev = @import("events.zig");
 const win = @import("windows.zig");
@@ -158,6 +159,10 @@ pub const Engine = struct {
 
     /// A prompt pass ended: the first token, the first drafts, and the rounds from the next one.
     fn started(e: *Engine, s: *Stream) !void {
+        if (s.logit_failed) {
+            e.release(s);
+            return;
+        }
         if (s.isCancelled()) { // cancelled in its last chunk: no first token
             e.backend.release(s);
             return error.Cancelled;
@@ -168,6 +173,7 @@ pub const Engine = struct {
         const position: u64 = s.prompt_len;
         const drawn = try e.backend.first(s, position);
         var feed: Feed = .{ .handle = drawn };
+        if (s.wantsLogprobs() and s.force.items.len != 0) s.drafts = false;
         const forced = try e.forcedNext(s, &feed);
         if (forced) |t| feed = .{ .value = t };
         // tool_choice required: a drawn first token passes the gate; a forced one is committed as it is
@@ -180,7 +186,7 @@ pub const Engine = struct {
             try e.backend.draft(&.{.{ .stream = s, .follow = &.{}, .first = feed, .rows = null, .start = s.prompt_len, .position = position + 1, .depth = d }});
             s.dropHeld(e.gpa);
             s.next = .{ .count = d };
-        } else if (e.cfg.pipelined) {
+        } else if (e.cfg.pipelined and !s.needsFullLogits()) {
             try e.queueNext(s, feed);
         }
         const value = try e.readFeed(feed);
@@ -189,7 +195,11 @@ pub const Engine = struct {
             const first = if (feed == .handle) value else try e.backend.read(drawn);
             try trail.event(e, &.{ f("ev", str("first")), f("stream", str(s.id)), f("position", int(position)), f("drawn", int(first)), f("token", int(value)) });
         }
-        _ = try s.commit(e.gpa, &.{value});
+        if (s.wantsLogprobs()) {
+            const first = e.backend.vtable.first_logprob orelse return error.MissingLogprobs;
+            const prob = first(e.backend.ptr, s) orelse return error.MissingLogprobs;
+            _ = try s.commitVerified(e.gpa, &.{value}, &.{0}, &.{prob});
+        } else _ = try s.commit(e.gpa, &.{value});
         s.pending = value;
         try trail.resolve(e);
         if (s.finished) {
@@ -280,7 +290,7 @@ pub const Engine = struct {
             try e.roundStreams(chosen);
         } else {
             for (live.items) |s| {
-                const r = if ((e.cfg.family_mtp and s.drafts) or !e.cfg.pipelined) try e.familyRound(s, null) else try e.pipelinedRound(s);
+                const r = if ((e.cfg.family_mtp and s.drafts) or !e.cfg.pipelined or s.needsFullLogits()) try e.familyRound(s, null) else try e.pipelinedRound(s);
                 s.min_rows = if (s.min_rows == 0) r.rows else @min(s.min_rows, r.rows);
             }
         }
@@ -320,7 +330,7 @@ pub const Engine = struct {
         var rows: u64 = 0;
         for (order) |i| {
             const s = live[i];
-            const need: u64 = if (s.drafts) @min(@min(e.cfg.base_width, e.cfg.batch_rows), 1 + s.force.items.len) else 1;
+            const need: u64 = if (s.drafts and !s.wantsLogprobs()) @min(@min(e.cfg.base_width, e.cfg.batch_rows), 1 + s.force.items.len) else 1;
             if (chosen.items.len == e.cfg.batch_streams or (chosen.items.len > 0 and rows + need > e.cfg.batch_rows)) break;
             try chosen.append(a, i);
             rows += need;
@@ -349,12 +359,14 @@ pub const Engine = struct {
         const windows = [_]be.Window{try win.build(e, plan, early)};
         const rows = windows[0].rows();
         var out = [_]be.Verified{.{ .sampled = try a.alloc(u32, rows), .drafts = try a.alloc(u32, rows - 1) }};
+        if (s.wantsLogprobs()) out[0].logprobs = try a.alloc(lp.TokenLogprob, rows);
         try e.backend.verify(&windows, &out);
         const tokens = try win.tokens(e, windows[0], out[0]);
         const parents = try win.rowParents(e, windows[0]);
-        const o = try e.conclude(s, plan, out[0].sampled, tokens, parents, windows[0].positions);
+        const o = try e.conclude(s, plan, out[0], tokens, parents, windows[0].positions);
         if (o.path.len < rows or plan.parents != null) try e.backend.keep(&windows, &.{o.path});
         const held_levels = s.held_levels;
+        if (early and !s.drafts) if (e.backend.vtable.unspeculate) |undo| try undo(e.backend.ptr, s);
         if (e.cfg.family_mtp and s.drafts) {
             if (early and o.cut == null) {
                 var w = win.who(s);
@@ -404,6 +416,7 @@ pub const Engine = struct {
         for (plans, windows, out) |p, *w, *o| {
             w.* = try win.build(e, p, false);
             o.* = .{ .sampled = try a.alloc(u32, w.rows()), .drafts = try a.alloc(u32, w.rows() - 1) };
+            if (w.stream.wantsLogprobs()) o.logprobs = try a.alloc(lp.TokenLogprob, w.rows());
             total += w.rows();
         }
         try e.backend.verify(windows, out);
@@ -411,7 +424,7 @@ pub const Engine = struct {
         const paths = try a.alloc([]const u32, plans.len);
         for (plans, windows, out, outcomes, paths) |p, w, o, *oc, *path| {
             const tokens = try win.tokens(e, w, o);
-            oc.* = try e.conclude(p.stream, p, o.sampled, tokens, try win.rowParents(e, w), w.positions);
+            oc.* = try e.conclude(p.stream, p, o, tokens, try win.rowParents(e, w), w.positions);
             path.* = oc.path;
             const rows: u32 = @intCast(w.rows());
             p.stream.min_rows = if (p.stream.min_rows == 0) rows else @min(p.stream.min_rows, rows);
@@ -445,8 +458,12 @@ pub const Engine = struct {
     }
 
     /// Commit the target-sampled path (after the thinking budget's cut); the kept rows and their following tokens.
-    fn conclude(e: *Engine, s: *Stream, p: Plan, sampled: []const u32, tokens: []const u32, parents: []const i32, positions: []const u64) !Outcome {
+    fn conclude(e: *Engine, s: *Stream, p: Plan, verified: be.Verified, tokens: []const u32, parents: []const i32, positions: []const u64) !Outcome {
         const a = e.arena.allocator();
+        // The pending row has already run. Keep its KV position but publish
+        // no draw or draft when this window's legal support vanished.
+        if (s.logit_failed) return .{ .got = &.{}, .path = &.{0}, .follow = tokens[0..1], .cut = null };
+        const sampled = verified.sampled;
         const rows = tokens.len;
         var path: []u32 = undefined;
         var committed: std.ArrayList(u32) = .empty;
@@ -496,6 +513,9 @@ pub const Engine = struct {
                 }
             }
         }
+        if (s.isConstrained()) if (s.popForce()) |forced| {
+            committed.items[0] = forced;
+        };
         const budget_cut = s.thinkCut(committed.items);
         const loop_cut = sm.loopCut(s, committed.items);
         const call_cut = if (s.gate) |*g| try g.cut(a, committed.items) else null;
@@ -522,8 +542,9 @@ pub const Engine = struct {
             try committed.append(a, try s.startClose(e.gpa));
         }
         s.rounds += 1;
-        const landed = try s.commit(e.gpa, committed.items);
+        const landed = try s.commitVerified(e.gpa, committed.items, path, verified.logprobs);
         const got = committed.items[0..landed];
+        if (s.logit_failed) return .{ .got = &.{}, .path = &.{0}, .follow = tokens[0..1], .cut = null };
         if (s.finished and got.len < path.len)
             path = path[0..if (s.copy_index.used()) got.len else got.len + 1];
         const keep = path.len;
@@ -816,4 +837,140 @@ test "a blocked pipeline lands before waiting and a finishing draw prevents a ki
 
 test "a growth deadlock releases only the newest stream and survivors drain" {
     try testGrowth(.deadlock);
+}
+
+test "one-row controls, accepted path probabilities and empty support are stream local" {
+    const fake = @import("fake.zig");
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cfg = try Config.init(gpa, .{ .exact_width = 8, .mtp = true, .speculate = true, .drafts = 4, .hidden_rows = true, .batch_rows = 48, .draft_streams = true }, 16, 15);
+    defer cfg.deinit(gpa);
+    var target: fake.Fake = .{ .gpa = gpa };
+    defer target.deinit();
+    var vt = target.backend().vtable.*;
+    const Readout = struct {
+        // Vary the normalizer at every position so stale rows are observable.
+        fn save(s: *Stream, pos: u64) void {
+            var row: [fake.vocab]f32 = @splat(0);
+            row[0] = @floatFromInt(pos);
+            s.saveOverride(std.testing.allocator, &row) catch unreachable;
+        }
+        fn prefill(_: *anyopaque, s: *Stream, _: usize) void {
+            if (s.wantsLogprobs()) save(s, s.prompt_len);
+        }
+        fn first(ptr: *anyopaque, _: *Stream) ?lp.TokenLogprob {
+            const driver: *fake.Fake = @ptrCast(@alignCast(ptr));
+            return .{ .token = driver.drawn.items[driver.drawn.items.len - 1], .logprob = -1 };
+        }
+        fn verify(_: *anyopaque, _: usize, w: be.Window, o: be.Verified) void {
+            if (w.stream.isConstrained()) {
+                std.debug.assert(w.rows() == 1 and !w.stream.drafts);
+                var row: [fake.vocab]f32 = @splat(1);
+                w.stream.logit_control.?.apply(w.stream.emitted(), &row) catch return w.stream.failLogits();
+            }
+            if (o.logprobs) |probs| for (probs, o.sampled, w.positions) |*p, t, pos| {
+                save(w.stream, pos);
+                p.* = .{ .token = t, .logprob = -@as(f64, @floatFromInt(pos)) };
+            };
+        }
+        fn check(s: *Stream, from: usize, forced: []const u32) !void {
+            try std.testing.expect(!s.drafts and !s.logit_failed);
+            try std.testing.expectEqual(s.emitted().len, s.emitted_logprobs.items.len);
+            try std.testing.expectEqualSlices(u32, forced, s.emitted()[from..][0..forced.len]);
+            for (forced, from..) |token, i| {
+                const p = s.emitted_logprobs.items[i];
+                const pos: f64 = @floatFromInt(s.prompt_len + i);
+                try std.testing.expectEqual(token, p.token);
+                try std.testing.expectApproxEqAbs(-@log(fake.vocab - 1 + @exp(pos)), p.logprob, 1e-12);
+            }
+        }
+        fn blank(_: *anyopaque, _: u32) bool {
+            return false;
+        }
+        fn text(_: *anyopaque, _: Allocator, _: u32) ![]const u8 {
+            unreachable;
+        }
+        fn encode(_: *anyopaque, _: Allocator, _: []const u8) ![]const u32 {
+            unreachable;
+        }
+    };
+    vt.first_logprob = Readout.first;
+    target.prefill_hook = Readout.prefill;
+    target.prefill_hook_ctx = &target;
+    target.verify_hook = .{ .ptr = &target, .call = Readout.verify };
+    var clock: fake.FixedClock = .{};
+    var e = Engine.init(gpa, &cfg, .{ .ptr = &target, .vtable = &vt }, clock.clock());
+    defer e.deinit();
+    const bytes: [fake.vocab][]const u8 = @splat("x");
+    const index = try lp.VocabIndex.build(a, &bytes);
+    const spec: lp.Structure = .{ .kind = .regex, .text = "x{16}" };
+    const compiled = try lp.CompiledControl.init(a, &index, &.{}, spec, .{});
+    var masked = try Stream.init(gpa, .{ .id = "masked", .prompt = &.{2}, .max_new = 16, .logit_control = compiled });
+    defer masked.deinit(gpa);
+    var serial = try Stream.init(gpa, .{ .id = "serial", .prompt = &.{2}, .max_new = 16, .drafts = false, .logit_control = compiled });
+    defer serial.deinit(gpa);
+    var empty = try Stream.init(gpa, .{ .id = "empty", .prompt = &.{2}, .max_new = 16, .logit_control = try lp.CompiledControl.init(a, &index, &.{}, spec, .{ .step_allowed_token_ids = &.{ &.{17}, &.{} } }) });
+    defer empty.deinit(gpa);
+    var peer = try Stream.init(gpa, .{ .id = "peer", .prompt = &.{2}, .max_new = 16, .logprobs_cfg = .{ .enabled = true } });
+    defer peer.deinit(gpa);
+    var plain = try Stream.init(gpa, .{ .id = "plain", .prompt = &.{2}, .max_new = 16 });
+    defer plain.deinit(gpa);
+    for ([_]*Stream{ &masked, &serial, &empty, &peer, &plain }) |s| try e.addStream(s);
+    while (e.activeCount() > 0) try e.step();
+    try std.testing.expect(empty.logit_failed and empty.emitted().len == 1);
+    try std.testing.expect(!masked.logit_failed and masked.drafted == 0 and masked.min_rows == 1);
+    try std.testing.expectEqualSlices(u32, masked.emitted(), serial.emitted());
+    try std.testing.expectEqualSlices(u32, masked.emitted(), peer.emitted());
+    try std.testing.expectEqualSlices(u32, masked.emitted(), plain.emitted());
+    try std.testing.expect(peer.drafted > 0 and peer.accepted > 0 and plain.drafted > 0);
+    try std.testing.expect(plain.emitted_logprobs.capacity == 0);
+    try std.testing.expectEqual(peer.emitted().len, peer.emitted_logprobs.items.len);
+    for (peer.emitted(), peer.emitted_logprobs.items, 1..) |token, p, i| {
+        try std.testing.expectEqual(token, p.token);
+        try std.testing.expectEqual(-@as(f64, @floatFromInt(i)), p.logprob);
+    }
+
+    // A guard may queue multiple forced tokens even with chain drafting on.
+    // The full target row saved for a replacement belongs to one position only.
+    var guarded = try Stream.init(gpa, .{ .id = "guarded", .prompt = &.{2}, .max_new = 3, .logprobs_cfg = .{ .enabled = true } });
+    defer guarded.deinit(gpa);
+    try e.addStream(&guarded);
+    try guarded.force.appendSlice(gpa, &.{ 30, 31 });
+    try e.step();
+    try std.testing.expectEqualSlices(u32, &.{ 17, 30 }, guarded.emitted());
+    try e.step();
+    try std.testing.expectEqualSlices(u32, &.{ 17, 30, 31 }, guarded.emitted());
+    try Readout.check(&guarded, 1, &.{ 30, 31 });
+
+    var call = try Stream.init(gpa, .{ .id = "gate", .prompt = &.{2}, .max_new = 1, .logprobs_cfg = .{ .enabled = true }, .call = .{
+        .opener = 30,
+        .lex = .{ .ctx = &target, .blank = Readout.blank, .text = Readout.text, .encode = Readout.encode },
+    } });
+    defer call.deinit(gpa);
+    try e.addStream(&call);
+    try Readout.check(&call, 0, &.{30});
+
+    var budget = try Stream.init(gpa, .{ .id = "budget", .prompt = &.{2}, .max_new = 3, .logprobs_cfg = .{ .enabled = true }, .think_budget = 2, .think_end = 30, .think_close = &.{ 30, 31 } });
+    defer budget.deinit(gpa);
+    try e.addStream(&budget);
+    while (e.activeCount() > 0) try e.step();
+    try Readout.check(&budget, 1, &.{ 30, 31 });
+
+    // A masked first token must publish neither the id nor its probability.
+    const rejected = try lp.CompiledControl.init(a, &index, &.{}, null, .{ .allowed_token_ids = &.{42} });
+    var refused = try Stream.init(gpa, .{ .id = "refused", .prompt = &.{2}, .max_new = 1, .logprobs_cfg = .{ .enabled = true }, .logit_control = rejected });
+    defer refused.deinit(gpa);
+    try e.addStream(&refused);
+    try std.testing.expect(refused.logit_failed and refused.emitted().len == 0 and refused.emitted_logprobs.items.len == 0);
+
+    target.cycle_after = 0;
+    target.probe_prompt = 1;
+    var cycle = try Stream.init(gpa, .{ .id = "cycle", .prompt = &.{2}, .max_new = 326, .logprobs_cfg = .{ .enabled = true }, .loop_guard = true, .think_end = 91, .think_close = &.{ 91, 92 } });
+    defer cycle.deinit(gpa);
+    try e.addStream(&cycle);
+    while (e.activeCount() > 0) try e.step();
+    try std.testing.expect(cycle.drafted > 0 and cycle.loop_period != null);
+    try Readout.check(&cycle, 323, &.{ 91, 92 });
 }

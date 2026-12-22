@@ -194,6 +194,7 @@ pub const HfText = struct {
         return .{ .ctx = t, .vtable = &.{
             .encode = encodeFn,
             .decode = decodeFn,
+            .raw_token_bytes = rawTokenBytesFn,
             .token_id = tokenIdFn,
             .token_string = tokenStringFn,
             .vocab_size = vocabFn,
@@ -233,6 +234,44 @@ pub const HfText = struct {
 
     fn decodeFn(ctx: *anyopaque, a: Allocator, ids: []const u32) Allocator.Error![]u8 {
         return self(ctx).tok.decode(a, ids, false) catch |e| if (e == error.OutOfMemory) error.OutOfMemory else a.dupe(u8, "\u{fffd}");
+    }
+
+    // Invert the GPT-2 ByteLevel alphabet before the decoder replaces
+    // incomplete characters. Non-alphabet pieces pass through verbatim.
+    const byte_lookup = blk: {
+        var table: [0x144]i16 = @splat(-1);
+        var next: usize = 256;
+        for (0..256) |b| {
+            const printable = (b >= '!' and b <= '~') or (b >= 0xa1 and b <= 0xac) or b >= 0xae;
+            table[if (printable) b else next] = @intCast(b);
+            if (!printable) next += 1;
+        }
+        break :blk table;
+    };
+    fn rawTokenBytesFn(ctx: *anyopaque, a: Allocator, id: u32) Allocator.Error!?[]u8 {
+        const tok = &self(ctx).tok;
+        const piece = tok.id_to_token.get(id) orelse return null;
+        if (tok.specials.contains(piece)) return null;
+        var decoder = tok.decoder orelse return try decodeFn(ctx, a, &.{id});
+        while (decoder == .sequence and decoder.sequence.len == 1) decoder = decoder.sequence[0];
+        if (decoder != .byte_level) return try decodeFn(ctx, a, &.{id});
+        var result = try a.alloc(u8, piece.len);
+        var i: usize = 0;
+        var n: usize = 0;
+        while (i < piece.len) {
+            const len = std.unicode.utf8ByteSequenceLength(piece[i]) catch break;
+            if (i + len > piece.len) break;
+            const cp = std.unicode.utf8Decode(piece[i..][0..len]) catch break;
+            if (cp >= byte_lookup.len or byte_lookup[cp] < 0) break;
+            result[n] = @intCast(byte_lookup[cp]);
+            n += 1;
+            i += len;
+        }
+        if (i != piece.len) {
+            @memcpy(result, piece);
+            return result;
+        }
+        return try a.realloc(result, n);
     }
 
     fn tokenIdFn(ctx: *anyopaque, piece: []const u8) ?u32 {

@@ -1459,7 +1459,8 @@ fn moe(comptime adapted: bool, e: *const Engine, rd: *Round, ch: *const Chunk, l
     const R = rd.r;
     const sl = e.slots();
     const shared_id = prompt.sharedId(e, lay);
-    try route(e, rd, lay, shared_id, R);
+    const kc = try route(e, rd, lay, shared_id, R);
+    if (e.wsp_dump) |wd| wd.captureLayer(e.d, e.s, li, rd.x, rd.pick, rd.mw, rd.gl, kc) catch |err| wd.fail(err);
     try rd.mark(e, .m_rt);
     // Without DW the TFQ3 backend switches from slot kernels to grouped GEMM.
     // Stay on the one-row backend, including the adapted fallback.
@@ -1487,7 +1488,7 @@ fn moe(comptime adapted: bool, e: *const Engine, rd: *Round, ch: *const Chunk, l
     } else try rd.prefetch(e, &.{linearBytes(e.w.head)}, prefetch_budget);
 }
 
-fn route(e: *const Engine, rd: *Round, lay: weights.Layer, shared_id: usize, rows: usize) !void {
+fn route(e: *const Engine, rd: *Round, lay: weights.Layer, shared_id: usize, rows: usize) !usize {
     const c = e.c;
     const sl = e.slots();
     if (e.router != null and (rows <= 16 or e.copy_exact)) {
@@ -1500,19 +1501,20 @@ fn route(e: *const Engine, rd: *Round, lay: weights.Layer, shared_id: usize, row
             .bias = lay.gate_b,
             .pick = rd.pick + at * sl * 4,
             .wts = rd.mw + at * sl * 4,
-            .logits = rd.gl,
+            .logits = rd.gl + (if (e.wsp_dump != null) at * c.experts * 4 else 0),
             .count = rd.router_count,
             .rows = @intCast(@min(16, rows - at)),
             .shared_id = @intCast(shared_id),
             .scale = c.routed_scaling,
         });
-        return;
+        return 0;
     }
     const width = if (e.copy_exact) 1 else rows;
     const kc = try tri_norm.rowmmGate(e.t, rd.x, c.hidden, lay.gate_w, rd.gl, width, c.hidden, c.experts);
     // Keep the R=1 GEMV's reduction and alignment. The selector acts independently per row.
     for (width..rows) |i| _ = try tri_norm.rowmmGate(e.t, rd.x + i * c.hidden * 2, c.hidden, lay.gate_w, rd.gl + i * @max(1, kc) * c.experts * 4, 1, c.hidden, c.experts);
     try tri_norm.route(e.t, rd.gl, kc, lay.gate_b, c.top_k, c.routed_scaling, shared_id, rd.pick, rd.mw, rows, c.experts, sl);
+    return kc;
 }
 
 fn experts(comptime adapted: bool, e: *const Engine, rd: *Round, ch: *const Chunk, li: usize, x: u64, pick: u64, mw: u64, pm: u64, R: usize) !void {
@@ -2081,11 +2083,14 @@ inline fn layerRange(comptime adapted: bool, collect_taps: bool, e: *const Engin
         h = try mix(e, rd, ch, h, &spare, &pending, lay.hc_ffn, rd.pre_a, lay.ffn_norm, pre_f, R, 0);
         try rd.mark(e, .mix_ffn);
         try Probe.check(probe, .moe_in, l, rd.x);
+        if (e.wsp_dump) |wd| wd.loop_pass = pass;
         try moe(adapted, e, rd, ch, l);
+        if (e.wsp_gains) |g| try g.run(e.s, pass, l, rd.pm, R * d, .f32);
         try rd.mark(e, .moe);
         try Probe.check(probe, .moe_out, l, rd.pm);
         if (e.two) |tw| try tw.quarters(e, rd.pm, rd.gm, R, tw.dw, 4) else try e.gatherF32(rd.pm, rd.gm, R * d);
         try rd.mark(e, .gather_m);
+        if (e.wsp_out) |wd| wd.captureOutput(e.s, l, rd.gm, R, .f32) catch |err| wd.fail(err);
         if (rd.clk_layers) try rd.clock(e, @intCast(64 + l));
         try Probe.check(probe, .moe_gather, l, rd.gm);
         pending = rd.gm;

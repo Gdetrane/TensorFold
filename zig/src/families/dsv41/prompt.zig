@@ -12,6 +12,7 @@
 //! those return error.NotPortedYet.
 const std = @import("std");
 const mhc = @import("mhc_cuda.zig");
+const wsp = @import("wsp.zig");
 const cuda = @import("cuda");
 const Config = @import("config.zig").Config;
 const weights = @import("weights.zig");
@@ -307,6 +308,9 @@ pub const EngramStaged = struct {
 /// What a chunk's steps run on: one rank's weights, kernels, stream and gather.
 pub const Engine = struct {
     recurrent: ?*const Recurrent = null,
+    wsp_dump: ?*wsp.Dumper = null,
+    wsp_out: ?*wsp.Dumper = null,
+    wsp_gains: ?*const wsp.LoopGains = null,
     loop_shared: [40]?[3]weights.Linear = @splat(null),
     d: *const cuda.Driver,
     s: cuda.Stream,
@@ -2066,6 +2070,10 @@ pub fn moeImpl(comptime adapted: bool, e: *const Engine, ch: *Chunk, li: usize) 
         try tri_norm.route(e.t, ch.logits, 0, lay.gate_b, c.top_k, c.routed_scaling, shared_id, ch.pick, ch.wts, n, c.experts, sl);
     }
     try routeSpans(e, ch, lay, shared_id, sl, kc);
+    if (e.wsp_dump) |wd| {
+        wd.prefillRows(ch.start, n);
+        wd.captureLayer(e.d, e.s, li, ch.x, ch.pick, ch.wts, if (n <= tri.decode_rows) ch.gl else ch.logits, kc) catch |err| wd.fail(err);
+    }
     if (adapted) {
         try loopExpertsImpl(e, ch, li, n, ch.x, ch.pick, ch.wts, ch.pm, window, preforked);
         return .f32;

@@ -37,6 +37,8 @@ pub const Plan = struct {
 pub fn plan(e: *Engine, s: *Stream, copied: ?[]const u32) !Plan {
     const a = e.arena.allocator();
     var p: Plan = .{ .stream = s, .position = s.cache_len, .kind = .none };
+    if (s.isConstrained()) return p;
+    if (s.wantsLogprobs() and s.force.items.len != 0) s.drafts = false;
     var copy: []const u32 = &.{};
     if (e.cfg.solo_copy.rows != 0) {
         if (e.alone and s.drafts and s.images.len == 0 and s.force.items.len == 0) {
@@ -56,6 +58,7 @@ pub fn plan(e: *Engine, s: *Stream, copied: ?[]const u32) !Plan {
         if (q.parents) |parents| e.gpa.free(parents);
     };
     if (s.force.items.len > 0) {
+        // A forced token needs the original target row for its own logprob.
         const width: usize = if (s.drafts) @min(e.cfg.base_width, e.cfg.batch_rows) else 1;
         const take = @min(width - 1, s.force.items.len);
         const forced = try a.dupe(u32, s.force.items[0..take]);

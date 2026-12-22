@@ -180,6 +180,7 @@ pub const Server = struct {
     engine: api.Engine,
     info: api.Info,
     text: model_text.Text,
+    vocab: ?api.logits_processor.VocabIndex = null,
     config: Config,
     keys: ?*auth.Store,
     late_system: []const u8 = "system",
@@ -222,6 +223,11 @@ pub const Server = struct {
         };
         const a = srv.arena.allocator();
         srv.eos = try a.dupe(u32, text.eosIds());
+        if (srv.info.structures or srv.info.logprobs) {
+            const tokens = try a.alloc([]const u8, text.vocabSize());
+            for (tokens, 0..) |*piece, id| piece.* = try text.rawTokenBytes(a, @intCast(id)) orelse "";
+            srv.vocab = try api.logits_processor.VocabIndex.build(a, tokens);
+        }
         if (text.tokenId(reply_text.channel_markers.close) != null) srv.markers = reply_text.channel_markers;
         if (srv.info.efforts.len > 0) {
             // a family whose template takes numbers: every name it gives one passes as asked, rendered as that number
@@ -331,7 +337,22 @@ pub const Server = struct {
         }
         if (try grammar.spec(cx, f)) |s| {
             if (!srv.info.structures) return cx.refuse("structured output (response_format and the guided_* fields) is not supported by this engine yet");
-            request.structure = .{ .kind = s.kind, .text = s.text, .after = if (thinking) srv.text.tokenId(srv.markers.close) else null };
+            if (s.kind == .grammar) return cx.refuse("guided_grammar is not supported");
+            const after = if (thinking) srv.text.tokenId(srv.markers.close) orelse return cx.refuse("structured thinking needs a closing token") else null;
+            request.structure = .{ .kind = s.kind, .text = s.text, .after = after };
+        }
+        const controls = for (fields.control_fields) |key| {
+            if (f.field(key) != null) break true;
+        } else false;
+        if (controls or request.structure != null) {
+            if (!srv.info.structures) return cx.refuse("logit controls are not supported by this model or backend");
+            if (required) return cx.refuse("logit controls cannot be combined with a required call");
+            const cfg = try fields.logitControl(cx, f, srv.text.vocabSize());
+            request.logit_control = api.CompiledControl.init(cx.a, &srv.vocab.?, request.eos, request.structure, cfg) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidWeights => return cx.refuse("choice_weights must match guided_choice and contain a positive weight"),
+                else => return cx.fail(.request, "invalid structured output constraint ({s})", .{@errorName(err)}),
+            };
         }
     }
 

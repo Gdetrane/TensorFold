@@ -273,17 +273,99 @@ pub fn effortLevels(a: Allocator, template: []const u8) Allocator.Error![]const 
     return found.items;
 }
 
-/// ``probability_options``: n must be 1, and logprobs are refused (no engine reports them yet).
-pub fn probabilityOptions(cx: *Cx, body: Value) errors.Refused!void {
+const api = @import("engine_api");
+pub fn probabilityOptions(cx: *Cx, body: Value, chat: bool, allow_logprobs: bool) errors.Refused!api.LogprobsConfig {
     if (body.field("n")) |n| if (n != .int or !std.mem.eql(u8, n.int, "1")) return cx.refuse("n must be 1; multiple choices are not supported");
+    var cfg: api.LogprobsConfig = .{};
     const enabled = body.field("logprobs");
-    if (enabled) |e| if (e != .bool) return cx.refuse("logprobs must be a boolean or null");
+    if (enabled) |e| {
+        if (e == .bool) cfg.enabled = e.bool else if (chat) return cx.refuse("logprobs must be a boolean or null") else {
+            const n = e.int64() orelse -1;
+            if (n < 0 or n > 20) return cx.refuse("logprobs must be a boolean, an integer between 0 and 20, or null");
+            cfg = .{ .enabled = true, .top_k = @intCast(n) };
+        }
+    }
     if (body.field("top_logprobs")) |top| {
         const n = top.int64();
         if (n == null or n.? < 0 or n.? > 20) return cx.refuse("top_logprobs must be an integer between 0 and 20, or null");
-        if (enabled == null or !enabled.?.bool) return cx.refuse("top_logprobs requires logprobs: true");
+        if (!cfg.enabled or enabled.? != .bool) return cx.refuse("top_logprobs requires logprobs: true");
+        cfg.top_k = @intCast(n.?);
     }
-    if (enabled != null and enabled.?.bool) return cx.refuse("logprobs are not supported by this model or backend");
+    if (cfg.enabled and !allow_logprobs) return cx.refuse("logprobs are not supported by this model or backend");
+    return cfg;
+}
+
+fn finite(v: Value) ?f64 {
+    if (v != .int and v != .float) return null;
+    const f = v.float64() orelse return null;
+    return if (std.math.isFinite(f)) f else null;
+}
+
+fn parseLogitBias(cx: *Cx, v: Value, size: u32) errors.Refused![]const api.logits_processor.Bias {
+    if (v != .object or v.object.count() > 4096) return cx.refuse("logit_bias must be an object with at most 4096 entries");
+    const list = try cx.a.alloc(api.logits_processor.Bias, v.object.count());
+    var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    for (v.object.keys(), v.object.values(), list) |key, value, *entry| {
+        for (key) |b| if (!std.ascii.isDigit(b)) return cx.refuse("logit_bias keys must be decimal token ids");
+        const id = std.fmt.parseInt(u32, key, 10) catch return cx.refuse("invalid logit_bias token id");
+        if (id >= size or (try seen.getOrPut(cx.a, id)).found_existing) return cx.refuse("out-of-range or duplicate logit_bias token id");
+        const bias = finite(value) orelse return cx.refuse("logit_bias must contain finite numbers");
+        if (@abs(bias) > 100) return cx.refuse("logit_bias must be between -100 and 100");
+        entry.* = .{ .id = id, .value = @floatCast(bias) };
+    }
+    return list;
+}
+fn parseAllowedTokenIds(cx: *Cx, v: Value, size: u32) errors.Refused![]const u32 {
+    if (v != .array or v.array.len == 0) return cx.refuse("allowed_token_ids must be a non-empty array");
+    const ids = try cx.a.alloc(u32, v.array.len);
+    for (v.array, ids) |value, *slot| {
+        const id = value.int64() orelse -1;
+        if (id < 0 or id >= size) return cx.refuse("allowed_token_ids must contain valid token ids");
+        slot.* = @intCast(id);
+    }
+    return ids;
+}
+
+fn parseSoareverix(cx: *Cx, v: Value, size: u32, cfg: *api.LogitControl) errors.Refused!void {
+    if (v != .object) return cx.refuse("soareverix must be an object");
+    for (v.object.keys(), v.object.values()) |k, x| {
+        if (std.mem.eql(u8, k, "alpha")) {
+            cfg.alpha = finite(x) orelse return cx.refuse("alpha must be finite");
+            if (cfg.alpha <= 0) return cx.refuse("alpha must be positive");
+        } else if (std.mem.eql(u8, k, "beta")) {
+            cfg.beta = finite(x) orelse return cx.refuse("beta must be finite");
+            if (cfg.beta < 0) return cx.refuse("beta must be nonnegative");
+        } else if (std.mem.eql(u8, k, "choice_weights")) {
+            if (x != .array or x.array.len == 0) return cx.refuse("choice_weights must be a non-empty array");
+            const ws = try cx.a.alloc(f64, x.array.len);
+            var positive = false;
+            for (x.array, ws) |value, *w| {
+                w.* = finite(value) orelse return cx.refuse("choice_weights must be finite");
+                if (w.* < 0) return cx.refuse("choice_weights must be nonnegative");
+                positive = positive or w.* > 0;
+            }
+            if (!positive) return cx.refuse("choice_weights must include a positive weight");
+            cfg.choice_weights = ws;
+        } else if (std.mem.eql(u8, k, "step_allowed_token_ids")) {
+            if (x != .array or x.array.len > 64) return cx.refuse("step_allowed_token_ids must be an array of at most 64 steps");
+            const steps = try cx.a.alloc([]const u32, x.array.len);
+            for (steps, x.array) |*step, value| step.* = try parseAllowedTokenIds(cx, value, size);
+            cfg.step_allowed_token_ids = steps;
+        } else if (std.mem.eql(u8, k, "step_logit_biases")) {
+            if (x != .array or x.array.len > 64) return cx.refuse("step_logit_biases must be an array of at most 64 steps");
+            const steps = try cx.a.alloc([]const api.logits_processor.Bias, x.array.len);
+            for (steps, x.array) |*step, value| step.* = try parseLogitBias(cx, value, size);
+            cfg.step_logit_biases = steps;
+        } else return cx.refuse("unknown soareverix field");
+    }
+}
+pub const control_fields = [_][]const u8{ "logit_bias", "allowed_token_ids", "soareverix" };
+pub fn logitControl(cx: *Cx, body: Value, size: u32) errors.Refused!api.LogitControl {
+    var cfg: api.LogitControl = .{};
+    if (body.field("logit_bias")) |v| cfg.logit_bias = try parseLogitBias(cx, v, size);
+    if (body.field("allowed_token_ids")) |v| cfg.allowed_token_ids = try parseAllowedTokenIds(cx, v, size);
+    if (body.field("soareverix")) |v| try parseSoareverix(cx, v, size, &cfg);
+    return cfg;
 }
 
 const media = [_][]const u8{ "image", "images", "image_url", "input_image", "audio", "input_audio", "video", "video_url" };

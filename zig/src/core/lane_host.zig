@@ -460,9 +460,15 @@ pub const LaneHost = struct {
 
     /// Hands a stream the tokens its rounds committed since the last delivery.
     fn send(h: *LaneHost, job: *Job) void {
+        if (job.stream.logit_failed) return;
         const emitted = job.stream.emitted();
         if (emitted.len > job.delivered) {
-            emit(job, .{ .tokens = emitted[job.delivered..] });
+            const tokens = emitted[job.delivered..];
+            if (job.stream.wantsLogprobs() and job.sink.tokens_with_logprobs != null) {
+                const results = job.stream.emitted_logprobs.items;
+                if (results.len != emitted.len) return job.stream.failLogits();
+                job.sink.tokens_with_logprobs.?(job.sink.ctx, job.id, tokens, results[job.delivered..]);
+            } else emit(job, .{ .tokens = tokens });
             h.noteDecoded(emitted.len - job.delivered);
             job.delivered = emitted.len;
         }
@@ -478,7 +484,7 @@ pub const LaneHost = struct {
             .@"error" => .failed,
             else => .stop,
         };
-        h.finish(job, reason, if (job.stream.reason == .@"error") h.words(error.ContextFull) else "");
+        h.finish(job, reason, if (job.stream.logit_failed) h.words(error.EmptyLogitSupport) else if (job.stream.reason == .@"error") h.words(error.ContextFull) else "");
         return true;
     }
 
@@ -487,12 +493,13 @@ pub const LaneHost = struct {
         h.gpa.free(job.marks);
         h.gpa.free(job.lineage);
         const s = &job.stream;
-        const stats: Stats = if (job.started) .{ .rounds = s.rounds, .drafted = s.drafted, .accepted = s.accepted, .min_rows = s.min_rows, .loop_period = s.loop_period, .governor_fire = s.governor_fire, .prefill_seconds = if (job.prefilled) |done| @as(f64, @floatFromInt(@as(i64, @intCast(@max(0, done - job.began))))) / 1e9 else null } else .{};
-        emit(job, .{ .finished = .{ .reason = reason, .stats = stats, .message = message } });
+        const stats: Stats = if (job.started) .{ .mask_stats = if (s.logit_control) |c| c.stats() else .{}, .rounds = s.rounds, .drafted = s.drafted, .accepted = s.accepted, .min_rows = s.min_rows, .loop_period = s.loop_period, .governor_fire = s.governor_fire, .prefill_seconds = if (job.prefilled) |done| @as(f64, @floatFromInt(@as(i64, @intCast(@max(0, done - job.began))))) / 1e9 else null } else .{};
+        // The request arena can disappear as soon as the sink sees finished.
         if (job.started) {
             s.deinit(h.gpa);
             job.proposer.deinit();
         }
+        emit(job, .{ .finished = .{ .reason = reason, .stats = stats, .message = message } });
         h.gpa.destroy(job);
     }
 
@@ -656,6 +663,8 @@ pub const LaneHost = struct {
             .eos = r.eos,
             .sampling = r.sampling,
             .drafts = r.drafts,
+            .logprobs_cfg = r.logprobs,
+            .logit_control = r.logit_control,
             .proposer = job.proposer.proposer(),
             .stop_check = if (r.stop) |s| .{ .ptr = s.ctx, .check = s.check } else null,
             .cancel_check = .{ .ptr = job, .check = cancelled },
@@ -823,6 +832,7 @@ pub const LaneHost = struct {
     fn loneFits(h: *LaneHost, job: *Job) bool {
         const r = job.request;
         const lone = h.lone orelse return false;
+        if (r.logprobs.enabled or r.logit_control != null or job.stream.needsFullLogits()) return false;
         if ((r.sampling != null and !lone.sampled) or !r.drafts or r.think_budget > 0 or r.loop_guard or job.stream.stall != null or job.stream.hesitation != null or job.stream.think_collapse_guard or r.call != null or r.structure != null) return false;
         h.lock();
         defer h.unlock();
@@ -889,6 +899,7 @@ pub const LaneHost = struct {
     }
 
     fn words(h: *const LaneHost, e: anyerror) []const u8 {
+        if (e == error.EmptyLogitSupport) return "logit constraint left no legal tokens";
         const x = h.explain orelse return @errorName(e);
         return x.text(x.ctx, e) orelse @errorName(e);
     }
@@ -1884,6 +1895,141 @@ test "decode checkpoints silently skip a mixed stream and keep every pure depth 
         try std.testing.expectEqual(@as(u64, if (case.mixed) 0 else 2), store.counts.kept);
         if (!case.mixed) try std.testing.expectEqual(request.loop_params.prefixTag(), store.entries.items[0].prefix_tag);
     }
+}
+
+test "loneFits rejects logprobs and logit bias without a structure" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const vocab = try api.logits_processor.VocabIndex.build(a, &.{ "", "x" });
+    const bias = try api.CompiledControl.init(a, &vocab, &.{0}, null, .{ .logit_bias = &.{.{ .id = 1, .value = 1 }} });
+    var cfg = try lanes.Config.init(gpa, .{}, 1, 0);
+    defer cfg.deinit(gpa);
+    var target: lanes.fake.Fake = .{ .gpa = gpa };
+    defer target.deinit();
+    var clock: lanes.fake.FixedClock = .{};
+    var core = lanes.Engine.init(gpa, &cfg, target.backend(), clock.clock());
+    defer core.deinit();
+    var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 1 });
+    defer host.stop();
+    host.lone = .{ .ctx = &target, .run = struct {
+        fn run(_: *anyopaque, _: *lanes.Stream, _: api.LoneHooks) !bool {
+            unreachable;
+        }
+    }.run };
+    var r: Request = .{ .prompt = &.{1}, .max_tokens = 2 };
+    var job: LaneHost.Job = .{ .host = &host, .id = 1, .request = &r, .sink = undefined };
+    job.stream = try lanes.Stream.init(gpa, .{ .id = "test", .prompt = r.prompt, .max_new = r.max_tokens });
+    defer job.stream.deinit(gpa);
+    try host.admitted.append(gpa, &job);
+    try std.testing.expect(host.loneFits(&job));
+    r.logprobs.enabled = true;
+    try std.testing.expect(!host.loneFits(&job));
+    r.logprobs.enabled = false;
+    r.logit_control = bias;
+    try std.testing.expect(!host.loneFits(&job));
+    r.logit_control = null;
+    job.stream.logprobs_cfg.enabled = true;
+    try std.testing.expect(!host.loneFits(&job));
+}
+
+test "logit control survives ContextFull requeue with a fresh cursor, cache and hook" {
+    const gpa = std.testing.allocator;
+    const lp = api.logits_processor;
+    const Probe = struct {
+        opens: usize = 0,
+        closes: usize = 0,
+        result: ?Reason = null,
+        const Cursor = struct { probe: *ProbeState };
+        const ProbeState = @This();
+        fn open(ctx: *const anyopaque, a: Allocator) Allocator.Error!lp.Hook {
+            const probe: *@This() = @ptrCast(@alignCast(@constCast(ctx)));
+            const state = try a.create(Cursor);
+            state.* = .{ .probe = probe };
+            probe.opens += 1;
+            return .{ .ctx = state, .apply = apply, .commit = commit, .deinit = close };
+        }
+        fn apply(_: *anyopaque, _: usize, _: []const u32, _: []f32) !void {}
+        fn commit(_: *anyopaque, _: u32) !void {}
+        fn close(ctx: *anyopaque) void {
+            const state: *Cursor = @ptrCast(@alignCast(ctx));
+            state.probe.closes += 1;
+        }
+        fn event(ctx: *anyopaque, id: Id, e: *const Event) void {
+            const probe: *@This() = @ptrCast(@alignCast(ctx));
+            if (id == 2 and e.* == .finished) probe.result = e.finished.reason;
+        }
+        fn prefill(ptr: *anyopaque, s: *lanes.Stream) !void {
+            const fake: *lanes.fake.Fake = @ptrCast(@alignCast(ptr));
+            if (s.logit_control) |c| {
+                try std.testing.expectEqual(17, c.waiting_for_after.?);
+                try std.testing.expectEqual(0, c.count);
+                try std.testing.expectEqual(0, c.step_index);
+                for (c.cache.?.keys) |key| try std.testing.expect(key == null);
+                if (fake.refuse_full != 0 and fake.lanes.count() != 0) {
+                    // Simulate partial processing before a failed placement.
+                    try c.commit(17);
+                    var row: [lanes.fake.vocab]f32 = @splat(0);
+                    try c.apply(&.{17}, &row);
+                    try c.commit(42);
+                    c.record(10);
+                    try std.testing.expect(c.accepting());
+                }
+            }
+            return fake.backend().vtable.prefill(ptr, s);
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var probe: Probe = .{};
+    var tokens: [lanes.fake.vocab][]const u8 = @splat("");
+    tokens[42] = "y";
+    const vocab = try lp.VocabIndex.build(a, &tokens);
+    const spec: api.Structure = .{ .kind = .regex, .text = "y", .after = 17 };
+    const compiled = try api.CompiledControl.init(a, &vocab, &.{0}, spec, .{
+        .logit_bias = &.{.{ .id = 42, .value = 2 }},
+        .hook = .{ .ctx = &probe, .open = Probe.open },
+    });
+    var cfg = try lanes.Config.init(gpa, .{}, 1, 0);
+    defer cfg.deinit(gpa);
+    var target: lanes.fake.Fake = .{ .gpa = gpa, .refuse_full = 1 };
+    defer target.deinit();
+    var vt = target.backend().vtable.*;
+    vt.prefill = Probe.prefill;
+    var clock: lanes.fake.FixedClock = .{};
+    var core = lanes.Engine.init(gpa, &cfg, .{ .ptr = &target, .vtable = &vt }, clock.clock());
+    defer core.deinit();
+    var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 2 });
+    defer host.stop();
+    const peer: Request = .{ .prompt = &.{1}, .max_tokens = 2 };
+    const r: Request = .{ .prompt = &.{2}, .max_tokens = 2, .eos = &.{0}, .structure = spec, .logit_control = compiled };
+    const sink: Sink = .{ .ctx = &probe, .event = Probe.event };
+    defer host.closeAll();
+    try host.engine().submit(1, &peer, sink);
+    try std.testing.expect(host.admitOne());
+    try host.engine().submit(2, &r, sink);
+    try std.testing.expect(!host.admitOne());
+    try std.testing.expectEqual(1, probe.closes);
+    try std.testing.expectEqual(1, host.queued.items.len);
+    try host.stepRound();
+    try std.testing.expect(host.deliver(host.admitted.orderedRemove(0)));
+    try std.testing.expect(host.admitOne());
+    try std.testing.expectEqual(2, probe.opens);
+    const s = &host.admitted.items[0].stream;
+    const cursor = s.logit_control.?;
+    try std.testing.expect(cursor.compiled == compiled and !cursor.accepting());
+    try std.testing.expectEqualSlices(u32, &.{17}, s.emitted());
+    var row: [lanes.fake.vocab]f32 = @splat(0);
+    try cursor.apply(s.emitted(), &row);
+    try std.testing.expectEqual(2, row[42]);
+    try std.testing.expectEqual(-std.math.inf(f32), row[0]);
+    try host.stepRound();
+    try std.testing.expectEqualSlices(u32, &.{ 17, 42 }, s.emitted());
+    try std.testing.expect(host.deliver(host.admitted.orderedRemove(0)));
+    try std.testing.expectEqual(Reason.length, probe.result.?);
+    try std.testing.expectEqual(2, probe.closes);
 }
 
 test "a growth deadlock reports ContextFull to the newest request alone" {

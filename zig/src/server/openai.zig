@@ -127,9 +127,9 @@ const Plan = struct {
 fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value) errors.Refused!Plan {
     const body = try fields.parseNumbers(cx, raw);
     try fields.validateModalities(cx, body);
-    try fields.probabilityOptions(cx, body);
+    const logprobs = try fields.probabilityOptions(cx, body, is_chat, srv.info.logprobs);
     if (srv.config.request_log) |path| request_log.append(cx.a, path, body);
-    var input: chat.Input = .{ .fields = undefined };
+    var input: chat.Input = .{ .fields = undefined, .logprobs = logprobs };
     // an engine with vision takes image parts: their placeholders in the text, their bytes in input.images
     var images: messages.Images = .{ .placeholder = if (srv.info.vision) |v| v.placeholder else "" };
     const take: ?*messages.Images = if (srv.info.vision != null) &images else null;
@@ -161,7 +161,7 @@ fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value) errors.Refused!Plan {
         input.temperature = if (t == .float) t.float else std.fmt.parseFloat(f64, t.int) catch 0;
     };
     const sampling = try json.newObject(cx.a);
-    for ([_][]const u8{ "temperature", "top_p", "top_k", "min_p", "seed", "priority", "draft", "thinking_budget", "ignore_eos", "stop", "chat_template_kwargs" } ++ grammar.fields ++ @import("server.zig").loop_fields) |k| if (body.get(k)) |v| try sampling.put(cx.a, k, v);
+    for ([_][]const u8{ "temperature", "top_p", "top_k", "min_p", "seed", "priority", "draft", "thinking_budget", "ignore_eos", "stop", "chat_template_kwargs" } ++ grammar.fields ++ fields.control_fields ++ @import("server.zig").loop_fields) |k| if (body.get(k)) |v| try sampling.put(cx.a, k, v);
     if (body.get("r63b")) |v| try sampling.put(cx.a, "r63b", v);
     try grammar.refusal(cx, body);
     if (input.tools.len > 0 and try tool_specs.choiceRequiresCall(cx.a, body.get("tool_choice"))) try sampling.put(cx.a, "tool_call_required", .{ .bool = true });
@@ -262,6 +262,7 @@ fn errorOther(a: Allocator, message: []const u8) Allocator.Error!Value {
     return .{ .object = o };
 }
 
+const TokenLogprob = @import("engine_api").TokenLogprob;
 const Run = struct {
     srv: *Server,
     a: Allocator,
@@ -272,6 +273,81 @@ const Run = struct {
     created: i64,
     streamed_prose: bool = false,
     prose_sent: std.ArrayList(u8) = .empty, // the content a tool stream sent
+
+    pending_probs: []const TokenLogprob = &.{},
+    sent_probs: usize = 0,
+    text_offset: usize = 0,
+
+    fn tokenBytes(r: *Run, id: u32) ?[]const u8 {
+        const vocab = &r.srv.vocab.?;
+        if (id >= vocab.tokens.len or vocab.tokens[id].len == 0) return null;
+        return vocab.tokens[id];
+    }
+
+    fn tokenEntry(r: *Run, id: u32, lp: f64) Allocator.Error!*json.Object {
+        const a = r.a;
+        const obj = try json.newObject(a);
+        try obj.put(a, "token", .{ .string = try r.srv.text.decode(a, &.{id}) });
+        try obj.put(a, "logprob", .{ .float = lp });
+        if (r.tokenBytes(id)) |bytes| {
+            const list = try a.alloc(Value, bytes.len);
+            for (list, bytes) |*v, b| v.* = try json.intValue(a, b);
+            try obj.put(a, "bytes", .{ .array = list });
+        } else try obj.put(a, "bytes", .null);
+        return obj;
+    }
+
+    fn probabilities(r: *Run, rows: []const TokenLogprob) Allocator.Error!Value {
+        const a = r.a;
+        const result = try json.newObject(a);
+        if (r.is_chat) {
+            const content = try a.alloc(Value, rows.len);
+            for (rows, content) |*p, *slot| {
+                const obj = try r.tokenEntry(p.token, p.logprob);
+                const top = try a.alloc(Value, p.top_len);
+                for (top, 0..) |*entry, i| entry.* = .{ .object = try r.tokenEntry(p.top_tokens[i], p.top_logprobs[i]) };
+                try obj.put(a, "top_logprobs", .{ .array = top });
+                slot.* = .{ .object = obj };
+            }
+            try result.put(a, "content", .{ .array = content });
+        } else {
+            const offsets = try a.alloc(Value, rows.len);
+            const lps = try a.alloc(Value, rows.len);
+            const tokens = try a.alloc(Value, rows.len);
+            const alternatives = r.plan.input.logprobs.top_k > 0;
+            const top = try a.alloc(Value, if (alternatives) rows.len else 0);
+            for (rows, 0..) |*p, i| {
+                const token = try r.srv.text.decode(a, &.{p.token});
+                offsets[i] = try json.intValue(a, r.text_offset);
+                r.text_offset += (r.tokenBytes(p.token) orelse token).len;
+                tokens[i] = .{ .string = token };
+                lps[i] = .{ .float = p.logprob };
+                if (alternatives) {
+                    const map = try json.newObject(a);
+                    for (0..p.top_len) |j| {
+                        const key = try r.srv.text.decode(a, &.{p.top_tokens[j]});
+                        if (!map.contains(key)) try map.put(a, key, .{ .float = p.top_logprobs[j] });
+                    }
+                    top[i] = .{ .object = map };
+                }
+            }
+            try result.put(a, "text_offset", .{ .array = offsets });
+            try result.put(a, "token_logprobs", .{ .array = lps });
+            try result.put(a, "tokens", .{ .array = tokens });
+            try result.put(a, "top_logprobs", if (alternatives) .{ .array = top } else .null);
+        }
+        return .{ .object = result };
+    }
+
+    fn visibleRows(r: *Run, rows: []const TokenLogprob, text: []const u8) Allocator.Error![]const TokenLogprob {
+        var n: usize = 0;
+        var bytes: usize = 0;
+        while (n < rows.len and bytes < text.len) : (n += 1) {
+            const id = rows[n].token;
+            bytes += (r.tokenBytes(id) orelse try r.srv.text.decode(r.a, &.{id})).len;
+        }
+        return rows[0..n];
+    }
 
     fn chunk(r: *Run, delta: ?Value, finish: ?[]const u8) Allocator.Error!Value {
         const a = r.a;
@@ -290,6 +366,12 @@ const Run = struct {
             try choice.put(a, "text", delta orelse .{ .string = "" });
             try choice.put(a, "finish_reason", if (finish) |f| .{ .string = f } else .null);
             try choice.put(a, "logprobs", .null);
+        }
+        if (r.plan.input.logprobs.enabled) {
+            const text = if (delta) |d| d.str() orelse d.strField("content") orelse "" else "";
+            const rows = try r.visibleRows(r.pending_probs[r.sent_probs..], text);
+            try choice.put(a, "logprobs", if (text.len == 0) .null else try r.probabilities(rows));
+            r.sent_probs += rows.len;
         }
         const list = try a.alloc(Value, 1);
         list[0] = .{ .object = choice };
@@ -327,7 +409,7 @@ const Run = struct {
     /// ``ToolCallPolicy.finish``: the reply's calls parsed out of its content.
     fn attachCalls(r: *Run, reply: *chat.Reply) Allocator.Error!?[]Value {
         const tools = r.plan.input.tools;
-        if (tools.len == 0) return null;
+        if (tools.len == 0 or reply.structured) return null;
         const parsed = try tool_parse.parse(r.a, reply.content, tools, r.plan.policy.maxCalls());
         const calls = parsed.calls orelse {
             if (r.plan.policy.single) reply.content = try r.plan.policy.parsedContent(r.a, parsed.content);
@@ -406,6 +488,7 @@ const Run = struct {
         const list = try a.alloc(Value, 1);
         list[0] = .{ .object = choice };
         try o.put(a, "choices", .{ .array = list });
+        if (r.plan.input.logprobs.enabled) try choice.put(a, "logprobs", try r.probabilities(try r.visibleRows(reply.logprobs, reply.content)));
         try o.put(a, "usage", try r.usage(reply));
         try r.extras(o, reply);
     }
@@ -414,6 +497,10 @@ const Run = struct {
         run: *Run,
         tools: bool,
 
+        fn noteProbs(ctx: *anyopaque, rows: []const TokenLogprob) void {
+            const s: *StreamSink = @ptrCast(@alignCast(ctx));
+            s.run.pending_probs = rows;
+        }
         fn ping(ctx: *anyopaque) error{Closed}!void {
             const s: *StreamSink = @ptrCast(@alignCast(ctx));
             if (s.run.out.vt.ping) |p| return p(s.run.out.ctx);
@@ -539,7 +626,7 @@ const Run = struct {
         if (!tools and r.is_chat) r.emit(r.chunk(roleDelta(a) catch return, null) catch return) catch return;
         var sink_state: StreamSink = .{ .run = r, .tools = tools };
         handed = true;
-        var reply = chat.generate(r.srv, &cx, prepared, .{ .ctx = &sink_state, .call = StreamSink.call, .ping = StreamSink.ping, .calls_live = !r.plan.policy.single }, gone) catch |e| {
+        var reply = chat.generate(r.srv, &cx, prepared, .{ .ctx = &sink_state, .call = StreamSink.call, .probabilities = if (r.plan.input.logprobs.enabled) StreamSink.noteProbs else null, .ping = StreamSink.ping, .calls_live = !r.plan.policy.single }, gone) catch |e| {
             switch (e) {
                 error.Cancelled => return,
                 error.Refused => if (cx.kind != .other and cx.kind != .server) {
@@ -560,6 +647,7 @@ const Run = struct {
             r.out.vt.event(r.out.ctx, null) catch {};
             return;
         };
+        r.pending_probs = reply.logprobs;
         if (tools and reply.answer_deferred and r.srv.config.tool_stream == .live) {
             // a block read past a closer inside a value: its calls complete, and the parse's later calls follow, only when
             // the parse takes what went out; the rest of the answer as the live stream shows it, between the two

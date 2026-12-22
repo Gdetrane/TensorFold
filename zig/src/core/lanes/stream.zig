@@ -1,4 +1,5 @@
 //! One stream (Python LaneStream) and the round loop's state for it (Python's dicts keyed by stream id).
+const lp = @import("logits_processor.zig");
 const std = @import("std");
 const shape = @import("shape.zig");
 const call_gate = @import("call_gate.zig");
@@ -261,6 +262,8 @@ pub const Spec = struct {
     eos: []const u32 = &.{},
     sampling: ?Sampling = null,
     drafts: bool = true,
+    logprobs_cfg: lp.LogprobsConfig = .{},
+    logit_control: ?*const lp.CompiledControl = null,
     proposer: ?Proposer = null,
     stop_check: ?StopCheck = null,
     cancel_check: ?CancelCheck = null,
@@ -311,6 +314,13 @@ pub const Stream = struct {
     eos: []const u32,
     sampling: ?Sampling,
     drafts: bool,
+    logprobs_cfg: lp.LogprobsConfig = .{},
+    logit_control: ?*lp.Session = null,
+    emitted_logprobs: std.ArrayList(lp.TokenLogprob) = .empty,
+    // Forced substitutions can be decided after another group reused the host logits.
+    override_row: std.ArrayList(f32) = .empty,
+    logit_failed: bool = false,
+
     proposer: ?Proposer,
     stop_check: ?StopCheck,
     cancel_check: ?CancelCheck,
@@ -379,7 +389,30 @@ pub const Stream = struct {
     copy_width: ?u32 = null,
     gate: ?call_gate.Gate = null,
 
+    pub fn wantsLogprobs(s: *const Stream) bool {
+        return s.logprobs_cfg.enabled;
+    }
+    pub fn isConstrained(s: *const Stream) bool {
+        return s.logit_control != null;
+    }
+    pub fn needsFullLogits(s: *const Stream) bool {
+        return s.isConstrained() or s.wantsLogprobs();
+    }
+    pub fn failLogits(s: *Stream) void {
+        s.logit_failed = true;
+        s.reason = .@"error";
+        s.finished = true;
+        s.drafts = false;
+    }
+    pub fn saveOverride(s: *Stream, gpa: Allocator, row: []const f32) !void {
+        if (!s.wantsLogprobs()) return;
+        if (s.gate == null and s.think_budget == 0 and s.stall == null and s.hesitation == null and !s.think_collapse_guard and s.force.items.len == 0) return;
+        try s.override_row.resize(gpa, row.len);
+        @memcpy(s.override_row.items, row);
+    }
     pub fn init(gpa: Allocator, spec: Spec) !Stream {
+        const can_override = spec.call != null or spec.think_budget > 0 or spec.stall != null or spec.hesitation != null or spec.think_collapse_guard;
+        const drafts = spec.drafts and spec.logit_control == null and !(spec.logprobs_cfg.enabled and can_override);
         const collapse_guard = spec.think_collapse_guard and spec.loop_params.active();
         const can_close = spec.think_close.len > 0 and spec.think_end >= 0;
         const stall = if (can_close) spec.stall else null;
@@ -393,8 +426,9 @@ pub const Stream = struct {
             .max_new = spec.max_new,
             .eos = spec.eos,
             .sampling = spec.sampling,
-            .drafts = spec.drafts,
-            .proposer = if (spec.drafts) spec.proposer else null,
+            .drafts = drafts,
+            .logprobs_cfg = spec.logprobs_cfg,
+            .proposer = if (drafts) spec.proposer else null,
             .stop_check = spec.stop_check,
             .cancel_check = spec.cancel_check,
             .think_budget = spec.think_budget,
@@ -413,6 +447,7 @@ pub const Stream = struct {
             s.gate = call_gate.Gate.afterPrompt(spec.prompt, c.opener, c.think_open, c.think_end, c.lex, c.lead, c.names, c.tail);
         }
         errdefer s.deinit(gpa);
+        if (spec.logit_control) |c| s.logit_control = try lp.Session.init(gpa, c, spec.max_new);
         try s.context.appendSlice(gpa, spec.prompt);
         if (stall != null or hesitation != null) try s.force.ensureTotalCapacity(gpa, spec.think_close.len);
         if (hesitation) |cfg| {
@@ -426,6 +461,9 @@ pub const Stream = struct {
 
     pub fn deinit(s: *Stream, gpa: Allocator) void {
         if (s.gate) |*g| g.deinit(gpa);
+        if (s.logit_control) |control| control.deinit();
+        s.emitted_logprobs.deinit(gpa);
+        s.override_row.deinit(gpa);
         s.context.deinit(gpa);
         s.force.deinit(gpa);
         if (s.hesitation) |d| gpa.destroy(d);
@@ -609,10 +647,46 @@ pub const Stream = struct {
 
     /// Append tokens until the stream finishes; how many landed (a prefix of `tokens`).
     pub fn commit(s: *Stream, gpa: Allocator, tokens: []const u32) !usize {
+        return s.commitVerified(gpa, tokens, &.{}, null);
+    }
+
+    /// Keep a probability only when the corresponding token lands. The
+    /// accepted path indexes target rows, not positions in the draft list.
+    pub fn commitVerified(s: *Stream, gpa: Allocator, tokens: []const u32, path: []const u32, probs: ?[]const lp.TokenLogprob) !usize {
+        if (s.wantsLogprobs() != (probs != null)) {
+            s.failLogits();
+            return 0;
+        }
+        if (probs != null) try s.emitted_logprobs.ensureUnusedCapacity(gpa, tokens.len);
+        defer if (probs != null) {
+            s.override_row.clearRetainingCapacity();
+            std.debug.assert(s.emitted_logprobs.items.len == s.emitted().len);
+        };
         var landed: usize = 0;
         for (tokens) |t| {
             if (s.finished) break;
+            if (probs) |rows| {
+                const p = &rows[path[landed]];
+                // Gate and budget corrections are decided on the host after
+                // verify. Their one target row was retained before reuse.
+                const slot = &s.emitted_logprobs.unusedCapacitySlice()[0];
+                if (p.token == t) {
+                    slot.* = p.*;
+                } else {
+                    slot.* = lp.extractLogprob(s.override_row.items, t, s.logprobs_cfg.top_k) catch {
+                        s.failLogits();
+                        break;
+                    };
+                }
+            }
+            if (s.logit_control) |control| {
+                control.commit(t) catch {
+                    s.failLogits();
+                    break;
+                };
+            }
             try s.context.append(gpa, t);
+            if (probs != null) s.emitted_logprobs.items.len += 1;
             landed += 1;
             if (s.gate) |*g| g.observe(gpa, t) catch return error.OutOfMemory;
             if (@as(i64, t) == s.think_end) s.think_open = false;
@@ -638,6 +712,7 @@ pub const Stream = struct {
                     s.think_open = false;
                     s.force.clearRetainingCapacity();
                     try s.force.appendSlice(gpa, s.think_close);
+                    if (s.wantsLogprobs()) s.drafts = false;
                 }
                 break;
             } else if (s.emitted().len >= s.max_new) {
@@ -645,6 +720,9 @@ pub const Stream = struct {
                 s.reason = .length;
             }
         }
+        if (s.finished) if (s.logit_control) |control| {
+            if (!control.accepting()) s.failLogits();
+        };
         return landed;
     }
 
@@ -658,6 +736,38 @@ pub const Stream = struct {
         return s.force.orderedRemove(0);
     }
 };
+
+test "governors preserve the full target row and disable drafting only with logprobs" {
+    const gpa = std.testing.allocator;
+    const row = [_]f32{ 2, 1, 0 };
+    for (0..3) |mode| {
+        for ([_]bool{ false, true }) |enabled| {
+            var s = try Stream.init(gpa, .{
+                .id = "governor",
+                .prompt = &.{1},
+                .max_new = 8,
+                .logprobs_cfg = .{ .enabled = enabled },
+                .think_close = &.{2},
+                .think_end = 2,
+                .stall = if (mode == 0) .{} else null,
+                .hesitation = if (mode == 1) .{ .cues = &.{&.{1}} } else null,
+                .loop_params = .{ .depth = 2 },
+                .think_collapse_guard = mode == 2,
+            });
+            defer s.deinit(gpa);
+            try std.testing.expectEqual(!enabled, s.drafts);
+            try s.saveOverride(gpa, &row);
+            if (!enabled) {
+                try std.testing.expectEqual(0, s.override_row.capacity);
+                continue;
+            }
+            try std.testing.expectEqualSlices(f32, &row, s.override_row.items);
+            _ = try s.commitVerified(gpa, &.{2}, &.{0}, &.{try lp.extractLogprob(&row, 0, 0)});
+            try std.testing.expectEqual(1, s.emitted_logprobs.items.len);
+            try std.testing.expectEqual((try lp.extractLogprob(&row, 2, 0)).logprob, s.emitted_logprobs.items[0].logprob);
+        }
+    }
+}
 
 test "commit stops at eos and length" {
     const gpa = std.testing.allocator;

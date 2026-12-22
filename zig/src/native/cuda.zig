@@ -260,6 +260,11 @@ const Host = struct {
 
     /// The family's backend, each call made with the context current on the calling thread.
     fn backend(h: *Host) lanes.backend.Backend {
+        comptime {
+            // Audit every new hook here. As in rc2.6, prepare and copy_room
+            // deliberately stay null to preserve admission and copy planning.
+            std.debug.assert(@typeInfo(lanes.backend.Backend.VTable).@"struct".field_names.len == 16);
+        }
         const v = h.inner.vtable;
         h.vtable = .{
             .prefill = struct {
@@ -272,6 +277,12 @@ const Host = struct {
                 fn f(p: *anyopaque, s: *lanes.Stream, chunks: usize) anyerror!bool {
                     const x = bind(p);
                     return x.inner.vtable.prefill_part.?(x.inner.ptr, s, chunks);
+                }
+            }.f else null,
+            .first_logprob = if (v.first_logprob != null) struct {
+                fn f(p: *anyopaque, s: *lanes.Stream) ?api.TokenLogprob {
+                    const x = bind(p);
+                    return x.inner.vtable.first_logprob.?(x.inner.ptr, s);
                 }
             }.f else null,
             .first = struct {
@@ -505,7 +516,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.O
     };
     // the family cuts its own prompt grid from position 0, as `tensorfold run` does: prefill_step 0
     const vision: ?api.Vision = if (@hasField(@TypeOf(loaded), "vision")) loaded.vision else null;
-    try h.serve(io, loaded.facts, loaded.rows, .{ .lanes = streams, .context_window = @intCast(served), .startup = h.startup, .loop_max_depth = if (F == dsv41.native) loaded.loop_max_depth else 1, .efforts = familyEfforts(F), .vision = vision, .call_gates = true, .prompt_cache = h.cache != null }, .{ .ctx = loaded.ctx, .text = F.explain });
+    try h.serve(io, loaded.facts, loaded.rows, .{ .lanes = streams, .context_window = @intCast(served), .startup = h.startup, .loop_max_depth = if (F == dsv41.native) loaded.loop_max_depth else 1, .efforts = familyEfforts(F), .vision = vision, .structures = F == dsv41.native, .logprobs = F == dsv41.native, .call_gates = true, .prompt_cache = h.cache != null }, .{ .ctx = loaded.ctx, .text = F.explain });
     opened = true;
     return .{ .engine = h.host.engine(), .close = Host.close, .ctx = h };
 }
@@ -579,6 +590,76 @@ test "context windows: the family default inside the model's, 0 for the model's,
     try std.testing.expectError(error.PastNative, contextWindow(300000, 262144, 16384));
     try std.testing.expectError(error.Negative, contextWindow(-5, 262144, 16384));
     try std.testing.expectError(error.NoNative, contextWindow(0, 0, 16384));
+}
+
+test "CUDA Host forwards the first logprob through LaneHost and Engine without a GPU" {
+    const Probe = struct {
+        done: std.Io.Event = .unset,
+        reason: ?api.Reason = null,
+        token: ?u32 = null,
+        prob: ?api.TokenLogprob = null,
+
+        fn first(ptr: *anyopaque, s: *lanes.Stream) ?api.TokenLogprob {
+            const target: *lanes.fake.Fake = @ptrCast(@alignCast(ptr));
+            if (!s.wantsLogprobs()) return null;
+            return .{ .token = target.drawn.items[0], .logprob = -0.625 };
+        }
+        fn prepare(_: *anyopaque, _: *lanes.Stream) !void {
+            unreachable;
+        }
+        fn copyRoom(_: *anyopaque, _: *lanes.Stream) usize {
+            unreachable;
+        }
+        fn tokens(ctx: *anyopaque, _: api.Id, ids: []const u32, probs: []const api.TokenLogprob) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (ids.len == 1 and probs.len == 1) {
+                self.token = ids[0];
+                self.prob = probs[0];
+            }
+        }
+        fn event(ctx: *anyopaque, _: api.Id, ev: *const api.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (ev.* == .finished) {
+                self.reason = ev.finished.reason;
+                self.done.set(std.testing.io);
+            }
+        }
+    };
+    const gpa = std.testing.allocator;
+    var target: lanes.fake.Fake = .{ .gpa = gpa };
+    defer target.deinit();
+    var vt = target.backend().vtable.*;
+    vt.prepare = Probe.prepare;
+    vt.copy_room = Probe.copyRoom;
+    var h: Host = .{
+        .gpa = gpa,
+        .gpu = null,
+        .family = &target,
+        .release = undefined,
+        .inner = .{ .ptr = &target, .vtable = &vt },
+        .vtable = undefined,
+        .cfg = undefined,
+        .clock = undefined,
+        .core = undefined,
+        .host = undefined,
+    };
+    try std.testing.expect(h.backend().vtable.first_logprob == null);
+    vt.first_logprob = Probe.first;
+    var probe: Probe = .{};
+    const request: api.Request = .{ .prompt = &.{2}, .max_tokens = 1, .logprobs = .{ .enabled = true } };
+    try h.serve(std.testing.io, .{}, 1, .{ .logprobs = true }, null);
+    defer {
+        h.host.stop();
+        h.core.deinit();
+        h.cfg.deinit(gpa);
+    }
+    try std.testing.expect(h.vtable.prepare == null and h.vtable.copy_room == null);
+    try h.host.engine().submit(1, &request, .{ .ctx = &probe, .event = Probe.event, .tokens_with_logprobs = Probe.tokens });
+    try probe.done.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromMilliseconds(5000), .clock = .awake } });
+    try std.testing.expectEqual(api.Reason.length, probe.reason.?);
+    try std.testing.expectEqual(lanes.fake.next(request.prompt, null, request.prompt.len), probe.token.?);
+    try std.testing.expectEqual(probe.token.?, probe.prob.?.token);
+    try std.testing.expectEqual(-0.625, probe.prob.?.logprob);
 }
 
 test "a cancel during a long prompt stops it, and the next request's reply is unchanged (#291)" {

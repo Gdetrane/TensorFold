@@ -15,6 +15,7 @@
 //! stream's key at its own position, whatever the round's composition.
 const std = @import("std");
 const lanes = @import("lanes");
+const lp = lanes.logits_processor;
 const model = @import("model.zig");
 const round = @import("round.zig");
 const draft = @import("draft.zig");
@@ -668,8 +669,8 @@ fn placeScan(used: []const [2]usize, size: usize, cap: usize, grid: usize) ?usiz
 /// The token a row's logits draw at absolute position `position`: greedy without sampling (or at temperature 0),
 /// else the served sampler with the stream's key.
 pub fn draw(row: []const f32, position: u64, s: ?lanes.Sampling) !u32 {
-    const sm = s orelse return @intCast(sampling.argmax(row));
-    if (sm.temperature <= 0) return @intCast(sampling.argmax(row));
+    const sm = s orelse return @intCast(try sampling.argmax(row));
+    if (sm.temperature <= 0) return @intCast(try sampling.argmax(row));
     const t = try sampling.sampleRow(row, position, .{ .seed = sm.seed, .temperature = sm.temperature, .top_k = sm.top_k, .top_p = sm.top_p, .min_p = sm.min_p });
     return @intCast(t);
 }
@@ -715,6 +716,7 @@ const Lane = struct {
     gen: u64 = 0,
     decoding: bool = false,
     mixed_depth: bool = false,
+    first_logprob: ?lp.TokenLogprob = null,
     first: u64 = 0, // the prompt's draw (a handle)
     tree_ready: bool = false,
     adaptive_arm: ?tree_spec.Arm = null,
@@ -1393,6 +1395,7 @@ pub const Lanes = struct {
         .prefill = prefillFn,
         .prefill_part = prefillPartFn,
         .first = firstFn,
+        .first_logprob = firstLogprobFn,
         .queue = queueFn,
         .read = readFn,
         .verify = verifyFn,
@@ -1736,8 +1739,18 @@ pub const Lanes = struct {
             std.crypto.hash.sha2.Sha256.hash(std.mem.sliceAsBytes(logits), &dg, .{});
             std.debug.print("{{\"prompt_logits\": \"{s}\", \"sha256\": \"{s}\"}}\n", .{ s.id, std.fmt.bytesToHex(dg, .lower) });
         }
-        const token = try draw(logits, done.len, s.sampling);
-        self.streams.getPtr(s).?.first = self.take(token);
+        const lane = self.streams.getPtr(s).?;
+        const token = if (s.needsFullLogits()) blk: {
+            var result: lp.TokenLogprob = undefined;
+            const picked = self.processRow(s, m.logits[0..m.vocab], done.len, if (s.wantsLogprobs()) &result else null) catch |err| {
+                if (err != error.EmptyLogitSupport) return err;
+                s.failLogits();
+                return true;
+            };
+            if (s.wantsLogprobs()) lane.first_logprob = result;
+            break :blk picked;
+        } else try draw(logits, done.len, s.sampling);
+        lane.first = self.take(token);
         return true;
     }
 
@@ -2043,6 +2056,32 @@ pub const Lanes = struct {
         try m.snapCopy(slot, sn.buf.ptr, false);
     }
 
+    fn logDecodeRow(w: be.Window, r: usize, row: []const f32) void {
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(std.mem.sliceAsBytes(row), &digest, .{});
+        std.debug.print("{{\"decode_logits\":\"{s}\",\"position\":{d},\"rows\":{d},\"copy\":{},\"sha256\":\"{s}\"}}\n", .{ w.stream.id, w.positions[r], w.rows(), w.indexed_copy, std.fmt.bytesToHex(digest, .lower) });
+    }
+
+    fn firstLogprobFn(ptr: *anyopaque, s: *lanes.Stream) ?lp.TokenLogprob {
+        return of(ptr).streams.getPtr(s).?.first_logprob;
+    }
+
+    fn processRow(self: *Lanes, s: *lanes.Stream, row: []f32, position: u64, result: ?*lp.TokenLogprob) !u32 {
+        if (s.logit_control) |control| {
+            const start = self.m.now();
+            defer control.record(self.m.now() - start);
+            control.apply(s.emitted(), row) catch return error.EmptyLogitSupport;
+        }
+        if (result) |out| {
+            try s.saveOverride(self.gpa, row);
+            const distribution = try lp.Distribution.measure(row, s.logprobs_cfg.top_k);
+            const token = try draw(row, position, s.sampling);
+            out.* = try distribution.chosen(row, token);
+            return token;
+        }
+        return draw(row, position, s.sampling);
+    }
+
     fn firstFn(ptr: *anyopaque, s: *lanes.Stream, position: u64) anyerror!u64 {
         const self = of(ptr);
         const l = self.streams.getPtr(s) orelse return error.UnknownStream;
@@ -2249,7 +2288,7 @@ pub const Lanes = struct {
         if (!tree_spec.eligible(cfg, self.streams.count(), windows.len, false, true)) return false;
         var total_rows: usize = 0;
         for (windows, wins) |window, w| {
-            if (window.indexed_copy or window.tokens.len != 0) return false;
+            if (window.stream.needsFullLogits() or window.indexed_copy or window.tokens.len != 0) return false;
             if (cfg.temp_only and !streamSampled(window.stream)) return false;
             if (w.loop_params.depth > cfg.maxLoop() or !std.meta.eql(w.loop_params, wins[0].loop_params)) return false;
             const l = self.streams.getPtr(window.stream) orelse return false;
@@ -2442,14 +2481,15 @@ pub const Lanes = struct {
         self.endProbe(before, params.depth, windows.len, false);
         const t2 = m.now();
         // every row greedy: the device's argmax (R tokens back); else the logits for the host's draws
-        var greedy = true;
+        var greedy = !decode_logits_sha;
         for (windows) |w| {
+            if (w.stream.needsFullLogits()) greedy = false;
             if (w.stream.sampling) |sm| if (sm.temperature > 0) {
                 greedy = false;
             };
         }
         const tokens: []const u32 = if (greedy) try m.roundArgmax(logical_rows) else &.{};
-        const logits: []const f32 = if (greedy and !decode_logits_sha) &.{} else try m.roundLogits(logical_rows);
+        const logits: []const f32 = if (greedy) &.{} else try m.roundLogits(logical_rows);
         if (m.ringFailed()) return error.RingFailed; // (robustness: a graph's collect gave up on a dead peer's flags)
         const t3 = m.now();
         defer if (self.prof) |*p| {
@@ -2465,24 +2505,36 @@ pub const Lanes = struct {
         const V = m.vocab;
         for (windows, out, 0..) |w, *o, k| {
             const row0 = self.built.wins[k].row;
-            for (0..w.rows()) |r| o.sampled[r] = if (greedy) tokens[row0 + r] else try draw(logits[(row0 + r) * V ..][0..V], w.positions[r], w.stream.sampling);
+            if (w.stream.needsFullLogits()) {
+                for (0..w.rows()) |r| {
+                    const row = m.logits[(row0 + r) * V ..][0..V];
+                    if (decode_logits_sha and w.stream.isConstrained()) logDecodeRow(w, r, row);
+                    o.sampled[r] = self.processRow(w.stream, row, w.positions[r], if (o.logprobs) |probs| &probs[r] else null) catch |err| {
+                        if (err != error.EmptyLogitSupport) return err;
+                        w.stream.failLogits();
+                        @memset(o.sampled, 0);
+                        break;
+                    };
+                }
+            } else {
+                for (0..w.rows()) |r| o.sampled[r] = if (greedy) tokens[row0 + r] else try draw(logits[(row0 + r) * V ..][0..V], w.positions[r], w.stream.sampling);
+            }
             const l = self.streams.getPtr(w.stream).?;
             @memcpy(o.drafts[0..w.held], l.held[0..w.held]);
             @memcpy(o.drafts[w.held..][0..w.tokens.len], w.tokens);
+            if (w.stream.logit_failed) continue;
             if (self.split_cal) |*cal| {
-                if (!w.indexed_copy and w.parents == null) {
+                if (!w.stream.isConstrained() and !w.indexed_copy and w.parents == null) {
                     const reached = @min(l.nheld, w.held + @intFromBool(w.tokens.len == 0));
                     cal.observe(streamSampled(w.stream), l.confs[0..reached], l.held[0..reached], o.sampled);
                 }
             }
             if (w.indexed_copy and self.copy_prices != null) l.copy_policy.observe(w.tokens, o.sampled);
-            if (decode_logits_sha) {
+            if (decode_logits_sha and !w.stream.isConstrained()) {
                 // Reachable chain prefixes only. EOS and forced cuts can cause a
                 // position to be revisited; the qualifier keeps its last visit.
                 for (0..w.rows()) |r| {
-                    var digest: [32]u8 = undefined;
-                    std.crypto.hash.sha2.Sha256.hash(std.mem.sliceAsBytes(logits[(row0 + r) * V ..][0..V]), &digest, .{});
-                    std.debug.print("{{\"decode_logits\":\"{s}\",\"position\":{d},\"rows\":{d},\"copy\":{},\"sha256\":\"{s}\"}}\n", .{ w.stream.id, w.positions[r], w.rows(), w.indexed_copy, std.fmt.bytesToHex(digest, .lower) });
+                    logDecodeRow(w, r, logits[(row0 + r) * V ..][0..V]);
                     if (r < o.drafts.len and o.drafts[r] != o.sampled[r]) break;
                 }
             }
@@ -2738,7 +2790,10 @@ pub const Lanes = struct {
             if (pending_n > 0) try self.commitTrees(commit_lens[0..pending_n]);
             return;
         }
-        const loops = if (tree_spec.eligible(m.tree_config, self.streams.count(), n, false, all_sampled) and
+        const chain_only = for (requests) |r| {
+            if (r.stream.needsFullLogits()) break true;
+        } else false;
+        const loops = if (!chain_only and tree_spec.eligible(m.tree_config, self.streams.count(), n, false, all_sampled) and
             self.capture == null and (m.tree_config.?.mvt_delta == 0 or steps <= tree_spec.max_depth))
             self.draftLoops(requests, asked[0..n], tokens[0..n])
         else
@@ -7323,4 +7378,31 @@ test "vision DP2 overlaps both encoders and chunks large transfers in both direc
 test "vision DP2 refuses a failed encode on either rank without losing the next step" {
     try VisionProbe.check(.{ .n = 2, .fail = 0 });
     try VisionProbe.check(.{ .n = 2, .fail = 1 });
+}
+
+test "target rows apply masks and priors before the greedy draw and logprob readout" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const vocab = try lp.VocabIndex.build(alloc, &.{ "", "a", "b", "c" });
+    const ctrl = try lp.CompiledControl.init(alloc, &vocab, &.{0}, .{ .kind = .regex, .text = "[ab]" }, .{
+        .logit_bias = &.{.{ .id = 2, .value = 3 }},
+    });
+    var stream = try lanes.Stream.init(a, .{ .id = "test", .prompt = &.{3}, .max_new = 2, .eos = &.{0}, .logit_control = ctrl, .logprobs_cfg = .{ .enabled = true, .top_k = 20 } });
+    defer stream.deinit(a);
+    var m: Model = undefined;
+    m.io = std.testing.io;
+    var ln: Lanes = undefined;
+    ln.gpa = a;
+    ln.m = &m;
+    var row = [_]f32{ 25, 2, 0, 40 };
+    var result: lp.TokenLogprob = undefined;
+    try std.testing.expectEqual(2, try ln.processRow(&stream, &row, 1, &result));
+    try std.testing.expectEqualSlices(u32, &.{ 2, 1 }, result.top_tokens[0..result.top_len]);
+    try std.testing.expectApproxEqAbs(-@log(1.0 + @exp(@as(f64, -1))), result.logprob, 1e-12);
+    try std.testing.expectEqual(1, stream.logit_control.?.stats().count);
+    @memset(&row, -std.math.inf(f32));
+    try std.testing.expectError(error.EmptyLogitSupport, ln.processRow(&stream, &row, 2, null));
+    try std.testing.expectError(error.EmptyLogitSupport, draw(&row, 2, null));
 }

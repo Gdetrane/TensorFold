@@ -27,7 +27,7 @@ pub const Window = struct {
 pub const Alternative = struct { tokens: [4]u32, probs: [4]f64 };
 
 /// A window's results: each row's drawn token and the held drafts the forward verified (host drafts echo back).
-pub const Verified = struct { sampled: []u32, drafts: []u32 };
+pub const Verified = struct { logprobs: ?[]@import("logits_processor.zig").TokenLogprob = null, sampled: []u32, drafts: []u32 };
 
 /// Absorb a stream's kept rows into its draft head and hold `depth` drafts for its next round.
 pub const DraftRequest = struct {
@@ -55,6 +55,7 @@ pub const Backend = struct {
         /// The same pass in pieces of at most `chunks` chunks, other streams' rounds between them; true once it is done.
         prefill_part: ?*const fn (ptr: *anyopaque, s: *Stream, chunks: usize) anyerror!bool = null,
         /// Draw the first token from the prompt's last row at `position`; a handle to it.
+        first_logprob: ?*const fn (*anyopaque, *Stream) ?@import("logits_processor.zig").TokenLogprob = null,
         first: *const fn (ptr: *anyopaque, s: *Stream, position: u64) anyerror!u64,
         /// Feed one token and queue the draw of the next at `position` (a one-token round); a handle to it.
         queue: *const fn (ptr: *anyopaque, s: *Stream, feed: Feed, position: u64) anyerror!u64,

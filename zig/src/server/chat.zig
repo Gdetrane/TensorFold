@@ -37,6 +37,7 @@ pub const Input = struct {
     id: []const u8 = "",
     /// ``return_token_ids``: the generated ids in the reply's tensorfold block (the Python server's token_ids).
     token_ids: bool = false,
+    logprobs: api.LogprobsConfig = .{},
     /// The image parts' bytes in prompt order (their placeholders in the messages' text), for an engine with vision.
     images: []const []const u8 = &.{},
     prediction: []const u32 = &.{},
@@ -50,6 +51,7 @@ pub const Input = struct {
 /// client got anything (its route can filter a delta away).
 pub const Sink = struct {
     ctx: *anyopaque,
+    probabilities: ?*const fn (*anyopaque, []const api.TokenLogprob) void = null,
     call: *const fn (ctx: *anyopaque, delta: Value) error{Closed}!bool,
     ping: ?*const fn (ctx: *anyopaque) error{Closed}!void = null,
     calls_live: bool = true, // the route sends DSML call deltas as they come (the one-call policy drops them)
@@ -60,6 +62,8 @@ pub const Sink = struct {
 pub var ping_after_ns: i96 = 25 * std.time.ns_per_s;
 
 pub const Reply = struct {
+    structured: bool = false,
+    logprobs: []const api.TokenLogprob = &.{},
     content: []const u8,
     stop_sequence: ?[]const u8,
     reasoning: ?[]const u8,
@@ -92,6 +96,8 @@ const Mailbox = struct {
     mutex: std.Io.Mutex = .init,
     cond: std.Io.Condition = .init,
     tokens: std.ArrayList(u32) = .empty,
+    logprobs: std.ArrayList(api.TokenLogprob) = .empty,
+    lost: bool = false,
     chunks: std.ArrayList(usize) = .empty, // where each round's tokens end
     cached: ?u32 = null,
     prefilled_ns: ?i96 = null,
@@ -102,6 +108,28 @@ const Mailbox = struct {
     raised: []bool = &.{},
     telemetry: []u8 = "",
     message: []u8 = "",
+
+    fn onTokens(ctx: *anyopaque, _: api.Id, t: []const u32, probs: []const api.TokenLogprob) void {
+        const m: *Mailbox = @ptrCast(@alignCast(ctx));
+        m.mutex.lockUncancelable(m.io);
+        defer m.mutex.unlock(m.io);
+        defer m.cond.signal(m.io);
+        if (t.len != probs.len) {
+            m.lost = true;
+            return;
+        }
+        m.logprobs.appendSlice(m.gpa, probs) catch {
+            m.lost = true;
+            return;
+        };
+        m.tokens.appendSlice(m.gpa, t) catch {
+            m.lost = true;
+            return;
+        };
+        m.chunks.append(m.gpa, m.tokens.items.len) catch {
+            m.lost = true;
+        };
+    }
 
     fn onEvent(ctx: *anyopaque, _: api.Id, event: *const api.Event) void {
         const m: *Mailbox = @ptrCast(@alignCast(ctx));
@@ -130,6 +158,7 @@ const Mailbox = struct {
     }
 
     fn deinit(m: *Mailbox) void {
+        m.logprobs.deinit(m.gpa);
         m.tokens.deinit(m.gpa);
         m.chunks.deinit(m.gpa);
         m.gpa.free(m.widths);
@@ -212,6 +241,7 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
         .cache_media = rendered.media,
         .max_tokens = @intCast(@min(limit, std.math.maxInt(u32))),
         .sampling = sampling,
+        .logprobs = input.logprobs,
         .eos = if (stops_opt.ignore_eos) &.{} else srv.eos,
         .drafts = drafts,
         .background = background,
@@ -255,9 +285,17 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
             request.think_end = srv.think_close_end;
         }
     }
+    if (request.structure) |structure| if (structure.after) |end| {
+        const deadline = @max(1, request.max_tokens - @min(32, request.max_tokens / 4));
+        if (request.think_budget == 0 or request.think_budget > deadline) request.think_budget = deadline;
+        request.budget_guard = true;
+        request.think_end = end;
+        request.think_close = try a.dupe(u32, &.{end});
+    };
+    if (request.logit_control != null or (request.logprobs.enabled and (request.think_budget != 0 or request.call != null))) request.drafts = false;
     // Adaptive depth observes a natural close even when no guard can force one.
     if (request.loop_auto and request.think_end == null) request.think_end = srv.think_close_end;
-    return .{ .input = input, .request = request, .prompt_len = rendered.ids.len, .received = received, .thinking = thinking, .effort = effort, .sampled = sampling != null, .drafts = drafts, .stops = stops_opt, .preparing = preparing };
+    return .{ .input = input, .request = request, .prompt_len = rendered.ids.len, .received = received, .thinking = thinking, .effort = effort, .sampled = sampling != null, .drafts = request.drafts, .stops = stops_opt, .preparing = preparing };
 }
 
 /// Submit a prepared request and collect its reply; ``sink`` hears the stream (null: not streamed).
@@ -290,17 +328,17 @@ pub fn generate(srv: *Server, cx: *Cx, prepared: Prepared, sink: ?Sink, gone: an
     const submitted = nowNs(io);
     if (srv.keepalive) |k| k.begin(); // the GPU is busy: the idle ticker holds its commits
     defer if (srv.keepalive) |k| k.end();
-    srv.engine.submit(id, &request, .{ .ctx = &box, .event = Mailbox.onEvent }) catch |e| return switch (e) {
+    srv.engine.submit(id, &request, .{ .ctx = &box, .event = Mailbox.onEvent, .tokens_with_logprobs = if (request.logprobs.enabled) Mailbox.onTokens else null }) catch |e| return switch (e) {
         error.Busy => cx.fail(.capacity, "the engine is busy; retry shortly", .{}),
         error.Closed => cx.fail(.other, "the scheduler is closed", .{}),
     };
     release(srv, preparing); // a background request waits only while a foreground one prepares
     preparing = false;
-    var gen: Generation = .{ .last_out_ns = submitted, .srv = srv, .a = a, .box = &box, .id = id, .reply_id = input.id, .sink = sink, .thinking = thinking or reply_text.isChannel(srv.markers), .stops = .{ .strings = stops_opt.strings }, .ignore_eos = stops_opt.ignore_eos, .max_tokens = request.max_tokens, .tools = input.tools, .token_ids = input.token_ids };
+    var gen: Generation = .{ .last_out_ns = submitted, .structure = request.structure, .want_probs = request.logprobs.enabled, .srv = srv, .a = a, .box = &box, .id = id, .reply_id = input.id, .sink = sink, .thinking = thinking or reply_text.isChannel(srv.markers), .stops = .{ .strings = stops_opt.strings }, .ignore_eos = stops_opt.ignore_eos, .max_tokens = request.max_tokens, .tools = if (request.structure != null) &.{} else input.tools, .token_ids = input.token_ids };
     defer srv.noteRequest(prepared.prompt_len, box.cached orelse 0, gen.collected.items.len, box.stats, received, gen.first_ns, gen.last_ns);
     errdefer if (!gen.engine_done) gen.cancel(); // the engine writes to the mailbox until it says finished
     const result: Failure!Reply = blk: {
-        if (sink != null and input.tools.len > 0) gen.calls = tool_stream.Streamer.init(a, input.tools) catch |e| break :blk e;
+        if (sink != null and gen.tools.len > 0) gen.calls = tool_stream.Streamer.init(a, gen.tools) catch |e| break :blk e;
         gen.loop(gone) catch |e| break :blk e;
         break :blk gen.finish(cx, prepared.prompt_len, received, submitted, thinking, effort, prepared.sampled, prepared.drafts);
     };
@@ -386,6 +424,12 @@ const Generation = struct {
     tools: []const Value,
     calls: ?tool_stream.Streamer = null,
     collected: std.ArrayList(u32) = .empty,
+    structure: ?api.Structure = null,
+    checked_through: usize = 0,
+    answer_offset: ?usize = null,
+    want_probs: bool = false,
+    logprobs: std.ArrayList(api.TokenLogprob) = .empty,
+    content_at: ?usize = null,
     token_ids: bool = false, // the request asked for its ids back (Input.token_ids)
     visible: reply_text.Incremental = .{},
     hidden: std.ArrayList(u8) = .empty, // reused for the answer without its call blocks
@@ -427,6 +471,26 @@ const Generation = struct {
         return false;
     }
 
+    // A structured answer begins at the actual closing token. Literal tags
+    // inside either channel are ordinary data and must never move that boundary.
+    fn splitChannels(g: *Generation, text: []const u8, finished: bool) Allocator.Error!reply_text.Split {
+        const structure = g.structure orelse return reply_text.splitThinking(g.a, text, finished, g.srv.markers);
+        const end = structure.after orelse return .{ .reasoning = "", .answer = text };
+        if (g.answer_offset == null) {
+            const pieces = g.collected.items;
+            if (std.mem.indexOfScalarPos(u32, pieces, g.checked_through, end)) |i| {
+                g.answer_offset = (try g.srv.text.decode(g.a, pieces[0 .. i + 1])).len;
+            }
+            g.checked_through = pieces.len;
+        }
+        const offset = g.answer_offset orelse return .{ .reasoning = text, .answer = "" };
+        const answer = text[@min(text.len, offset)..];
+        return .{
+            .reasoning = text[0..@min(text.len, offset -| g.srv.markers.close.len)],
+            .answer = if (structure.kind == .json or structure.kind == .json_schema) std.mem.trimStart(u8, answer, "\n") else answer,
+        };
+    }
+
     /// Commits a round's tokens as ``LaneStream.commit`` would, then streams what they add.
     fn commit(g: *Generation, chunk: []const u32) Failure!void {
         var landed: usize = 0;
@@ -460,7 +524,7 @@ const Generation = struct {
         if (g.visible.pending()) return; // a character still split across tokens
         var answer = text;
         if (g.thinking) {
-            const split = try reply_text.splitThinking(g.a, text, false, g.srv.markers);
+            const split = try g.splitChannels(text, false);
             const piece = g.streamed_reasoning.after(split.reasoning, true);
             if (piece.len > 0) {
                 try g.streamed_reasoning.set(g.a, split.reasoning, piece);
@@ -480,7 +544,7 @@ const Generation = struct {
         g.answer_at = answer.ptr;
         g.answer_len = answer.len;
         const shown = if (g.calls != null) try reply_text.hideIntoResume(g.a, &g.hidden, answer, &g.hide) else answer;
-        const visible_content = reply_text.streamingVisible(shown);
+        const visible_content = if (g.structure != null) shown else reply_text.streamingVisible(shown);
         // Hold leading whitespace while a tool-only reply is still possible; later prose sends it intact.
         const vis = if (g.calls != null and g.streamed.text.items.len == 0 and
             reply_text.pyStrip(visible_content).len == 0) "" else visible_content;
@@ -534,7 +598,30 @@ const Generation = struct {
         return answer[0 .. g.dsml_at orelse answer.len];
     }
 
+    // The content channel starts after the thinking marker and its formatting
+    // newlines. Keep pieces of a split character together until text is visible.
+    fn contentProbs(g: *Generation) []const api.TokenLogprob {
+        if (!g.want_probs) return &.{};
+        const tokens = if (g.ignore_eos) g.collected.items else reply_text.stripTrailing(g.collected.items, g.srv.eos);
+        if (g.content_at == null) {
+            var i: usize = 0;
+            if (g.thinking) if (g.srv.text.tokenId(g.srv.markers.close)) |end| {
+                i = reply_text.reasoningCount(tokens, end);
+                const trim = if (g.structure) |s| s.kind == .json or s.kind == .json_schema else true;
+                while (trim and i < tokens.len) : (i += 1) {
+                    const id = tokens[i];
+                    const pieces = g.srv.vocab.?.tokens;
+                    if (id >= pieces.len or pieces[id].len == 0 or std.mem.trim(u8, pieces[id], "\n").len > 0) break;
+                }
+            };
+            if (i == tokens.len) return &.{};
+            g.content_at = i;
+        }
+        return g.logprobs.items[g.content_at.?..tokens.len];
+    }
+
     fn emit(g: *Generation, sink: Sink, delta: Value) Failure!void {
+        if (sink.probabilities) |send| if (delta == .string or delta.strField("content") != null) send(sink.ctx, g.contentProbs());
         const sent = sink.call(sink.ctx, delta) catch {
             g.cancel();
             return error.Cancelled;
@@ -580,10 +667,27 @@ const Generation = struct {
             m.mutex.lockUncancelable(m.io);
             var chunk: ?[]u32 = null;
             var ended = false;
+            if (m.lost) {
+                m.mutex.unlock(m.io);
+                return error.OutOfMemory;
+            }
             if (g.chunk_index < m.chunks.items.len) {
                 const end = m.chunks.items[g.chunk_index];
                 g.chunk_index += 1;
-                chunk = g.a.dupe(u32, m.tokens.items[g.consumed..end]) catch null;
+                if (g.want_probs) {
+                    if (end > m.logprobs.items.len) {
+                        m.mutex.unlock(m.io);
+                        return error.Failed;
+                    }
+                    g.logprobs.appendSlice(g.a, m.logprobs.items[g.consumed..end]) catch {
+                        m.mutex.unlock(m.io);
+                        return error.OutOfMemory;
+                    };
+                }
+                chunk = g.a.dupe(u32, m.tokens.items[g.consumed..end]) catch {
+                    m.mutex.unlock(m.io);
+                    return error.OutOfMemory;
+                };
                 g.consumed = end;
             } else if (m.finished) {
                 ended = true;
@@ -612,6 +716,9 @@ const Generation = struct {
         const a = g.a;
         const m = g.box;
         if (!g.engine_done) g.drain();
+        // The last token may reach max_tokens without closing the grammar.
+        // A local length/stop observation must not hide that engine failure.
+        if (g.structure != null and m.reason == .failed) return cx.other(if (m.message.len > 0) try a.dupe(u8, m.message) else "the reply failed");
         const reason: []const u8 = g.reason orelse switch (m.reason) {
             .stop => "stop",
             .length => "length",
@@ -622,17 +729,18 @@ const Generation = struct {
         const content_tokens = if (g.ignore_eos) g.collected.items else reply_text.stripTrailing(g.collected.items, g.srv.eos);
         const raw = try g.srv.text.decode(a, content_tokens);
         const visible = g.stops.visible(raw, false);
+        if (g.structure != null and visible.len != raw.len) return cx.other("stop sequence truncated structured output");
         // closed before the think split, so a call ending an unclosed think block is the answer
         const close = try g.closeCall(visible);
         const text = if (close.len > 0) try std.mem.concat(a, u8, &.{ visible, close }) else visible;
         var content: []const u8 = text;
         var reasoning: ?[]const u8 = null;
         if (g.thinking) {
-            const split = try reply_text.splitThinking(a, text, true, g.srv.markers);
+            const split = try g.splitChannels(text, true);
             const r = reply_text.pyStrip(split.reasoning);
             reasoning = if (r.len > 0) r else null;
             content = split.answer;
-        } else {
+        } else if (g.structure == null) {
             const h = reply_text.parseHarmony(text);
             content = h.content;
             reasoning = h.reasoning;
@@ -687,6 +795,13 @@ const Generation = struct {
         const decode_s: f64 = if (prefilled) |p| @max(0, seconds(finished_ns - p)) else 0;
         const decode_tokens = g.collected.items.len -| 1;
         const runtime = try json.newObject(a);
+        const timing = m.stats.mask_stats;
+        if (timing.count > 0) {
+            const metrics = try json.newObject(a);
+            try metrics.put(a, "count", try json.intValue(a, timing.count));
+            inline for (.{ "p50", "p95", "p99", "max" }) |name| try metrics.put(a, name, .{ .float = @field(timing, name) });
+            try runtime.put(a, "logit_mask_ms", .{ .object = metrics });
+        }
         if (g.tools.len > 0 and !(builtin.is_test and output_diagnostics.test_off)) if (output_diagnostics.toolWarning(content)) |warning| {
             const code = @tagName(warning);
             try runtime.put(a, "tool_parse_warning", .{ .string = code });
@@ -730,6 +845,8 @@ const Generation = struct {
         if (m.telemetry.len > 0) if ((try json.parse(a, m.telemetry)) == .ok) try spec.put(a, "proposer", (try json.parse(a, m.telemetry)).ok);
         const think_end: ?u32 = if (thinking) g.srv.text.tokenId(g.srv.markers.close) else null;
         const reply: Reply = .{
+            .structured = g.structure != null,
+            .logprobs = g.contentProbs(),
             .content = content,
             .stop_sequence = g.stops.matched(raw),
             .reasoning = reasoning,

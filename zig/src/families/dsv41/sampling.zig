@@ -71,10 +71,12 @@ fn before(va: f32, ia: i64, vb: f32, ib: i64) bool {
 /// orders it.
 pub fn topCandidates(row: []const f32, count: usize, values: []f32, ids: []i64) usize {
     const k = @min(count, row.len);
+    if (k == 0) return 0;
     var n: usize = 0;
     for (row, 0..) |v, i| {
         const id: i64 = @intCast(i);
         if (n == k and !before(v, id, values[k - 1], ids[k - 1])) continue;
+        if (!std.math.isFinite(v)) continue;
         // insert in order, dropping the last when full
         var j: usize = if (n < k) n else k - 1;
         while (j > 0 and before(v, id, values[j - 1], ids[j - 1])) : (j -= 1) {
@@ -88,26 +90,31 @@ pub fn topCandidates(row: []const f32, count: usize, values: []f32, ids: []i64) 
     return n;
 }
 
-/// The first index of the largest value (np.argmax / torch.argmax on a row without NaN).
-pub fn argmax(row: []const f32) usize {
-    var best: usize = 0;
+/// First finite maximum, preserving the lowest token id on ties.
+pub fn argmax(row: []const f32) !usize {
+    var best: ?usize = null;
+    var peak = -std.math.inf(f32);
     for (row, 0..) |v, i| {
-        if (v > row[best]) best = i;
+        if (v > peak and std.math.isFinite(v)) {
+            peak = v;
+            best = i;
+        }
     }
-    return best;
+    return best orelse error.EmptyLogitSupport;
 }
 
 /// sample_rows for one row of fp32 logits at absolute position `position`: the token.
 pub fn sampleRow(row: []const f32, position: u64, s: Sampling) !i64 {
-    if (s.temperature <= 0) return @intCast(argmax(row));
-    if (s.top_k == 0) return error.NotPortedYet; // the nucleus path (top_k off: a model setting only top_p)
+    if (s.temperature <= 0) return @intCast(try argmax(row));
+    if (s.top_k == 0) return sampleRowFullVocab(row, position, s);
     const count = @min(row.len, s.top_k + margin);
     if (count > max_candidates) return error.TooManyCandidates;
     var values: [max_candidates]f32 = undefined;
     var ids: [max_candidates]i64 = undefined;
     const width = topCandidates(row, count, &values, &ids);
     // choose_rows on the candidates (already in lexsort's order)
-    const k = @max(1, @min(s.top_k, width));
+    if (width == 0) return error.EmptyLogitSupport;
+    const k = @min(s.top_k, width);
     const t = @max(s.temperature, 1e-6);
     var scaled: [max_candidates]f64 = undefined;
     var score: [max_candidates]f64 = undefined;
@@ -129,7 +136,7 @@ pub fn sampleRow(row: []const f32, position: u64, s: Sampling) !i64 {
             acc += probs[j];
             if (acc < s.top_p) below += 1;
         }
-        const keep = below + 1;
+        const keep = @min(k, below + 1);
         for (keep..k) |j| score[j] = -std.math.inf(f64);
     }
     if (s.min_p > 0.0) {
@@ -143,6 +150,89 @@ pub fn sampleRow(row: []const f32, position: u64, s: Sampling) !i64 {
         if (score[j] > score[best]) best = j;
     }
     return ids[best];
+}
+
+fn higher(row: []const f32, a: u32, b: u32) bool {
+    return before(row[a], a, row[b], b);
+}
+
+pub noinline fn sampleRowFullVocab(row: []const f32, position: u64, s: Sampling) !i64 {
+    // Scratch lives only in this frame on the engine thread (16 MiB stack).
+    var nucleus: [129280]u32 = undefined;
+    if (row.len > nucleus.len) return error.TooManyCandidates;
+    const t = @max(s.temperature, 1e-6);
+    const truncate = s.top_p > 0 and s.top_p < 1;
+    var mx = -std.math.inf(f64);
+    var n: usize = 0;
+    for (row, 0..) |v, i| {
+        if (!std.math.isFinite(v)) continue;
+        mx = @max(mx, v);
+        nucleus[n] = @intCast(i);
+        n += 1;
+    }
+    if (n == 0) return error.EmptyLogitSupport;
+    if (n == 1) return nucleus[0];
+    var mass: f64 = 0;
+    if (truncate) {
+        std.mem.sortUnstable(u32, nucleus[0..n], row, higher);
+        for (nucleus[0..n]) |i| mass += exp((row[i] - mx) / t);
+    }
+    const floor = if (s.min_p > 0) log(s.min_p) else -std.math.inf(f64);
+    var cumulative: f64 = 0;
+    var best = nucleus[0];
+    var high = -std.math.inf(f64);
+    for (nucleus[0..n]) |i| {
+        const scaled = (row[i] - mx) / t;
+        if (scaled < floor) continue;
+        const score = scaled - log(-log(uniform(s.seed, position, i)));
+        if (score > high) {
+            best = i;
+            high = score;
+        }
+        if (truncate) {
+            cumulative += exp(scaled);
+            if (cumulative >= mass * s.top_p) break;
+        }
+    }
+    return best;
+}
+
+test "non-finite scores never win greedy, top-k or full-vocabulary draws" {
+    const inf = std.math.inf(f32);
+    const nan = std.math.nan(f32);
+    try std.testing.expectEqual(2, try argmax(&.{ nan, -inf, -3, -3, inf }));
+    try std.testing.expectEqual(1, try argmax(&.{ inf, 5, nan, 5 }));
+    for ([_]usize{ 0, 1, 20 }) |k| {
+        for ([_]f64{ 0, 1 }) |temp| {
+            const cfg: Sampling = .{ .seed = 42, .temperature = temp, .top_k = k };
+            try std.testing.expectError(error.EmptyLogitSupport, sampleRow(&.{}, 5, cfg));
+            try std.testing.expectError(error.EmptyLogitSupport, sampleRow(&.{ nan, inf, -inf }, 5, cfg));
+            try std.testing.expectEqual(3, try sampleRow(&.{ nan, inf, -inf, -8, nan }, 5, cfg));
+            try std.testing.expectEqual(1, try sampleRow(&.{ inf, -1, nan, -inf }, 5, cfg));
+        }
+    }
+}
+
+test "masked and full-vocabulary sampling only draw supported tokens" {
+    const off = -std.math.inf(f32);
+    const row = [_]f32{ off, -10, off, 1, off };
+    var ids: [5]i64 = undefined;
+    var values: [5]f32 = undefined;
+    try std.testing.expectEqual(2, topCandidates(&row, 5, &values, &ids));
+    try std.testing.expectEqualSlices(i64, &.{ 3, 1 }, ids[0..2]);
+    for ([_]usize{ 0, 20 }) |k| {
+        for ([_]f64{ 0, 1 }) |temp| {
+            const cfg: Sampling = .{ .seed = 42, .temperature = temp, .top_k = k };
+            try std.testing.expectError(error.EmptyLogitSupport, sampleRow(&.{ off, off }, 1, cfg));
+            try std.testing.expectEqual(3, try sampleRow(&row, 1, cfg));
+        }
+    }
+    for (0..100) |pos| {
+        const cfg: Sampling = .{ .seed = 1214, .top_k = 3 };
+        const dense = try sampleRow(&.{ 2, 1, 1, 0 }, pos, cfg);
+        try std.testing.expectEqual(dense, try sampleRow(&.{ 2, 1, 1, off }, pos, cfg));
+        try std.testing.expectEqual(dense, try sampleRow(&.{ 2, 1, 1, off }, pos, .{ .seed = 1214, .top_k = 0 }));
+    }
 }
 
 test "splitmix64 draws as exact_sampling.uniform makes them" {

@@ -53,6 +53,11 @@ fn read(cx: *Cx, kind: Kind, v: Value, where: []const u8) errors.Refused![]const
 
 /// The body's structured-output request, null for plain text; a refusal when it is malformed.
 pub fn spec(cx: *Cx, body: Value) errors.Refused!?Spec {
+    var count: usize = 0;
+    for (fields) |k| if (body.field(k)) |v| {
+        if (!std.mem.eql(u8, k, "response_format") or !v.typeIs("text")) count += 1;
+    };
+    if (count > 1) return cx.refuse("send only one structured output constraint");
     if (body.field("response_format")) |rf| {
         if (rf != .object) return cx.refuse("response_format must be an object such as {\"type\": \"json_object\"}");
         const kind = rf.get("type");
@@ -61,6 +66,8 @@ pub fn spec(cx: *Cx, body: Value) errors.Refused!?Spec {
         if (kind != null and kind.? == .string and std.mem.eql(u8, name, "json_schema")) {
             const js = rf.get("json_schema");
             if (js == null or js.? != .object or js.?.field("schema") == null) return cx.refuse("response_format json_schema needs json_schema.schema (a JSON schema object)");
+            if (js.?.get("strict")) |strict| if (strict != .bool) return cx.refuse("json_schema.strict must be a boolean");
+            if (js.?.get("name")) |name_value| _ = try text(cx, name_value, "json_schema.name");
             return .{ .kind = .json_schema, .text = try schemaText(cx, js.?.get("schema").?, "response_format json_schema.schema") };
         }
         if (!(kind != null and kind.? == .string and std.mem.eql(u8, name, "text")))
@@ -72,6 +79,8 @@ pub fn spec(cx: *Cx, body: Value) errors.Refused!?Spec {
     if (so != .object) return cx.refuse("structured_outputs must be an object such as {\"json\": {...}}");
     var given: std.ArrayList([]const u8) = .empty;
     for (so.object.keys(), so.object.values()) |k, v| if (v != .null and !(v == .bool and !v.bool)) try given.append(cx.a, k);
+    if (given.items.len > 1) return cx.refuse("send only one structured_outputs constraint");
+    if (so.field("json_object")) |flag| if (flag != .bool) return cx.refuse("structured_outputs.json_object must be a boolean");
     std.mem.sort([]const u8, given.items, {}, struct {
         fn less(_: void, x: []const u8, y: []const u8) bool {
             return std.mem.order(u8, x, y) == .lt;
@@ -95,7 +104,6 @@ pub fn spec(cx: *Cx, body: Value) errors.Refused!?Spec {
 /// ``grammar.refusal``: a malformed grammar, or one beside a required call, refused before any header.
 pub fn refusal(cx: *Cx, body: Value) errors.Refused!void {
     const s = try spec(cx, body) orelse return;
-    const tools = body.get("tools");
-    if (tools != null and tools.?.truthy() and try tool_specs.choiceRequiresCall(cx.a, body.get("tool_choice")))
+    if (try tool_specs.choiceRequiresCall(cx.a, body.get("tool_choice")))
         return cx.fail(.request, "{s} cannot be combined with tool_choice \"required\" or a named function: send one", .{s.field});
 }

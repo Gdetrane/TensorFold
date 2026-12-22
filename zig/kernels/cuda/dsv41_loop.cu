@@ -683,3 +683,18 @@ extern "C" __global__ void tf_dsv41_loop_rope(bf16 *q, const float *cs, const fl
     p[0] = __float2bfloat16_rn(fmaf(x, cs[phase], -(y * sn[phase])));
     p[1] = __float2bfloat16_rn(fmaf(x, sn[phase], y * cs[phase]));
 }
+
+// WSP op 10. Scale the complete local FFN contribution, including shared LoRA,
+// before the ordinary rank gather. Format matches mhc_cuda.GatherFormat.
+extern "C" __global__ void tf_dsv41_wsp_gain(void *pm, unsigned n, float gain, unsigned fmt) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    if (fmt == 0) static_cast<float *>(pm)[i] *= gain;
+    else if (fmt == 1) {
+        bf16 *p = static_cast<bf16 *>(pm);
+        p[i] = __float2bfloat16_rn(__bfloat162float(p[i]) * gain);
+    } else {
+        __half *p = static_cast<__half *>(pm);
+        p[i] = __float2half_rn(__half2float(p[i]) * gain);
+    }
+}

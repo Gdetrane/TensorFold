@@ -53,13 +53,14 @@ pub const CallLex = struct {
 };
 
 /// response_format and the guided_* fields: every token keeps the reply inside this grammar.
-pub const Structure = struct {
-    kind: enum { json, json_schema, regex, choice, grammar },
-    /// The schema (JSON text), regex, choices (a JSON array) or EBNF; empty for any JSON object.
-    text: []const u8 = "",
-    /// With thinking on, the grammar starts after this token.
-    after: ?u32 = null,
-};
+pub const logits_processor = lanes.logits_processor;
+pub const Structure = logits_processor.Structure;
+pub const LogprobsConfig = logits_processor.LogprobsConfig;
+pub const TokenLogprob = logits_processor.TokenLogprob;
+pub const TopLogprob = logits_processor.TopLogprob;
+pub const LogitControl = logits_processor.LogitControl;
+pub const CompiledControl = logits_processor.CompiledControl;
+pub const MaskStats = logits_processor.MaskStats;
 
 /// A reply to decode. The request and every slice in it stay valid until its ``finished`` event.
 pub const Request = struct {
@@ -102,6 +103,8 @@ pub const Request = struct {
     /// Set only when ``Info`` says the engine enforces it.
     call: ?CallGate = null,
     structure: ?Structure = null,
+    logprobs: LogprobsConfig = .{},
+    logit_control: ?*const CompiledControl = null,
     /// Stop a short exact cycle while the think block is open.
     loop_guard: bool = false,
     /// Escape an exact cycle or a vocabulary collapse during recurrent reasoning.
@@ -117,6 +120,7 @@ pub const Reason = enum { stop, length, cancelled, failed };
 
 /// What a finished reply's rounds did, for its runtime fields and /metrics.
 pub const Stats = struct {
+    mask_stats: MaskStats = .{},
     rounds: u64 = 0,
     drafted: u64 = 0,
     accepted: u64 = 0,
@@ -144,6 +148,8 @@ pub const Event = union(enum) {
 
 /// Where a request's events go. Called on the engine's thread: it must return at once and not re-enter the engine.
 pub const Sink = struct {
+    /// Atomic alternative to Event.tokens for clients requesting token probabilities.
+    tokens_with_logprobs: ?*const fn (*anyopaque, Id, []const u32, []const TokenLogprob) void = null,
     ctx: *anyopaque,
     event: *const fn (ctx: *anyopaque, id: Id, event: *const Event) void,
 };
@@ -165,6 +171,7 @@ pub const Info = struct {
     /// The engine observes loop_guard requests in its lane stream.
     loop_guard: bool = false,
     structures: bool = false,
+    logprobs: bool = false,
     /// The engine keeps prompt states between requests, so a reply's `prefilled` counts the tokens it restored.
     prompt_cache: bool = false,
     /// Prompt rows a prefill chunk at most, for the server's chunk starts (0: the engine cuts prompts itself).

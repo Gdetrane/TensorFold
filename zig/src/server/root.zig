@@ -19,6 +19,7 @@ test {
     @import("std").testing.refAllDecls(@This());
     _ = @import("json.zig");
     _ = @import("fields.zig");
+    _ = @import("logits_test.zig");
     _ = @import("reply_text.zig");
     _ = @import("tool_parse.zig");
     _ = @import("tool_stream.zig");

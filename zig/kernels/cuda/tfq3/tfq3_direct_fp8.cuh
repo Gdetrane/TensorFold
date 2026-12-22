@@ -113,6 +113,21 @@ __device__ __forceinline__ void decode16_k32_8k(
     hi1 = p[6] | (p[7] << 16);
 }
 
+// Two LUT pairs form one register of the A fragment. Keep a single
+// trellis window live per pair while retaining compile-time funnel shifts.
+template <uint32_t Bits>
+__device__ __forceinline__ uint32_t decode_pair(const uint16_t* lut, const uint32_t (&w)[2 * Bits],
+                                                 uint32_t seed, uint32_t pair) {
+    constexpr uint32_t width = 2 * Bits, log = kLogLut<Bits>, mask = (1u << log) - 1u;
+    const uint32_t pos = 2u * pair * width;
+    const uint32_t a = tfq3_history(w, seed, pos);
+    const uint32_t b = tfq3_history(w, seed, pos + width);
+    const uint32_t c = tfq3_history(w, seed, pos + 2 * width);
+    const uint32_t lo = ((b << (log - width)) ^ ((a * 0x9E3779B1u) >> (32 - log))) & mask;
+    const uint32_t hi = ((c << (log - width)) ^ ((b * 0x9E3779B1u) >> (32 - log))) & mask;
+    return uint32_t(lut[lo << kCopiesShift<Bits>]) | (uint32_t(lut[hi << kCopiesShift<Bits>]) << 16);
+}
+
 // Exact OCP E4M3FN pair widening to FP16x2 (bit-exact for all 254 finite E4M3FN normal & subnormal codes).
 __device__ __forceinline__ uint32_t widen_pair(uint32_t p) {
     const uint32_t low  = ((p & 0x7fu) << 7) | ((p & 0x80u) << 8);

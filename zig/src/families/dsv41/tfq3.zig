@@ -302,6 +302,38 @@ pub fn checkMetas(h: fmt.TfpwHeader, metas: []align(1) const fmt.TfpwExpertMeta,
     try checkMetasDetailed(h, metas, h.num_experts, hist, &dh, &rh, &rdh);
 }
 
+const env_fp8_gu_opt = "TF_DS_TFQ3_FP8_GU_OPT";
+const Fp8DwOptConfig = struct {
+    gu_opt: bool = false,
+
+    fn digest(self: Fp8DwOptConfig, hh: *std.hash.Wyhash) void {
+        if (!self.gu_opt) return;
+        hh.update("tfq3/fp8-gu-opt/v1");
+        hh.update(&.{1});
+    }
+
+    fn guSuffix(self: Fp8DwOptConfig) []const u8 {
+        return if (self.gu_opt) "_dw_opt" else "";
+    }
+};
+
+const ProcessFp8Env = struct {
+    fn get(_: @This(), name: [:0]const u8) ?[]const u8 {
+        return std.mem.span(std.c.getenv(name) orelse return null);
+    }
+};
+
+fn fp8OptFlag(value: ?[]const u8) !bool {
+    const v = value orelse return false;
+    if (std.mem.eql(u8, v, "0")) return false;
+    if (std.mem.eql(u8, v, "1")) return true;
+    return error.BadTfq3Fp8GuOpt;
+}
+
+fn resolveFp8DwOpt(env: anytype) !Fp8DwOptConfig {
+    return .{ .gu_opt = try fp8OptFlag(env.get(env_fp8_gu_opt)) };
+}
+
 /// What the load of every TFQ3 layer read: the layers really loaded, the files' shared header fields and the codebook,
 /// folded into one digest the ranks compare (Model.agree).
 pub const Loaded = struct {
@@ -334,6 +366,9 @@ pub const Loaded = struct {
                 }
             }
         }
+        // Kernels.load rejects invalid values. Keep this non-fallible digest
+        // API distinct from the all-off identity even on invalid input.
+        if (resolveFp8DwOpt(ProcessFp8Env{})) |opt| opt.digest(&hh) else |_| hh.update("tfq3/fp8-dw/invalid");
         const v = hh.final();
         l.digest = if (v == 0) 1 else v; // 0 means "off"
         return l.digest;
@@ -508,6 +543,14 @@ pub const Kernels = struct {
         return .{ .d = m.d, .handle = handle };
     }
 
+    fn fp8DwFunction(m: cuda.Module, comptime name: [:0]const u8, suffix: []const u8, required: bool) !?cuda.Function {
+        var buf: [80]u8 = undefined;
+        const symbol = if (suffix.len == 0) name else try std.fmt.bufPrintSentinel(&buf, "{s}{s}", .{ name, suffix }, 0);
+        const function = try optionalFunction(m, symbol);
+        if (required and function == null) return error.MissingTfq3Fp8DwKernel;
+        return function;
+    }
+
     fn reuseFunction(m: cuda.Module, flag: [:0]const u8, symbol: [:0]const u8) !?cuda.Function {
         const value = std.mem.span(std.c.getenv(flag) orelse return null);
         if (value.len == 0 or std.mem.eql(u8, value, "0")) return null;
@@ -526,6 +569,8 @@ pub const Kernels = struct {
     }
 
     pub fn load(d: *const cuda.Driver, image: []const u8) !Kernels {
+        const opt = try resolveFp8DwOpt(ProcessFp8Env{});
+        const required = opt.gu_opt;
         var m = try cuda.Module.load(d, image);
         errdefer m.unload();
         return .{
@@ -576,11 +621,11 @@ pub const Kernels = struct {
                 .add_shared = try optionalFunction(m, "tf_dsv41_loop_add_shared"),
                 .slot_gu = try m.function("tf_dsv41_direct_fp8_slot_gu"),
                 .slot_down = try m.function("tf_dsv41_direct_fp8_slot_down"),
-                .dw_prep_v3 = try optionalFunction(m, "tf_tfq3d_prep_v3_fp8"),
-                .dw_gu_fused = try optionalFunction(m, "tf_tfq3d_direct_fp8_gu_fused"),
-                .dw_gu_fused_adapted = try optionalFunction(m, "tf_tfq3d_direct_fp8_gu_fused_adapted"),
-                .dw_down_fused = try optionalFunction(m, "tf_tfq3d_direct_fp8_down_k1_fused"),
-            } else null,
+                .dw_prep_v3 = try fp8DwFunction(m, "tf_tfq3d_prep_v3_fp8", "", required),
+                .dw_gu_fused = try fp8DwFunction(m, "tf_tfq3d_direct_fp8_gu_fused", opt.guSuffix(), required),
+                .dw_gu_fused_adapted = try fp8DwFunction(m, "tf_tfq3d_direct_fp8_gu_fused_adapted", opt.guSuffix(), required),
+                .dw_down_fused = try fp8DwFunction(m, "tf_tfq3d_direct_fp8_down_k1_fused", "", required),
+            } else if (required) return error.MissingTfq3Fp8DwKernel else null,
         };
     }
 
@@ -2448,4 +2493,56 @@ test "prefill shared overlap flag parsing, row thresholds, and prefork eligibili
     k.direct_fp8.?.gp_down_8k_acc = dummy_fn;
     k.direct_fp8.?.add_shared = dummy_fn;
     try std.testing.expect(!canPreforkSharedGateUp(&eng, lay, false, false, 2048));
+}
+
+test "FP8 GU_OPT strict parsing and canonical rank digest" {
+    const Env = struct {
+        gu_opt: ?[]const u8 = null,
+
+        fn get(self: @This(), key: []const u8) ?[]const u8 {
+            return if (std.mem.eql(u8, key, env_fp8_gu_opt)) self.gu_opt else null;
+        }
+
+        fn hash(self: @This()) !u64 {
+            var h = std.hash.Wyhash.init(0x7466_7133);
+            (try resolveFp8DwOpt(self)).digest(&h);
+            return h.final();
+        }
+    };
+    var legacy = std.hash.Wyhash.init(0x7466_7133);
+    try std.testing.expectEqual(legacy.final(), try (Env{}).hash());
+    try std.testing.expectEqual(legacy.final(), try (Env{ .gu_opt = "0" }).hash());
+    try std.testing.expect(!(try resolveFp8DwOpt(Env{})).gu_opt);
+    try std.testing.expect(!(try resolveFp8DwOpt(Env{ .gu_opt = "0" })).gu_opt);
+    try std.testing.expect((try resolveFp8DwOpt(Env{ .gu_opt = "1" })).gu_opt);
+    try std.testing.expect(try (Env{ .gu_opt = "1" }).hash() != legacy.final());
+    try std.testing.expectEqualStrings("", (Fp8DwOptConfig{}).guSuffix());
+    try std.testing.expectEqualStrings("_dw_opt", (Fp8DwOptConfig{ .gu_opt = true }).guSuffix());
+    for ([_][]const u8{ "", "true", "2", " 1" }) |bad| {
+        try std.testing.expectError(error.BadTfq3Fp8GuOpt, resolveFp8DwOpt(Env{ .gu_opt = bad }));
+    }
+}
+
+test "FP8 DW legacy fatbin resolves only the baseline and fails closed on opt-in" {
+    const Mock = struct {
+        fn lookup(out: *cuda.abi.Function, _: cuda.abi.Module, symbol: [*:0]const u8) callconv(.c) cuda.abi.Result {
+            const name = std.mem.span(symbol);
+            if (std.mem.eql(u8, name, "tf_tfq3d_direct_fp8_gu_fused")) {
+                out.* = @ptrFromInt(1);
+                return cuda.abi.success;
+            }
+            if (!std.mem.eql(u8, name, "tf_tfq3d_direct_fp8_gu_fused_dw_opt") and
+                !std.mem.eql(u8, name, "tf_tfq3d_direct_fp8_gu_fused_adapted")) unreachable;
+            return cuda.abi.error_not_found;
+        }
+    };
+    var driver: cuda.Driver = undefined;
+    driver.api.cuModuleGetFunction = Mock.lookup;
+    const m: cuda.Module = .{ .d = &driver, .handle = null };
+    const gu = "tf_tfq3d_direct_fp8_gu_fused";
+    const off: Fp8DwOptConfig = .{};
+    try std.testing.expect(try Kernels.fp8DwFunction(m, gu, off.guSuffix(), false) != null);
+    try std.testing.expect(try Kernels.fp8DwFunction(m, gu ++ "_adapted", "", false) == null);
+    const on: Fp8DwOptConfig = .{ .gu_opt = true };
+    try std.testing.expectError(error.MissingTfq3Fp8DwKernel, Kernels.fp8DwFunction(m, gu, on.guSuffix(), true));
 }

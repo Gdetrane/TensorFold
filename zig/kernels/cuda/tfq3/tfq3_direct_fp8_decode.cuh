@@ -65,7 +65,14 @@ __device__ __forceinline__ void mv_fp8(
 #pragma unroll
         for (uint32_t j = 0u; j < 4u; ++j) {
             uint32_t lo0, hi0, lo1, hi1;
-            tfq3_direct_fp8::decode16_k32_8k<Bits>(lut_lane_ptr, wc, st, j, lo0, hi0, lo1, hi1);
+            if constexpr (DoubleBuf && Bits >= 3) {
+                lo0 = tfq3_direct_fp8::decode_pair<Bits>(lut_lane_ptr, wc, st, 4*j);
+                hi0 = tfq3_direct_fp8::decode_pair<Bits>(lut_lane_ptr, wc, st, 4*j+1);
+                lo1 = tfq3_direct_fp8::decode_pair<Bits>(lut_lane_ptr, wc, st, 4*j+2);
+                hi1 = tfq3_direct_fp8::decode_pair<Bits>(lut_lane_ptr, wc, st, 4*j+3);
+            } else {
+                tfq3_direct_fp8::decode16_k32_8k<Bits>(lut_lane_ptr, wc, st, j, lo0, hi0, lo1, hi1);
+            }
             uint32_t b0 = 0u, b1 = 0u;
             if (x_bc) {
                 const uint32_t k0 = j * 32u + t_off;
@@ -88,7 +95,7 @@ __device__ __forceinline__ void mv_fp8(
     }
 }
 
-template <uint32_t Bits, bool DoubleBuf>
+template <uint32_t Bits, bool DoubleBuf, bool Reload = false>
 __device__ __forceinline__ void gu_stage_fp8(
     const uint32_t* __restrict__ W, const __half* __restrict__ scales, const Tfq3ExpertMeta& em,
     const DirectFp8Tables* __restrict__ F, const uint8_t* __restrict__ X_fp8, const float* __restrict__ X_scales,
@@ -107,7 +114,10 @@ __device__ __forceinline__ void gu_stage_fp8(
     const float inv_alpha = F->inv_alpha;
     const uint32_t packed = tfq3_packed_lane(lane);
     uint32_t w0[wpb];
-    if (bc0 < bc1) tfq3_direct_fp8::load_packed_k128<Bits>(w + static_cast<uint64_t>(bc0) * (wpb * 32u), packed, w0);
+    // Reloading the first tile inside c0 for wide pipelines avoids retaining
+    // both w0 and the rotating wc/wn pair through every K iteration.
+    constexpr bool reload = Reload && DoubleBuf && Bits >= 3;
+    if (!reload && bc0 < bc1) tfq3_direct_fp8::load_packed_k128<Bits>(w + static_cast<uint64_t>(bc0) * (wpb * 32u), packed, w0);
     const uint32_t st0 = tfq3_init_st<Bits>(w, bc0, packed);
     tfq3d::l2_prefetch<wpb>(w, bc0 + 1u, bc1, lane);
     __syncthreads();
@@ -118,6 +128,7 @@ __device__ __forceinline__ void gu_stage_fp8(
         const uint8_t* xm_fp8 = g < mc ? (X_fp8 + static_cast<uint64_t>(row_g) * dims) : nullptr;
         const float*   xm_sc  = g < mc ? (X_scales + static_cast<uint64_t>(row_g) * n_bc) : nullptr;
         float acc[4];
+        if (reload && bc0 < bc1) tfq3_direct_fp8::load_packed_k128<Bits>(w + static_cast<uint64_t>(bc0) * (wpb * 32u), packed, w0);
         mv_fp8<Bits, DoubleBuf>(w, scp, bc0, bc1, lut_lane, inv_alpha, xm_fp8, xm_sc, lane, w0, st0, acc);
         if (ks != 0u) {
 #pragma unroll
@@ -144,7 +155,7 @@ __device__ __forceinline__ void gu_stage_fp8(
     }
 }
 
-template <bool Adapted = false>
+template <bool Adapted = false, bool Pipe = false>
 __device__ __forceinline__ void gu_fused_fp8_impl(
     const uint32_t* __restrict__ W, const __half* __restrict__ scales, const Tfq3ExpertMeta* __restrict__ metas,
     const Tfq3Tables* __restrict__ T, const DirectFp8Tables* __restrict__ F,
@@ -194,17 +205,24 @@ __device__ __forceinline__ void gu_fused_fp8_impl(
         if (em.b_bits == 2u) {
             gu_stage_fp8<2u, TFQ3D_2B_DBUF_GU != 0>(W, scales, em, F, X_fp8, X_scales, cnt, mem, slot_stride, raw, dims, inter, strip, br, sg, mat, lane, ks, sl, part, tbl.fp8_lut);
         } else if (em.b_bits == 3u) {
-            gu_stage_fp8<3u, false>(W, scales, em, F, X_fp8, X_scales, cnt, mem, slot_stride, raw, dims, inter, strip, br, sg, mat, lane, ks, sl, part, tbl.fp8_lut);
+            gu_stage_fp8<3u, Pipe, !Adapted>(W, scales, em, F, X_fp8, X_scales, cnt, mem, slot_stride, raw, dims, inter, strip, br, sg, mat, lane, ks, sl, part, tbl.fp8_lut);
         } else if (em.b_bits == 4u) {
-            gu_stage_fp8<4u, false>(W, scales, em, F, X_fp8, X_scales, cnt, mem, slot_stride, raw, dims, inter, strip, br, sg, mat, lane, ks, sl, part, tbl.fp8_lut);
+            gu_stage_fp8<4u, Pipe, !Adapted>(W, scales, em, F, X_fp8, X_scales, cnt, mem, slot_stride, raw, dims, inter, strip, br, sg, mat, lane, ks, sl, part, tbl.fp8_lut);
         }
     }
 
+    // Avoid keeping per-thread br live across the entire MMA dispatch.
+    // gu_block packs both projections of every band into 2*(8/SPB) grid rows.
+    uint32_t band = br;
+    if constexpr (Pipe) {
+        asm volatile("mov.u32 %0, %%ctaid.y;" : "=r"(band));
+        band /= 2u * (8u / SPB);
+    }
     const uint32_t nbands = inter >> 7, arrivals = 2u * 8u / SPB;
     ticket_lane_fence();
     __syncthreads();
     if (threadIdx.x == 0) {
-        uint32_t* c = ready + static_cast<uint64_t>(place) * nbands + br;
+        uint32_t* c = ready + static_cast<uint64_t>(place) * nbands + band;
         const uint32_t old = ticket(c);
         s_last = old == arrivals - 1u;
         if (s_last) ticket_reset(c);
@@ -213,7 +231,7 @@ __device__ __forceinline__ void gu_fused_fp8_impl(
     if (!s_last) return;
     ticket_lane_fence();
 
-    const uint32_t r0 = br * 128u, nw = blockDim.x >> 5;
+    const uint32_t r0 = band * 128u, nw = blockDim.x >> 5;
     for (uint32_t m = warp; m < cnt; m += nw) {
         const uint32_t p = mem[m];
         const float* tg_g = raw + (static_cast<uint64_t>(p) * 2u + 0u) * inter + r0;
@@ -258,7 +276,7 @@ __device__ __forceinline__ void gu_fused_fp8_impl(
             dst[lane + 64u] = static_cast<uint8_t>(p23 & 0xffu);
             dst[lane + 96u] = static_cast<uint8_t>(p23 >> 8);
             if (lane == 0u) {
-                act_scales[static_cast<uint64_t>(p) * nbands + br] = sc;
+                act_scales[static_cast<uint64_t>(p) * nbands + band] = sc;
             }
         }
     }
@@ -496,6 +514,38 @@ __global__ void __launch_bounds__(256, TFQ3D_GU_MINB) tf_tfq3d_direct_fp8_gu_fus
         delta, shared_act);
 }
 
+__global__ void __launch_bounds__(256, 3) tf_tfq3d_direct_fp8_gu_fused_dw_opt(
+    const uint32_t* __restrict__ W, const __half* __restrict__ scales, const Tfq3ExpertMeta* __restrict__ metas,
+    const Tfq3Tables* __restrict__ T, const DirectFp8Tables* __restrict__ F,
+    const __half* __restrict__ X_rot, const uint8_t* __restrict__ X_fp8, const float* __restrict__ X_scales,
+    const uint32_t* __restrict__ place_expert, const uint32_t* __restrict__ place_count,
+    const uint32_t* __restrict__ place_members, const uint32_t* __restrict__ n_places,
+    uint32_t mstride, uint32_t slot_stride, uint32_t routed_experts,
+    float* __restrict__ raw, __half* __restrict__ act_rot, uint8_t* __restrict__ act_fp8, float* __restrict__ act_scales,
+    uint32_t* __restrict__ ready, uint32_t dims, uint32_t inter, float lim, uint32_t act_mode
+) {
+    tfq3d_fp8::gu_fused_fp8_impl<false, true>(
+        W, scales, metas, T, F, X_rot, X_fp8, X_scales, place_expert, place_count, place_members, n_places,
+        mstride, slot_stride, routed_experts, raw, act_rot, act_fp8, act_scales, ready, dims, inter, lim, act_mode);
+}
+
+__global__ void __launch_bounds__(256, 3) tf_tfq3d_direct_fp8_gu_fused_adapted_dw_opt(
+    const uint32_t* __restrict__ W, const __half* __restrict__ scales, const Tfq3ExpertMeta* __restrict__ metas,
+    const Tfq3Tables* __restrict__ T, const DirectFp8Tables* __restrict__ F,
+    const __half* __restrict__ X_rot, const uint8_t* __restrict__ X_fp8, const float* __restrict__ X_scales,
+    const uint32_t* __restrict__ place_expert, const uint32_t* __restrict__ place_count,
+    const uint32_t* __restrict__ place_members, const uint32_t* __restrict__ n_places,
+    uint32_t mstride, uint32_t slot_stride, uint32_t routed_experts,
+    float* __restrict__ raw, __half* __restrict__ act_rot, uint8_t* __restrict__ act_fp8, float* __restrict__ act_scales,
+    uint32_t* __restrict__ ready, uint32_t dims, uint32_t inter, float lim, uint32_t act_mode,
+    const __nv_bfloat16* __restrict__ delta, __nv_bfloat16* __restrict__ shared_act
+) {
+    tfq3d_fp8::gu_fused_fp8_impl<true, true>(
+        W, scales, metas, T, F, X_rot, X_fp8, X_scales, place_expert, place_count, place_members, n_places,
+        mstride, slot_stride, routed_experts, raw, act_rot, act_fp8, act_scales, ready, dims, inter, lim, act_mode,
+        delta, shared_act);
+}
+
 __global__ void __launch_bounds__(TFQ3D_DN_THREADS, TFQ3D_DN_MINB) tf_tfq3d_direct_fp8_down_k1_fused(
     const uint32_t* __restrict__ W, const __half* __restrict__ scales, const Tfq3ExpertMeta* __restrict__ metas,
     const Tfq3Tables* __restrict__ T, const DirectFp8Tables* __restrict__ F,
@@ -561,5 +611,4 @@ __global__ void __launch_bounds__(TFQ3D_DN_THREADS, TFQ3D_DN_MINB) tf_tfq3d_dire
         }
     }
 }
-
 }  // extern "C"
